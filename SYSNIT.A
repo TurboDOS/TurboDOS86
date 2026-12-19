@@ -1,0 +1,147 @@
+;==============================================================================
+;  MODULE SYSNIT - System initialization
+;------------------------------------------------------------------------------
+;  Executed at system cold start (TLINK options H,B: no .CMD header,
+;  base-page-less). SYSNIT is the start address of the operating system
+;  image, entered by the loader with the boot drive in AL. It places the
+;  system data segment (SYSDAT) after the code, sets up a private
+;  initialisation stack, records the system disk (SYSDSK), then calls the
+;  per-module initialisation routines in a fixed order (MEMNIT, HDWNIT,
+;  USRNIT, RCDNIT, LCLNIT, DSPNIT, BFLNIT, NETNIT, SVCNIT, DSKNIT, BMINIT)
+;  and starts the dispatcher by jumping to RESUME. A second entry (INITFL
+;  set) is treated as a warm start: ENASUB then WARMST.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0062 bytes, Data# 0x0041 bytes
+;
+;  PUBLIC SYMBOLS
+;    SYSDAT   Code+0000  Code-segment word: system data segment paragraph (DS
+;                           for all kernel code; loaded by GETSDS)
+;    SYSNIT   Code+0003  OS entry point: cold start (AL=boot drive) or warm
+;                           restart on re-entry; never returns, ends in RESUME
+;    SYSDSK   Data+0040  Data byte just above the 64-byte init stack: drive
+;                           number of the system disk (loaded from AL at cold
+;                           start). Used by CMDINT, FILCOM, LCLUSR, NETSVC
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    BFLNIT#  Buffer flusher init (FLUSHR)
+;    BMINIT#  Buffer manager init (BUFMGR)
+;    DSKNIT#  Disk manager init (DSKMGR)
+;    DSPNIT#  Despooler init (DSPOOL)
+;    ENASUB#  Enable subsystems hook used on warm re-entry (not in
+;              this package)
+;    EndCode# TLINK-defined: byte length of the Code segment (used to
+;              place the data segment after the code)
+;    GETSDS#  Set DS to the system data segment (needed by ISRs before
+;              touching system data)
+;    HDWNIT#  Cold-start init of all hardware-dependent drivers
+;              (user/driver module; called with interrupts disabled,
+;              must not enable them or call WAIT/DELAY)
+;    LCLNIT#  Local user process init (LCLUSR)
+;    MEMNIT#  Cold-start init of memory manager (MEMMGR)
+;    Mod8080# TLINK-defined: non-zero if an 8080 emulation module is
+;              linked; then the data segment is not placed after the
+;              code and EndCode is not added
+;    NETNIT#  Network manager init (NETMGR)
+;    RCDNIT#  Cold-start init (not in this package; purpose not
+;              documented (?))
+;    RESUME#  Dispatcher: resume the process at the head of the ready
+;              list, or idle/poll until one is ready (DSPCHR)
+;    SVCNIT#  Network service processes init (NETSVC)
+;    USRNIT#  User cold-start init hook (not in this package)
+;    WARMST#  LCLUSR warm start entry (BIOS WBOOT)
+;==============================================================================
+	MODULE	"SYSNIT"
+	TLINK	"HB"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  INISTK - first 0x40 bytes of the system data segment: used as the stack
+;  during cold-start initialisation (SP starts at &SYSDSK = top). Later
+;  reused by the operating system data that follows in link order (?).
+;------------------------------------------------------------------------------
+	RES	0x40			;0000
+SYSDSK::
+	BYTE	0			;0040
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  SYSDAT - Code-segment word: paragraph address of the system data segment
+;  (DS value used everywhere via GETSDS). Set once by SYSNIT at cold start.
+;------------------------------------------------------------------------------
+SYSDAT::
+	WORD	0			;0000
+
+;------------------------------------------------------------------------------
+;  INITFL - Code-segment byte: 0 until the first (cold) entry to SYSNIT, 0xFF
+;  afterwards. A second entry means 'warm start'.
+;------------------------------------------------------------------------------
+INITFL:
+	BYTE	0			;0002
+
+;------------------------------------------------------------------------------
+;  SYSNIT - operating-system entry point (END SYSNIT: the .SYS file start
+;  address) called by the TurboDOS loader / bootstrap with the boot drive
+;  number in AL.
+;  ENTRY (cold): CS = OS code segment, AL = system disk drive number (A=0).
+;  Interrupts may be on; the first thing done is CLI.
+;  ENTRY (second time, INITFL<>0): GETSDS, call ENASUB (enable subsystems;
+;  not in this package (?)) and jump to WARMST (LCLUSR warm start).
+;  EXIT: never returns; ends with STI and a jump to RESUME (the dispatcher
+;  idle/dispatch loop) after all NIT routines have created their processes.
+;  NOTES: data segment placement: SYSDAT := CS (+ EndCode paragraphs) i.e.
+;  the data segment starts on the first paragraph after the code unless the
+;  symbol Mod8080 is non-zero (8080 emulation module, then DS := CS (?)).
+;  SS:SP = DS:&SYSDSK, i.e. a 64-byte initialisation stack occupies the first
+;  0x40 bytes of the data segment and SYSDSK (boot drive) sits just above it.
+;  The init chain, called in this order with interrupts disabled: MEMNIT
+;  (MEMMGR: size the dynamic workspace), HDWNIT (user/hardware driver init -
+;  must not enable interrupts or call WAIT/DELAY), USRNIT (user hook), RCDNIT
+;  (?), LCLNIT (LCLUSR: local user process), DSPNIT (DSPOOL: despooler),
+;  BFLNIT (FLUSHR: buffer flusher), NETNIT (NETMGR), SVCNIT (NETSVC: network
+;  service processes), DSKNIT (DSKMGR), BMINIT (BUFMGR: buffer manager). Each
+;  creates its processes with CRPROC.
+;------------------------------------------------------------------------------
+SYSNIT::
+	CS MOV	AH,INITFL		;0003  2E 8A 26 02 00    already initialised?
+	TEST	AH,AH			;0008  84 E4             test flag
+	JE	COLDST			;000A  74 09             no -> cold start
+	CALL	GETSDS#			;000C  E8 00 00          warm entry: DS = system data segment
+	CALL	ENASUB#			;000F  E8 00 00          enable subsystems (optional hook)
+	JMP	WARMST#			;0012  E9 00 00          jump to warm start (LCLUSR)
+COLDST:
+	CLI				;0015  FA                no interrupts during initialisation
+	CS MOV	BYTE INITFL,=0xFF	;0016  2E C6 06 02 00 FF mark initialised
+	MOV	BX,CS			;001C  8C CB             BX = CS
+	MOV	DX,&Mod8080#		;001E  BA 00 00          DX = 8080-emulation module marker
+	TEST	DX,DX			;0021  85 D2             present? then data seg = CS
+	JNE	SETSDS			;0023  75 09
+	MOV	DX,&EndCode#		;0025  BA 00 00          DX = length of code in bytes ...
+	MOV	CL,=4			;0028  B1 04             ... in paragraphs (/16)
+	SHR	DX,CL			;002A  D3 EA
+	ADD	BX,DX			;002C  01 D3             BX = first paragraph after the code
+SETSDS:
+	CS MOV	SYSDAT,BX		;002E  2E 89 1E 00 00    remember system data segment paragraph
+	MOV	DS,BX			;0033  8E DB             DS = system data segment
+	MOV	SS,BX			;0035  8E D3             SS = system data segment
+	MOV	SP,&SYSDSK		;0037  BC 40 00          SP = top of 64-byte init stack
+	MOV	SYSDSK,AL		;003A  A2 40 00          SYSDSK = boot drive passed in AL by loader
+	CALL	MEMNIT#			;003D  E8 00 00          init memory manager / dynamic workspace
+	CALL	HDWNIT#			;0040  E8 00 00          init hardware drivers (user supplied)
+	CALL	USRNIT#			;0043  E8 00 00          user hook (?)
+	CALL	RCDNIT#			;0046  E8 00 00          user hook (?)
+	CALL	LCLNIT#			;0049  E8 00 00          local user process (LCLUSR)
+	CALL	DSPNIT#			;004C  E8 00 00          despooler init (DSPOOL)
+	CALL	BFLNIT#			;004F  E8 00 00          buffer flusher process (FLUSHR)
+	CALL	NETNIT#			;0052  E8 00 00          network manager (NETMGR)
+	CALL	SVCNIT#			;0055  E8 00 00          network service processes (NETSVC)
+	CALL	DSKNIT#			;0058  E8 00 00          disk manager (DSKMGR)
+	CALL	BMINIT#			;005B  E8 00 00          buffer manager (BUFMGR)
+	STI				;005E  FB                interrupts on
+	JMP	RESUME#			;005F  E9 00 00          start dispatching the processes just created
+
+	END	SYSNIT

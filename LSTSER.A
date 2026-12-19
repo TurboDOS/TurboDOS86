@@ -1,0 +1,116 @@
+;##############################################################################
+;  MEMBER LSTSER   (source file LSTSER.O, module LSTSER)
+;##############################################################################
+;==============================================================================
+;  MODULE LSTSER - LSTSER - serial printer driver (front end to the comm driver SERIAL)
+;------------------------------------------------------------------------------
+;  Printer driver (impl guide p5-5) that drives the CP-Z186 serial channels
+;  of SPDCPZ (CPZ186B_SPDCPZ) through its routine SERIAL, which is the same
+;  routine that serves as comm driver COMDRV (impl guide p5-13: CH = channel,
+;  DL = 0 input status, 1 input char, 2 output char CL, 3 set baud rate from
+;  CL, 4 get baud rate, 5/6 modem control/status). LSTDR_ is entered with CH
+;  = printer channel from PTRAST (serial channel 0-3: used as an index into
+;  the three 4-byte tables), DL = 2 print character CL or DL = 7 end-of-print
+;  job (sends the per-channel form-feed character).
+;  Initialisation on first use: INIT[ch] (Data+8, four bytes, 0 = not yet
+;  initialised) is checked at every call; the first time a channel is used it
+;  is decremented to 0xFF and the channel's baud rate/protocol code SERBR[ch]
+;  is passed to SERIAL with DL=3 (Set Baud Rate, T-function 37 code: bits 3-0
+;  = rate, 0x0E = 9600 baud; bit 7 attention, bit 6 CTS protocol, bit 5 no
+;  receive interrupt, bit 4 XON/XOFF protocol).
+;  Tables (4 channels each): SERBR = baud-rate code per channel (patch point,
+;  default 0x0E = 9600 baud, no handshake protocol); SERFF = end-of-print
+;  character per channel (patch point, default 0x0C form feed); INIT =
+;  first-use flags (0 = baud rate not yet set).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x0037 bytes, Data# 0x000C bytes
+;
+;  PUBLIC SYMBOLS
+;    LSTDR_   Code+0000  Printer driver entry: CH = serial channel 0-3
+;                           (index), DL = 2 print CL, DL = 7 end-of-print (send
+;                           SERFF[CH] as a character); other DL: RET. First call
+;                           per channel sets the baud rate from SERBR[CH].
+;                           Tail-jumps to SERIAL (output char). No result
+;    SERBR    Data+0000  Patch point: 4 bytes, baud-rate/protocol code per
+;                           channel passed to SERIAL op 3, default 0x0E (9600
+;                           baud)
+;    SERFF    Data+0004  Patch point: 4 bytes, end-of-print-job character per
+;                           channel (default 0x0C form feed)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    SERIAL#  SPDCPZ serial driver/comm driver entry: CH = channel, DL
+;              = operation (2 output CL, 3 set baud rate CL)
+;==============================================================================
+	MODULE	"LSTSER"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  SERBR - 4 bytes: baud rate / protocol code per serial printer channel
+;  (T-function 37 DL format), patch point, default 0x0E = 9600 baud.
+;  SERFF - 4 bytes: end-of-print-job character per channel, patch point,
+;  default 0x0C.
+;  INITFL - 4 bytes: 0 until the channel's baud rate has been set (first
+;  LSTDR_ call), then 0xFF.
+;------------------------------------------------------------------------------
+SERBR::
+	BYTE	0x0E,0x0E,0x0E,0x0E	;0000
+SERFF::
+	BYTE	0x0C,0x0C,0x0C,0x0C	;0004
+INITFL:
+	BYTE	0,0,0,0			;0008
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  LSTDR_ - printer driver entry (impl guide p5-5) for serial printers.
+;  ENTRY: CH = channel 0-3, DL = 2 or 7, CL = character (DL=2).
+;  EXIT: SERIAL's result (none); AX/BX modified.
+;  CALLS: SERIAL (SPDCPZ comm driver entry): DL=3 set baud rate (CL=code),
+;  DL=2 output character CL.
+;  NOTES: CH is not range checked (a channel number above 3 indexes beyond
+;  the 4-byte tables).
+;------------------------------------------------------------------------------
+LSTDR_::
+	MOV	BX,&INITFL		;0000  BB 08 00          BX = &INITFL (first-use flags)
+	MOV	AL,CH			;0003  88 E8             AX = channel number (index)
+	MOV	AH,=0			;0005  B4 00
+	ADD	BX,AX			;0007  01 C3             BX -> flag of this channel
+	CMP	BYTE [BX],=0		;0009  80 3F 00          already initialised?
+	JNE	DISPAT			;000C  75 12
+	PUSH	DX			;000E  52                save op code and character
+	PUSH	CX			;000F  51
+	DEC	BYTE [BX]		;0010  FE 0F             mark channel initialised (0 -> 0xFF)
+	MOV	BX,&SERBR		;0012  BB 00 00          BX = &SERBR
+	ADD	BX,AX			;0015  01 C3
+	MOV	CL,[BX]			;0017  8A 0F             CL = baud/protocol code
+	MOV	DL,=3			;0019  B2 03             SERIAL op 3 = set baud rate
+	CALL	SERIAL#			;001B  E8 00 00          set the channel's baud rate
+	POP	CX			;001E  59
+	POP	DX			;001F  5A
+
+;------------------------------------------------------------------------------
+;  DISPAT - dispatch on DL: 2 -> tail-call SERIAL with CL = character; 7 ->
+;  EOPJOB; otherwise return.
+;------------------------------------------------------------------------------
+DISPAT:
+	CMP	DL,=2			;0020  80 FA 02          op 2: print character?
+	JE	TOSER			;0023  74 0F
+	CMP	DL,=7			;0025  80 FA 07          op 7: end of print job?
+	JE	EOPJOB			;0028  74 01
+	RET				;002A  C3                other ops ignored
+
+;------------------------------------------------------------------------------
+;  EOPJOB - end of print job: CL := SERFF[CH], DL := 2, then tail-call SERIAL
+;  to output that character.
+;------------------------------------------------------------------------------
+EOPJOB:
+	MOV	BX,&SERFF		;002B  BB 04 00          BX = &SERFF
+	ADD	BX,AX			;002E  01 C3
+	MOV	CL,[BX]			;0030  8A 0F             CL = end-of-print character
+	MOV	DL,=2			;0032  B2 02             output it as a normal character
+TOSER:
+	JMP	SERIAL#			;0034  E9 00 00          SERIAL op 2: output character CL on channel CH
+
+	END

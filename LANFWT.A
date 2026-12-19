@@ -1,0 +1,51 @@
+;##############################################################################
+;  MEMBER LANFWT   (source file LANFWT.O, module LANFWT)
+;##############################################################################
+;==============================================================================
+;  MODULE LANFWT - LAN forwarding table (patch-point data for the ARCNET circuit drivers)
+;------------------------------------------------------------------------------
+;  Data-only module of 17 bytes, all 0xFF = empty table. It is referenced as
+;  LANFWT# by the ARCNET circuit drivers (LANIMS/LANSTD, LANIPC, LANCPZ) in
+;  the send path (CKTDR_ with CL=1). A message addressed to a circuit other
+;  than the driver's own circuit (MSGDID high byte <> own circuit number) is
+;  looked up here: the table is a list of byte pairs (destination circuit
+;  number, gateway node number on THIS circuit) terminated by a first byte of
+;  0xFF; if the destination circuit is found the message is physically sent
+;  to the gateway node (second byte of the pair) instead, otherwise the send
+;  fails. 0xFF as the first byte of a pair marks the end, so 16 bytes leave
+;  room for 8 pairs plus the terminator (17 bytes = 8 pairs + terminator,
+;  inferred from the module size).
+;  Not described by name in the Implementor's Guide (the manual only
+;  describes the generic TurboDOS forwarding table FWDTBL in NETTBL, impl
+;  p2-23 / p5-x). If this module is not linked, the symbol LANFWT# is
+;  unresolved and the drivers detect that (TSTUND-style test against
+;  UndCode#/UndData#) and then never forward.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Data# 0x0011 bytes
+;
+;  PUBLIC SYMBOLS
+;    LANFWT   Data+0000  Table of (destination circuit, gateway node) byte
+;                           pairs, terminated by 0xFF; default 17 x 0xFF = no
+;                           gateways [patch point]
+;==============================================================================
+	MODULE	"LANFWT"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  LANFWT - LAN forwarding table: 8 pairs of bytes + terminator.
+;  FORMAT: BYTE circuit, BYTE node ; ... ; BYTE 0xFF. Patch e.g. to 02,05,FF
+;  to route circuit 2 traffic through ARCNET node 5 of the local circuit.
+;  USERS: CKTDR_ send path of LANIMS, LANSTD(=LANIMS), LANIPC and LANCPZ
+;  (search loop compares the destination circuit CH with each first byte,
+;  takes the second byte as new destination node).
+;------------------------------------------------------------------------------
+LANFWT::
+	BYTE	0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF	;0000 pairs (dest circuit, gateway node); 0xFF ends
+	BYTE	0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF	;0008
+	BYTE	0xFF			;0010 pairs (dest circuit, gateway node); 0xFF ends
+
+	END

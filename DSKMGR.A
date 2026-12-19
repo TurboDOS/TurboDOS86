@@ -1,0 +1,459 @@
+;==============================================================================
+;  MODULE DSKMGR - Disk manager
+;------------------------------------------------------------------------------
+;  Responsible for physical access to local disks; called by BUFMGR/FILMGR
+;  (via DSKMGR/SELDRV) and by user programs (T-function 22). It converts a
+;  logical request held in the caller's process area (drive, 24-bit record
+;  number, DMA address, record count) into one or more Physical Disk Request
+;  (PDR) packets and calls the disk driver DSKDRx found through the DSKAST
+;  table (see DSKTBL).
+;  PDR packet = process area bytes 0x00..0x1A (Implementor's Guide p5-5): 0
+;  OPCODE (0 read, 1 write, 2 determine disk type / return DST, 3 drive
+;  ready?, 4 format), 1 driver-local DRIVE, 2 TRACK, 4 SECTOR, 6 SECCNT, 8
+;  BYTCNT, 0xA DMAOFF, 0xC DMABAS, 0xE DSTADR, 0x10..0x1A = copy of the
+;  11-byte disk specification table (DST): 0x10 BLKSIZ, 0x11 NMBLKS, 0x13
+;  NMBDIR, 0x14 SECSIZ, 0x15 SECTRK, 0x17 MTRKDSK, 0x19 RESTRK.
+;  Logical request fields (set by the caller, inferred from code): 0x1B
+;  request state (0 read, 1 write, 2 select/determine disk, 3 drive ready),
+;  0x1C logical drive (low 4 bits = index into DSKAST), 0x1D..0x1F 24-bit
+;  record number (128-byte units), 0x20 DMA offset, 0x22 DMA segment, 0x24
+;  record count (128-byte units).
+;  Data: DSTPT = 16-word cache of DST addresses (per logical drive) filled on
+;  first SELDRV; XDRTAB = per-drive 'first alias' index computed by DSKNIT
+;  (drives mapped to the same driver/unit share an index, used by GETXDR).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x023F bytes, Data# 0x0032 bytes
+;
+;  PUBLIC SYMBOLS
+;    DSKNIT   Code+0000  Initialisation: build XDRTAB, for each of the 16
+;                           DSKAST entries the index of the first entry with
+;                           identical 3 bytes (called from SYSNIT)
+;    PDAFCN   Code+0042  T-function 22: Physical Disk Access: user DX points
+;                           to a 16-byte PDR packet (opcode 0/1/4, or 2/3 when
+;                           privileged); returns AL=driver result in 0x4F[SI]
+;    SELDRV   Code+009E  AL=logical drive: set 0x1C[SI]=AL, request state 2
+;                           (determine disk type), then fall into DSKMGR
+;    DSKMGR   Code+00A5  Main entry: process request state 0x1B[SI] (0/1
+;                           read/write, 2 select drive and load DST, 3 ready
+;                           test); AL=0 ok
+;    GETXDR   Code+021E  AL=logical drive -> AL=XDRTAB[drive&15] (index of
+;                           first DSKAST entry identical to this one); preserves
+;                           BX,DX
+;    DSTPT    Data+0002  Data: 16 words, address of the DST for each logical
+;                           drive (0 = not yet selected)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    DSKAST#  Disk assignment table (DSKTBL): 3 bytes per logical
+;              drive (unit byte, bit 7 = unassigned/remote; driver
+;              entry word DSKDRx)
+;    DSKERR#  Disk error reporter/retry handler (FILCOM): AL=drive/op,
+;              DX=error; AL=0 retry, FF abort
+;    ERRXIT#  Abort current function (unwind to 0x61[SI])
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    SHL7BX#  BX <<= 7 (COMSUB)
+;    TSTUND#  ZF=1 if BX is an undefined external (driver not linked)
+;==============================================================================
+	MODULE	"DSKMGR"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+TMPPTR:
+	WORD	0			;0000
+DSTPT::
+	RES	0x20			;0002
+XDRTAB:
+	RES	0xF			;0022
+D0031:
+	RES	1			;0031
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  DSKNIT - build XDRTAB[15..0]
+;  For each logical drive n (15 down to 0) compare the 3-byte DSKAST entry n
+;  against entries 0,1,2.. and store the index of the first identical entry
+;  in XDRTAB[n].
+;  EXIT: none; destroys AX,BX,CX,DX. CALLS: none. CALLER: SYSNIT.
+;------------------------------------------------------------------------------
+DSKNIT::
+	MOV	BX,&D0031		;0000  BB 31 00          BX = &XDRTAB[15] (last byte)
+	MOV	CX,=0xF			;0003  B9 0F 00          CX = drive number 15..0
+NITLP:
+	PUSH	CX			;0006  51
+	PUSH	BX			;0007  53
+	MOV	BX,&DSKAST#		;0008  BB 00 00          BX = &DSKAST + 3*drive
+	ADD	BX,CX			;000B  01 CB
+	ADD	BX,CX			;000D  01 CB
+	ADD	BX,CX			;000F  01 CB
+	MOV	TMPPTR,BX		;0011  89 1E 00 00       TMPPTR = &DSKAST[drive]
+	MOV	AH,=0			;0015  B4 00             AH = candidate index
+	MOV	DX,&DSKAST#		;0017  BA 00 00          DX = &DSKAST[0]
+NITSCN:
+	MOV	BX,TMPPTR		;001A  8B 1E 00 00
+	MOV	CX,=3			;001E  B9 03 00          compare 3 bytes
+NITCMP:
+	XCHG	BX,DX			;0021  87 DA
+	MOV	AL,[BX]			;0023  8A 07
+	XCHG	BX,DX			;0025  87 DA
+	CMP	AL,[BX]			;0027  3A 07
+	JNE	L0031			;0029  75 06
+	INC	DX			;002B  42                match: next byte
+	INC	BX			;002C  43
+	LOOP	NITCMP			;002D  E2 F2
+	JMPS	NITFND			;002F  EB 07
+L0031:
+	INC	DX			;0031  42                mismatch: skip rest of entry
+	LOOP	L0031			;0032  E2 FD
+	INC	AH			;0034  FE C4             next candidate entry
+	JMPS	NITSCN			;0036  EB E2
+NITFND:
+	POP	BX			;0038  5B                AH = first identical entry
+	MOV	[BX],AH			;0039  88 27             store in XDRTAB[drive]
+	DEC	BX			;003B  4B
+	POP	CX			;003C  59
+	DEC	CL			;003D  FE C9
+	JNS	NITLP			;003F  79 C5             loop until drive<0
+	RET				;0041  C3
+
+;------------------------------------------------------------------------------
+;  PDAFCN - T-function 22 Physical Disk Access
+;  ENTRY: 0x55[SI]=user DX = address of 16-byte PDR in user segment 0x5D[SI];
+;  copied into the PDR area at SI with LDIR.
+;  If flag bit 0x80 of 0x89[SI] is set (permission to do raw disk access
+;  (?)): DST at DSTADR is copied into 0x10[SI], the driver is called
+;  (CALLDRV), AL goes to 0x4F[SI]. For opcode 2 with non-zero AL the DSTADR
+;  is written back to user PDR+0xE and the 11-byte DST is copied to the user
+;  DMA address.
+;  If the flag is clear: opcodes 2,3 do nothing; any other opcode returns
+;  0x4F=0xFF (refused).
+;  EXIT: 0x4F[SI]=AL. CALLED BY: OSNTRY T-function dispatch.
+;------------------------------------------------------------------------------
+PDAFCN::
+	MOV	BX,0x55[SI]		;0042  8B 5C 55          BX = user PDR address
+	MOV	DX,SI			;0045  89 F2
+	MOV	CX,=0x10		;0047  B9 10 00
+	MOV	AX,0x5D[SI]		;004A  8B 44 5D          AX = user segment
+	MOV	BP,DS			;004D  8C DD
+	CALL	LDIR#			;004F  E8 00 00          copy 16 bytes of PDR into process area
+	TEST	BYTE 0x89[SI],=0x80	;0052  F6 84 89 00 80    raw-access permission flag set? (?)
+	JE	PDNPRV			;0057  74 36
+	MOV	DX,0xE[SI]		;0059  8B 54 0E          DX = DSTADR
+	CALL	GETDST			;005C  E8 D1 01          load DST copy into 0x10[SI]
+	MOV	AL,1[SI]		;005F  8A 44 01          drive := PDR drive
+	MOV	0x1C[SI],AL		;0062  88 44 1C
+	CALL	CALLDRV			;0065  E8 8E 01          call the driver
+	MOV	0x4F[SI],AL		;0068  88 44 4F          result to caller AL
+	TEST	AL,AL			;006B  84 C0
+	JE	PDRET			;006D  74 2E
+	MOV	AL,[SI]			;006F  8A 04             opcode 2 (determine type)?
+	CMP	AL,=2			;0071  3C 02
+	JNE	PDRET			;0073  75 28
+	MOV	BX,0x55[SI]		;0075  8B 5C 55
+	ADD	BX,=0xE			;0078  83 C3 0E
+	MOV	ES,0x5D[SI]		;007B  8E 44 5D          ES = user segment
+	MOV	DX,0xE[SI]		;007E  8B 54 0E
+	ES MOV	[BX],DX			;0081  26 89 17          return DSTADR in user PDR
+	MOV	BX,DX			;0084  89 D3
+	MOV	DX,0xA[SI]		;0086  8B 54 0A          DX/BP = user DMA address for DST copy
+	MOV	BP,0xC[SI]		;0089  8B 6C 0C
+	JMP	COPY11			;008C  E9 A8 01          copy DST to user buffer
+PDNPRV:
+	MOV	AL,[SI]			;008F  8A 04             flag clear: opcode in AL
+	CMP	AL,=4			;0091  3C 04
+	JAE	L0099			;0093  73 04
+	CMP	AL,=2			;0095  3C 02
+	JAE	PDRET			;0097  73 04
+L0099:
+	MOV	BYTE 0x4F[SI],=0xFF	;0099  C6 44 4F FF       refuse: return AL=-1 (opcodes 0,1,>=4)
+PDRET:
+	RET				;009D  C3
+
+;------------------------------------------------------------------------------
+;  SELDRV - select drive
+;  ENTRY: AL=logical drive. Sets 0x1C[SI]=AL and request state 0x1B=2, falls
+;  into DSKMGR which will determine the disk type (cached DST per drive).
+;  CALLERS: BUFMGR, FILMGR, FILCOM etc.
+;------------------------------------------------------------------------------
+SELDRV::
+	MOV	0x1C[SI],AL		;009E  88 44 1C          record logical drive
+	MOV	BYTE 0x1B[SI],=2	;00A1  C6 44 1B 02       state 2 = select
+
+;------------------------------------------------------------------------------
+;  DSKMGR - perform the logical request in the process area
+;  ENTRY: SI=process area with 0x1B state, 0x1C drive, 0x1D..0x1F record no,
+;  0x20/0x22 DMA, 0x24 record count.
+;  State 0/1: split into physical sector/track units (RWREQ). State 2:
+;  SELDST. State 3: RDYCHK. Other states: no action.
+;  EXIT: AL=0 success, non-zero (driver error code not resolved by DSKERR)
+;  otherwise; ERRXIT may unwind on fatal disk error.
+;------------------------------------------------------------------------------
+DSKMGR::
+	MOV	AL,0x1B[SI]		;00A5  8A 44 1B          dispatch on request state
+	SUB	AL,=2			;00A8  2C 02
+	JB	RWREQ			;00AA  72 0D
+	JNE	L00B1			;00AC  75 03
+	JMP	SELDST			;00AE  E9 FE 00
+L00B1:
+	DEC	AL			;00B1  FE C8
+	JNE	L00B8			;00B3  75 03
+	JMP	RDYCHK			;00B5  E9 3B 01
+L00B8:
+	RET				;00B8  C3
+
+;------------------------------------------------------------------------------
+;  RWREQ - logical read/write -> PDR
+;  Computes SECCNT = ceil(count / (1<<SECSIZ)), BYTCNT = count*128; shifts
+;  the 24-bit record number right by SECSIZ to obtain a sector number,
+;  divides it by SECTRK (shift-and-subtract, 24/16 bit) giving track and
+;  sector, adds RESTRK to the track, then RWLOOP issues the I/O, splitting at
+;  the end of a track (never crossing a track as required by the driver
+;  spec).
+;------------------------------------------------------------------------------
+RWREQ:
+	MOV	CX,0x24[SI]		;00B9  8B 4C 24          CX = count-1
+	DEC	CX			;00BC  49
+	MOV	AL,0x14[SI]		;00BD  8A 44 14          AL = SECSIZ shift
+L00C0:
+	DEC	AL			;00C0  FE C8
+	JS	L00C8			;00C2  78 04
+	SHR	CX,=1			;00C4  D1 E9             records -> sectors
+	JMPS	L00C0			;00C6  EB F8
+L00C8:
+	INC	CX			;00C8  41                CX = sectors to transfer
+	MOV	6[SI],CX		;00C9  89 4C 06          SECCNT
+	MOV	BX,0x24[SI]		;00CC  8B 5C 24          BX = record count
+	CALL	SHL7BX#			;00CF  E8 00 00          x128 = bytes
+	MOV	8[SI],BX		;00D2  89 5C 08          BYTCNT
+	MOV	DX,0x1D[SI]		;00D5  8B 54 1D          AL:DX = 24-bit record number
+	MOV	AL,0x1F[SI]		;00D8  8A 44 1F
+	MOV	AH,0x14[SI]		;00DB  8A 64 14          AH = SECSIZ
+L00DE:
+	DEC	AH			;00DE  FE CC
+	JS	L00E8			;00E0  78 06
+	SHR	AL,=1			;00E2  D0 E8             shift record no right by SECSIZ -> sector no
+	RCR	DX,=1			;00E4  D1 DA
+	JMPS	L00DE			;00E6  EB F6
+L00E8:
+	MOV	BX,0x15[SI]		;00E8  8B 5C 15          BX = SECTRK
+	MOV	AH,=0			;00EB  B4 00
+L00ED:
+	TEST	BH,=0x80		;00ED  F6 C7 80          normalise divisor (left-justify)
+	JNE	L00F8			;00F0  75 06
+	SHL	BX,=1			;00F2  D1 E3
+	INC	AH			;00F4  FE C4
+	JMPS	L00ED			;00F6  EB F5
+L00F8:
+	XCHG	BX,DX			;00F8  87 DA             start 24/16 bit shift-subtract division
+	MOV	CX,=-1			;00FA  B9 FF FF
+L00FD:
+	INC	CX			;00FD  41                count whole divisions
+	SUB	BX,DX			;00FE  29 D3
+	JAE	L00FD			;0100  73 FB
+	DEC	AL			;0102  FE C8
+	JNS	L00FD			;0104  79 F7
+	ADD	BX,DX			;0106  01 D3             undo last subtraction
+	DEC	CX			;0108  49
+L0109:
+	INC	CX			;0109  41
+L010A:
+	DEC	AH			;010A  FE CC
+	JS	L011A			;010C  78 0C
+	SHR	DX,=1			;010E  D1 EA             scale divisor back
+	SHL	CX,=1			;0110  D1 E1
+	SUB	BX,DX			;0112  29 D3
+	JAE	L0109			;0114  73 F3
+	ADD	BX,DX			;0116  01 D3
+	JMPS	L010A			;0118  EB F0
+L011A:
+	MOV	DX,BX			;011A  89 DA             DX = sector within track
+	MOV	BX,0x19[SI]		;011C  8B 5C 19          BX = RESTRK
+	ADD	BX,CX			;011F  01 CB             track = RESTRK + quotient
+	MOV	CX,0x20[SI]		;0121  8B 4C 20          CX = DMA offset
+	MOV	AX,0x22[SI]		;0124  8B 44 22          DMA segment
+	MOV	0xC[SI],AX		;0127  89 44 0C
+RWLOOP:
+	MOV	0xA[SI],CX		;012A  89 4C 0A          set DMAOFF
+	MOV	2[SI],BX		;012D  89 5C 02          set TRACK
+	MOV	4[SI],DX		;0130  89 54 04          set SECTOR
+	XCHG	BX,DX			;0133  87 DA
+	MOV	CX,6[SI]		;0135  8B 4C 06          CX = SECCNT
+	ADD	BX,CX			;0138  01 CB             DX = first sector + count
+	XCHG	BX,DX			;013A  87 DA
+	MOV	BX,0x15[SI]		;013C  8B 5C 15          BX = SECTRK
+	SUB	BX,DX			;013F  29 D3             fits on this track?
+	JAE	DOIO			;0141  73 2C
+	PUSH	BX			;0143  53                no: BX = overflow-in -sectors; keep sectors that fit
+	ADD	BX,CX			;0144  01 CB
+	MOV	6[SI],BX		;0146  89 5C 06          SECCNT = sectors to end of track
+	CALL	SETBYT			;0149  E8 51 00          BYTCNT for first part
+	CALL	DOIO			;014C  E8 20 00          transfer first part
+	POP	DX			;014F  5A
+	TEST	AL,AL			;0150  84 C0             error -> abort
+	JNE	DSKRET			;0152  75 48
+	MOV	BX,0xA[SI]		;0154  8B 5C 0A          DMA += BYTCNT of first part
+	MOV	CX,8[SI]		;0157  8B 4C 08
+	ADD	CX,BX			;015A  01 D9             CX = new DMAOFF
+	NEG	DX			;015C  F7 DA             remaining sectors
+	MOV	BX,DX			;015E  89 D3
+	MOV	6[SI],BX		;0160  89 5C 06          SECCNT = remaining
+	CALL	SETBYT			;0163  E8 37 00          BYTCNT of remainder
+	MOV	DX,=0			;0166  BA 00 00          sector 0 of next track
+	MOV	BX,2[SI]		;0169  8B 5C 02          track+1
+	INC	BX			;016C  43
+	JMPS	RWLOOP			;016D  EB BB
+
+;------------------------------------------------------------------------------
+;  DOIO - issue one PDR operation
+;  Sets OPCODE=request state, tests track < MTRKDSK (track beyond end of
+;  disk: returns AL=0 without I/O (?)), then IORETRY calls the driver; on
+;  error DSKERR (AL=drive, DX=-1) is consulted: AL=1 -> return 0 (ignore),
+;  AL=-1 -> retry, other -> returned to caller.
+;------------------------------------------------------------------------------
+DOIO:
+	MOV	AL,0x1B[SI]		;016F  8A 44 1B          OPCODE = request state
+	MOV	[SI],AL			;0172  88 04
+	MOV	BX,2[SI]		;0174  8B 5C 02          BX = track
+	MOV	DX,0x17[SI]		;0177  8B 54 17          DX = MTRKDSK
+	XOR	AL,AL			;017A  30 C0             AL=0 default
+	SUB	BX,DX			;017C  29 D3             track beyond disk?
+	JAE	DSKRET			;017E  73 1C
+IORETRY:
+	MOV	AX,DS			;0180  8C D8             ES = DS
+	MOV	ES,AX			;0182  8E C0
+	CALL	CALLDRV			;0184  E8 6F 00          call driver
+	TEST	AL,AL			;0187  84 C0
+	JE	DSKRET			;0189  74 11             ok
+	MOV	AL,0x1C[SI]		;018B  8A 44 1C          AL = drive
+	MOV	DX,=-1			;018E  BA FF FF          DX=-1 (read/write error)
+	CALL	DSKERR#			;0191  E8 00 00          error handler: retry/abort?
+	DEC	AL			;0194  FE C8
+	JE	DSKRET			;0196  74 04
+	INC	AL			;0198  FE C0
+	JE	IORETRY			;019A  74 E4
+DSKRET:
+	RET				;019C  C3
+
+;------------------------------------------------------------------------------
+;  SETBYT - BYTCNT = (SECCNT*128)<<SECSIZ stored at 8[SI]
+;------------------------------------------------------------------------------
+SETBYT:
+	CALL	SHL7BX#			;019D  E8 00 00          BX <<= 7 (COMSUB)
+	MOV	AL,0x14[SI]		;01A0  8A 44 14
+L01A3:
+	DEC	AL			;01A3  FE C8
+	JS	L01AB			;01A5  78 04
+	SHL	BX,=1			;01A7  D1 E3
+	JMPS	L01A3			;01A9  EB F8
+L01AB:
+	MOV	8[SI],BX		;01AB  89 5C 08
+	RET				;01AE  C3
+
+;------------------------------------------------------------------------------
+;  SELDST - determine disk type with caching
+;  Looks up DSTPT[drive]; if non-zero reuse it. Otherwise runs opcode 2 on
+;  the driver until it succeeds (DSKERR retry; 0xFF -> ERRXIT), caches DSTADR
+;  in DSTPT, then copies the 11-byte DST into 0x10[SI] (GETDST). EXIT AX=0.
+;------------------------------------------------------------------------------
+SELDST:
+	MOV	AL,0x1C[SI]		;01AF  8A 44 1C          AL = logical drive
+	AND	AL,=0x0F		;01B2  24 0F             x2 -> word index
+	ADD	AL,AL			;01B4  00 C0
+	MOV	DL,AL			;01B6  88 C2
+	MOV	DH,=0			;01B8  B6 00
+	MOV	BX,&DSTPT		;01BA  BB 02 00          BX = &DSTPT[drive]
+	ADD	BX,DX			;01BD  01 D3
+	MOV	DX,[BX]			;01BF  8B 17             DX = cached DST address
+	TEST	DX,DX			;01C1  85 D2
+	JNE	SELDON			;01C3  75 25             cached
+	PUSH	BX			;01C5  53
+	MOV	BYTE [SI],=2		;01C6  C6 04 02          opcode 2
+SELTRY:
+	CALL	CALLDRV			;01C9  E8 2A 00          call driver
+	TEST	AL,AL			;01CC  84 C0
+	JNE	L01E4			;01CE  75 14
+L01D0:
+	MOV	AL,0x1C[SI]		;01D0  8A 44 1C          error: ask DSKERR
+	MOV	DX,=-1			;01D3  BA FF FF
+	CALL	DSKERR#			;01D6  E8 00 00          Disk error reporter/retry handler (FILCOM): AL=drive/op, DX=error; AL=0 retry, FF abort
+	TEST	AL,AL			;01D9  84 C0
+	JE	SELTRY			;01DB  74 EC             0 = retry
+	CMP	AL,=0xFF		;01DD  3C FF
+	JNE	L01D0			;01DF  75 EF
+	JMP	ERRXIT#			;01E1  E9 00 00          fatal: unwind
+L01E4:
+	POP	BX			;01E4  5B
+	MOV	DX,0xE[SI]		;01E5  8B 54 0E
+	MOV	[BX],DX			;01E8  89 17             cache DSTADR
+SELDON:
+	MOV	0xE[SI],DX		;01EA  89 54 0E          DSTADR := DST
+	CALL	GETDST			;01ED  E8 40 00          copy DST to 0x10[SI]
+	XOR	AX,AX			;01F0  31 C0             AX=0 success
+	RET				;01F2  C3
+
+;------------------------------------------------------------------------------
+;  RDYCHK - set opcode 3 (drive ready) and fall into CALLDRV
+;------------------------------------------------------------------------------
+RDYCHK:
+	MOV	BYTE [SI],=3		;01F3  C6 04 03          opcode 3 (ready)
+
+;------------------------------------------------------------------------------
+;  CALLDRV - call disk driver
+;  Takes DSKAST entry (3 bytes per logical drive: byte0 = driver-local unit
+;  (bit 0x80 = no driver/remote), word = driver entry). Stores unit in 1[SI]
+;  (PDR DRIVE) and jumps to the driver (JMPI BX); if the entry is undefined
+;  (TSTUND) or bit 0x80 set returns AL=0 without calling.
+;  EXIT: AL = driver result (read/write: 0 ok, -1 error; opcode 2/3: -1 ok, 0
+;  not ready).
+;------------------------------------------------------------------------------
+CALLDRV:
+	MOV	DL,0x1C[SI]		;01F6  8A 54 1C          DL = drive&15
+	AND	DL,=0x0F		;01F9  80 E2 0F
+	MOV	DH,=0			;01FC  B6 00
+	MOV	BX,&DSKAST#		;01FE  BB 00 00          BX = &DSKAST[drive]
+	ADD	BX,DX			;0201  01 D3
+	ADD	BX,DX			;0203  01 D3
+	ADD	BX,DX			;0205  01 D3
+	XOR	AL,AL			;0207  30 C0
+	TEST	BYTE [BX],=0x80		;0209  F6 07 80          bit 0x80: no driver
+	JNE	CDRET			;020C  75 0F
+	MOV	AL,[BX]			;020E  8A 07             unit number
+	MOV	1[SI],AL		;0210  88 44 01          PDR DRIVE
+	MOV	BX,1[BX]		;0213  8B 5F 01          BX = driver address
+	CALL	TSTUND#			;0216  E8 00 00          driver defined?
+	JE	CDRET			;0219  74 02
+	JMPI	BX			;021B  FF E3             jump to driver
+CDRET:
+	RET				;021D  C3
+
+;------------------------------------------------------------------------------
+;  GETXDR - AL=drive -> AL=XDRTAB[drive&15]
+;------------------------------------------------------------------------------
+GETXDR::
+	PUSH	DX			;021E  52
+	PUSH	BX			;021F  53
+	AND	AL,=0x0F		;0220  24 0F
+	MOV	DL,AL			;0222  88 C2
+	MOV	DH,=0			;0224  B6 00
+	MOV	BX,&XDRTAB		;0226  BB 22 00
+	ADD	BX,DX			;0229  01 D3
+	MOV	AL,[BX]			;022B  8A 07
+	POP	BX			;022D  5B
+	POP	DX			;022E  5A
+	RET				;022F  C3
+
+;------------------------------------------------------------------------------
+;  GETDST - copy 11-byte DST at DS:DX(=DSTADR) to 0x10[SI] (BX=src); falls
+;  into COPY11. COPY11: LDIR with AX=DS, CX=11, src BX dst BP:DX.
+;------------------------------------------------------------------------------
+GETDST:
+	LEA	BX,0x10[SI]		;0230  8D 5C 10          BX = &PDR+0x10 area
+	XCHG	BX,DX			;0233  87 DA
+	MOV	BP,DS			;0235  8C DD
+COPY11:
+	MOV	AX,DS			;0237  8C D8             AX=DS
+	MOV	CX,=0xB			;0239  B9 0B 00          11 bytes
+	JMP	LDIR#			;023C  E9 00 00          Block move AX:BX -> BP:DX, CX bytes
+
+	END

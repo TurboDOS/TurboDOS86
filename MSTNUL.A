@@ -1,0 +1,48 @@
+;##############################################################################
+;  MEMBER MSTNUL   (source file MSTNUL.O, module MSTNUL)
+;##############################################################################
+;==============================================================================
+;  MODULE MSTNUL - memory table for a simple 128K system
+;------------------------------------------------------------------------------
+;  Defines the public MEMTBL that every 8086 TurboDOS system must contain
+;  (Implementor's Guide, Initialization / Memory Table, p5-2): a count byte N
+;  (up to 8 regions) followed by N pairs of words (base paragraph, length in
+;  paragraphs). The first region must hold the resident TurboDOS plus its
+;  dynamic workspace (OSMLEN). The first 0x40 paragraphs (1K) are reserved
+;  for 8086 interrupt vectors and must not be included.
+;  This null/default table describes ONE region: base paragraph 0x0050 (0x500
+;  = 1280 bytes: the vectors plus a small low-memory work area, 'reserved'
+;  margin (inferred)) and length 0x1FB0 paragraphs, so the region ends at
+;  paragraph 0x2000 = 128K bytes. It is used when the configuration has no
+;  more specific MEMTBL (counterparts: CPS186_MSTCPS, CPZ186_MSTCPZ for slave
+;  boards).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Data# 0x0005 bytes
+;
+;  PUBLIC SYMBOLS
+;    MEMTBL   Data+0000  Memory table: byte count of regions, then (base
+;                           paragraph, length paragraphs) words per region. Here
+;                           1 region, base 0x50, length 0x1FB0 (to 128K)
+;==============================================================================
+	MODULE	"MSTNUL"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  MEMTBL - table specifying size and layout of main memory (Impl. Guide
+;  p5-2).
+;  FORMAT: byte N = number of discontiguous regions (max 8); then N x (word
+;  base paragraph, word length paragraphs).
+;  THIS TABLE: N=1, base=0x0050 (byte address 0x500), length=0x1FB0
+;  paragraphs (126K) -> top of memory = paragraph 0x2000 = 128K.
+;  USERS: MEMMGR (heap / TPA initialisation) in the kernel; the table is not
+;  referenced elsewhere in this package.
+;------------------------------------------------------------------------------
+MEMTBL::
+	BYTE	1			;0000 N = 1 memory region
+	WORD	0x50,0x1FB0		;0001  base para 0x50, length para 0x1FB0 (top = 0x2000 = 128K)
+
+	END

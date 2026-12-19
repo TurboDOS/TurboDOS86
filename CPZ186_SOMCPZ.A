@@ -1,0 +1,46 @@
+;##############################################################################
+;  MEMBER CPZ186_SOMCPZ   (source file CPZ186.O, module SOMCPZ)
+;##############################################################################
+;==============================================================================
+;  MODULE SOMCPZ - CP-Z186 user sign-on message (USRSOM)
+;------------------------------------------------------------------------------
+;  Data-only module (0x51 bytes) providing the optional user sign-on message
+;  of Implementor's Guide p4-12: an ASCII string terminated by a '$'
+;  delimiter, labelled USRSOM, printed by LCLUSR at cold start after the
+;  normal TurboDOS banner. Here the message area is 80 (0x50) zero bytes
+;  followed by the '$' (0x24) terminator, i.e. an empty message: the first
+;  byte is NUL and nothing is shown (an implementor patches text into the
+;  80-byte area, ending with '$' or leaving the terminator in place).
+;  Unlike SOMCPS / SOMIPC, this variant does not print the circuit and node
+;  number.
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Data# 0x0051 bytes
+;
+;  PUBLIC SYMBOLS
+;    USRSOM   Data+0000  Optional sign-on message text ('$'-terminated, up to
+;                           0x50 characters + terminator); default is empty (80
+;                           NUL bytes + '$') [patch point, Impl. Guide p4-12]
+;==============================================================================
+	MODULE	"SOMCPZ"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  USRSOM - 80-byte message area (all zero) followed at Data+0x50 by the '$'
+;  (0x24) terminator.
+;------------------------------------------------------------------------------
+USRSOM::
+	BYTE	0,0,0,0,0,0,0,0		;0000 80-byte message area (empty), '$' at 0x50
+	BYTE	0,0,0,0,0,0,0,0		;0008
+	BYTE	0,0,0,0,0,0,0,0		;0010
+	BYTE	0,0,0,0,0,0,0,0		;0018
+	BYTE	0,0,0,0,0,0,0,0		;0020
+	BYTE	0,0,0,0,0,0,0,0		;0028
+	BYTE	0,0,0,0,0,0,0,0		;0030
+	BYTE	0,0,0,0,0,0,0,0		;0038
+	BYTE	0,0,0,0,0,0,0,0		;0040
+	BYTE	0,0,0,0,0,0,0,0		;0048
+	BYTE	0x24			;0050 80-byte message area (empty), '$' at 0x50
+
+	END

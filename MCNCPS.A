@@ -1,0 +1,1015 @@
+;##############################################################################
+;  MEMBER MCNCPS   (source file MCNCPS.O, module MCNCPS)
+;##############################################################################
+;==============================================================================
+;  MODULE MCNCPS - Master-side circuit driver for CPS slave boards (up to 16 shared-memory slave processors)
+;------------------------------------------------------------------------------
+;  Network circuit driver (Impl. Guide p5-9..5-12, entry CKTDR_ = CKTDR, CL=0
+;  receive / CL=1 send, message buffer address in DX, AL=0 ok, AL=-1 with DX
+;  = network address of a crashed slave) for a master that carries up to
+;  sixteen CPS single-board slave computers (80186/8086 boards with 256K RAM,
+;  or Z80 boards with 64K). Each slave board is reached through one I/O
+;  control port (table PATCS_: ports 0x78..0x7F and 0x38..0x3F) and a
+;  64K-window of the master address space at 0xC000:0 that can be mapped onto
+;  the slave's RAM through the bank register at I/O 0x306 (EXACS_ + n selects
+;  the 256K group, 3 = window off). The master and a slave exchange network
+;  messages through a mailbox in low memory of the slave: slave word 0:0x30
+;  (+ low nibble of byte 0x34) = physical address of a receive buffer the
+;  slave has posted (master -> slave), slave word 0:0x32 (+ high nibble of
+;  0x34) = physical address of a message the slave wants to send (slave ->
+;  master); the slave rings a doorbell by an I/O write (see SCDCPS) and the
+;  master polls the board status port (bit 0x20 = message pending). Message
+;  bytes are copied with LDIR# between master memory and the mapped window.
+;  Start-up (CKTIN_, called by HDWNIT through CKTINA..D): for each of the 16
+;  possible boards the control port is probed (reset, status bits 4-5 must be
+;  0, bus-request handshake gives bit 6), the RAM is tested through the
+;  window (flag bit 1 = board present; flag bit 2 = more than 64K of RAM =
+;  8086/80186 slave, otherwise a Z80 slave) and present boards are appended
+;  to the polling list PRSLV. If ENPCS_ is non-zero the numbers of server
+;  processes, message buffers and reply packets (NMBSVC#, NMBMBS#, NMBRPS#)
+;  are increased according to the number of slaves found. The circuit number
+;  of this driver is taken from CKTAST# (entry whose driver is CKTDR_).
+;  Slave life cycle (per 6-byte entry in the slave table, bit flags in byte
+;  1): a newly found board has bit 0 clear, so the first poll reports it to
+;  the kernel as a crashed processor (AL=-1, DX = network address =
+;  circuit<<8 | slave number, flags := 0x09). The kernel answers with a
+;  zero-length message to that address (Impl. Guide p5-11); this is the
+;  signal to (re)load the slave (RELOAD): the slave is reset, the loader
+;  DLC80 (Z80 board) or DLC86 (8086/80186 board) is copied to slave address
+;  0x100 and the slave is started (flag bit 5 = download in progress). The
+;  loader requests the operating system record by record with ordinary
+;  12-byte download request messages (suffix character from SSTCS_), which
+;  arrive through the normal receive path and are answered by NETSVC with
+;  139-byte (0x8B) data records and a final 12-byte short reply (Impl. Guide
+;  p5-12). At most RESCS_ (16) reloads are attempted per slave, then bit 1 is
+;  cleared and the slave is ignored. Idle slaves are watched with the
+;  countdown TSTCS_ (the board is nudged with the byte 0x43 half-way; if
+;  status bit 4 is still clear at the end the slave is declared crashed); a
+;  send that cannot be delivered within STOCS_ ticks also marks the slave
+;  crashed.
+;  Flag byte (offset 1 of a slave table entry): 0x01 slave has been
+;  reported/is known to the kernel, 0x02 board present, 0x04 board has more
+;  than 64K RAM (8086/80186 type; clear = Z80), 0x08 slave crashed - waiting
+;  for the recovery (zero-length) message, 0x10 activity timeout expired,
+;  0x20 loader download in progress. Entry layout (6 bytes): +0 slave number
+;  1..16, +1 flags, +2 control port, +3 download suffix character (SSTCS_),
+;  +4 activity countdown, +5 remaining reload attempts. Control port writes
+;  (inferred from the sequences, no manual): 0x80 hold slave in reset, 0 / 3
+;  release the slave, 1 then 2 request the slave bus (status bit 6 =
+;  granted), 0x43 nudge.
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x0573 bytes, Data# 0x00F5 bytes
+;
+;  PUBLIC SYMBOLS
+;    CKTIN_   Code+0000  Circuit driver initialisation: probe the 16 slave
+;                           boards, build the slave table and the polling list,
+;                           adjust NMBSVC#/NMBMBS#/NMBRPS# (if ENPCS_ <> 0),
+;                           find this driver's circuit number in CKTAST#. Called
+;                           by HDWNIT via CKTINx. Destroys all registers except
+;                           DS,SS,SP.
+;    CKTDR_   Code+010C  Network circuit driver entry (Impl. Guide p5-9):
+;                           CL=0 receive a message from any slave into the
+;                           buffer at DX (waits), CL=1 send the message at DX to
+;                           a slave; AL=0 ok, AL=-1 with DX=network address of a
+;                           crashed slave. Zero-length message to a slave =
+;                           (re)load that slave.
+;    RESCS_   Data+0000  Patch point: maximum number of reset/reload attempts
+;                           per slave (default 0x10).
+;    TSTCS_   Data+0001  Patch point: slave activity timeout in clock ticks
+;                           (default 0x32 = 50): countdown loaded at every
+;                           received message and sent message.
+;    STOCS_   Data+0002  Patch point: send timeout in clock ticks (default
+;                           0x19 = 25): a message that cannot be copied into the
+;                           slave's posted receive buffer within this time marks
+;                           the slave crashed.
+;    EXACS_   Data+0003  Patch point: base value written to the bank register
+;                           at I/O 0x306 to map slave memory (default 4);
+;                           EXACS_+n selects the 256K group n.
+;    SMCD_    Data+0004  Slave table: sixteen 6-byte entries (slave number,
+;                           flags, control port, suffix, countdown, retries);
+;                           SMCD_ is the entry of slave 1.
+;    PATCS_   Data+0095  Patch point: control port number of each of the 16
+;                           slave boards (default
+;                           0x7F,0x7E,...,0x78,0x3F,...,0x38).
+;    SSTCS_   Data+00A5  Patch point: download suffix character of each slave
+;                           (OSSLAVEx.SYS): default 8 blanks for slaves 1-8 and
+;                           8 letters Z for slaves 9-16.
+;    ENPCS_   Data+00C5  Patch point: 0 = leave NMBSVC/NMBMBS/NMBRPS alone,
+;                           non-zero (default 0xFF) = add the number of slaves
+;                           found (NMBSVC += n, NMBMBS += 2n, NMBRPS += n).
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CKTAST#  NETTBL: circuit assignment table, 4 bytes per circuit:
+;              byte 0 node number on the circuit, byte 1 circuit
+;              number, word driver entry
+;    DLC80#   MCDCPS: Z80 slave loader image (DLL80 bytes), copied
+;              into slave RAM at 0x100
+;    DLC86#   MCDCPS: 8086/80186 slave loader image (DLL86 bytes),
+;              copied into slave RAM at 0x100
+;    DLL80#   length in bytes of the Z80 loader DLC80 (0xB5)
+;    DLL86#   length in bytes of the 8086 loader DLC86 (0xE1)
+;    FREMMU#  Release the memory-bank semaphore (NITCPZ)
+;    GEV143#  NITCPS1/2 data byte: 0xFF = TurboDOS 1.43 poll-node
+;              format, 0 = old format
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LNKPOL#  Link poll routine onto dispatcher poll list: DX=&poll
+;              node (UNLINK removes it)
+;    LOKMMU#  Take the memory-bank semaphore AL = A19..A18 of the
+;              buffer address (NITCPZ)
+;    NMBCKT#  NETTBL byte: number of circuits
+;    NMBMBS#  NETMGR patch point: number of pre-allocated message
+;              buffers
+;    NMBRPS#  NETMGR patch point: number of pre-allocated reply
+;              packets
+;    NMBSVC#  NETSVC patch point: number of server processes
+;    SIGNAL#  Signal semaphore: BX=&semaphore; increments count, wakes
+;              longest waiter
+;    TICCNT#  System tick counter (DSPSGL), incremented every clock
+;              tick (50 Hz here); only the low byte is used for timing
+;              here
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;    WAIT#    Wait on semaphore: BX=&semaphore; decrements count,
+;              blocks if count<0
+;==============================================================================
+	MODULE	"MCNCPS"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  Patch points RESCS_ (reload limit), TSTCS_ (activity timeout), STOCS_
+;  (send timeout), EXACS_ (bank register base). Slave table SMCD_ follows: 16
+;  entries of 6 bytes: slave number (1..16), flags, control port (filled by
+;  CKTIN_), suffix (filled by CKTIN_), activity countdown, reload counter.
+;------------------------------------------------------------------------------
+RESCS_::
+	BYTE	0x10			;0000 RESCS_ = 0x10 reload attempts
+TSTCS_::
+	BYTE	0x32			;0001 TSTCS_ = 0x32 ticks
+STOCS_::
+	BYTE	0x19			;0002 STOCS_ = 0x19 ticks
+EXACS_::
+	BYTE	4			;0003 EXACS_ = 4
+SMCD_::
+	BYTE	1,0,0,0,0,0		;0004 slave 1: number,flags,port,suffix,timer,retries
+SLV2:
+	BYTE	2,0,0,0,0,0		;000A slave 2 (numbers 3..16 follow every 6 bytes)
+SLV3:
+	BYTE	3,0,0,0,0,0		;0010
+SLV4:
+	BYTE	4,0,0,0,0,0		;0016
+SLV5:
+	BYTE	5,0,0,0,0,0		;001C
+SLV6:
+	BYTE	6,0,0,0,0,0		;0022
+SLV7:
+	BYTE	7,0,0,0,0,0		;0028
+SLV8:
+	BYTE	8,0,0,0,0,0		;002E
+SLV9:
+	BYTE	9,0,0,0,0,0		;0034
+SLV10:
+	BYTE	0x0A,0,0,0,0,0		;003A
+SLV11:
+	BYTE	0x0B,0,0,0,0,0		;0040
+SLV12:
+	BYTE	0x0C,0,0,0,0,0		;0046
+SLV13:
+	BYTE	0x0D,0,0,0,0,0		;004C
+SLV14:
+	BYTE	0x0E,0,0,0,0,0		;0052
+SLV15:
+	BYTE	0x0F,0,0,0,0,0		;0058
+SLV16:
+	BYTE	0x10,0,0,0,0,0		;005E
+
+;------------------------------------------------------------------------------
+;  SLVPTR - table of 16 pointers to the slave table entries, indexed by slave
+;  number - 1 (used by SLVENT).
+;------------------------------------------------------------------------------
+SLVPTR:
+	WORD	SMCD_,SLV2,SLV3,SLV4,SLV5,SLV6,SLV7,SLV8	;0064  entry pointers for slaves 1..8
+	WORD	SLV9,SLV10,SLV11,SLV12,SLV13,SLV14,SLV15,SLV16	;0074  entry pointers for slaves 9..16
+
+;------------------------------------------------------------------------------
+;  PRSLV - zero-terminated list (17 bytes) of the slave numbers found at
+;  start-up, polled round-robin by RXPOLL.
+;------------------------------------------------------------------------------
+PRSLV:
+	BYTE	0,0,0,0,0,0,0,0		;0084 slave numbers (appended by CKTIN_)
+	BYTE	0,0,0,0,0,0,0,0		;008C
+	BYTE	0			;0094 slave numbers (appended by CKTIN_)
+
+;------------------------------------------------------------------------------
+;  PATCS_ - control port of slave 1..16: 0x7F,0x7E,...,0x78 (7F ~ 78) then
+;  0x3F,...,0x38.
+;------------------------------------------------------------------------------
+PATCS_::
+	BYTE	0x7F,"~}|{zyx?>=<;:98"	;0095
+
+;------------------------------------------------------------------------------
+;  SSTCS_ - download suffix character of slave 1..16: 8 blanks (0x20) then 8
+;  x "Z" (0x5A).
+;------------------------------------------------------------------------------
+SSTCS_::
+	BYTE	"        ZZZZZZZZ"	;00A5
+
+;------------------------------------------------------------------------------
+;  TIMSTP - 16 bytes: tick count (low byte of TICCNT#) of the last timeout
+;  check of each slave; rate-limits the countdown to one step per tick.
+;------------------------------------------------------------------------------
+TIMSTP:
+	RES	0x10			;00B5
+
+;------------------------------------------------------------------------------
+;  ENPCS_ - 0xFF: adjust NMBSVC/NMBMBS/NMBRPS for the slaves found. Followed
+;  by driver variables: CKTNO circuit number of this driver (from CKTAST#),
+;  NSLV number of slaves found, TXTICK tick count at start of the current
+;  send, two cursors used during CKTIN_ (0xC9: pointer into PATCS_, 0xCB:
+;  pointer into SSTCS_), ROTVAL/ROTTMP rotating pattern for the reset-vector
+;  planting (initial 0xF0), CURSLV slave selected by the poll routine, RXBUF
+;  receive buffer pointer, LISTPTR cursor in PRSLV, TXSLV/TXMSG slave and
+;  message of the current send, then semaphores RXSEM (count 0), TXMUT (count
+;  1), TXDSEM (count 0) and the poll nodes RXNODE (-> RXPOLL), TXNODE (->
+;  TXPOLL).
+;------------------------------------------------------------------------------
+ENPCS_::
+	BYTE	0xFF			;00C5
+CKTNO:
+	BYTE	0			;00C6 circuit number of this driver
+NSLV:
+	BYTE	0			;00C7 number of slaves found
+TXTICK:
+	BYTE	0			;00C8 tick count at start of send
+D00C9:
+	WORD	0			;00C9  cursor into PATCS_ / SSTCS_ (two words)
+D00CB:
+	WORD	0			;00CB
+ROTVAL:
+	BYTE	0xF0			;00CD rotating pattern (initial 0xF0)
+ROTTMP:
+	BYTE	0			;00CE scratch for the pattern
+CURSLV:
+	BYTE	0			;00CF slave selected by the poll routine
+RXBUF:
+	WORD	0			;00D0  receive buffer pointer (CL=0 argument + 4)
+LISTPTR:
+	WORD	0			;00D2  round-robin cursor into PRSLV
+TXSLV:
+	BYTE	0			;00D4 slave number of the current send
+TXMSG:
+	WORD	0			;00D5  message pointer of the current send
+RXSEM:
+	WORD	0			;00D7  receive semaphore: count
+D00D9:
+	WORD	D00D9,D00D9		;00D9  semaphore list head
+TXMUT:
+	WORD	1			;00DD  send mutex: count 1
+D00DF:
+	WORD	D00DF,D00DF		;00DF  mutex list head
+TXDSEM:
+	WORD	0			;00E3  send-done semaphore: count
+D00E5:
+	WORD	D00E5,D00E5		;00E5  semaphore list head
+RXNODE:
+	WORD	0,0,RXPOLL		;00E9  receive poll node -> RXPOLL
+TXNODE:
+	WORD	0,0,TXPOLL		;00EF  send poll node -> TXPOLL
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  CKTIN_ - circuit driver initialisation (probe slave boards).
+;  EXIT: slave table filled; PRSLV = numbers of the present slaves; CKTNO =
+;  circuit number of this driver (0 if not in CKTAST#); NMBSVC#, NMBMBS#,
+;  NMBRPS# increased if ENPCS_ <> 0.
+;  NOTES: for each slave 1..16 (loop PROBLP, CX=0x1001: CH = count, CL =
+;  number): port from PATCS_, suffix from SSTCS_; OUT port,0x80 / 0 (reset);
+;  after a delay status bits 4-5 must read 0; OUT 1, OUT 2 (bus request) and
+;  status bit 6 must become 1; RAM test at window offset 0
+;  (complement/compare) -> flag bit 1; second RAM test at 64K above (offset
+;  0xFFF0 of the next window) -> flag bit 2 (8086/80186 board); always ends
+;  with RELEASE.
+;------------------------------------------------------------------------------
+CKTIN_::
+	PUSH	DS			;0000  1E                save DS
+	MOV	AX,=0x40		;0001  B8 40 00          DS = 0x0040 (low memory 0x400)
+	MOV	DS,AX			;0004  8E D8
+	XOR	BX,BX			;0006  31 DB             BX = 0
+	MOV	WORD [BX],&PRSLV	;0008  C7 07 84 00       0040:0000 = &PRSLV (published pointer)
+	MOV	WORD 2[BX],&SLVPTR	;000C  C7 47 02 64 00    0040:0002 = &SLVPTR (published pointer)
+	POP	DS			;0011  1F                restore DS
+	MOV	WORD LISTPTR,&PRSLV	;0012  C7 06 D2 00 84 00 LISTPTR = &PRSLV (data 0xD2)
+	MOV	WORD D00C9,&PATCS_	;0018  C7 06 C9 00 95 00 port cursor = &PATCS_ (Data 0xC9)
+	MOV	WORD D00CB,&SSTCS_	;001E  C7 06 CB 00 A5 00 suffix cursor = &SSTCS_ (Data 0xCB)
+	MOV	CX,=0x1001		;0024  B9 01 10          CH = 16 slaves, CL = slave 1
+PROBLP:
+	PUSH	CX			;0027  51                next slave
+	MOV	AL,CL			;0028  88 C8             AL = slave number
+	CALL	SLVENT			;002A  E8 DE 04          BP = &slave entry
+	MOV	BX,D00C9		;002D  8B 1E C9 00       BX = port cursor
+	MOV	AL,[BX]			;0031  8A 07             AL = control port of this slave
+	DS MOV	2[BP],AL		;0033  3E 88 46 02       entry +2 = port
+	INC	BX			;0037  43                advance port cursor
+	MOV	D00C9,BX		;0038  89 1E C9 00       store cursor
+	MOV	BX,D00CB		;003C  8B 1E CB 00       BX = suffix cursor
+	MOV	AL,[BX]			;0040  8A 07             AL = download suffix character
+	DS MOV	3[BP],AL		;0042  3E 88 46 03       entry +3 = suffix
+	INC	BX			;0046  43                advance suffix cursor
+	MOV	D00CB,BX		;0047  89 1E CB 00       store cursor
+	DS MOV	DL,2[BP]		;004B  3E 8A 56 02       DL = control port
+	XOR	DH,DH			;004F  30 F6             DX = port
+	MOV	AL,=0x80		;0051  B0 80             0x80: reset the slave
+	OUT	DX,AL			;0053  EE                write to port
+	MOV	AL,=0			;0054  B0 00             0: release
+	OUT	DX,AL			;0056  EE                write to port
+	MOV	CX,=0x20		;0057  B9 20 00          short delay for the board
+L005A:
+	LOOP	L005A			;005A  E2 FE
+	IN	AL,DX			;005C  EC                read status
+	AND	AL,=0x30		;005D  24 30             bits 4,5 must be 0
+	JNE	L00C6			;005F  75 65             else: no board here
+	MOV	AL,=1			;0061  B0 01             1, 2: request slave bus
+	OUT	DX,AL			;0063  EE                write 1
+	MOV	AL,=2			;0064  B0 02             AL = 2
+	OUT	DX,AL			;0066  EE                write 2
+	MOV	CX,=0x20		;0067  B9 20 00          delay
+L006A:
+	LOOP	L006A			;006A  E2 FE
+	IN	AL,DX			;006C  EC                read status
+	TEST	AL,=0x40		;006D  A8 40             bit 6 = bus granted?
+	JE	L00C6			;006F  74 55             no: board absent
+	CALL	GRAB			;0071  E8 A5 04          map window: ES = 0xC000, bank = EXACS_
+	MOV	BX,=0			;0074  BB 00 00          test RAM at ES:0
+	ES MOV	AL,[BX]			;0077  26 8A 07          read byte
+	NOT	AL			;007A  F6 D0             complement
+	ES MOV	[BX],AL			;007C  26 88 07          write back
+	ES CMP	AL,[BX]			;007F  26 3A 07          compare
+	JNE	L00C6			;0082  75 42             mismatch: no RAM
+	DS OR	BYTE 1[BP],=2		;0084  3E 80 4E 01 02    flag 2: board present
+	MOV	AL,RESCS_		;0089  A0 00 00          AL = RESCS_
+	DS MOV	5[BP],AL		;008C  3E 88 46 05       entry +5 = reload attempts left
+	MOV	AL,TSTCS_		;0090  A0 01 00          AL = TSTCS_
+	DS MOV	4[BP],AL		;0093  3E 88 46 04       entry +4 = activity countdown
+	MOV	BX,LISTPTR		;0097  8B 1E D2 00       BX = LISTPTR
+	DS MOV	AL,0[BP]		;009B  3E 8A 46 00       AL = slave number
+	MOV	[BX],AL			;009F  88 07             append to PRSLV
+	INC	BX			;00A1  43                advance
+	MOV	LISTPTR,BX		;00A2  89 1E D2 00       store LISTPTR
+	INC	BYTE NSLV		;00A6  FE 06 C7 00       NSLV++
+	MOV	AX,ES			;00AA  8C C0             next 64K window: ES += 0x1000
+	ADD	AX,=0x1000		;00AC  05 00 10
+	MOV	ES,AX			;00AF  8E C0
+	MOV	BX,=-0x10		;00B1  BB F0 FF          offset 0xFFF0
+	ES MOV	AL,[BX]			;00B4  26 8A 07          test RAM there too
+	NOT	AL			;00B7  F6 D0             complement
+	ES MOV	[BX],AL			;00B9  26 88 07          write back
+	ES CMP	AL,[BX]			;00BC  26 3A 07          compare
+	JNE	L00C6			;00BF  75 05             mismatch: only 64K (Z80 type)
+	DS OR	BYTE 1[BP],=4		;00C1  3E 80 4E 01 04    flag 4: more than 64K RAM (8086/80186)
+L00C6:
+	CALL	RELEASE			;00C6  E8 6E 04          release slave bus, window off
+	POP	CX			;00C9  59                next slave
+	INC	CL			;00CA  FE C1             CL++ (slave number)
+	DEC	CH			;00CC  FE CD             CH-- (slaves left)
+	JE	PROBDN			;00CE  74 03             done?
+	JMP	PROBLP			;00D0  E9 54 FF          no: next slave
+PROBDN:
+	CMP	BYTE ENPCS_,=0		;00D3  80 3E C5 00 00    ENPCS_ set?
+	JE	FNDCKT			;00D8  74 13             no
+	MOV	AL,NSLV			;00DA  A0 C7 00          AL = NSLV
+	ADD	NMBSVC#,AL		;00DD  00 06 00 00       NMBSVC += n
+	ADD	NMBMBS#,AL		;00E1  00 06 00 00       NMBMBS += n
+	ADD	NMBMBS#,AL		;00E5  00 06 00 00       NMBMBS += n (2n in all)
+	ADD	NMBRPS#,AL		;00E9  00 06 00 00       NMBRPS += n
+FNDCKT:
+	MOV	CL,NMBCKT#		;00ED  8A 0E 00 00       CX = NMBCKT
+	XOR	CH,CH			;00F1  30 ED             CH = 0
+	JCXZ	L0104			;00F3  E3 0F             no circuits: done
+	MOV	BX,&CKTAST#		;00F5  BB 00 00          BX = &CKTAST
+FNDLP:
+	CMP	WORD 2[BX],&CKTDR_	;00F8  81 7F 02 0C 01    driver of this entry = CKTDR_ ?
+	JE	FNDOK			;00FD  74 06             yes
+	ADD	BX,=4			;00FF  83 C3 04          next entry (4 bytes)
+	LOOP	FNDLP			;0102  E2 F4             loop
+L0104:
+	RET				;0104  C3
+FNDOK:
+	MOV	AL,1[BX]		;0105  8A 47 01          AL = circuit number (high byte of address)
+	MOV	CKTNO,AL		;0108  A2 C6 00          CKTNO = circuit number
+	RET				;010B  C3
+
+;------------------------------------------------------------------------------
+;  CKTDR_ - network circuit driver entry.
+;  ENTRY: CL = 0 receive, CL = 1 send; DX = message buffer (2 words of
+;  linkage, then the 11-byte header of Impl. Guide p5-10).
+;  EXIT: AL=0 ok; AL=-1 and DX = network address (circuit<<8 | slave number)
+;  of a crashed slave; other CL: AL=0.
+;------------------------------------------------------------------------------
+CKTDR_::
+	TEST	CL,CL			;010C  84 C9             CL = 0: receive?
+	JE	RECV			;010E  74 0A
+	DEC	CL			;0110  FE C9             CL = 1: send?
+	JNE	L0117			;0112  75 03
+	JMP	SEND			;0114  E9 9A 01          send
+L0117:
+	XOR	AL,AL			;0117  30 C0             other function: AL = 0
+	RET				;0119  C3
+RECV:
+	ADD	DX,=4			;011A  83 C2 04          receive: skip linkage
+	MOV	RXBUF,DX		;011D  89 16 D0 00       RXBUF = header address
+
+;------------------------------------------------------------------------------
+;  RXLOOP - wait for a message or a crashed slave (receive path).
+;  Stamps TIMSTP with the current tick, links the receive poll node RXNODE
+;  and waits on RXSEM until RXPOLL names a slave (CURSLV) needing service.
+;  Then the slave is examined with the bus held (GRAB): a status bit 0x20
+;  means a message is pending; it is copied (RXMSG). If nothing is pending
+;  the slave bus is released and the loop restarts; timeouts and unreported
+;  slaves are reported through CRASH.
+;------------------------------------------------------------------------------
+RXLOOP:
+	MOV	AL,TICCNT#		;0121  A0 00 00          AL = tick count
+	MOV	BX,&TIMSTP		;0124  BB B5 00          BX = &TIMSTP
+	MOV	CX,=0x10		;0127  B9 10 00          16 slaves
+L012A:
+	MOV	[BX],AL			;012A  88 07             stamp all slaves with the current tick
+	INC	BX			;012C  43
+	LOOP	L012A			;012D  E2 FB
+	MOV	DX,&RXNODE		;012F  BA E9 00          DX = &RXNODE
+	CALL	LNKPLN			;0132  E8 1C 04          link poll node (RXPOLL is called each dispatch)
+	CALL	RXPOLL			;0135  E8 F1 00          check once immediately
+	MOV	BX,&RXSEM		;0138  BB D7 00          BX = &RXSEM
+	CALL	WAIT#			;013B  E8 00 00          wait until a slave needs service
+	MOV	AL,CURSLV		;013E  A0 CF 00          AL = slave selected by RXPOLL
+	CALL	SLVENT			;0141  E8 C7 03          BP = &slave entry
+	DS TEST	BYTE 1[BP],=1		;0144  3E F6 46 01 01    slave known to the kernel (flag 0)?
+	JNE	L014E			;0149  75 03             yes
+	JMP	CRASH			;014B  E9 C7 00          no: report it as crashed/new
+L014E:
+	MOV	AL,=3			;014E  B0 03             lock window semaphore 3 (A19..A18)
+	CALL	LOKMMU#			;0150  E8 00 00          LOKMMU#
+	CLI				;0153  FA                no interrupts while the window is mapped
+	CALL	GRAB			;0154  E8 C2 03          map slave RAM (GRAB)
+	DS TEST	BYTE 1[BP],=0x10	;0157  3E F6 46 01 10    timeout flag (0x10) set?
+	JE	RXARM			;015C  74 13             no
+	DS AND	BYTE 1[BP],=0xEF	;015E  3E 80 66 01 EF    clear timeout flag
+	DS MOV	DL,2[BP]		;0163  3E 8A 56 02       DL = port
+	XOR	DH,DH			;0167  30 F6             DX = port
+	IN	AL,DX			;0169  EC                read status
+	TEST	AL,=0x10		;016A  A8 10             bit 4 = slave alive?
+	JNE	RXARM			;016C  75 03             yes: continue
+	JMP	RXFAIL			;016E  E9 98 00          no: slave crashed
+RXARM:
+	MOV	AL,TSTCS_		;0171  A0 01 00          re-arm the activity countdown (TSTCS_)
+	DS MOV	4[BP],AL		;0174  3E 88 46 04       entry +4
+	DS MOV	DL,2[BP]		;0178  3E 8A 56 02       DL = port
+	XOR	DH,DH			;017C  30 F6             DX = port
+	IN	AL,DX			;017E  EC                read status
+	TEST	AL,=0x20		;017F  A8 20             bit 5 = message pending?
+	JNE	RXMSG			;0181  75 0E             yes: fetch it
+	CALL	RUNSLV			;0183  E8 C1 03          no: bus off
+	CALL	RELEASE			;0186  E8 AE 03          window off, release slave
+	STI				;0189  FB                interrupts on
+	MOV	AL,=3			;018A  B0 03             AL = 3
+	CALL	FREMMU#			;018C  E8 00 00          FREMMU#: free window semaphore
+	JMPS	RXLOOP			;018F  EB 90             wait again
+
+;------------------------------------------------------------------------------
+;  RXMSG - copy the message the slave posted into the receive buffer.
+;  Takes the slave's send pointer from window offset 0x32 (clearing it) and
+;  the high nibble of byte 0x34, maps the right 256K group (bank register
+;  0x306 := EXACS_ + address bits 19-18), forms ES:BX = window address of the
+;  message and copies MSGLEN bytes with LDIR# to RXBUF, provided the length
+;  does not exceed the first byte of the receive buffer (length limit preset
+;  by TurboDOS); otherwise RXFAIL. Afterwards the slave bus is released, the
+;  reload counter is refilled with RESCS_ (slave is healthy) and the download
+;  state (flag 0x20) is checked.
+;------------------------------------------------------------------------------
+RXMSG:
+	XOR	BX,BX			;0191  31 DB             BX = 0
+	ES XCHG	BX,0x32			;0193  26 87 1E 32 00    BX := slave send pointer (lo), pointer := 0
+	ES MOV	AL,0x34			;0198  26 A0 34 00       AL = pointer high nibble (0x34)
+	ES AND	BYTE 0x34,=0x0F		;019C  26 80 26 34 00 0F clear that nibble: message taken
+	AND	AL,=0xF0		;01A2  24 F0             keep address bits 16-19 of the message
+	MOV	CL,AL			;01A4  88 C1             CL = bits 19-16 (high nibble)
+	SHR	AL,=6			;01A6  C0 E8 06          AL = bits 19-18
+	ADD	AL,EXACS_		;01A9  02 06 03 00       + EXACS_
+	MOV	DX,=0x306		;01AD  BA 06 03          bank register
+	OUT	DX,AL			;01B0  EE                select 256K group
+	MOV	AX,BX			;01B1  89 D8             AX = address >> 4
+	SHR	AX,=4			;01B3  C1 E8 04          paragraph part of the offset
+	AND	CL,=0x30		;01B6  80 E1 30          bits 17-16 select the 64K window
+	OR	AH,CL			;01B9  08 CC             AH |= bits 17-16 << 12
+	AND	BX,=0xF			;01BB  81 E3 0F 00       BX = offset within paragraph
+	MOV	DX,ES			;01BF  8C C2             DX = ES
+	ADD	AX,DX			;01C1  01 D0             AX = window segment of the message
+	MOV	ES,AX			;01C3  8E C0             ES:BX = message in slave memory
+	ES MOV	CL,[BX]			;01C5  26 8A 0F          CL = MSGLEN
+	XOR	CH,CH			;01C8  30 ED             CX = length
+	MOV	DX,BX			;01CA  89 DA             DX = offset of source
+	MOV	BX,RXBUF		;01CC  8B 1E D0 00       BX = receive buffer
+	CMP	CL,[BX]			;01D0  3A 0F             longer than the buffer allows?
+	JA	RXFAIL			;01D2  77 35             yes: error
+	PUSH	BP			;01D4  55                save BP (slave entry)
+	MOV	BP,DS			;01D5  8C DD             BP:DX = destination (DS:buffer)
+	MOV	AX,ES			;01D7  8C C0             AX:BX = source (window)
+	XCHG	BX,DX			;01D9  87 DA             BX = source offset, DX = buffer
+	CALL	LDIR#			;01DB  E8 00 00          copy message into master memory
+	POP	BP			;01DE  5D                restore BP
+	CALL	RUNSLV			;01DF  E8 65 03          RUNSLV: port := 0
+	CALL	RELEASE			;01E2  E8 52 03          RELEASE: window off, port := 3
+	STI				;01E5  FB                interrupts on
+	MOV	AL,=3			;01E6  B0 03             AL = 3
+	CALL	FREMMU#			;01E8  E8 00 00          FREMMU#: free window semaphore
+	MOV	AL,RESCS_		;01EB  A0 00 00          AL = RESCS_
+	TEST	AL,AL			;01EE  84 C0             reload attempts used up?
+	JE	L01F6			;01F0  74 04             (RESCS_ = 0: leave the counter alone)
+	DS MOV	5[BP],AL		;01F2  3E 88 46 05       refill the reload counter
+L01F6:
+	DS TEST	BYTE 1[BP],=0x20	;01F6  3E F6 46 01 20    download in progress (flag 0x20)?
+	JE	L0206			;01FB  74 09             no: ordinary message
+	MOV	BX,RXBUF		;01FD  8B 1E D0 00       BX = receive buffer
+	CMP	BYTE [BX],=0x0C		;0201  80 3F 0C          MSGLEN = 12 (download request)?
+	JNE	CRASH			;0204  75 0F             other message while loading: error
+L0206:
+	XOR	AL,AL			;0206  30 C0             AL = 0: message received
+	RET				;0208  C3
+
+;------------------------------------------------------------------------------
+;  RXFAIL - release the slave and fall into CRASH (receive error / timeout
+;  confirmed).
+;------------------------------------------------------------------------------
+RXFAIL:
+	CALL	RUNSLV			;0209  E8 3B 03          RUNSLV: port := 0
+	CALL	RELEASE			;020C  E8 28 03          RELEASE: window off
+	STI				;020F  FB                interrupts on
+	MOV	AL,=3			;0210  B0 03             AL = 3
+	CALL	FREMMU#			;0212  E8 00 00          FREMMU#
+
+;------------------------------------------------------------------------------
+;  CRASH - report the slave in BP as crashed/new to the kernel.
+;  EXIT: AL=-1, DH = circuit number (CKTNO), DL = slave number; flags |= 0x09
+;  (reported, crashed). The kernel will answer with a zero-length message
+;  which triggers RELOAD.
+;------------------------------------------------------------------------------
+CRASH:
+	DS OR	BYTE 1[BP],=9		;0215  3E 80 4E 01 09    flags: reported + crashed
+	MOV	DH,CKTNO		;021A  8A 36 C6 00       DH = circuit number
+	DS MOV	DL,0[BP]		;021E  3E 8A 56 00       DL = slave number
+	OR	AL,=0xFF		;0222  0C FF             AL = -1
+	RET				;0224  C3
+
+;------------------------------------------------------------------------------
+;  (4 zero bytes in front of RXPOLL: node linkage for the pre-1.43 poll
+;  format, see LNKPLN)
+;------------------------------------------------------------------------------
+	WORD	0,0			;0225
+
+;------------------------------------------------------------------------------
+;  RXPOLL - dispatcher poll routine of the receive path: pick the next slave
+;  (round-robin through PRSLV) that needs attention.
+;  Selects slaves that are not yet reported, that have a message pending
+;  (status bit 0x20), or whose activity countdown expired; stores the slave
+;  number in CURSLV, unlinks its own poll node and signals RXSEM. Slaves
+;  flagged crashed (0x08) and slaves not present (flag 0x02 clear) are
+;  skipped. Once per clock tick and slave the countdown in entry +4 is
+;  decremented; at TSTCS_/2 the board is nudged with 0x43; at 0 flag 0x10
+;  (timeout) is set.
+;------------------------------------------------------------------------------
+RXPOLL:
+	CMP	BYTE NSLV,=0		;0229  80 3E C7 00 00    any slaves found?
+	JNE	L0231			;022E  75 01             yes: poll
+	RET				;0230  C3
+L0231:
+	MOV	BX,LISTPTR		;0231  8B 1E D2 00       BX = round-robin cursor
+	MOV	AL,[BX]			;0235  8A 07             AL = next slave number
+	TEST	AL,AL			;0237  84 C0             end of list (0)?
+	JNE	L0240			;0239  75 05             no
+	MOV	BX,&PRSLV		;023B  BB 84 00          wrap to start of PRSLV
+	MOV	AL,[BX]			;023E  8A 07             AL = first slave
+L0240:
+	INC	BX			;0240  43                advance cursor
+	MOV	LISTPTR,BX		;0241  89 1E D2 00       store cursor
+	CALL	SLVENT			;0245  E8 C3 02          BP = &slave entry
+	DS TEST	BYTE 1[BP],=2		;0248  3E F6 46 01 02    board present?
+	JE	L02B0			;024D  74 61             no: skip
+	DS TEST	BYTE 1[BP],=1		;024F  3E F6 46 01 01    known to kernel (flag 0)?
+	JE	POLLSIG			;0254  74 47             no: needs service now
+	DS TEST	BYTE 1[BP],=8		;0256  3E F6 46 01 08    crashed and waiting (flag 3)?
+	JNE	L02B0			;025B  75 53             yes: skip
+	DS MOV	DL,2[BP]		;025D  3E 8A 56 02       DL = port
+	XOR	DH,DH			;0261  30 F6             DX = port
+	IN	AL,DX			;0263  EC                read status
+	TEST	AL,=0x20		;0264  A8 20             bit 5 = message pending?
+	JNE	POLLSIG			;0266  75 35             yes: service this slave
+	MOV	AL,TICCNT#		;0268  A0 00 00          AL = current tick
+	DS MOV	BL,0[BP]		;026B  3E 8A 5E 00       BL = slave number
+	DEC	BL			;026F  FE CB             BX = index (number - 1)
+	XOR	BH,BH			;0271  30 FF
+	ADD	BX,&TIMSTP		;0273  81 C3 B5 00       BX = &TIMSTP entry
+	CMP	[BX],AL			;0277  38 07             same tick as last time?
+	JE	L02B0			;0279  74 35             yes: nothing to do
+	MOV	[BX],AL			;027B  88 07             remember this tick
+	DS CMP	BYTE 4[BP],=0		;027D  3E 80 7E 04 00    countdown running?
+	JE	L02B0			;0282  74 2C             no
+	MOV	AL,TSTCS_		;0284  A0 01 00          AL = TSTCS_
+	SHR	AL,=1			;0287  D0 E8             half of the timeout
+	DS CMP	4[BP],AL		;0289  3E 38 46 04       countdown reached the half?
+	JNE	L0292			;028D  75 03             no
+	MOV	AL,=0x43		;028F  B0 43             0x43: nudge the slave
+	OUT	DX,AL			;0291  EE                write to port
+L0292:
+	DS DEC	BYTE 4[BP]		;0292  3E FE 4E 04       count down
+	JNE	L02B0			;0296  75 18             not zero yet
+	DS OR	BYTE 1[BP],=0x10	;0298  3E 80 4E 01 10    timeout: flag 0x10
+POLLSIG:
+	DS MOV	AL,0[BP]		;029D  3E 8A 46 00       AL = slave number
+	MOV	CURSLV,AL		;02A1  A2 CF 00          CURSLV = this slave
+	MOV	BX,&RXNODE		;02A4  BB E9 00          BX = &RXNODE
+	CALL	ULKPLN			;02A7  E8 B9 02          unlink own poll node
+	MOV	BX,&RXSEM		;02AA  BB D7 00          BX = &RXSEM
+	CALL	SIGNAL#			;02AD  E8 00 00          wake the receiver
+L02B0:
+	RET				;02B0  C3
+
+;------------------------------------------------------------------------------
+;  SEND - CL=1: send a message to a slave.
+;  ENTRY: DX = message buffer; the destination address (word at +1 of the
+;  header: DL = slave number 1..16, DH = circuit) must match CKTNO and 1..16,
+;  otherwise a zero-length message returns AL=0 and any other message AL=-1.
+;  A zero-length message (recovery request after a crash, Impl. Guide p5-11)
+;  calls RELOAD for that slave. Otherwise the message is copied into the
+;  slave's posted receive buffer by the send poll routine TXPOLL.
+;  EXIT: AL=0 ok; AL=-1 and DX = network address of the slave if it is
+;  crashed/unreachable.
+;------------------------------------------------------------------------------
+SEND:
+	ADD	DX,=4			;02B1  83 C2 04          skip linkage: DX = header
+	XCHG	BX,DX			;02B4  87 DA             BX = header
+	MOV	DX,1[BX]		;02B6  8B 57 01          DX = destination address (header +1)
+	CMP	DH,CKTNO		;02B9  3A 36 C6 00       right circuit?
+	JNE	L02C8			;02BD  75 09             no
+	CMP	DL,=0x10		;02BF  80 FA 10          slave number <= 16?
+	JA	L02C8			;02C2  77 04             no
+	XCHG	BX,DX			;02C4  87 DA             BX = destination, DX = message
+	JMPS	SNDSLV			;02C6  EB 09             send to our slave
+L02C8:
+	MOV	AL,[BX]			;02C8  8A 07             AL = message length byte
+	TEST	AL,AL			;02CA  84 C0             zero length?
+	JE	L02D0			;02CC  74 02             yes: AL = 0 (ignore)
+	OR	AL,=0xFF		;02CE  0C FF             no: AL = -1 (cannot send)
+L02D0:
+	RET				;02D0  C3
+SNDSLV:
+	PUSH	DX			;02D1  52                save message pointer
+	MOV	BX,&TXMUT		;02D2  BB DD 00          BX = &TXMUT
+	CALL	WAIT#			;02D5  E8 00 00          one sender at a time
+	POP	BX			;02D8  5B                BX = message
+	MOV	TXMSG,BX		;02D9  89 1E D5 00       TXMSG = message
+	MOV	AL,1[BX]		;02DD  8A 47 01          AL = destination slave number
+	MOV	TXSLV,AL		;02E0  A2 D4 00          TXSLV = slave
+	CALL	SLVENT			;02E3  E8 25 02          BP = &slave entry
+	MOV	BX,TXMSG		;02E6  8B 1E D5 00       BX = message
+	CMP	BYTE [BX],=0		;02EA  80 3F 00          length 0 (recovery request)?
+	JNE	SNDCHK			;02ED  75 05             no: ordinary send
+	CALL	RELOAD			;02EF  E8 27 01          zero length: reset and download
+	JMPS	SNDOK			;02F2  EB 52             then return AL = 0
+SNDCHK:
+	DS TEST	BYTE 1[BP],=1		;02F4  3E F6 46 01 01    slave reported to the kernel?
+	JE	SNDERR			;02F9  74 54             no: error
+	DS TEST	BYTE 1[BP],=2		;02FB  3E F6 46 01 02    slave present?
+	JE	SNDERR			;0300  74 4D             no: error
+	DS TEST	BYTE 1[BP],=0x20	;0302  3E F6 46 01 20    download in progress?
+	JE	SNDGO			;0307  74 11             no
+	CMP	BYTE [BX],=0x0C		;0309  80 3F 0C          MSGLEN = 12 (final short reply)?
+	JNE	L0315			;030C  75 07             no
+	DS AND	BYTE 1[BP],=0xDF	;030E  3E 80 66 01 DF    end of download: clear flag 0x20
+	JMPS	SNDGO			;0313  EB 05             continue
+L0315:
+	CMP	BYTE [BX],=0x8B		;0315  80 3F 8B          MSGLEN = 0x8B (128 byte record)?
+	JNE	SNDERR			;0318  75 35             other length: error
+SNDGO:
+	MOV	AL,=3			;031A  B0 03             AL = 3
+	CALL	LOKMMU#			;031C  E8 00 00          lock window semaphore 3
+	MOV	AL,TICCNT#		;031F  A0 00 00          AL = tick count
+	MOV	TXTICK,AL		;0322  A2 C8 00          TXTICK = start of this send
+	MOV	DX,&TXNODE		;0325  BA EF 00          DX = &TXNODE
+	CALL	LNKPLN			;0328  E8 26 02          link send poll node
+	CALL	TXPOLL			;032B  E8 3D 00          try at once
+	MOV	BX,&TXDSEM		;032E  BB E3 00          BX = &TXDSEM
+	CALL	WAIT#			;0331  E8 00 00          wait until TXPOLL delivered or failed
+	MOV	AL,=3			;0334  B0 03             AL = 3
+	CALL	FREMMU#			;0336  E8 00 00          free window semaphore
+	MOV	AL,TXSLV		;0339  A0 D4 00          AL = slave number
+	CALL	SLVENT			;033C  E8 CC 01          BP = &slave entry
+	DS TEST	BYTE 1[BP],=8		;033F  3E F6 46 01 08    send failed (flag 3)?
+	JNE	SNDERR			;0344  75 09             yes: error exit
+SNDOK:
+	MOV	BX,&TXMUT		;0346  BB DD 00          BX = &TXMUT
+	CALL	SIGNAL#			;0349  E8 00 00          release sender lock
+	XOR	AL,AL			;034C  30 C0             AL = 0: sent
+	RET				;034E  C3
+SNDERR:
+	DS OR	BYTE 1[BP],=8		;034F  3E 80 4E 01 08    flag crashed (0x08)
+	MOV	DH,CKTNO		;0354  8A 36 C6 00       DH = circuit number
+	DS MOV	DL,0[BP]		;0358  3E 8A 56 00       DL = slave number
+	PUSH	DX			;035C  52                save address
+	MOV	BX,&TXMUT		;035D  BB DD 00          BX = &TXMUT
+	CALL	SIGNAL#			;0360  E8 00 00          release sender lock
+	POP	DX			;0363  5A                DX = address of the crashed slave
+	OR	AL,=0xFF		;0364  0C FF             AL = -1
+	RET				;0366  C3
+
+;------------------------------------------------------------------------------
+;  (4 zero bytes in front of TXPOLL: node linkage for the pre-1.43 poll
+;  format)
+;------------------------------------------------------------------------------
+	WORD	0,0			;0367
+
+;------------------------------------------------------------------------------
+;  TXPOLL - dispatcher poll routine of the send path: deliver the message of
+;  the current send into the slave's posted receive buffer.
+;  Grabs the slave bus (GRAB). The slave must have posted a buffer
+;  (8086/80186: mailbox word 0x30 / nibble 0x34 non-zero; Z80: pointer high
+;  byte non-zero and byte 0x34 zero). The mailbox is cleared, the buffer
+;  address is mapped (bank register, window) and MSGLEN bytes are copied with
+;  LDIR#; the activity countdown is rearmed. If no buffer is posted the slave
+;  is released and the poll is retried until STOCS_ ticks have passed, then
+;  flag 0x08 (crashed) is set. In both end cases the poll node is unlinked
+;  and TXDSEM signalled.
+;------------------------------------------------------------------------------
+TXPOLL:
+	MOV	AL,TXSLV		;036B  A0 D4 00          AL = TXSLV
+	CALL	SLVENT			;036E  E8 9A 01          BP = &slave entry
+	DS TEST	BYTE 1[BP],=8		;0371  3E F6 46 01 08    slave crashed meanwhile?
+	JE	L037B			;0376  74 03             no: go on
+	JMP	TXFIN			;0378  E9 92 00          yes: finish
+L037B:
+	CLI				;037B  FA                no interrupts
+	CALL	GRAB			;037C  E8 9A 01          take slave bus, map window
+	DS TEST	BYTE 1[BP],=4		;037F  3E F6 46 01 04    8086/80186 board (flag 4)?
+	JNE	L0396			;0384  75 10             yes: skip Z80 checks
+	ES CMP	BYTE 0x34,=0		;0386  26 80 3E 34 00 00 Z80: byte 0x34 must be 0
+	JNE	TXBUSY			;038C  75 68             else not ready
+	ES CMP	BYTE 0x31,=0		;038E  26 80 3E 31 00 00 Z80: high byte of pointer must be set
+	JE	TXBUSY			;0394  74 60             else not ready
+L0396:
+	ES MOV	DX,0x30			;0396  26 8B 16 30 00    DX = posted buffer address (low 16 bits)
+	ES MOV	AL,0x34			;039B  26 A0 34 00       AL = high nibble
+	AND	AL,=0x0F		;039F  24 0F             bits 19-16
+	MOV	CL,AL			;03A1  88 C1             CL = high nibble
+	OR	AL,DL			;03A3  08 D0             any buffer posted?
+	OR	AL,DH			;03A5  08 F0             (low word | nibble)
+	JE	TXBUSY			;03A7  74 4D             none: not ready
+	ES MOV	WORD 0x30,=0		;03A9  26 C7 06 30 00 00 00 mailbox: clear low word
+	ES AND	BYTE 0x34,=0xF0		;03B0  26 80 26 34 00 F0 clear the nibble in 0x34
+	MOV	AL,CL			;03B6  88 C8             AL = bits 19-16
+	SHR	AL,=2			;03B8  C0 E8 02          bits 19-18
+	ADD	AL,EXACS_		;03BB  02 06 03 00       + EXACS_
+	PUSH	DX			;03BF  52                save low word
+	MOV	DX,=0x306		;03C0  BA 06 03          bank register
+	OUT	DX,AL			;03C3  EE                select 256K group
+	POP	DX			;03C4  5A                restore low word
+	MOV	AX,DX			;03C5  89 D0             AX = address
+	SHR	AX,=4			;03C7  C1 E8 04          AX >>= 4 (paragraphs)
+	SHL	CL,=4			;03CA  C0 E1 04          CL = bits 17-16 in bits 5-4
+	AND	CL,=0x30		;03CD  80 E1 30          keep bits 5-4
+	OR	AH,CL			;03D0  08 CC             AH |= window bits
+	AND	DX,=0xF			;03D2  81 E2 0F 00       DX = offset within paragraph
+	PUSH	BP			;03D6  55                save BP
+	MOV	BP,ES			;03D7  8C C5             BP = ES
+	ADD	BP,AX			;03D9  01 C5             BP = segment of the posted buffer
+	MOV	BX,TXMSG		;03DB  8B 1E D5 00       BX = message being sent
+	MOV	CL,[BX]			;03DF  8A 0F             CL = MSGLEN
+	XOR	CH,CH			;03E1  30 ED             CX = length
+	MOV	AX,DS			;03E3  8C D8             AX:BX = source in master
+	CALL	LDIR#			;03E5  E8 00 00          copy message into slave memory
+	POP	BP			;03E8  5D                restore BP
+	CALL	RELEASE			;03E9  E8 4B 01          unmap window, release the slave
+	STI				;03EC  FB                interrupts on
+	MOV	AL,TSTCS_		;03ED  A0 01 00          AL = TSTCS_
+	DS MOV	4[BP],AL		;03F0  3E 88 46 04       rearm the activity countdown
+	JMPS	TXFIN			;03F4  EB 17             send finished
+TXBUSY:
+	CALL	RELEASE			;03F6  E8 3E 01          not ready: release the slave
+	STI				;03F9  FB                interrupts on
+	MOV	AL,TICCNT#		;03FA  A0 00 00          AL = tick count
+	SUB	AL,TXTICK		;03FD  2A 06 C8 00       AL = ticks since start of send
+	CMP	AL,STOCS_		;0401  3A 06 02 00       compare with STOCS_
+	JA	L0408			;0405  77 01             timeout?
+	RET				;0407  C3                no: try again at next poll
+L0408:
+	DS OR	BYTE 1[BP],=8		;0408  3E 80 4E 01 08    timeout: flag crashed (0x08)
+TXFIN:
+	MOV	BX,&TXNODE		;040D  BB EF 00          BX = &TXNODE
+	CALL	ULKPLN			;0410  E8 50 01          unlink the poll node
+	MOV	BX,&TXDSEM		;0413  BB E3 00          BX = &TXDSEM
+	JMP	SIGNAL#			;0416  E9 00 00          wake the sender
+
+;------------------------------------------------------------------------------
+;  RELOAD - reset a slave and start the download loader.
+;  ENTRY: BP = slave entry. Decrements the reload counter (+5); when it
+;  reaches 0 the slave is disabled (flag 0x02 cleared) and nothing is done.
+;  Otherwise: slave reset (port := 0x80), window mapped, the Z80 loader DLC80
+;  or (flag 0x04) the 8086 loader DLC86 is copied to slave address 0x100,
+;  SETID stores the slave number, circuit number and download suffix at
+;  0x35..0x37, the reset entry is planted (Z80: JP 0x100 at address 0; 8086:
+;  JMP 0010:0000 at the top of the 128K/256K/512K/1M windows), the slave is
+;  released (port := 0, 3) and flag 0x20 (download in progress) is set. Also
+;  used by SEND for a zero-length message.
+;------------------------------------------------------------------------------
+RELOAD:
+	DS DEC	BYTE 5[BP]		;0419  3E FE 4E 05       one reload attempt used
+	JNE	L0425			;041D  75 06             any left?
+	DS AND	BYTE 1[BP],=0xFD	;041F  3E 80 66 01 FD    no: clear flag 2 (board present)
+	RET				;0424  C3                (slave ignored from now on)
+L0425:
+	DS MOV	DL,2[BP]		;0425  3E 8A 56 02       DL = control port
+	XOR	DH,DH			;0429  30 F6             DX = port
+	MOV	AL,=0x80		;042B  B0 80             0x80: reset the slave
+	OUT	DX,AL			;042D  EE                write to port
+	CALL	RUNSLV			;042E  E8 16 01          port := 0
+	DS TEST	BYTE 1[BP],=4		;0431  3E F6 46 01 04    8086/80186 board (flag 4)?
+	JNE	LOAD86			;0436  75 2D             yes: LOAD86
+	MOV	AL,=3			;0438  B0 03             Z80 loader: AL = 3
+	CALL	LOKMMU#			;043A  E8 00 00          lock window semaphore 3
+	CLI				;043D  FA                no interrupts
+	CALL	GRAB			;043E  E8 D8 00          take slave bus, map window
+	MOV	BX,&DLC80#		;0441  BB 00 00          BX = &DLC80 (loader image)
+	MOV	DX,=0x100		;0444  BA 00 01          destination offset 0x100
+	MOV	CX,&DLL80#		;0447  B9 00 00          CX = length of DLC80
+	PUSH	BP			;044A  55                save BP
+	MOV	BP,ES			;044B  8C C5             BP = ES: destination segment
+	MOV	AX,CS			;044D  8C C8             AX = CS: source segment
+	CALL	LDIR#			;044F  E8 00 00          copy loader to slave 0x100
+	POP	BP			;0452  5D                restore BP
+	CALL	SETID			;0453  E8 9D 00          store ids at 0x35..0x37
+	ES MOV	BYTE 0,=0xC3		;0456  26 C6 06 00 00 C3 slave 0: JP opcode (0xC3)
+	ES MOV	WORD 1,=0x100		;045C  26 C7 06 01 00 00 01 target 0x0100
+	JMPS	STARTSL			;0463  EB 67             start the slave
+LOAD86:
+	MOV	AL,=3			;0465  B0 03             8086 loader: AL = 3
+	CALL	LOKMMU#			;0467  E8 00 00          lock window semaphore 3
+	CLI				;046A  FA                no interrupts
+	CALL	GRAB			;046B  E8 AB 00          take slave bus, map window
+	MOV	BX,&DLC86#		;046E  BB 00 00          BX = &DLC86 (loader image)
+	MOV	DX,=0x100		;0471  BA 00 01          destination offset 0x100
+	MOV	CX,&DLL86#		;0474  B9 00 00          CX = length of DLC86
+	PUSH	BP			;0477  55                save BP
+	MOV	BP,ES			;0478  8C C5             BP = ES: destination segment
+	MOV	AX,CS			;047A  8C C8             AX = CS: source segment
+	CALL	LDIR#			;047C  E8 00 00          copy loader to slave 0x100
+	POP	BP			;047F  5D                restore BP
+	CALL	SETID			;0480  E8 70 00          store ids at 0x35..0x37
+	MOV	AL,ROTVAL		;0483  A0 CD 00          AL = ROTVAL
+	MOV	ROTTMP,AL		;0486  A2 CE 00          ROTTMP = pattern
+	MOV	CX,=4			;0489  B9 04 00          4 reset-vector locations
+L048C:
+	PUSH	CX			;048C  51                save loop counter
+	PUSH	ES			;048D  06                save window segment
+	ROL	BYTE ROTTMP,=1		;048E  D0 06 CE 00       rotate the pattern
+	MOV	AL,ROTTMP		;0492  A0 CE 00          AL = pattern
+	AND	AL,=0x0F		;0495  24 0F             low nibble
+	PUSH	AX			;0497  50                keep it
+	AND	AL,=0x0C		;0498  24 0C             bits 3-2 = 256K group
+	SHR	AL,=1			;049A  D0 E8             shift right twice
+	SHR	AL,=1			;049C  D0 E8             (AL = bits 3-2 as 0..3)
+	ADD	AL,EXACS_		;049E  02 06 03 00       + EXACS_
+	MOV	DX,=0x306		;04A2  BA 06 03          bank register
+	OUT	DX,AL			;04A5  EE                select that group
+	POP	AX			;04A6  58                AX = nibble
+	AND	AX,=3			;04A7  25 03 00          bits 1-0 = 64K window
+	MOV	CL,=0x0C		;04AA  B1 0C             shift count 12
+	SHL	AX,CL			;04AC  D3 E0             AX = window * 0x1000
+	MOV	BX,ES			;04AE  8C C3             BX = ES
+	ADD	AX,BX			;04B0  01 D8             AX = window segment
+	MOV	ES,AX			;04B2  8E C0             ES = window
+	ES MOV	BYTE 0xFFF0,=0xEA	;04B4  26 C6 06 F0 FF EA top of 64K: EA = JMPF opcode
+	ES MOV	WORD 0xFFF1,=0		;04BA  26 C7 06 F1 FF 00 00 offset 0
+	ES MOV	WORD 0xFFF3,=0x10	;04C1  26 C7 06 F3 FF 10 00 segment 0x0010 (slave address 0x100)
+	POP	ES			;04C8  07                restore ES
+	POP	CX			;04C9  59                loop counter
+	LOOP	L048C			;04CA  E2 C0             next location
+STARTSL:
+	DS MOV	DL,2[BP]		;04CC  3E 8A 56 02       DL = control port
+	XOR	DH,DH			;04D0  30 F6             DX = port
+	MOV	AL,=0x80		;04D2  B0 80             0x80: reset the slave
+	OUT	DX,AL			;04D4  EE                write to port
+	DS AND	BYTE 1[BP],=0xF7	;04D5  3E 80 66 01 F7    clear flag 0x08 (crashed)
+	DS OR	BYTE 1[BP],=0x20	;04DA  3E 80 4E 01 20    set flag 0x20: download in progress
+	CALL	RUNSLV			;04DF  E8 65 00          port := 0 (start slave)
+	CALL	RELEASE			;04E2  E8 52 00          unmap window, release slave
+	STI				;04E5  FB                interrupts on
+	MOV	AL,=3			;04E6  B0 03             AL = 3
+	CALL	FREMMU#			;04E8  E8 00 00          free window semaphore
+	MOV	AL,TSTCS_		;04EB  A0 01 00          AL = TSTCS_
+	DS MOV	4[BP],AL		;04EE  3E 88 46 04       arm the activity countdown
+	RET				;04F2  C3
+
+;------------------------------------------------------------------------------
+;  SETID - store the slave's identity in its RAM (window must be mapped, ES
+;  set): ES:0x36 = circuit number (CKTNO), ES:0x35 = slave number, ES:0x37 =
+;  download suffix. The loader and SCDCPS read these bytes (word 0x35 gives
+;  the slave its own network address).
+;------------------------------------------------------------------------------
+SETID:
+	MOV	AL,CKTNO		;04F3  A0 C6 00          AL = circuit number
+	ES MOV	0x36,AL			;04F6  26 A2 36 00       slave 0x36 = circuit
+	DS MOV	AL,0[BP]		;04FA  3E 8A 46 00       AL = slave number
+	ES MOV	0x35,AL			;04FE  26 A2 35 00       slave 0x35 = node number
+	DS MOV	AL,3[BP]		;0502  3E 8A 46 03       AL = download suffix character
+	ES MOV	0x37,AL			;0506  26 A2 37 00       slave 0x37 = suffix
+	RET				;050A  C3
+
+;------------------------------------------------------------------------------
+;  SLVENT - slave table entry: AL = slave number 1..16 -> BP = &entry (via
+;  SLVPTR). Destroys AX.
+;------------------------------------------------------------------------------
+SLVENT:
+	DEC	AL			;050B  FE C8             AL = number - 1
+	XOR	AH,AH			;050D  30 E4             AX = index
+	MOV	BP,AX			;050F  89 C5             BP = index
+	ADD	BP,BP			;0511  01 ED             BP = 2 * index
+	DS MOV	BP,SLVPTR[BP]		;0513  3E 8B AE 64 00    BP = SLVPTR[index]
+	RET				;0518  C3
+
+;------------------------------------------------------------------------------
+;  GRAB - take the slave bus and map its RAM: BP = slave entry. Repeats "port
+;  := 1, port := 2" until status bit 6 (bus granted) is set, then writes
+;  EXACS_ to the bank register 0x306 and sets ES = 0xC000 (window to the
+;  first 64K of the slave RAM). Destroys AX,DX.
+;------------------------------------------------------------------------------
+GRAB:
+	DS MOV	DL,2[BP]		;0519  3E 8A 56 02       DL = control port
+	XOR	DH,DH			;051D  30 F6             DX = port
+GRAB1:
+	MOV	AL,=1			;051F  B0 01             1: request the slave bus
+	OUT	DX,AL			;0521  EE                write
+	MOV	AL,=2			;0522  B0 02             2
+	OUT	DX,AL			;0524  EE                write
+	IN	AL,DX			;0525  EC                read status
+	TEST	AL,=0x40		;0526  A8 40             bit 6 = bus granted?
+	JE	GRAB1			;0528  74 F5             no: repeat
+	MOV	DX,=0x306		;052A  BA 06 03          bank register
+	MOV	AL,EXACS_		;052D  A0 03 00          EXACS_: window on
+	OUT	DX,AL			;0530  EE                select group
+	MOV	AX,=0xC000		;0531  B8 00 C0          window segment 0xC000
+	MOV	ES,AX			;0534  8E C0             ES = window
+	RET				;0536  C3
+
+;------------------------------------------------------------------------------
+;  RELEASE - release the slave bus and unmap the window: bank register 0x306
+;  := 3, slave port := 3. BP = slave entry. Destroys AX,DX.
+;------------------------------------------------------------------------------
+RELEASE:
+	MOV	DX,=0x306		;0537  BA 06 03          bank register
+	MOV	AL,=3			;053A  B0 03             3: window off
+	OUT	DX,AL			;053C  EE                write
+	DS MOV	DL,2[BP]		;053D  3E 8A 56 02       DL = control port
+	XOR	DH,DH			;0541  30 F6             DX = port
+	MOV	AL,=3			;0543  B0 03             3: release the slave
+	OUT	DX,AL			;0545  EE                write
+	RET				;0546  C3
+
+;------------------------------------------------------------------------------
+;  RUNSLV - slave port := 0 (BP = slave entry). Used together with RELEASE
+;  after each window access (inferred: acknowledge/clear the request).
+;------------------------------------------------------------------------------
+RUNSLV:
+	DS MOV	DL,2[BP]		;0547  3E 8A 56 02       DL = control port
+	XOR	DH,DH			;054B  30 F6             DX = port
+	MOV	AL,=0			;054D  B0 00             0
+	OUT	DX,AL			;054F  EE                write
+	RET				;0550  C3
+
+;------------------------------------------------------------------------------
+;  LNKPLN - link a poll node: DX = &node. If GEV143# = 0 (pre-1.43 poll
+;  format) DX := routine address (word at node+4) - 4: the 4 bytes in front
+;  of the routine act as the node; then JMP LNKPOL#.
+;------------------------------------------------------------------------------
+LNKPLN:
+	MOV	AL,GEV143#		;0551  A0 00 00          AL = GEV143# (poll-node format flag)
+	TEST	AL,AL			;0554  84 C0             zero = pre-1.43 format?
+	JNE	L0560			;0556  75 08             1.43 format: DX = node as is
+	MOV	BX,DX			;0558  89 D3             old format: BX = node
+	MOV	DX,4[BX]		;055A  8B 57 04          DX = routine address (node +4)
+	SUB	DX,=4			;055D  83 EA 04          node = 4 bytes before routine
+L0560:
+	JMP	LNKPOL#			;0560  E9 00 00          tail-jump to LNKPOL#
+
+;------------------------------------------------------------------------------
+;  ULKPLN - unlink a poll node: BX = &node (same GEV143# adjustment), then
+;  JMP UNLINK#.
+;------------------------------------------------------------------------------
+ULKPLN:
+	MOV	AL,GEV143#		;0563  A0 00 00          AL = GEV143#
+	TEST	AL,AL			;0566  84 C0             zero = pre-1.43 format?
+	JNE	L0570			;0568  75 06             1.43 format: BX = node as is
+	MOV	BX,4[BX]		;056A  8B 5F 04          old format: BX = routine address
+	SUB	BX,=4			;056D  83 EB 04          node = 4 bytes before routine
+L0570:
+	JMP	UNLINK#			;0570  E9 00 00          tail-jump to UNLINK#
+
+	END

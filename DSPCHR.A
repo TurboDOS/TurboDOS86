@@ -1,0 +1,678 @@
+;==============================================================================
+;  MODULE DSPCHR - Multi-task dispatcher
+;------------------------------------------------------------------------------
+;  Controls sharing of the local processor among multiple
+;  cooperating/time-sliced processes: process creation (CRPROC, T-function
+;  1), counting semaphores (WAIT/SIGNAL), delays (DELAY, T-function 2),
+;  inter-process messages (SNDMSG/RCVMSG, T-functions 5/6), the poll list
+;  (LNKPOL), the interrupt-exit time slicer (ISRXIT), preemption control
+;  (DISDSP/ENADSP/SETDDF/DSPIFR) and the ready list RDYSPH/RDYLST with its
+;  tick counter TICCNT.
+;  Model: every process owns a 0x15D byte process area ('workspace block'; SI
+;  points to it while it runs) whose node at +0x33 is linked on exactly one
+;  list at a time: the ready list RDYLST (first node = running process), a
+;  semaphore list, or the delay list. Context switch = SAVCTX (saves
+;  AX,BX,CX,DX,BP,DI,SP,SS,ES at 0x3A..0x4A) then DISPAT (ticks, poll list,
+;  requeue) then RESUME (load registers of the new head process and RET into
+;  it). Semaphore = count byte + 2-word list head (count < 0 = -N waiters);
+;  WAIT/DELAY/DSPIFR need SI = current process area, SIGNAL/CRPROC/SNDMSG do
+;  not and are safe from ISRs after GETSDS. See STRUCTURES.md.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0249 bytes, Data# 0x0056 bytes
+;
+;  PUBLIC SYMBOLS
+;    CTPFCN   Code+0000  T-function 1: Create Process (DX=entrypoint,
+;                           BX=workspace -> new process DI); DX=0 terminates the
+;                           caller; result 0x4F[SI]=AL
+;    CRPROC   Code+002F  Create process: DX=entrypoint, BX=workspace (-> DI)
+;                           -> AL=0 ok, BX=&process node (area+0x33); AL<>0 no
+;                           memory
+;    SMFCN    Code+0073  T-function 5: Send I/P Message (DX=&msg node,
+;                           BX=&msg)
+;    SNDMSG   Code+0079  Send message: BX=&message node, DX=&message (2-word
+;                           link prefix); signals receiver
+;    RMFCN    Code+0084  T-function 6: Receive I/P Message (DX=&msg node;
+;                           returns BX=&msg, blocks)
+;    RCVMSG   Code+008E  Receive message: BX=&message node -> BX=&message;
+;                           waits if none
+;    LNKPOL   Code+009A  Link poll node DX onto the dispatcher poll list;
+;                           UNLINK removes it
+;    ISRXIT   Code+00A0  Interrupt exit with time slicing: jump here from the
+;                           clock ISR instead of IRET
+;    DISDSP   Code+00C9  Disable preemption of current process (SI=process
+;                           area), nest marker in 0x37[SI] bit 7
+;    ENADSP   Code+00DC  Re-enable preemption (does DSPIFR first); SI=process
+;                           area
+;    SETDRF   Code+00EA  Set deferred-dispatch request flag (DSPFLG 0x80)
+;    DSPIFR   Code+00F0  Dispatch now if a deferred dispatch request is
+;                           pending; SI=process area
+;    WAIT     Code+0102  Wait on semaphore BX; AL=0 immediate, AL=FF after
+;                           blocking; SI=process area required
+;    DPFCN    Code+0111  T-function 2: Delay Process (DX=ticks, 0=courtesy
+;                           dispatch)
+;    DELAY    Code+0114  Delay BX ticks (0 = courtesy dispatch); SI=process
+;                           area required
+;    RESUME   Code+018E  Run the first ready process (restore its registers
+;                           and RET into it) or idle until one is ready
+;    DLYTIC   Code+01BB  Clock-tick hook (call from clock ISR with
+;                           DS=sysdata): TICCNT++, TICPND++
+;    SIGNAL   Code+0205  Signal semaphore BX: wakes longest waiter (AL=FF) or
+;                           increments count (AL=0); ISR-safe
+;    GETTOS   Code+0236  AX = current process area + 0x15D (end of area /
+;                           initial stack top) (?)
+;    GETWSB   Code+023D  AX = current process area = first node of ready list
+;                           - 0x33
+;    SETDDF   Code+0244  Set dispatch-disable flag (bit 0x40 of node+4) for
+;                           new process node BX: process becomes non-preemptible
+;    TICCNT   Data+0000  Data: free-running tick counter (word), incremented
+;                           every clock tick by DLYTIC
+;    RDYSPH   Data+0004  Data: ready semaphore; count = -(number of ready
+;                           processes), list RDYLST at +2
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    DEALOC#  Deallocate memory segment: BX=&segment (from ALLOC);
+;              merges with free neighbours
+;    GETSDS#  Set DS to the system data segment (needed by ISRs before
+;              touching system data)
+;    LNKBEG#  Link node at BEGINNING of list: BX=&list head, DX=&node
+;    LNKEND#  Link node at END of list: BX=&list head, DX=&node
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;    XTNTRY#  Recursive kernel entry for T-functions (callable from
+;              inside kernel / USRFCN)
+;==============================================================================
+	MODULE	"DSPCHR"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  TICCNT - free-running 16-bit tick counter, incremented by DLYTIC on every
+;  clock tick (read by RTCMGR for the real-time clock).
+;------------------------------------------------------------------------------
+TICCNT::
+	WORD	0			;0000  TICCNT: total ticks since start
+
+;------------------------------------------------------------------------------
+;  TICPND - clock ticks not yet applied to the delay list; incremented by
+;  DLYTIC, consumed (and zeroed) by TICKPR in the dispatcher.
+;------------------------------------------------------------------------------
+TICPND:
+	WORD	0			;0002  ticks to apply to delay list
+
+;------------------------------------------------------------------------------
+;  RDYSPH - READY semaphore (3 words: count, list head fwd, back). List
+;  RDYLST (Data+6) holds the process nodes (process area + 0x33) of all ready
+;  processes; the first node IS the running process (GETWSB). Count =
+;  -(number of ready processes), so RDYSPH low byte = 0 means 'no ready
+;  process' (RESUME idles).
+;------------------------------------------------------------------------------
+RDYSPH::
+	WORD	0			;0004  RDYSPH: ready semaphore count (-N ready)
+RDYLST:
+	WORD	RDYLST,RDYLST		;0006  RDYLST: ready process list head (fwd,back)
+
+;------------------------------------------------------------------------------
+;  DLYSPH/DLYLST - DELAY semaphore (count at Data+0xA) and its waiting list
+;  (Data+0xC, two words). Every process in DELAY sits on DLYLST with its
+;  remaining tick count in the node (word at node+5 = 0x38[SI]).
+;------------------------------------------------------------------------------
+DLYSPH:
+	WORD	0			;000A  DLYSPH: delay semaphore count
+DLYLST:
+	WORD	DLYLST,DLYLST		;000C  DLYLST: delayed process list head
+
+;------------------------------------------------------------------------------
+;  POLLST - list head (Data+0x10, two words) of the poll list. Each node =
+;  {fwd, back, poll routine address at node+4 (as used by CALLI 4[BX] in the
+;  dispatcher; the impl guide example places the routine code after the
+;  4-byte link (?))}. Poll routines are called on every dispatch loop pass;
+;  LNKPOL inserts at the beginning, UNLINK removes.
+;------------------------------------------------------------------------------
+POLLST:
+	WORD	POLLST,POLLST		;0010  POLLST: poll routine list head
+
+;------------------------------------------------------------------------------
+;  Dispatcher private stack: 0x40 bytes at Data+0x14..0x53 (grows down from
+;  NXTPID at 0x54). The dispatcher and poll routines run on it with SS=DS.
+;------------------------------------------------------------------------------
+	RES	0x40			;0014
+
+;------------------------------------------------------------------------------
+;  NXTPID - byte at the top of the dispatcher stack: next process id to hand
+;  out (stored in 0x4E[area] by CRPROC, incremented per process; used as
+;  process id in network messages (?)). The dispatcher SP is set to &NXTPID
+;  (stack grows down from here).
+;------------------------------------------------------------------------------
+NXTPID:
+	BYTE	0			;0054 NXTPID: next process id
+
+;------------------------------------------------------------------------------
+;  DSPFLG - dispatcher state flags (init 0x60). 0x80 = a dispatch was
+;  requested while it could not run (SETDRF; serviced by DSPIFR/ENADSP). 0x40
+;  = dispatcher busy / context switch in progress (set in SAVCTX, cleared in
+;  RESUME); ISRXIT will not preempt while set. 0x20 = the current process has
+;  already been re-queued (checked by DISPAT; set after ENQCUR, cleared in
+;  SAVCTX).
+;------------------------------------------------------------------------------
+DSPFLG:
+	BYTE	0x60			;0055 DSPFLG: 0x80 req, 0x40 busy, 0x20 queued
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  CTPFCN - T-function 1: Create Process (also T-function 1 with DX=0:
+;  terminate the calling process).
+;  ENTRY: saved DX (0x55[SI]) = entrypoint offset, saved BX (0x51[SI]) =
+;  workspace offset (appears in DI of the new process). DX=0 = terminate
+;  caller.
+;  EXIT: 0x4F[SI] = AL = 0 ok / FF insufficient memory (CRPROC result).
+;  NOTES (terminate): runs T-function 0 (Reset OS: close files, unlock
+;  records/drives, end network sessions) via XTNTRY, sets DSPFLG busy,
+;  switches SP to the dispatcher stack, removes the current process from the
+;  ready list (DEQUEU), DEALOCs its process area and dispatches (DISPAT).
+;  Called only by resident processes.
+;------------------------------------------------------------------------------
+CTPFCN::
+	MOV	DX,0x55[SI]		;0000  8B 54 55          DX = entrypoint
+	TEST	DX,DX			;0003  85 D2
+	JE	TERMPR			;0005  74 0A             0 = terminate calling process
+	MOV	BX,0x51[SI]		;0007  8B 5C 51          BX = workspace (-> DI of new process)
+	CALL	CRPROC			;000A  E8 22 00          create it
+	MOV	0x4F[SI],AL		;000D  88 44 4F          return AL to caller (frame 0x4F)
+	RET				;0010  C3
+TERMPR:
+	MOV	CL,=0			;0011  B1 00             terminate: first T-function 0 (close/unlock all)
+	CALL	XTNTRY#			;0013  E8 00 00          Reset Operating System for this process
+	OR	BYTE DSPFLG,=0x40	;0016  80 0E 55 00 40    busy: no preemption while tearing down
+	MOV	SP,&NXTPID		;001B  BC 54 00          switch to dispatcher stack
+	CALL	GETWSB			;001E  E8 1C 02          AX = process area
+	PUSH	AX			;0021  50
+	MOV	BX,&RDYSPH		;0022  BB 04 00          BX = &RDYSPH
+	CALL	DEQUEU			;0025  E8 F8 01          remove current process from ready list
+	POP	BX			;0028  5B                BX = area to free
+	CALL	DEALOC#			;0029  E8 00 00          free process area
+	JMP	DISPAT			;002C  E9 20 01          dispatch someone else; never returns
+
+;------------------------------------------------------------------------------
+;  CRPROC - create a process.
+;  ENTRY: DX = entrypoint offset, BX = workspace pointer (given to the new
+;  process in DI; may be 0). DS = system data segment.
+;  EXIT: AL=0 ok, BX = &process node (= process area + 0x33; pass to SETDDF);
+;  AL<>0 (ALLOC failure) no process created.
+;  NOTES: allocates 0x15D bytes (process area + 64-word stack at the top),
+;  zero-fills them, stores a new process id (NXTPID) at 0x4E, saved DI (0x44)
+;  = workspace, saved SP (0x46) = &0x15B, saved SS (0x48) = DS, and the
+;  entrypoint at 0x15B (the return address that RESUME's RET will pop, so the
+;  process starts at the entrypoint with SI = process area, DI = workspace).
+;  The process node is linked at the END of the ready list (ENQUEU on
+;  RDYSPH).
+;------------------------------------------------------------------------------
+CRPROC::
+	PUSH	BX			;002F  53                save entrypoint and workspace
+	PUSH	DX			;0030  52
+	MOV	BX,=0x15D		;0031  BB 5D 01          process area + stack size
+	CALL	ALLOC#			;0034  E8 00 00          allocate process area
+	POP	DX			;0037  5A
+	POP	CX			;0038  59
+	TEST	AL,AL			;0039  84 C0             AL<>0: no memory
+	JNE	CRPRET			;003B  75 35
+	PUSH	CX			;003D  51
+	PUSH	BX			;003E  53
+	MOV	CX,=0x15D		;003F  B9 5D 01          clear 0x15D bytes
+L0042:
+	MOV	BYTE [BX],=0		;0042  C6 07 00
+	INC	BX			;0045  43
+	LOOP	L0042			;0046  E2 FA
+	POP	BX			;0048  5B
+	MOV	AL,NXTPID		;0049  A0 54 00          process id counter ...
+	MOV	0x4E[BX],AL		;004C  88 47 4E          ... stored at 0x4E[area]
+	INC	BYTE NXTPID		;004F  FE 06 54 00       next id
+	POP	CX			;0053  59
+	MOV	0x44[BX],CX		;0054  89 4F 44          saved DI = workspace pointer
+	MOV	0x15B[BX],DX		;0057  89 97 5B 01       stack top word = entrypoint (return address)
+	LEA	AX,0x15B[BX]		;005B  8D 87 5B 01
+	MOV	0x46[BX],AX		;005F  89 47 46          saved SP = &0x15B
+	MOV	0x48[BX],DS		;0062  8C 5F 48          saved SS = system data segment
+	LEA	DX,0x33[BX]		;0065  8D 57 33          DX = process node (area+0x33)
+	PUSH	DX			;0068  52
+	MOV	BX,&RDYSPH		;0069  BB 04 00          BX = &RDYSPH
+	CALL	ENQUEU			;006C  E8 A6 01          queue new process at end of ready list
+	POP	BX			;006F  5B                return BX = process node, AL=0
+	XOR	AL,AL			;0070  30 C0
+CRPRET:
+	RET				;0072  C3
+
+;------------------------------------------------------------------------------
+;  SMFCN - T-function 5: Send I/P Message. ENTRY: saved DX (0x55) = &message
+;  node, saved BX (0x51) = &message (first 4 bytes = link). Falls into SNDMSG
+;  with BX=node, DX=message.
+;------------------------------------------------------------------------------
+SMFCN::
+	MOV	DX,0x51[SI]		;0073  8B 54 51          DX = message
+	MOV	BX,0x55[SI]		;0076  8B 5C 55          BX = message node
+
+;------------------------------------------------------------------------------
+;  SNDMSG - send an inter-process message.
+;  ENTRY: BX = &message node (3-word semaphore + 2-word message list head at
+;  +6), DX = &message segment (first two words reserved for linkage). EXIT:
+;  AL=FF if a waiting receiver was woken, else 0 (SIGNAL's result); BX,DX,CX
+;  destroyed.
+;  NOTES: links the message at the end of the node's message list (list head
+;  at node+6), then SIGNALs the node's semaphore. Impl guide p4-11.
+;------------------------------------------------------------------------------
+SNDMSG::
+	PUSH	BX			;0079  53
+	ADD	BX,=6			;007A  83 C3 06          BX = &message list head (node+6)
+	CALL	LNKEND#			;007D  E8 00 00          append message
+	POP	BX			;0080  5B
+	JMP	SIGNAL			;0081  E9 81 01          signal receiver
+
+;------------------------------------------------------------------------------
+;  RMFCN - T-function 6: Receive I/P Message. ENTRY: saved DX (0x55) =
+;  &message node. EXIT: saved BX (0x51) = &message. Blocks until a message
+;  arrives.
+;------------------------------------------------------------------------------
+RMFCN::
+	MOV	BX,0x55[SI]		;0084  8B 5C 55          BX = message node
+	CALL	RCVMSG			;0087  E8 04 00
+	MOV	0x51[SI],BX		;008A  89 5C 51          return &message in caller's BX
+	RET				;008D  C3
+
+;------------------------------------------------------------------------------
+;  RCVMSG - receive an inter-process message.
+;  ENTRY: BX = &message node. EXIT: BX = &message (unlinked from the list).
+;  Waits on the node's semaphore if no message is queued (so SI must be the
+;  process area).
+;  NOTES: the receiver normally DEALOCs the message after use.
+;------------------------------------------------------------------------------
+RCVMSG::
+	CALL	WAIT			;008E  E8 71 00          wait for a message
+	MOV	BX,6[BX]		;0091  8B 5F 06          BX = first message on list
+	CALL	UNLINK#			;0094  E8 00 00          unlink it; DX = &message
+	MOV	BX,DX			;0097  89 D3             BX = &message
+	RET				;0099  C3
+
+;------------------------------------------------------------------------------
+;  LNKPOL - link a poll routine onto the dispatcher poll list.
+;  ENTRY: DX = &poll node. EXIT: node linked at the beginning of POLLST
+;  (LNKBEG). Remove with UNLINK. The routine is called on each dispatch loop
+;  pass and should unlink itself once it has signalled its event (impl guide
+;  p4-7).
+;------------------------------------------------------------------------------
+LNKPOL::
+	MOV	BX,&POLLST		;009A  BB 10 00          poll list head
+	JMP	LNKBEG#			;009D  E9 00 00          insert at beginning
+
+;------------------------------------------------------------------------------
+;  ISRXIT - interrupt exit with time slicing: jump here (instead of IRET)
+;  from a periodic (clock) ISR.
+;  ENTRY: ISR registers other than AX,SI,DS already saved/restored by the ISR
+;  itself; the stack holds the IRET frame and the pushes AX,SI,DS done here.
+;  Must be reached with the ISR's normal register frame (impl guide p4-6; use
+;  <= ~60 times/s).
+;  EXIT: returns from the interrupt via IRET, possibly into a different
+;  process.
+;  NOTES: if the dispatcher is busy (DSPFLG 0x40) or the current process is
+;  non-preemptible (bit 0x40 of 0x37[SI], set by DISDSP/SETDDF) only a
+;  deferred dispatch request is recorded (SETDRF). Otherwise the current
+;  process is put at the end of the ready list (0x4C[SI] := RDYSPH) and
+;  SAVCTX switches processes.
+;------------------------------------------------------------------------------
+ISRXIT::
+	PUSH	AX			;00A0  50                save registers used here
+	PUSH	SI			;00A1  56
+	PUSH	DS			;00A2  1E
+	CALL	GETSDS#			;00A3  E8 00 00          DS = system data segment
+	TEST	BYTE DSPFLG,=0x40	;00A6  F6 06 55 00 40    dispatcher busy?
+	JNE	ISRDEF			;00AB  75 15
+	CALL	GETWSB			;00AD  E8 8D 01          AX = current process area
+	MOV	SI,AX			;00B0  89 C6
+	TEST	BYTE 0x37[SI],=0x40	;00B2  F6 44 37 40       process non-preemptible?
+	JNE	ISRDEF			;00B6  75 0A
+	MOV	WORD 0x4C[SI],&RDYSPH	;00B8  C7 44 4C 04 00    current process goes to end of ready list
+	CALL	SAVCTX			;00BD  E8 62 00          save context and dispatch
+	JMPS	ISRRET			;00C0  EB 03
+ISRDEF:
+	CALL	SETDRF			;00C2  E8 25 00          cannot dispatch now: remember request
+ISRRET:
+	POP	DS			;00C5  1F
+	POP	SI			;00C6  5E
+	POP	AX			;00C7  58
+	IRET				;00C8  CF
+
+;------------------------------------------------------------------------------
+;  DISDSP - disable preemption of the current process (nests one level).
+;  ENTRY: SI = process area. Clears marker 0x80 of 0x37[SI], sets 0x80 if the
+;  process was already non-preemptible, then sets 0x40. EXIT: none. Used by
+;  OSNTRY around every C/T-function.
+;------------------------------------------------------------------------------
+DISDSP::
+	AND	BYTE 0x37[SI],=0x7F	;00C9  80 64 37 7F       clear nest marker
+	TEST	BYTE 0x37[SI],=0x40	;00CD  F6 44 37 40       already non-preemptible?
+	JE	DISSET			;00D1  74 04
+	OR	BYTE 0x37[SI],=0x80	;00D3  80 4C 37 80       yes: remember nesting
+DISSET:
+	OR	BYTE 0x37[SI],=0x40	;00D7  80 4C 37 40       set non-preemptible
+	RET				;00DB  C3
+
+;------------------------------------------------------------------------------
+;  ENADSP - re-enable preemption: first DSPIFR (perform a deferred dispatch
+;  if one was requested), then clear bit 0x40 of 0x37[SI] unless the process
+;  was already non-preemptible when DISDSP was called (marker 0x80). ENTRY:
+;  SI = process area.
+;------------------------------------------------------------------------------
+ENADSP::
+	CALL	DSPIFR			;00DC  E8 11 00          deferred dispatch pending?
+	TEST	BYTE 0x37[SI],=0x80	;00DF  F6 44 37 80       nested disable: leave bit set
+	JNE	ENARET			;00E3  75 04
+	AND	BYTE 0x37[SI],=0xBF	;00E5  80 64 37 BF       allow preemption again
+ENARET:
+	RET				;00E9  C3
+
+;------------------------------------------------------------------------------
+;  SETDRF - record a deferred dispatch request (DSPFLG |= 0x80); serviced by
+;  the next DSPIFR/ENADSP. No registers used.
+;------------------------------------------------------------------------------
+SETDRF::
+	OR	BYTE DSPFLG,=0x80	;00EA  80 0E 55 00 80    flag: dispatch requested
+	RET				;00EF  C3
+
+;------------------------------------------------------------------------------
+;  DSPIFR - dispatch if requested: if DSPFLG bit 0x80 is set clear it and
+;  give the processor to another ready process ('courtesy' dispatch via
+;  YIELD); else RET. ENTRY: SI = process area. Called after disk/buffer
+;  operations (BUFMGR, LCLUSR).
+;------------------------------------------------------------------------------
+DSPIFR::
+	TEST	BYTE DSPFLG,=0x80	;00F0  F6 06 55 00 80    dispatch requested?
+	JNE	DSPGO			;00F5  75 01             no
+	RET				;00F7  C3
+DSPGO:
+	AND	BYTE DSPFLG,=0x7F	;00F8  80 26 55 00 7F    clear request
+YIELD:
+	MOV	BX,&RDYSPH		;00FD  BB 04 00          BX = ready semaphore (courtesy dispatch)
+	JMPS	BLOCKC			;0100  EB 1C
+
+;------------------------------------------------------------------------------
+;  WAIT - wait on a semaphore.
+;  ENTRY: BX = &semaphore (count byte at [BX], list head at +2), SI = current
+;  process area (!). Interrupts are disabled (CLI) while decrementing.
+;  EXIT: AL=0 if the event was already available (count was >0; returns at
+;  once with interrupts re-enabled); AL=FF after having been blocked and
+;  re-awakened by SIGNAL. BX preserved in the non-blocking case.
+;  NOTES: if the count would go negative the process stores the semaphore
+;  address in 0x4C[SI], saves its context (SAVCTX) and the dispatcher queues
+;  it on the semaphore's list (count decremented there). Impl guide p4-4.
+;  Must not be called from ISRs or with preemption-critical state.
+;------------------------------------------------------------------------------
+WAIT::
+	CLI				;0102  FA                no interrupts while testing the count
+	DEC	BYTE [BX]		;0103  FE 0F             count--
+	JS	WAITBK			;0105  78 04             negative: must wait
+	STI				;0107  FB                enough events available: no wait
+	XOR	AL,AL			;0108  30 C0             AL=0: did not wait
+	RET				;010A  C3
+WAITBK:
+	INC	BYTE [BX]		;010B  FE 07             undo decrement (dispatcher repeats it)
+	MOV	AL,=0xFF		;010D  B0 FF             AL=FF: had to wait
+	JMPS	BLOCK			;010F  EB 0E
+
+;------------------------------------------------------------------------------
+;  DPFCN - T-function 2: Delay Process. ENTRY: saved DX (0x55[SI]) = tick
+;  count (0 = courtesy dispatch). Falls into DELAY.
+;------------------------------------------------------------------------------
+DPFCN::
+	MOV	BX,0x55[SI]		;0111  8B 5C 55          BX = tick count
+
+;------------------------------------------------------------------------------
+;  DELAY - delay the calling process.
+;  ENTRY: BX = number of clock ticks (accuracy +/- 1 tick; 0 = relinquish the
+;  CPU to other ready processes), SI = process area. EXIT: after the delay
+;  (AX..DX,BP,DI preserved).
+;  NOTES: ticks are stored in 0x38[SI] and the process blocks on DLYSPH (list
+;  DLYLST); TICKPR counts them down. Impl guide p4-5.
+;------------------------------------------------------------------------------
+DELAY::
+	TEST	BX,BX			;0114  85 DB             0 ticks = courtesy dispatch
+	JE	YIELD			;0116  74 E5
+	MOV	0x38[SI],BX		;0118  89 5C 38          remaining ticks in process area
+	MOV	BX,&DLYSPH		;011B  BB 0A 00          wait on the delay semaphore
+BLOCKC:
+	CLI				;011E  FA
+BLOCK:
+	MOV	0x4C[SI],BX		;011F  89 5C 4C          remember what we wait on
+
+;------------------------------------------------------------------------------
+;  SAVCTX - save the process context and enter the dispatcher.
+;  ENTRY: SI = process area, 0x4C[SI] = semaphore (or RDYSPH) the process
+;  will be queued on; interrupts disabled by the caller (STI is done here).
+;  Saves AX,BX,CX,DX,BP,DI,SP,SS,ES at 0x3A..0x4A[SI] (SI and DS are not
+;  saved: SI is recomputed by GETWSB, DS is always the system data segment);
+;  switches to the dispatcher stack (SS=DS, SP=&NXTPID) and falls into
+;  DISPAT. The process later continues at the return address on its saved
+;  stack.
+;------------------------------------------------------------------------------
+SAVCTX:
+	OR	BYTE DSPFLG,=0x40	;0122  80 0E 55 00 40    busy: switching context
+	STI				;0127  FB
+	MOV	0x3A[SI],AX		;0128  89 44 3A          save AX..ES of process (not SI, DS)
+	MOV	0x3C[SI],BX		;012B  89 5C 3C
+	MOV	0x3E[SI],CX		;012E  89 4C 3E
+	MOV	0x40[SI],DX		;0131  89 54 40
+	MOV	0x42[SI],BP		;0134  89 6C 42
+	MOV	0x44[SI],DI		;0137  89 7C 44
+	MOV	0x46[SI],SP		;013A  89 64 46
+	MOV	0x48[SI],SS		;013D  8C 54 48
+	MOV	0x4A[SI],ES		;0140  8C 44 4A
+	MOV	AX,DS			;0143  8C D8             SS = DS = system data segment ...
+	MOV	SS,AX			;0145  8E D0
+	MOV	SP,&NXTPID		;0147  BC 54 00          ... SP = dispatcher stack
+	AND	BYTE DSPFLG,=0xDF	;014A  80 26 55 00 DF    process not yet re-queued
+
+;------------------------------------------------------------------------------
+;  DISPAT - the dispatch loop (also the idle loop).
+;  Steps: (1) TICKPR: apply pending clock ticks to the delay list; (2) call
+;  every poll routine on POLLST (each node's routine at node+4 is called with
+;  the next-node pointer saved on the stack); (3) unless the current process
+;  was already re-queued (DSPFLG 0x20): remove the running process from the
+;  head of the ready list and queue it - on the semaphore in 0x4C[SI] if that
+;  semaphore count goes negative (it blocks), otherwise at the end of the
+;  ready list; (4) RESUME the process now at the head of the ready list, or,
+;  if none is ready, loop here (idle, polling).
+;------------------------------------------------------------------------------
+DISPAT:
+	CALL	TICKPR			;014F  E8 72 00          apply clock ticks to delay list
+	MOV	BX,POLLST		;0152  8B 1E 10 00       BX = first poll node
+POLLLP:
+	CMP	BX,&POLLST		;0156  81 FB 10 00       end of poll list?
+	JE	POLLDN			;015A  74 08
+	PUSH	[BX]			;015C  FF 37             next node (saved for after the call)
+	CALLI	4[BX]			;015E  FF 57 04          call poll routine of node
+	POP	BX			;0161  5B
+	JMPS	POLLLP			;0162  EB F2
+POLLDN:
+	TEST	BYTE DSPFLG,=0x20	;0164  F6 06 55 00 20    current process already queued?
+	JNE	RESUME			;0169  75 23
+	CALL	GETWSB			;016B  E8 CF 00          SI = current process
+	MOV	SI,AX			;016E  89 C6
+	MOV	BX,&RDYSPH		;0170  BB 04 00          BX = ready semaphore
+	CALL	DEQUEU			;0173  E8 AA 00          take it off the head of the ready list
+	MOV	BX,0x4C[SI]		;0176  8B 5C 4C          BX = semaphore it waits on (or RDYSPH)
+	CLI				;0179  FA
+	MOV	AL,[BX]			;017A  8A 07             count of that semaphore
+	DEC	AL			;017C  FE C8             would go negative: block on it
+	JS	ENQCUR			;017E  78 05
+	MOV	[BX],AL			;0180  88 07             event available: store count ...
+	MOV	BX,&RDYSPH		;0182  BB 04 00          ... and requeue as ready
+ENQCUR:
+	CALL	ENQUEU			;0185  E8 8D 00          queue DX (node) on semaphore BX
+	STI				;0188  FB
+	OR	BYTE DSPFLG,=0x20	;0189  80 0E 55 00 20    current process now queued
+
+;------------------------------------------------------------------------------
+;  RESUME - run the process at the head of the ready list.
+;  ENTRY: DSPFLG busy bit set, interrupts as the caller left them. If RDYSPH
+;  count byte is 0 (nobody ready) branch to DISPAT (idle/poll). Else SI :=
+;  GETWSB, reload ES,SS,SP,DI,BP,DX,CX,BX,AX from 0x4A..0x3A[SI], clear
+;  DSPFLG busy and RET to the process' saved return address. Used also as the
+;  final jump of SYSNIT.
+;------------------------------------------------------------------------------
+RESUME::
+	MOV	AL,RDYSPH		;018E  A0 04 00          anyone ready?
+	TEST	AL,AL			;0191  84 C0
+	JE	DISPAT			;0193  74 BA             no: idle loop (poll again)
+	CALL	GETWSB			;0195  E8 A5 00          SI = process at head of ready list
+	MOV	SI,AX			;0198  89 C6
+	MOV	ES,0x4A[SI]		;019A  8E 44 4A          restore ES, SS:SP ...
+	MOV	SS,0x48[SI]		;019D  8E 54 48
+	MOV	SP,0x46[SI]		;01A0  8B 64 46
+	MOV	DI,0x44[SI]		;01A3  8B 7C 44          ... DI,BP,DX,CX,BX,AX
+	MOV	BP,0x42[SI]		;01A6  8B 6C 42
+	MOV	DX,0x40[SI]		;01A9  8B 54 40
+	MOV	CX,0x3E[SI]		;01AC  8B 4C 3E
+	MOV	BX,0x3C[SI]		;01AF  8B 5C 3C
+	MOV	AX,0x3A[SI]		;01B2  8B 44 3A
+	AND	BYTE DSPFLG,=0xBF	;01B5  80 26 55 00 BF    dispatcher no longer busy
+	RET				;01BA  C3                RET into the process (pops saved return address)
+
+;------------------------------------------------------------------------------
+;  DLYTIC - clock tick hook: call from the real-time clock ISR (RTCMGR) once
+;  per tick (DS = system data segment). TICCNT++ and TICPND++. Cheap; actual
+;  delay processing happens in the dispatcher (TICKPR).
+;------------------------------------------------------------------------------
+DLYTIC::
+	INC	WORD TICCNT		;01BB  FF 06 00 00       total tick count
+	INC	WORD TICPND		;01BF  FF 06 02 00       ticks pending for delay list
+	RET				;01C3  C3
+
+;------------------------------------------------------------------------------
+;  TICKPR - apply pending ticks to the delay list: atomically take TICPND;
+;  for each node on DLYLST subtract the ticks from its remaining count
+;  (node+5); if it reaches 0 or goes negative the node is moved to the head
+;  of DLYLST and DLYSPH is SIGNALled which makes it ready (DLYWAK).
+;------------------------------------------------------------------------------
+TICKPR:
+	CLI				;01C4  FA                atomically fetch and clear pending ticks
+	MOV	DX,TICPND		;01C5  8B 16 02 00
+	MOV	WORD TICPND,=0		;01C9  C7 06 02 00 00 00
+	STI				;01CF  FB
+	TEST	DX,DX			;01D0  85 D2             none pending: done
+	JE	TICKRT			;01D2  74 30
+	MOV	BX,DLYLST		;01D4  8B 1E 0C 00       BX = first delayed process
+DLYLP:
+	CMP	BX,&DLYLST		;01D8  81 FB 0C 00
+	JE	TICKRT			;01DC  74 26
+	SUB	5[BX],DX		;01DE  29 57 05          remaining ticks -= elapsed
+	JE	DLYWAK			;01E1  74 0B             exactly 0: time is up
+	JB	DLYUND			;01E3  72 04             still > 0: next node
+	MOV	BX,[BX]			;01E5  8B 1F
+	JMPS	DLYLP			;01E7  EB EF
+DLYUND:
+	MOV	WORD 5[BX],=0		;01E9  C7 47 05 00 00    overshot: clamp to 0
+DLYWAK:
+	PUSH	DX			;01EE  52                save elapsed ticks
+	PUSH	[BX]			;01EF  FF 37             save next node
+	CALL	UNLINK#			;01F1  E8 00 00          unlink expired node (DX = node)
+	MOV	BX,&DLYLST		;01F4  BB 0C 00          re-insert at head of delay list ...
+	CALL	LNKBEG#			;01F7  E8 00 00          Link node at BEGINNING of list: BX=&list head, DX=&node
+	MOV	BX,&DLYSPH		;01FA  BB 0A 00          ... so that SIGNAL wakes exactly this one
+	CALL	SIGNAL			;01FD  E8 05 00          move it to ready list
+	POP	BX			;0200  5B
+	POP	DX			;0201  5A
+	JMPS	DLYLP			;0202  EB D4
+TICKRT:
+	RET				;0204  C3
+
+;------------------------------------------------------------------------------
+;  SIGNAL - signal a semaphore.
+;  ENTRY: BX = &semaphore. May be called from ISRs (after GETSDS) and does
+;  not use SI. EXIT: AL=FF if a waiting process was awakened (it is queued at
+;  the end of the ready list), AL=0 if none was waiting (count incremented).
+;  NOTES: the waiting process that has waited longest (head of the list) is
+;  woken. Interrupt-safe (CLI/POPF inside DEQUEU/ENQUEU). Impl guide p4-4.
+;------------------------------------------------------------------------------
+SIGNAL::
+	CALL	DEQUEU			;0205  E8 18 00          remove first waiter, if any
+	TEST	AL,AL			;0208  84 C0             nobody waiting: count was incremented
+	JE	SIGRET			;020A  74 08
+	MOV	BX,&RDYSPH		;020C  BB 04 00          make waiter ready ...
+	CALL	ENQUEU			;020F  E8 03 00          ... at end of ready list
+	MOV	AL,=0xFF		;0212  B0 FF             AL=FF: process awakened
+SIGRET:
+	RET				;0214  C3
+
+;------------------------------------------------------------------------------
+;  ENQUEU - put a process node on a semaphore's waiting list: ENTRY BX =
+;  &semaphore, DX = &process node. Interrupts disabled around it: DEC count
+;  byte, LNKEND on the list head at BX+2. Flags preserved.
+;------------------------------------------------------------------------------
+ENQUEU:
+	PUSHF				;0215  9C                flags saved: interrupts are masked
+	CLI				;0216  FA
+	DEC	BYTE [BX]		;0217  FE 0F             count-- : one more waiter
+	INC	BX			;0219  43                BX = &list head (semaphore + 2)
+	INC	BX			;021A  43
+	CALL	LNKEND#			;021B  E8 00 00          append node DX at end
+	POPF				;021E  9D
+	RET				;021F  C3
+
+;------------------------------------------------------------------------------
+;  DEQUEU - remove the first waiter of a semaphore: ENTRY BX = &semaphore.
+;  INC count byte; if it was negative (a process was waiting) UNLINK the node
+;  at the head of the list (BX := 2[BX] = last? see note) and return AL=FF
+;  with DX = &node; else AL=0. Interrupts disabled around it; flags
+;  preserved.
+;  NOTES: reads the list head's back link 2[BX] as written (the list head is
+;  at BX+2, so 2[BX] is its forward link = the longest waiting node).
+;------------------------------------------------------------------------------
+DEQUEU:
+	PUSHF				;0220  9C                flags saved: interrupts are masked
+	CLI				;0221  FA
+	MOV	AL,[BX]			;0222  8A 07             AL = old count
+	INC	BYTE [BX]		;0224  FE 07             count++
+	TEST	AL,AL			;0226  84 C0             old count < 0 means somebody waits
+	MOV	AL,=0			;0228  B0 00             AL=0: nobody woken
+	JNS	DEQRET			;022A  79 08
+	MOV	BX,2[BX]		;022C  8B 5F 02          BX = first waiter (list head fwd link)
+	CALL	UNLINK#			;022F  E8 00 00          unlink it, DX = &node
+	MOV	AL,=0xFF		;0232  B0 FF             AL=FF: one waiter taken
+DEQRET:
+	POPF				;0234  9D
+	RET				;0235  C3
+
+;------------------------------------------------------------------------------
+;  GETTOS - return AX = process area + 0x15D (top of the current process area
+;  / its stack) (?).
+;------------------------------------------------------------------------------
+GETTOS::
+	CALL	GETWSB			;0236  E8 04 00          current process area
+	ADD	AX,=0x15D		;0239  05 5D 01          + 0x15D (end of area)
+	RET				;023C  C3
+
+;------------------------------------------------------------------------------
+;  GETWSB - return AX = &current process area = (first node of the ready list
+;  RDYLST) - 0x33. The running process is always the head of the ready list.
+;  Preserves other registers (flags clobbered).
+;------------------------------------------------------------------------------
+GETWSB::
+	MOV	AX,RDYLST		;023D  A1 06 00          AX = first ready node ...
+	SUB	AX,=0x33		;0240  2D 33 00          ... minus node offset 0x33 = process area
+	RET				;0243  C3
+
+;------------------------------------------------------------------------------
+;  SETDDF - set the dispatch-disable flag of a newly created process: ENTRY
+;  BX = &process node (as returned in BX by CRPROC): bit 0x40 of its 0x37
+;  byte := 1, making the process non-preemptible (it only gives up the CPU by
+;  WAIT/DELAY). Used by DSPOOL, NETMGR, NETSVC for their server processes.
+;------------------------------------------------------------------------------
+SETDDF::
+	OR	BYTE 4[BX],=0x40	;0244  80 4F 04 40       node flag byte at offset 4 (0x37 of area)
+	RET				;0248  C3
+
+	END

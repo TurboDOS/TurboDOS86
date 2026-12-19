@@ -1,0 +1,304 @@
+;##############################################################################
+;  MEMBER NETFWD   (source file NETFWD.O, module NETFWD)
+;##############################################################################
+;==============================================================================
+;  MODULE NETFWD - Network message forwarding (explicit forwarding through this master)
+;------------------------------------------------------------------------------
+;  Optional module (Implementor's Guide p1-10: 'NETFWD - to support
+;  forwarding of network messages'). It lets a master that receives a network
+;  request addressed to a REMOTE drive pass the request on to the processor
+;  that owns that drive, and relay the reply back to the original requestor
+;  (explicit forwarding, impl p2-23, FWDTBL; see p42 of the OCR text for the
+;  implicit/explicit distinction). It has two parts that cooperate:
+;  (1) FWDREQ, called by the server loop SVCMGR in NETSVC (via FWDRQ) with DI
+;  = the request message buffer and BX/DX = the conversation mailbox, when
+;  the request's destination drive is a remote drive (0x88[SI] bit 2 set by
+;  NETSVC). FWDREQ translates the FCB drive (and DID) through DSKAST, then
+;  drives T-function 64 (0x40) of its own module NETFWD in three phases (CH=0
+;  send, CH=1 receive reply, CH=2 receive continuation) through SVCOSC, and
+;  sends the replies back to the original requestor with SNDREP.
+;  (2) NETFWD itself is the handler of the internal T-function 64 (selected
+;  in NETREQ when the function number at 0x53[SI] = 0x40 and the call is a
+;  T-function). Registers (saved frame): CH (0x54[SI]) = phase 0/1/2, DX
+;  (0x55[SI]) = &message buffer of the request being forwarded. Phase 0
+;  copies the request into a new buffer, re-addresses it (SETIDS) to the
+;  destination in 0x8D[SI] with this processor as source, sends it (SNDREQ)
+;  and remembers the conversation (0x28[SI] = our source address, 0x2A[SI] =
+;  destination address). Phase 1 waits for the first reply of that
+;  conversation (GETREP), phase 2 waits for the next message of the same
+;  mailbox (GETNMB, mailbox kept in 0x2C[SI]); both copy the reply length,
+;  FCD byte and body back into the original message buffer (header words
+;  5..0xD, i.e. addresses/pid/level, are kept) and free the reply buffer.
+;  Network failures (AL<>0) leave through REQERR (T-function) or SVCERR
+;  (FWDREQ).
+;  Message layout: see NETMGR/NETSVC notes (MSGLEN +4, MSGDID +5, MSGPID +7,
+;  MSGSID +8, MSGOID +0xA, MSGOPR +0xC, MSGLVL +0xD, MSGFCD +0xE, body +0xF;
+;  FCB data +0x17 (drive byte, +0x18..: 35 FCB bytes), compat +0x3B, record
+;  +0x3C). MSGFCD bit 2 = 'continuation follows' (impl p5-10).
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x0146 bytes
+;
+;  PUBLIC SYMBOLS
+;    NETFWD   Code+0000  T-function 64 (0x40) handler, entered from NETREQ
+;                           for T-function 0x40: CH=phase (0 forward request, 1
+;                           get first reply, 2 get next message), DX=&message
+;                           buffer; CF=1 return
+;    FWDREQ   Code+009B  Forward a received request to the master that owns
+;                           its drive: DI=&request message buffer,
+;                           DX=conversation mailbox (from RCVREQ); returns with
+;                           the final reply in the buffer DI ready for SNDREP by
+;                           the caller (partial replies are sent from inside);
+;                           AL<>0 / errors via SVCERR. Called by FWDRQ of NETSVC
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALOCMB#  NETMGR: allocate a 0xBC-byte message buffer -> BX
+;    DEALMB#  NETMGR: DX=&message buffer: return it to the free list
+;    DEXLAT#  Reverse translate remote drive through DSKAST
+;    DSKAST#  disk assignment table: 16 x (flag byte, word); flag bit
+;              7 = remote
+;    GETNMB#  NETREQ: BX=&mailbox; receive next message of that
+;              conversation (RRRMSG) -> AL=0, BX=&msg, DX=&mailbox
+;    GETREP#  NETREQ: BX=our addr, DX=remote addr; wait for a reply
+;              (RCVREP); handles 11/20-byte special replies
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    REQERR#  NETREQ: store AL in 0x4F[SI] and return CF=1 (request
+;              failed)
+;    RRRMSG#  NETMGR: BX=&mailbox: receive next message of the
+;              conversation (blocks), AL=0 BX=&msg or AL=FF if peer
+;              crashed
+;    SETIDS#  NETREQ: fill DID/SID/PID/OID/OPR/LVL of message DI from
+;              0x8D[SI] etc.; returns BX=SID, CX=DID, AL=0 or FF
+;    SNDREP#  NETMGR: DX=&buffer: send as reply (sets reply bit); AL=0
+;              ok
+;    SNDREQ#  NETMGR: DX=&buffer: send as request (clears reply bit);
+;              AL=0 ok
+;    SVCERR#  NETSVC: restart the server loop after a network failure
+;              (reset stack, save session context)
+;    SVCOSC#  NETSVC: execute C/T-function CL for request DI via
+;              OCNTRY/OTNTRY (copies originator into 0x91..0x94[SI])
+;    XCHGSD#  NETMGR: DI=&message: swap MSGDID and MSGSID
+;==============================================================================
+	MODULE	"NETFWD"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  NETFWD - T-function 64 (0x40): forward a request over the network
+;  (internal use by FWDREQ).
+;  ENTRY: SI=process area, CH=0x54[SI] phase 0/1/2, DX=0x55[SI]=&message
+;  buffer (in DS) of the request being forwarded, 0x8D[SI]=destination net
+;  address (set by FWDREQ).
+;  EXIT: phase 0: CF=1, AL=0 if sent; phase 1/2: reply copied into the
+;  caller's message, CF=1, AL=0. On network failure AL<>0 and exit via REQERR
+;  (0x4F[SI]=AL, CF=1).
+;  NOTES: phase 0 allocates a message buffer (ALOCMB), copies MSGLEN..end of
+;  the request into it (LDIR, CL=length byte), SETIDS fixes DID/SID/PID/OID
+;  for the new conversation and returns BX=our source address,
+;  CX=destination; these are saved in 0x28[SI]/0x2A[SI] for the later GETREP.
+;  If the request had MSGFCD bit 2 (continuation follows) set the sender does
+;  not free the new buffer, so it is released here with DEALMB.
+;  CALLS: ALOCMB, LDIR, SETIDS (NETREQ), SNDREQ, DEALMB, GETREP, GETNMB
+;  (NETREQ), REQERR.
+;------------------------------------------------------------------------------
+NETFWD::
+	MOV	AL,0x54[SI]		;0000  8A 44 54          AL = phase (CH) of T-function 64
+	DEC	AL			;0003  FE C8
+	JE	PHASE1			;0005  74 4E             phase 1: get first reply
+	DEC	AL			;0007  FE C8
+	JE	PHASE2			;0009  74 55             phase 2: get next message of mailbox
+	CALL	ALOCMB#			;000B  E8 00 00          phase 0: new message buffer, BX=&buf
+	PUSH	DI			;000E  57
+	MOV	DI,BX			;000F  89 DF             DI = new buffer
+	MOV	CX,=4			;0011  B9 04 00          CX = 4 = offset of MSGLEN
+	ADD	BX,CX			;0014  01 CB
+	MOV	DX,BX			;0016  89 DA             DX = &newbuf.MSGLEN (destination)
+	MOV	BX,0x55[SI]		;0018  8B 5C 55          BX = caller's message
+	ADD	BX,CX			;001B  01 CB
+	MOV	CL,[BX]			;001D  8A 0F             CL = its MSGLEN (bytes to copy)
+	MOV	AX,DS			;001F  8C D8
+	MOV	BP,DS			;0021  8C DD
+	CALL	LDIR#			;0023  E8 00 00          copy header from MSGLEN + body
+	CALL	SETIDS#			;0026  E8 00 00          fix DID/SID/PID/OID; BX=our addr CX=dest addr
+	MOV	DX,DI			;0029  89 FA             DX = new buffer for SNDREQ
+	POP	DI			;002B  5F
+	TEST	AL,AL			;002C  84 C0
+	JNE	FWDERR			;002E  75 1D
+	MOV	0x28[SI],BX		;0030  89 5C 28          remember our source address
+	MOV	0x2A[SI],CX		;0033  89 4C 2A          remember destination address
+	PUSH	DX			;0036  52
+	CALL	SNDREQ#			;0037  E8 00 00          send the request
+	POP	DX			;003A  5A
+	TEST	AL,AL			;003B  84 C0             AL<>0: send failed
+	JNE	JREQERR			;003D  75 59
+	MOV	BX,0x55[SI]		;003F  8B 5C 55
+	TEST	BYTE 0xE[BX],=4		;0042  F6 47 0E 04       original has continuation bit?
+	JE	L004B			;0046  74 03
+	CALL	DEALMB#			;0048  E8 00 00          yes: buffer was not freed by send; free it
+L004B:
+	STC				;004B  F9                CF=1: function handled
+	RET				;004C  C3
+FWDERR:
+	CALL	DEALMB#			;004D  E8 00 00          allocation/SETIDS failure: free new buffer
+	MOV	AL,=0xFF		;0050  B0 FF
+	JMP	JREQERR			;0052  E9 43 00
+
+;------------------------------------------------------------------------------
+;  PHASE 1 (CH=1): wait for the first reply of the conversation (BX=0x28[SI]
+;  our address, DX=0x2A[SI] remote address) with GETREP, then copy it back
+;  (see GOTREP).
+;------------------------------------------------------------------------------
+PHASE1:
+	MOV	BX,0x28[SI]		;0055  8B 5C 28          phase 1: BX = our address (key1)
+	MOV	DX,0x2A[SI]		;0058  8B 54 2A          DX = remote address (key3)
+	CALL	GETREP#			;005B  E8 00 00          wait for first reply -> BX=&reply, DX=&mailbox
+	JMPS	GOTREP			;005E  EB 06
+
+;------------------------------------------------------------------------------
+;  PHASE 2 (CH=2): wait for the next message of the same mailbox
+;  (BX=0x2C[SI]) with GETNMB (RRRMSG), then copy it back.
+;------------------------------------------------------------------------------
+PHASE2:
+	MOV	BX,0x2C[SI]		;0060  8B 5C 2C          phase 2: BX = mailbox saved from phase 1
+	CALL	GETNMB#			;0063  E8 00 00          next message of that mailbox
+
+;------------------------------------------------------------------------------
+;  GOTREP - a reply buffer (BX) and mailbox (DX) were received: remember the
+;  mailbox in 0x2C[SI]; copy the reply's length byte (+4), FCD (+0xE) and
+;  body (from +0xE up to MSGLEN) over the original request buffer 0x55[SI];
+;  free the reply buffer (DEALMB); CF=1 AL=0.
+;------------------------------------------------------------------------------
+GOTREP:
+	TEST	AL,AL			;0066  84 C0
+	JNE	JREQERR			;0068  75 2E
+	MOV	0x2C[SI],DX		;006A  89 54 2C          keep mailbox for the next phase 2
+	PUSH	BX			;006D  53                save &reply
+	MOV	CX,=4			;006E  B9 04 00          CX = 4
+	ADD	BX,CX			;0071  01 CB
+	MOV	AL,[BX]			;0073  8A 07             AL = reply MSGLEN
+	MOV	DX,BX			;0075  89 DA
+	MOV	BX,0x55[SI]		;0077  8B 5C 55          BX = caller's message
+	ADD	BX,CX			;007A  01 CB
+	MOV	[BX],AL			;007C  88 07             store reply length into caller's MSGLEN
+	MOV	CL,AL			;007E  88 C1
+	ADD	BX,=0xA			;0080  83 C3 0A          skip to FCD field (+0xE) of caller's message
+	XCHG	BX,DX			;0083  87 DA
+	ADD	BX,=0xA			;0085  83 C3 0A          same in reply
+	SUB	CX,=0xA			;0088  83 E9 0A          CX = bytes after header word 0xD
+	MOV	AX,DS			;008B  8C D8
+	MOV	BP,DS			;008D  8C DD
+	CALL	LDIR#			;008F  E8 00 00          copy FCD + body into caller's buffer
+	POP	DX			;0092  5A                DX = reply buffer
+	CALL	DEALMB#			;0093  E8 00 00          free the reply buffer
+	STC				;0096  F9
+	RET				;0097  C3
+JREQERR:
+	JMP	REQERR#			;0098  E9 00 00          error: AL -> 0x4F[SI], CF=1
+
+;------------------------------------------------------------------------------
+;  FWDREQ - forward a received request to the owning master and relay the
+;  replies (called from NETSVC FWDRQ).
+;  ENTRY: SI=server process area, DI=&request message buffer, DX=conversation
+;  mailbox (RRRMSG key) ; 0x88[SI] bit 2 set => the destination is a remote
+;  DRIVE: the FCB drive byte 0x17[DI] (1-based, 0x3F '?' left alone) is
+;  translated through DSKAST (3-byte entries, byte & 0x0F + 1 = drive on the
+;  owner) and the destination 0x8D[SI] := the owner's address (word at DSKAST
+;  entry+1); otherwise 0x8D[SI] = MSGDID of the request (5[DI]).
+;  EXIT: AL=0 and the (last) reply in the buffer DI, or AL<>0 stored into the
+;  body byte 0xF[DI] (error reply) / jump to SVCERR on a crashed peer.
+;  NOTES: clears 0x89[SI] bit 0x10 first (forces T-function mode for SVCOSC).
+;  Loop FWDLOOP: send the request as T-function 0x40 phase 0 via SVCOSC
+;  (CL=0x40, CH=0, DX=DI); while the forwarded message has MSGFCD bit 2 set
+;  (continuation) the request buffer is freed and the next piece is taken
+;  from the original requestor with RRRMSG and forwarded likewise. Then
+;  FWDRCV: phase CH=1/2 reads replies; each reply's FCB drive byte is
+;  reverse-translated (DEXLAT, AH=drive-1, DX=owner address) back to the
+;  requestor's drive letter; if the reply has the continuation bit, it is
+;  sent on to the requestor immediately (XCHGSD, SNDREP, XCHGSD) and the next
+;  piece fetched with CH=2.
+;  UNCERTAIN: BX is not reloaded with &DSKAST before CALL DEXLAT at 0x11C (it
+;  holds whatever SVCOSC left); possible latent defect or SVCOSC leaves
+;  BX=&DSKAST (?).
+;------------------------------------------------------------------------------
+FWDREQ::
+	AND	BYTE 0x89[SI],=0xEF	;009B  80 A4 89 00 EF    force T-function mode for SVCOSC
+FWDLOOP:
+	MOV	AX,5[DI]		;00A0  8B 45 05          destination = MSGDID of the request
+	MOV	0x8D[SI],AX		;00A3  89 84 8D 00
+	TEST	BYTE 0x88[SI],=4	;00A7  F6 84 88 00 04    0x88 bit 2: request is for a remote DRIVE?
+	JE	FWDSEND			;00AC  74 25
+	MOV	CL,0x17[DI]		;00AE  8A 4D 17          CL = FCB drive byte (1-based)
+	CMP	CL,=0x3F		;00B1  80 F9 3F          0x3F = wild-card drive: leave as is
+	JE	FWDSEND			;00B4  74 1D
+	DEC	CL			;00B6  FE C9
+	MOV	CH,=0			;00B8  B5 00
+	MOV	BX,&DSKAST#		;00BA  BB 00 00          BX = DSKAST (3-byte entries, A..P)
+	ADD	BX,CX			;00BD  01 CB
+	ADD	BX,CX			;00BF  01 CB
+	ADD	BX,CX			;00C1  01 CB
+	MOV	AL,[BX]			;00C3  8A 07             DSKAST[drive] : 0x80|remote drive no.
+	AND	AL,=0x0F		;00C5  24 0F
+	INC	AL			;00C7  FE C0             remote drive + 1 ...
+	MOV	0x17[DI],AL		;00C9  88 45 17          ... replaces the FCB drive in the message
+	MOV	AX,1[BX]		;00CC  8B 47 01          owner's network address (entry word)
+	MOV	0x8D[SI],AX		;00CF  89 84 8D 00       destination for the forwarded request
+FWDSEND:
+	PUSH	DX			;00D3  52                DX=DI request, CH=0 CL=0x40: phase 0
+	MOV	DX,DI			;00D4  89 FA
+	MOV	CH,=0			;00D6  B5 00
+	MOV	CL,=0x40		;00D8  B1 40
+	CALL	SVCOSC#			;00DA  E8 00 00          T-function 64 via SVCOSC (SETIDS+send)
+	POP	BX			;00DD  5B                BX = conversation mailbox
+	TEST	AL,AL			;00DE  84 C0
+	JNE	FWDFAIL			;00E0  75 5D
+	TEST	BYTE 0xE[DI],=4		;00E2  F6 45 0E 04       request carries continuation bit?
+	JE	FWDREPL			;00E6  74 12
+	PUSH	BX			;00E8  53
+	MOV	DX,DI			;00E9  89 FA
+	CALL	DEALMB#			;00EB  E8 00 00          yes: free this piece ...
+	POP	BX			;00EE  5B
+	CALL	RRRMSG#			;00EF  E8 00 00          ... and fetch the next one from the requestor
+	TEST	AL,AL			;00F2  84 C0
+	JNE	FWDCRSH			;00F4  75 4D
+	MOV	DI,BX			;00F6  89 DF             forward it likewise
+	JMPS	FWDLOOP			;00F8  EB A6
+FWDREPL:
+	MOV	CH,=1			;00FA  B5 01             no continuation: now collect replies, CH=1
+FWDRCV:
+	MOV	DX,DI			;00FC  89 FA             DX = reply message (original buffer)
+	MOV	CL,=0x40		;00FE  B1 40
+	CALL	SVCOSC#			;0100  E8 00 00          T-function 64 phase CH (1 first, 2 next)
+	TEST	AL,AL			;0103  84 C0
+	JNE	FWDFAIL			;0105  75 38
+	TEST	BYTE 0x88[SI],=4	;0107  F6 84 88 00 04    remote drive involved?
+	JE	FWDRCT			;010C  74 18
+	MOV	AH,0x17[DI]		;010E  8A 65 17          AH = FCB drive byte in reply
+	CMP	AH,=0x3F		;0111  80 FC 3F
+	JE	FWDRCT			;0114  74 10
+	DEC	AH			;0116  FE CC
+	MOV	DX,0x8D[SI]		;0118  8B 94 8D 00       DX = owner's address
+	CALL	DEXLAT#			;011C  E8 00 00          find local drive letter index; AL=FF none
+	INC	AL			;011F  FE C0             FF -> zero flag: leave drive byte alone
+	JE	FWDRCT			;0121  74 03
+	MOV	0x17[DI],AL		;0123  88 45 17          requestor's drive number (1-based)
+FWDRCT:
+	TEST	BYTE 0xE[DI],=4		;0126  F6 45 0E 04       reply has continuation bit?
+	JE	FWDEND			;012A  74 16
+	CALL	XCHGSD#			;012C  E8 00 00          swap DID/SID: address it to the requestor
+	MOV	DX,DI			;012F  89 FA
+	CALL	SNDREP#			;0131  E8 00 00          relay this partial reply
+	TEST	AL,AL			;0134  84 C0
+	JNE	FWDCRSH			;0136  75 0B
+	CALL	XCHGSD#			;0138  E8 00 00          restore original addressing
+	MOV	CH,=2			;013B  B5 02             next phase: CH=2 (next message)
+	JMPS	FWDRCV			;013D  EB BD
+FWDFAIL:
+	MOV	0xF[DI],AL		;013F  88 45 0F          error code into reply body
+FWDEND:
+	RET				;0142  C3
+FWDCRSH:
+	JMP	SVCERR#			;0143  E9 00 00          peer crashed: restart server loop
+
+	END

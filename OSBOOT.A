@@ -1,0 +1,325 @@
+;##############################################################################
+;  MEMBER OSBOOT   (source file OSBOOT.O, module OSBOOT)
+;##############################################################################
+;==============================================================================
+;  MODULE OSBOOT - OSBOOT - disk bootstrap: find and load OSLOAD.CMD, then jump to it
+;------------------------------------------------------------------------------
+;  Hardware-independent cold-start bootstrap (impl guide p3-10/3-11 lists
+;  OSBOOT.O as a distribution file; pgmr 'System Start-Up' step 1: the
+;  bootstrap scans disk drives A to P, searches the directory of each ready
+;  drive for a file named OSLOAD.CMD, loads it into the TPA and executes it).
+;  The hardware-dependent part is in a separate module (here MPBIPC, which
+;  supplies INIT, SELECT, READ and XFER on top of the IBM-PC style INT 13h
+;  BIOS); OSBOOT contains only the generic CP/M-style directory search and
+;  file load.
+;  Calling convention of the external hooks (taken from the MPBIPC code that
+;  satisfies them): INIT = reset the disk system, returns AX = buffer segment
+;  (0x0A00 in MPBIPC). SELECT: AL = drive 0-15, returns AL=0 not ready, AL=-1
+;  ready and SI -> an 11-byte DST (disk specification table, impl guide p5-7:
+;  BLKSIZ, NMBLKS, NMBDIR, SECSIZ, SECTRK, MTRKDSK, RESTRK) in the code
+;  segment. READ: CX = track, DX = sector within track, ES:BX = buffer,
+;  returns AL=0 ok (ZF set by caller test). XFER: transfers control to the
+;  loaded program (MPBIPC: DS=0A08h, JMPF 0A08:0100).
+;  Algorithm: INIT; for drive 0..15 (wrapping forever) SELECT; copy the DST
+;  to DS:0..0A; compute the number of directory entries = NMBDIR <<
+;  (BLKSIZ+2) (32-byte entries per block of 2^BLKSIZ * 128 bytes); read the
+;  directory 2K at a time (RDUNIT), walk the 32-byte entries looking for user
+;  0 and name 'OSLOAD  CMD' (high bits of the name bytes are masked off, so
+;  attribute flags are ignored). When found, copy the 16-byte allocation map
+;  of that (first) extent, derive the number of 2K units to load from its
+;  record count, and read each allocation block (1-byte or 2-byte block
+;  numbers depending on NMBLKS) into ES:[load offset], advancing 2K per unit,
+;  then jump to XFER. Only the first directory extent of OSLOAD.CMD is loaded
+;  (16 map bytes). If the file is not found on this drive the next drive is
+;  tried.
+;  Working storage (all in the boot data segment, DS=SS=Data#, stack top
+;  SP=0x80; no named labels, absolute offsets): 00-0A copy of the DST; 0B
+;  word = buffer segment (ES) from INIT; 0D byte = current drive; 0E word +
+;  10 byte = 24-bit current unit number (lsb first), where a unit is 2K (4 *
+;  512 bytes? (inferred) one READ call); 11 word = directory entries left to
+;  scan on this drive; 13 byte = number of 2K units still to load; 14 byte =
+;  units remaining in the current allocation block; 15 word = current
+;  load/read offset in ES; 17-26 = copy of the 16-byte directory allocation
+;  map.
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x0164 bytes
+;
+;  PUBLIC SYMBOLS
+;    OSBOOT   Code+0000  Bootstrap entry (cold start). CLI, DS=SS=Data#,
+;                           SP=0x80; no parameters; never returns (XFERs to
+;                           OSLOAD.CMD, or loops over drives forever)
+;    OSLDFN   Code+0159  Name of the file to load: 11 bytes 'OSLOAD  CMD'
+;                           (8+3 FCB format, upper case, no drive/user byte);
+;                           compared with the directory entries ignoring bit 7
+;                           of each byte
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CODE#    Relocatable Code segment base (set at link time)
+;    DATA#    Relocatable boot Data segment base (set at link time)
+;    INIT#    Boot hardware init (MPBIPC: INT 13h reset); returns AX =
+;              buffer segment
+;    READ#    Read one unit: CX = track, DX = sector, ES:BX = buffer;
+;              AL=0 ok
+;    SELECT#  Select drive AL (0-15); AL=0 not ready, else AL=-1 and
+;              SI -> DST in the code segment
+;    XFER#    Transfer control to the loaded OSLOAD.CMD (MPBIPC:
+;              DS=0A08h, JMPF 0A08:0100)
+;==============================================================================
+	MODULE	"OSBOOT"
+	TLINK	"H"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  OSBOOT - cold-start entry. Set up segments/stack, initialise the disk
+;  interface and start scanning drives 0 (A) .. 15 (P).
+;  ENTRY: interrupts irrelevant (CLI executed); CS = Code#.
+;  EXIT: does not return; control passes to the loaded OSLOAD.CMD via XFER.
+;  CALLS: INIT, SELECT, READ, XFER (MPBIPC or other hardware-dependent boot
+;  module).
+;  NOTES: JMPF CODE# reloads CS from the relocatable segment so that
+;  CS-relative accesses (CS LODS of the DST, OSLDFN) are valid.
+;------------------------------------------------------------------------------
+OSBOOT::
+	CLI				;0000  FA                interrupts off until the loader sets up its own
+	JMPF	START,CODE#		;0001  EA 06 00 00 00    reload CS with Code# segment
+START:
+	MOV	AX,&DATA#		;0006  B8 00 00          boot data segment (also stack segment)
+	MOV	DS,AX			;0009  8E D8
+	MOV	SS,AX			;000B  8E D0
+	MOV	SP,=0x80		;000D  BC 80 00          stack top = DS:0x80 (variables live below it)
+	CALL	INIT#			;0010  E8 00 00          reset disk system, AX = buffer segment
+	MOV	0xB,AX			;0013  A3 0B 00          DS:0B = ES segment for directory/file reads
+DRVSTRT:
+	XOR	AL,AL			;0016  30 C0             start with drive 0 (A:)
+
+;------------------------------------------------------------------------------
+;  TRYDRV - select the drive in AL (stored at DS:0D). If ready (SELECT
+;  returns AL<>0 with SI -> DST) go on, else NXTDRV tries the next drive;
+;  after drive 15 restart at drive 0.
+;------------------------------------------------------------------------------
+TRYDRV:
+	MOV	0xD,AL			;0018  A2 0D 00          DS:0D = current drive
+	CALL	SELECT#			;001B  E8 00 00          AL<>0 and SI -> DST if drive ready
+	TEST	AL,AL			;001E  84 C0
+	JNE	GOTDRV			;0020  75 0B
+NXTDRV:
+	MOV	AL,0xD			;0022  A0 0D 00          next drive...
+	INC	AL			;0025  FE C0
+	CMP	AL,=0x10		;0027  3C 10             ...until 16 drives tried, then wrap to drive 0
+	JB	TRYDRV			;0029  72 ED
+	JMPS	DRVSTRT			;002B  EB E9
+
+;------------------------------------------------------------------------------
+;  GOTDRV - drive is ready: copy the 11-byte DST from CS:SI to DS:0, compute
+;  dir-entry count = NMBDIR << ((BLKSIZ & 7) + 2) into DS:11, clear the unit
+;  number (DS:0E/10) and load offset (DS:15).
+;------------------------------------------------------------------------------
+GOTDRV:
+	MOV	DI,=0			;002D  BF 00 00          copy 11-byte DST from CS:SI to DS:0..0A
+	MOV	CX,=0xB			;0030  B9 0B 00
+	CLD				;0033  FC
+L0034:
+	CS LODS	BYTE			;0034  2E AC
+	MOV	[DI],AL			;0036  88 05
+	INC	DI			;0038  47
+	LOOP	L0034			;0039  E2 F9
+	MOV	AL,0			;003B  A0 00 00          AL = BLKSIZ (DST byte 0)
+	AND	AL,=7			;003E  24 07             block size code 0-7
+	ADD	AL,=2			;0040  04 02             +2: log2 of 32-byte entries per block
+	XCHG	AX,CX			;0042  91
+	MOV	AL,3			;0043  A0 03 00          AL = NMBDIR (DST byte 3)
+	SHL	AX,CL			;0046  D3 E0             AX = number of directory entries
+	MOV	0x11,AX			;0048  A3 11 00          DS:11 = dir entries left
+	XOR	AX,AX			;004B  31 C0
+	MOV	0x15,AX			;004D  A3 15 00          load/read offset = 0
+	MOV	0xE,AX			;0050  A3 0E 00          unit number (24 bit) = 0
+	MOV	0x10,AL			;0053  A2 10 00
+
+;------------------------------------------------------------------------------
+;  RDDIR - read the next 2K unit of the directory into ES:0 (RDUNIT); on a
+;  read error go to the next drive. BP = 64 entries per unit (4 << 4).
+;------------------------------------------------------------------------------
+RDDIR:
+	CALL	RDUNIT			;0056  E8 C3 00          read next directory unit to ES:0
+	JNE	NXTDRV			;0059  75 C7             read error: try next drive
+	MOV	AX,=4			;005B  B8 04 00          AX = 4
+	CALL	SHL4			;005E  E8 F1 00          AX = 64 entries per 2K unit
+	XCHG	AX,BP			;0061  95                BP = entries left in this unit
+	XOR	SI,SI			;0062  31 F6             SI = 0 : ES:SI = first dir entry
+	MOV	ES,0xB			;0064  8E 06 0B 00
+	CLD				;0068  FC
+
+;------------------------------------------------------------------------------
+;  ENTRY - examine one 32-byte directory entry (ES:SI). User byte must be 0,
+;  then the 11 name bytes must equal OSLDFN modulo bit 7. Mismatch -> SKPENT;
+;  also stops (next drive) when the total entry count DS:11 is exhausted.
+;------------------------------------------------------------------------------
+ENTRY:
+	MOV	CX,=0xB			;0069  B9 0B 00          CX = name length 11
+	ES LODS	BYTE			;006C  26 AC             AL = user byte
+	TEST	AL,AL			;006E  84 C0             only user 0 matches
+	JNE	SKPENT			;0070  75 0F
+	MOV	DI,&OSLDFN		;0072  BF 59 01          DI -> OSLDFN (CS-relative)
+L0075:
+	ES LODS	BYTE			;0075  26 AC             next name byte of the entry
+	CS SUB	AL,[DI]			;0077  2E 2A 05          compare with OSLDFN byte
+	INC	DI			;007A  47
+	AND	AL,=0x7F		;007B  24 7F             ignore attribute bit 7
+	LOOPE	L0075			;007D  E1 F6             continue while equal
+	JE	FOUND			;007F  74 15
+SKPENT:
+	ADD	SI,CX			;0081  01 CE             skip rest of entry (advance SI to next 32 bytes)
+	ADD	SI,=0x14		;0083  83 C6 14
+	DEC	WORD 0x11		;0086  FF 0E 11 00       one entry fewer in the directory
+	JNE	NXTENT			;008A  75 02             any left on this drive?
+	JMPS	NXTDRV			;008C  EB 94             no: file not on this drive
+NXTENT:
+	DEC	BP			;008E  4D                one entry fewer in this unit
+	JNE	ENTRY			;008F  75 D8
+	CALL	INCUNIT			;0091  E8 B3 00          next unit of the directory
+	JMPS	RDDIR			;0094  EB C0
+
+;------------------------------------------------------------------------------
+;  FOUND - matching entry: take record count (entry byte 15) -> number of 2K
+;  units = ((RC-1) >> 4) + 1 into DS:13, copy the 16 allocation-map bytes
+;  (entry bytes 16-31) to DS:17 and push the map pointer.
+;------------------------------------------------------------------------------
+FOUND:
+	ADD	SI,=3			;0096  83 C6 03          SI -> entry byte 15 (record count)
+	ES LODS	BYTE			;0099  26 AC             AH = record count (128-byte records)
+	MOV	AH,AL			;009B  88 C4
+	MOV	DI,=0x17		;009D  BF 17 00          DS:17 = allocation map copy
+	PUSH	DI			;00A0  57                save map pointer on stack
+	MOV	CX,=0x10		;00A1  B9 10 00          16 map bytes
+L00A4:
+	ES LODS	BYTE			;00A4  26 AC
+	MOV	[DI],AL			;00A6  88 05             copy map byte
+	INC	DI			;00A8  47
+	LOOP	L00A4			;00A9  E2 F9
+	MOV	CL,4			;00AB  8A 0E 04 00       16 records = 2K per unit
+	DEC	AH			;00AF  FE CC             (RC-1)/16+1 = number of 2K units to load
+	SHR	AH,CL			;00B1  D2 EC
+	INC	AH			;00B3  FE C4
+	MOV	0x13,AH			;00B5  88 26 13 00       DS:13 = units left
+
+;------------------------------------------------------------------------------
+;  NXTBLK - fetch the next block number from the allocation map (1 byte if
+;  NMBLKS <= 256, else 2 bytes), convert block number to a 2K-unit number by
+;  shifting left (BLKSIZ-4) into DS:0E/10 (24 bits) and set DS:14 = units per
+;  block.
+;------------------------------------------------------------------------------
+NXTBLK:
+	POP	BX			;00B9  5B                BX -> next map entry
+	MOV	DL,[BX]			;00BA  8A 17             DL = block number low
+	INC	BX			;00BC  43
+	XOR	DH,DH			;00BD  30 F6
+	MOV	AX,1			;00BF  A1 01 00          AX = NMBLKS
+	DEC	AX			;00C2  48                NMBLKS > 256 ?
+	TEST	AH,AH			;00C3  84 E4
+	JE	L00CA			;00C5  74 03
+	MOV	DH,[BX]			;00C7  8A 37             2-byte block numbers: DH = high byte
+	INC	BX			;00C9  43
+L00CA:
+	PUSH	BX			;00CA  53                save updated map pointer
+	MOV	BX,DX			;00CB  89 D3             BX = block number
+	MOV	AL,0			;00CD  A0 00 00          AL = BLKSIZ
+	AND	AL,=7			;00D0  24 07
+	SUB	AL,4			;00D2  2A 06 04 00       CL = BLKSIZ-4: log2 of 2K units per block
+	MOV	CL,AL			;00D6  88 C1
+	XOR	AL,AL			;00D8  30 C0             AL = high byte of 24-bit unit number
+	MOV	CH,AL			;00DA  88 C5
+	JCXZ	L00E6			;00DC  E3 08             no shift needed for 2K blocks
+	PUSH	CX			;00DE  51
+L00DF:
+	ADD	BX,BX			;00DF  01 DB             24-bit shift left of BX:AL
+	RCL	AL,=1			;00E1  D0 D0
+	LOOP	L00DF			;00E3  E2 FA
+	POP	CX			;00E5  59
+L00E6:
+	MOV	0xE,BX			;00E6  89 1E 0E 00       DS:0E/10 = first unit of this block
+	MOV	0x10,AL			;00EA  A2 10 00
+	MOV	AL,=1			;00ED  B0 01             AL = 1 << (BLKSIZ-4)
+	SHL	AL,CL			;00EF  D2 E0
+	MOV	0x14,AL			;00F1  A2 14 00          DS:14 = units in this block
+
+;------------------------------------------------------------------------------
+;  RDBLK - read one 2K unit at ES:[DS:15], advance the load offset by 0x800,
+;  count down DS:13; when zero the whole file is in memory -> restore stack
+;  and JMP XFER.
+;------------------------------------------------------------------------------
+RDBLK:
+	CALL	RDUNIT			;00F4  E8 25 00          read one unit into the load area
+	JE	L00FD			;00F7  74 04             ok
+	POP	BX			;00F9  5B                read error: drop map pointer, next drive
+	JMP	NXTDRV			;00FA  E9 25 FF
+L00FD:
+	MOV	AX,=0x80		;00FD  B8 80 00          AX = 0x80
+	CALL	SHL4			;0100  E8 4F 00          AX = 0x800 bytes per unit
+	ADD	0x15,AX			;0103  01 06 15 00       advance load offset
+	DEC	BYTE 0x13		;0107  FE 0E 13 00       all units loaded?
+	JNE	BLKMORE			;010B  75 04
+	POP	BX			;010D  5B                discard map pointer
+	JMP	XFER#			;010E  E9 00 00          start OSLOAD (hardware-dependent transfer)
+BLKMORE:
+	CALL	INCUNIT			;0111  E8 33 00          next unit within the block
+	DEC	BYTE 0x14		;0114  FE 0E 14 00       more units in this block?
+	JNE	RDBLK			;0118  75 DA
+	JMPS	NXTBLK			;011A  EB 9D             else next allocation block
+
+;------------------------------------------------------------------------------
+;  RDUNIT - read one unit: convert the 24-bit unit number (DS:10:0E) to track
+;  and sector by dividing by SECTRK (DS:5), add RESTRK (DS:9) to the track,
+;  then READ with ES = DS:0B, BX = load offset DS:15.
+;  ENTRY: DS:0E/10 = unit number, DS:15 = offset.
+;  EXIT: ZF set (AL=0) if the read succeeded, ZF clear on error; CX = track,
+;  DX = sector passed to READ.
+;------------------------------------------------------------------------------
+RDUNIT:
+	MOV	BX,0xE			;011C  8B 1E 0E 00       BX:AL = 24-bit unit number
+	MOV	AL,0x10			;0120  A0 10 00
+	MOV	DX,5			;0123  8B 16 05 00       DX = sectors per track (DST byte 5)
+	MOV	CX,=-1			;0127  B9 FF FF          CX = -1
+L012A:
+	INC	CX			;012A  41                long division: CX = quotient (track)
+	SUB	BX,DX			;012B  29 D3
+	JAE	L012A			;012D  73 FB
+	DEC	AL			;012F  FE C8
+	JNS	L012A			;0131  79 F7
+	ADD	DX,BX			;0133  01 DA             DX = remainder + SECTRK = sector
+	ADD	CX,9			;0135  03 0E 09 00       CX += RESTRK (DST bytes 9-10): skip boot tracks
+	MOV	BX,0x15			;0139  8B 1E 15 00       BX = load offset
+	MOV	ES,0xB			;013D  8E 06 0B 00       ES = buffer segment
+	CALL	READ#			;0141  E8 00 00          read unit (CX=track, DX=sector, ES:BX)
+	TEST	AL,AL			;0144  84 C0             ZF=1 if ok
+	RET				;0146  C3
+
+;------------------------------------------------------------------------------
+;  INCUNIT - increment the 24-bit unit number at DS:0E/10.
+;------------------------------------------------------------------------------
+INCUNIT:
+	INC	WORD 0xE		;0147  FF 06 0E 00       increment 24-bit unit number
+	JNE	L0151			;014B  75 04
+	INC	BYTE 0x10		;014D  FE 06 10 00       carry into high byte
+L0151:
+	RET				;0151  C3
+
+;------------------------------------------------------------------------------
+;  SHL4 - AX = AX * 16 (units of 128 bytes... here: 4 -> 64 entries, 128 ->
+;  0x800 bytes).
+;------------------------------------------------------------------------------
+SHL4:
+	MOV	CL,4			;0152  8A 0E 04 00       AX <<= 4
+	SHL	AX,CL			;0156  D3 E0
+	RET				;0158  C3
+
+;------------------------------------------------------------------------------
+;  OSLDFN - 'OSLOAD  CMD' name searched in the directory (8+3, blank padded).
+;------------------------------------------------------------------------------
+OSLDFN::
+	BYTE	"OSLOAD  CMD"		;0159
+
+	END

@@ -1,0 +1,440 @@
+;==============================================================================
+;  MODULE CONMGR - Console manager
+;------------------------------------------------------------------------------
+;  Console I/O for C-functions 1-4, 6, 9-11, 110, 111 and attention handling.
+;  All hardware access goes through XFRCD which selects the console driver
+;  from CONAST using the process console number 0x67[SI] (1-based; 0 = no
+;  console, requests are ignored with AL=0) and jumps to it with CH =
+;  channel, DL = operation: 0 status (AL=-1 and CL=look-ahead char, character
+;  not consumed), 1 input (waits), 2 output, 8/9 enter/exit error-message
+;  mode, 10 conditional output (Impl. Guide p5-3).
+;  Attention: the character ATNCHR (^S) typed on the console is intercepted
+;  in CONIN/CKATTN. CKATTN is called by OSNTRY on function entry; ATTEND
+;  rings ATNBEL then reads a command character: RESCHR resume, ABTCHR abort
+;  program (ERRXIT), PRTCHR end print (EOPFCN), ECOCHR toggles bit 0x10 of
+;  0x88[SI] ('echo console output to list device'; switching it off ends the
+;  print); other characters are ignored while waiting.
+;  COLCNT tracks the output column (for TAB expansion to 8-column stops).
+;  When an active do-file exists and no key is waiting, CONIN takes its
+;  characters from DOMGR (DOCONI). SRTFCN C110 gets/sets the print-string
+;  delimiter (default '$').
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0198 bytes, Data# 0x0002 bytes
+;
+;  PUBLIC SYMBOLS
+;    CIFCN    Code+0000  C-function 1 Console Input: wait for a character
+;                           (CONIN), echo it if printable or CR/LF/TAB/BS, AL ->
+;                           0x4F[SI]
+;    COFCN    Code+0020  C-function 2 Console Output: character DL (0x55[SI])
+;                           via ECHO
+;    ECHO     Code+0023  AL=char: output with column tracking (CR zeroes
+;                           COLCNT, TAB expands to spaces to next multiple of 8,
+;                           printable increments COLCNT); then CONOUT
+;    RCIFCN   Code+0058  C-function 3 Raw Console Input: CONIN without echo
+;    RCOFCN   Code+005F  C-function 4 Raw Console Output: CL=DL to CONOUT, no
+;                           column tracking
+;    DCFCN    Code+0065  C-function 6 Direct Console I/O: DL=0xFF input if
+;                           ready (else AL unchanged), 0xFE status, 0xFD wait
+;                           for input, other = output
+;    PBFCN    Code+008C  C-function 9 Print String: DS:DX up to the delimiter
+;                           byte (default '$') through ECHO
+;    CIBFCN   Code+00A6  C-function 10 Read Console Buffer: ES:BX=buffer,
+;                           jumps to INPLN (line editor)
+;    CSFCN    Code+00AF  C-function 11 Get Console Status: AL=-1 char ready
+;                           else 0
+;    SRTFCN   Code+00B6  C-function 110 Get/Set Delimiter: DX=-1 returns
+;                           current delimiter in AL, else sets it to DL
+;    PBCFCN   Code+00CA  C-function 111 Print Block: DX -> 3 words {offset,
+;                           segment, length}; prints length bytes via ECHO
+;    CONST    Code+00F0  DL=0 console status: AL=-1 char ready (CL = char,
+;                           not consumed) / 0
+;    CONIN    Code+00F5  Read a console character with attention handling and
+;                           do-file substitution; returns AL
+;    CONINI   Code+0113  DL=1 raw console input (waits) AL=char
+;    CKATTN   Code+0117  If a char is waiting and equals ATNCHR (CL, from
+;                           CONST look-ahead) consume it and process the
+;                           attention command; called from OSNTRY
+;    CONOUT   Code+0161  CL=char: output to console, also to the list device
+;                           if echo-to-printer bit (0x88[SI] & 0x10) is set
+;    CONOI    Code+016D  CL=char: console output only (driver DL=2)
+;    CONSO    Code+0171  Enter error-message mode (driver DL=8)
+;    CONSI    Code+0175  Exit error-message mode (driver DL=9)
+;    XFRCD    Code+0177  DL=op: call the console driver for process console
+;                           0x67[SI]; AL=0 and return if no console or the
+;                           driver is undefined
+;    COLCNT   Data+0000  Data: current output column (0-based)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ABTCHR#  CONTBL: abort character
+;    ATNBEL#  CONTBL: attention bell
+;    ATNCHR#  CONTBL: attention character
+;    CKDOST#  DOMGR: ZF=0 (NE) while a do-file is active
+;    CONAST#  CONTBL console assignment table (3-byte entries:
+;              channel, driver)
+;    DOCONI#  DOMGR: next character of the active do-file in AL
+;              (jumped to, returns to CONIN's caller)
+;    ECOCHR#  CONTBL: echo-to-printer toggle
+;    EOPFCN#  LSTMGR: end-of-print-job handler (jumped to on PRTCHR)
+;    ERRXIT#  Abort current function (unwind to 0x61[SI])
+;    INPLN#   INPLN module: console line editor (ES:BX buffer)
+;    LSTOUT#  LSTMGR: output CL to the list device
+;    PRTCHR#  CONTBL: end-print character
+;    RESCHR#  CONTBL: resume character
+;    TSTUND#  ZF=1 if BX is an undefined external (driver not linked)
+;==============================================================================
+	MODULE	"CONMGR"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+COLCNT::
+	BYTE	0			;0000 output column
+
+;------------------------------------------------------------------------------
+;  DELIM - print-string delimiter byte (default '$' = 0x24), changed by
+;  C-function 110
+;------------------------------------------------------------------------------
+DELIM:
+	BYTE	0x24			;0001 delimiter '$'
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  CIFCN - C-function 1 Console Input
+;  Waits for a character with CONIN. Characters >= 0x20, CR, LF, TAB and BS
+;  are echoed through ECHO; other control characters are returned silently.
+;  EXIT: AL (= BX low) in 0x4F[SI].
+;------------------------------------------------------------------------------
+CIFCN::
+	CALL	CONIN			;0000  E8 F2 00          get a character
+	CMP	AL,=0x20		;0003  3C 20             printable?
+	JAE	CIECHO			;0005  73 10
+	CMP	AL,=0x0D		;0007  3C 0D             CR, LF, TAB, BS are echoed too
+	JE	CIECHO			;0009  74 0C
+	CMP	AL,=0x0A		;000B  3C 0A
+	JE	CIECHO			;000D  74 08
+	CMP	AL,=9			;000F  3C 09
+	JE	CIECHO			;0011  74 04
+	CMP	AL,=8			;0013  3C 08
+	JNE	CIRET			;0015  75 05
+CIECHO:
+	PUSH	AX			;0017  50
+	CALL	ECHO			;0018  E8 08 00
+	POP	AX			;001B  58
+CIRET:
+	MOV	0x4F[SI],AL		;001C  88 44 4F          return char to the caller
+	RET				;001F  C3
+
+;------------------------------------------------------------------------------
+;  COFCN - C-function 2 Console Output
+;  ENTRY: DL (0x55[SI]) = character; falls into ECHO.
+;------------------------------------------------------------------------------
+COFCN::
+	MOV	AL,0x55[SI]		;0020  8A 44 55          DL = character
+
+;------------------------------------------------------------------------------
+;  ECHO - echo / output one character with column tracking
+;  ENTRY: AL=char. TAB: output spaces until COLCNT is a multiple of 8. CR:
+;  COLCNT=0. Printable (>=0x20): COLCNT++. Everything is passed on to CONOUT.
+;  Destroys AL,CX,DX,BX.
+;------------------------------------------------------------------------------
+ECHO::
+	MOV	CL,AL			;0023  88 C1             CL = char for the driver
+	CMP	AL,=0x20		;0025  3C 20             printable?
+	JAE	ECCOL			;0027  73 28
+	CMP	AL,=9			;0029  3C 09             TAB?
+	JE	ECTAB			;002B  74 0B
+	CMP	AL,=0x0D		;002D  3C 0D             CR?
+	JNE	ECOUT			;002F  75 24
+	MOV	BYTE COLCNT,=0		;0031  C6 06 00 00 00    CR: column 0
+	JMPS	ECOUT			;0036  EB 1D
+ECTAB:
+	MOV	AL,COLCNT		;0038  A0 00 00          column to next multiple of 8
+	AND	AL,=0xF8		;003B  24 F8
+	ADD	AL,=8			;003D  04 08             +8
+	SUB	AL,COLCNT		;003F  2A 06 00 00       minus current = spaces needed
+	MOV	CL,AL			;0043  88 C1
+	MOV	CH,=0			;0045  B5 00
+ECTABL:
+	PUSH	CX			;0047  51                emit the spaces
+	MOV	CL,=0x20		;0048  B1 20             CL = space
+	CALL	ECCOL			;004A  E8 04 00          count column too
+	POP	CX			;004D  59
+	LOOP	ECTABL			;004E  E2 F7
+	RET				;0050  C3
+ECCOL:
+	INC	BYTE COLCNT		;0051  FE 06 00 00       one more column
+ECOUT:
+	JMP	CONOUT			;0055  E9 09 01          driver output
+
+;------------------------------------------------------------------------------
+;  RCIFCN - C-function 3 Raw Console Input (no echo)
+;------------------------------------------------------------------------------
+RCIFCN::
+	CALL	CONIN			;0058  E8 9A 00          input without echo
+	MOV	0x4F[SI],AL		;005B  88 44 4F
+	RET				;005E  C3
+
+;------------------------------------------------------------------------------
+;  RCOFCN - C-function 4 Raw Console Output (no tabs, no column count)
+;------------------------------------------------------------------------------
+RCOFCN::
+	MOV	CL,0x55[SI]		;005F  8A 4C 55          CL = char
+	JMP	CONOUT			;0062  E9 FC 00
+
+;------------------------------------------------------------------------------
+;  DCFCN - C-function 6 Direct Console I/O
+;  DL=0xFF: if CONST says a char is ready CONIN it and return in 0x4F, else
+;  return nothing; 0xFE: status; 0xFD: wait for a char; any other value is
+;  output.
+;------------------------------------------------------------------------------
+DCFCN::
+	MOV	AL,0x55[SI]		;0065  8A 44 55          DL value
+	MOV	CL,AL			;0068  88 C1
+	INC	AL			;006A  FE C0             0xFF?
+	JE	DCINP			;006C  74 10
+	INC	AL			;006E  FE C0             0xFE?
+	JE	DCSTAT			;0070  74 07
+	INC	AL			;0072  FE C0             0xFD?
+	JE	DCGET			;0074  74 0F
+	JMP	CONOUT			;0076  E9 E8 00          other: output char
+DCSTAT:
+	CALL	CONST			;0079  E8 74 00          0xFE: status
+	JMPS	DCRET			;007C  EB 0A
+DCINP:
+	CALL	CONST			;007E  E8 6F 00          0xFF: ready?
+	TEST	AL,AL			;0081  84 C0
+	JE	L008B			;0083  74 06             none ready: return
+DCGET:
+	CALL	CONIN			;0085  E8 6D 00          read the char
+DCRET:
+	MOV	0x4F[SI],AL		;0088  88 44 4F          result to caller
+L008B:
+	RET				;008B  C3
+
+;------------------------------------------------------------------------------
+;  PBFCN - C-function 9 Print String
+;  ENTRY: DS:DX (0x55/0x5D) string, ends with the DELIM byte.
+;------------------------------------------------------------------------------
+PBFCN::
+	MOV	BX,0x55[SI]		;008C  8B 5C 55          BX = string offset
+	MOV	ES,0x5D[SI]		;008F  8E 44 5D          ES = user segment
+PBLOOP:
+	ES MOV	AL,[BX]			;0092  26 8A 07          next char
+	INC	BX			;0095  43
+	CMP	AL,DELIM		;0096  3A 06 01 00       delimiter?
+	JE	L00A5			;009A  74 09
+	PUSH	BX			;009C  53
+	PUSH	ES			;009D  06
+	CALL	ECHO			;009E  E8 82 FF          echo with column tracking
+	POP	ES			;00A1  07
+	POP	BX			;00A2  5B
+	JMPS	PBLOOP			;00A3  EB ED
+L00A5:
+	RET				;00A5  C3
+
+;------------------------------------------------------------------------------
+;  CIBFCN - C-function 10 Read Console Buffer: ES:BX = caller buffer; jump to
+;  INPLN
+;------------------------------------------------------------------------------
+CIBFCN::
+	MOV	BX,0x55[SI]		;00A6  8B 5C 55          BX = buffer offset
+	MOV	ES,0x5D[SI]		;00A9  8E 44 5D          ES = segment
+	JMP	INPLN#			;00AC  E9 00 00          line editor
+
+;------------------------------------------------------------------------------
+;  CSFCN - C-function 11 Get Console Status
+;------------------------------------------------------------------------------
+CSFCN::
+	CALL	CONST			;00AF  E8 3E 00          status
+	MOV	0x4F[SI],AL		;00B2  88 44 4F
+	RET				;00B5  C3
+
+;------------------------------------------------------------------------------
+;  SRTFCN - C-function 110 Get/Set Delimiter
+;------------------------------------------------------------------------------
+SRTFCN::
+	MOV	BX,0x55[SI]		;00B6  8B 5C 55          DX = new delimiter or -1
+	CMP	BX,=-1			;00B9  83 FB FF
+	JE	SRTGET			;00BC  74 05
+	MOV	DELIM,BL		;00BE  88 1E 01 00       set delimiter
+	RET				;00C2  C3
+SRTGET:
+	MOV	AL,DELIM		;00C3  A0 01 00          return delimiter
+	MOV	0x4F[SI],AL		;00C6  88 44 4F
+	RET				;00C9  C3
+
+;------------------------------------------------------------------------------
+;  PBCFCN - C-function 111 Print Block
+;  DX -> block descriptor {WORD offset, WORD segment, WORD length}.
+;------------------------------------------------------------------------------
+PBCFCN::
+	MOV	BX,0x55[SI]		;00CA  8B 5C 55          BX = block descriptor
+	MOV	ES,0x5D[SI]		;00CD  8E 44 5D
+	ES MOV	CX,4[BX]		;00D0  26 8B 4F 04       CX = length
+	ES MOV	AX,2[BX]		;00D4  26 8B 47 02       AX = segment
+	ES MOV	BX,[BX]			;00D8  26 8B 1F          BX = offset
+	MOV	ES,AX			;00DB  8E C0
+PBCLOP:
+	JCXZ	PBCRET			;00DD  E3 10             done when length 0
+	ES MOV	AL,[BX]			;00DF  26 8A 07          fetch char
+	INC	BX			;00E2  43
+	DEC	CX			;00E3  49
+	PUSH	CX			;00E4  51
+	PUSH	BX			;00E5  53
+	PUSH	ES			;00E6  06
+	CALL	ECHO			;00E7  E8 39 FF          echo it
+	POP	ES			;00EA  07
+	POP	BX			;00EB  5B
+	POP	CX			;00EC  59
+	JMPS	PBCLOP			;00ED  EB EE
+PBCRET:
+	RET				;00EF  C3
+
+;------------------------------------------------------------------------------
+;  CONST - console status (driver DL=0): AL=-1 ready with CL=char / 0
+;------------------------------------------------------------------------------
+CONST::
+	MOV	DL,=0			;00F0  B2 00             DL=0 status
+	JMP	XFRCD			;00F2  E9 82 00
+
+;------------------------------------------------------------------------------
+;  CONIN - console input with attention handling
+;  Loop: CNGET gets a char; if it equals ATNCHR ATTEND processes the
+;  attention command and the loop restarts, else return AL.
+;------------------------------------------------------------------------------
+CONIN::
+	CALL	CNGET			;00F5  E8 0C 00          input char
+	CMP	AL,ATNCHR#		;00F8  3A 06 00 00       attention char?
+	JE	CNATTN			;00FC  74 01
+	RET				;00FE  C3
+CNATTN:
+	CALL	ATTEND			;00FF  E8 26 00          handle attention
+	JMPS	CONIN			;0102  EB F1             read again
+
+;------------------------------------------------------------------------------
+;  CNGET - get one input character
+;  If CONST reports a waiting key (or no do-file is active, CKDOST) read the
+;  console (CONINI), else take the next character from the active do-file
+;  (DOCONI in DOMGR).
+;------------------------------------------------------------------------------
+CNGET:
+	CALL	CONST			;0104  E8 E9 FF          key waiting?
+	TEST	AL,AL			;0107  84 C0
+	JNE	CONINI			;0109  75 08             yes: read from console
+	CALL	CKDOST#			;010B  E8 00 00          no key: do-file active?
+	JE	CONINI			;010E  74 03
+	JMP	DOCONI#			;0110  E9 00 00          yes: char from do-file
+
+;------------------------------------------------------------------------------
+;  CONINI - driver DL=1: input a character, waiting
+;------------------------------------------------------------------------------
+CONINI::
+	MOV	DL,=1			;0113  B2 01             DL=1 input
+	JMPS	XFRCD			;0115  EB 60
+
+;------------------------------------------------------------------------------
+;  CKATTN - attention check
+;  If a character is waiting (CONST) and CL==ATNCHR consume it with CONINI
+;  and fall into ATTEND; otherwise return.
+;------------------------------------------------------------------------------
+CKATTN::
+	CALL	CONST			;0117  E8 D6 FF          key waiting?
+	TEST	AL,AL			;011A  84 C0
+	JE	L0124			;011C  74 06
+	CMP	CL,ATNCHR#		;011E  3A 0E 00 00       is it the attention char?
+	JE	L0125			;0122  74 01
+L0124:
+	RET				;0124  C3
+L0125:
+	CALL	CONINI			;0125  E8 EB FF          consume it
+
+;------------------------------------------------------------------------------
+;  ATTEND - attention processing
+;  Sends ATNBEL (if non-zero) with CONOI, waits for a command char: RESCHR ->
+;  return; ABTCHR -> ERRXIT (abort); PRTCHR -> EOPFCN (end print job); ECOCHR
+;  -> toggle echo-to-printer flag 0x88[SI] bit 0x10, turning it off acts like
+;  PRTCHR; other characters are ignored (loop).
+;------------------------------------------------------------------------------
+ATTEND:
+	MOV	CL,ATNBEL#		;0128  8A 0E 00 00       CL = attention bell
+	TEST	CL,CL			;012C  84 C9             bell disabled?
+	JE	ATTRD			;012E  74 03
+	CALL	CONOI			;0130  E8 3A 00          ring bell
+ATTRD:
+	CALL	CONINI			;0133  E8 DD FF          read command char
+	CMP	AL,RESCHR#		;0136  3A 06 00 00       resume?
+	JE	ATTRET			;013A  74 21
+	CMP	AL,ABTCHR#		;013C  3A 06 00 00       abort?
+	JE	ATTABT			;0140  74 1C
+	CMP	AL,PRTCHR#		;0142  3A 06 00 00       end print?
+	JE	ATTEOP			;0146  74 12
+	CMP	AL,ECOCHR#		;0148  3A 06 00 00       toggle echo-to-printer?
+	JNE	ATTEND			;014C  75 DA             unknown: wait for another
+	XOR	BYTE 0x88[SI],=0x10	;014E  80 B4 88 00 10    flip echo-to-list flag
+	TEST	BYTE 0x88[SI],=0x10	;0153  F6 84 88 00 10    now on?
+	JNE	ATTRET			;0158  75 03
+ATTEOP:
+	JMP	EOPFCN#			;015A  E9 00 00          turned off: end print job
+ATTRET:
+	RET				;015D  C3
+ATTABT:
+	JMP	ERRXIT#			;015E  E9 00 00          abort program
+
+;------------------------------------------------------------------------------
+;  CONOUT - output to console and, if echo-to-printer is on, to the list
+;  device (LSTOUT)
+;------------------------------------------------------------------------------
+CONOUT::
+	TEST	BYTE 0x88[SI],=0x10	;0161  F6 84 88 00 10    echo to printer on?
+	JE	CONOI			;0166  74 05             no
+	PUSH	CX			;0168  51                save char
+	CALL	LSTOUT#			;0169  E8 00 00          send to the list device
+	POP	CX			;016C  59
+
+;------------------------------------------------------------------------------
+;  CONOI - driver DL=2: output CL
+;------------------------------------------------------------------------------
+CONOI::
+	MOV	DL,=2			;016D  B2 02             op 2 output
+	JMPS	XFRCD			;016F  EB 06
+
+;------------------------------------------------------------------------------
+;  CONSO - driver DL=8 enter error-message mode
+;------------------------------------------------------------------------------
+CONSO::
+	MOV	DL,=8			;0171  B2 08             op 8 error mode on
+	JMPS	XFRCD			;0173  EB 02
+
+;------------------------------------------------------------------------------
+;  CONSI - driver DL=9 exit error-message mode
+;------------------------------------------------------------------------------
+CONSI::
+	MOV	DL,=9			;0175  B2 09             op 9 error mode off
+
+;------------------------------------------------------------------------------
+;  XFRCD - call console driver
+;  ENTRY: DL=op, CL=argument. Console number AL=0x67[SI] (0=none: return
+;  AL=0); BX=&CONAST+3*(AL-1); CH=channel byte; BX=driver entry (TSTUND:
+;  undefined -> return); JMPI BX tail-calls the driver.
+;------------------------------------------------------------------------------
+XFRCD::
+	MOV	AL,0x67[SI]		;0177  8A 44 67          AL = console number
+	TEST	AL,AL			;017A  84 C0
+	JE	XFRRET			;017C  74 19             0: no console
+	DEC	AL			;017E  FE C8             -> index
+	MOV	AH,=0			;0180  B4 00
+	MOV	BX,&CONAST#		;0182  BB 00 00          BX = &CONAST
+	ADD	BX,AX			;0185  01 C3             x3 entry size
+	ADD	BX,AX			;0187  01 C3
+	ADD	BX,AX			;0189  01 C3
+	MOV	CH,[BX]			;018B  8A 2F             CH = channel
+	MOV	BX,1[BX]		;018D  8B 5F 01          BX = driver
+	CALL	TSTUND#			;0190  E8 00 00          driver linked?
+	JE	XFRRET			;0193  74 02
+	JMPI	BX			;0195  FF E3             jump to driver
+XFRRET:
+	RET				;0197  C3
+
+	END

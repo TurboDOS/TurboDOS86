@@ -1,0 +1,110 @@
+;##############################################################################
+;  MEMBER CPS16X_RTCCPS2   (source file CPS16X.O, module RTCCPS2)
+;##############################################################################
+;==============================================================================
+;  MODULE RTCCPS2 - Real-time clock driver for the CPS-16X slave board (8253 timer 2)
+;------------------------------------------------------------------------------
+;  RTCNIT (called by HDWNIT, see NITCPS2) installs CLKISR as 8259A interrupt
+;  request 1 (INTNIT, DL=1) and programs 8253 counter 2 (I/O 0x404; control
+;  register 0x406) in mode 3 (square wave, 16 bit, control byte 0xB6): count
+;  40000 (0x9C40) by default or 50000 (0xC350) when the byte DIVSEL is
+;  non-zero (the shipped default is 1), giving a tick of about 50 Hz: 50000
+;  counts is about 49 Hz for a 2.4576 MHz timer clock and 40000 counts is 50
+;  Hz for a 2.0 MHz clock (clock frequencies inferred). The 8253 sits on the
+;  high data byte of the 16 bit bus (odd addresses), so words are written
+;  with AX and the value in AH.
+;  CLKISR (per tick) counts 50 ticks per second and calls RTCSEC# (Impl.
+;  Guide p5-14), then DLYTIC# (dispatcher tick), sends a specific EOI for IR1
+;  to the 8259A (0x21 to port 0x410) and exits through ISRXIT#
+;  (time-slicing).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x0052 bytes, Data# 0x0002 bytes
+;
+;  PUBLIC SYMBOLS
+;    RTCNIT   Code+0000  Install CLKISR on 8259A IR1 and start 8253 counter 2
+;                           as 50 Hz clock. Called from HDWNIT.
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    DLYTIC#  DSPCHR/DSPSGL: clock tick hook (TICCNT++)
+;    GETSDS#  Set DS to the system data segment (needed by ISRs before
+;              touching system data)
+;    INTNIT#  NITCPS2: install ISR (BX) on 8259A request DL and unmask
+;              it
+;    ISRXIT#  Dispatcher entry for interrupt-service exit
+;              (time-slicing)
+;    RTCSEC#  RTCMGR: advance the clock by one second
+;==============================================================================
+	MODULE	"RTCCPS2"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  DIVSEL - timer divisor select: 0 = count 40000 (0x9C40), non-zero (default
+;  1) = count 50000 (0xC350).
+;------------------------------------------------------------------------------
+DIVSEL:
+	BYTE	1			;0000
+
+;------------------------------------------------------------------------------
+;  SECDIV - tick divider 0..50: RTCSEC# is called when it reaches 0x32.
+;------------------------------------------------------------------------------
+SECDIV:
+	BYTE	0			;0001
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  RTCNIT - clock driver initialisation.
+;  EXIT: ISR installed on IR1, 8253 counter 2 started.
+;------------------------------------------------------------------------------
+RTCNIT::
+	MOV	BX,&CLKISR		;0000  BB 26 00          BX = ISR offset
+	MOV	DL,=1			;0003  B2 01             IR1
+	CALL	INTNIT#			;0005  E8 00 00          install vector 0xE9, unmask IR1
+	MOV	AX,=0xB6B6		;0008  B8 B6 B6          8253 control: counter 2, LSB/MSB, mode 3, binary
+	MOV	DX,=0x406		;000B  BA 06 04          8253 control port (high byte at 0x407)
+	OUT	DX,AX			;000E  EF                write control byte
+	MOV	DX,=0x404		;000F  BA 04 04          8253 counter 2 data port
+	MOV	BX,=0x9C40		;0012  BB 40 9C          divisor 40000
+	TEST	BYTE DIVSEL,=0xFF	;0015  F6 06 00 00 FF    alternate divisor selected?
+	JE	TMRLOAD			;001A  74 03
+	MOV	BX,=0xC350		;001C  BB 50 C3          divisor 50000
+TMRLOAD:
+	MOV	AH,BL			;001F  88 DC             low byte of count
+	OUT	DX,AX			;0021  EF                write count LSB
+	MOV	AH,BH			;0022  88 FC             high byte of count
+	OUT	DX,AX			;0024  EF                write count MSB
+	RET				;0025  C3
+
+;------------------------------------------------------------------------------
+;  CLKISR - timer interrupt service routine (8259A IR1, vector 0xE9).
+;  Saves AX,BX,CX,DX,DS, counts SECDIV up to 50 and calls RTCSEC# once per
+;  second, calls DLYTIC# every tick, sends the end-of-interrupt to the 8259A
+;  and leaves through ISRXIT#.
+;------------------------------------------------------------------------------
+CLKISR:
+	PUSH	AX			;0026  50                save registers
+	PUSH	BX			;0027  53
+	PUSH	CX			;0028  51
+	PUSH	DX			;0029  52
+	PUSH	DS			;002A  1E
+	CALL	GETSDS#			;002B  E8 00 00          DS = system data segment
+	INC	BYTE SECDIV		;002E  FE 06 01 00       count one tick of the second divider
+	CMP	BYTE SECDIV,=0x32	;0032  80 3E 01 00 32    50 ticks = one second?
+	JB	TICK			;0037  72 08             no: skip
+	MOV	BYTE SECDIV,=0		;0039  C6 06 01 00 00    restart the divider
+	CALL	RTCSEC#			;003E  E8 00 00          advance the clock by one second
+TICK:
+	CALL	DLYTIC#			;0041  E8 00 00          dispatcher tick (delay timers)
+	MOV	AL,=0x21		;0044  B0 21             AL = 0x21: specific EOI for IR1
+	MOV	DX,=0x410		;0046  BA 10 04          DX = 8259A command port
+	OUT	DX,AL			;0049  EE                send the EOI
+	POP	DS			;004A  1F                restore registers
+	POP	DX			;004B  5A
+	POP	CX			;004C  59
+	POP	BX			;004D  5B
+	POP	AX			;004E  58
+	JMP	ISRXIT#			;004F  E9 00 00          leave via the dispatcher
+
+	END

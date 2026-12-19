@@ -1,0 +1,69 @@
+;##############################################################################
+;  MEMBER CPS186_RESCPS   (source file CPS186.O, module RESCPS)
+;##############################################################################
+;==============================================================================
+;  MODULE RESCPS - Slave remote-reset detector (SLVRES)
+;------------------------------------------------------------------------------
+;  Used by the CPS slave-board serial drivers when a serial channel is
+;  configured for attention detection (option bit 7 of the baud/mode byte,
+;  T-function 37). Every received character (bit 7 stripped) is passed to
+;  SLVRES; if the same "reset key" is received CNTRES times in a row, the
+;  slave CPU executes CLI/HLT and stops, so that the master can reset and
+;  re-download it (see MCNCPS/DLC86). Defaults: RESKEY = 0x1C
+;  (CTRL-backslash), CNTRES = 4. Both bytes are patch points of this module
+;  (not described in the Implementor's Guide; function inferred from the
+;  code).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x001C bytes, Data# 0x0003 bytes
+;
+;  PUBLIC SYMBOLS
+;    SLVRES   Code+0000  CL = received character (bit 7 clear). If CL =
+;                           RESKEY then RESCNT is incremented and the CPU halts
+;                           (CLI,HLT) when it reaches CNTRES; any other
+;                           character resets RESCNT to 0. Returns AL = new
+;                           RESCNT; destroys AH.
+;    RESKEY   Data+0000  Reset key character (default 0x1C, CTRL-\).
+;    CNTRES   Data+0001  Number of consecutive RESKEY characters that halt
+;                           the slave (default 4).
+;    RESCNT   Data+0002  Run counter of consecutive RESKEY characters
+;                           received (variable, starts 0).
+;==============================================================================
+	MODULE	"RESCPS"
+
+	LOC	Data#
+RESKEY::
+	BYTE	0x1C			;0000
+CNTRES::
+	BYTE	4			;0001
+RESCNT::
+	BYTE	0			;0002
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  SLVRES - count consecutive reset keys; halt the processor after CNTRES of
+;  them.
+;  ENTRY: CL = received character.
+;  EXIT: AL = new RESCNT (not returned if halted).
+;  CALLED BY: SERIO_ receive paths in SPICPS1 (SERIN/SETCH0/1), SERCPS1,
+;  SPDCPS2.
+;------------------------------------------------------------------------------
+SLVRES::
+	MOV	AL,RESKEY		;0000  A0 00 00          AL = reset key
+	CMP	AL,CL			;0003  38 C8             received char = reset key?
+	JE	L000D			;0005  74 06             yes: count it
+	XOR	AL,AL			;0007  30 C0             no: reset the run count
+SETRES:
+	MOV	RESCNT,AL		;0009  A2 02 00          store RESCNT
+	RET				;000C  C3
+L000D:
+	MOV	AL,RESCNT		;000D  A0 02 00          previous run count
+	INC	AL			;0010  FE C0             one more reset key
+	MOV	AH,CNTRES		;0012  8A 26 01 00       AH = CNTRES
+	CMP	AL,AH			;0016  38 E0             not yet CNTRES: store and return
+	JNE	SETRES			;0018  75 EF
+	CLI				;001A  FA                CNTRES keys in a row: stop this CPU
+	HLT				;001B  F4                halt (master will reset the slave)
+
+	END

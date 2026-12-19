@@ -1,0 +1,90 @@
+;==============================================================================
+;  MODULE NETTBL - Network tables (patch-point data)
+;------------------------------------------------------------------------------
+;  Pure data module holding the network configuration of this processor:
+;  DEFDID (default destination), CKTAST (circuit assignment table: 16 entries
+;  of network address + circuit driver CKTDRA..CKTDRP), FWDTBL (message
+;  forwarding table) and NMBCKT (number of circuits actually in use). Used by
+;  NETMGR (circuit processes, message routing/forwarding) and NETSVC/NONFIL.
+;  Edited at system generation (Implementor's Guide 'Network Tables', patch
+;  points p2-22/23, examples p2-4x).
+;  CKTAST entry layout (4 bytes): WORD network address of this processor on
+;  the circuit (circuit i defaults to i*0x100, i.e. high byte = circuit
+;  number), WORD entry address of circuit driver CKTDRx (called with CL=0
+;  receive / CL=1 send, DX=message buffer). Only the first NMBCKT entries are
+;  used; CKTDRx not linked resolve to undefined addresses.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Data# 0x0064 bytes
+;
+;  PUBLIC SYMBOLS
+;    DEFDID   Data+0000  Default network destination ID for requests not tied
+;                           to a drive/queue/printer; in a slave = master's
+;                           address [patch point]
+;    CKTAST   Data+0002  Circuit assignment table: NMBCKT two-word entries
+;                           (network address, circuit driver CKTDRx entry)
+;                           [patch point]
+;    FWDTBL   Data+0042  Network forwarding table: (foreign circuit, domestic
+;                           circuit) byte pairs, terminated by 0xFF; default
+;                           empty [patch point]
+;    NMBCKT   Data+0063  Number of network circuits this processor is
+;                           attached to [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CKTDRA#  Circuit drivers CKTDRx called through CKTAST: CL=0
+;              receive (waits), CL=1 send, DX=&buffer, CH=circuit; AL=0
+;              ok / -1 + DX=crashed processor addr
+;    CKTDRB# 
+;    CKTDRC# 
+;    CKTDRD# 
+;    CKTDRE# 
+;    CKTDRF# 
+;    CKTDRG# 
+;    CKTDRH# 
+;    CKTDRI# 
+;    CKTDRJ# 
+;    CKTDRK# 
+;    CKTDRL# 
+;    CKTDRM# 
+;    CKTDRN# 
+;    CKTDRO# 
+;    CKTDRP# 
+;==============================================================================
+	MODULE	"NETTBL"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  DEFDID - default destination id (word)
+;  Network address used to route requests not tied to a drive, printer or
+;  queue; in a slave normally the master's address. Default 0 = local/none
+;  (?).
+;------------------------------------------------------------------------------
+DEFDID::
+	WORD	0			;0000  default dest id
+
+;------------------------------------------------------------------------------
+;  CKTAST - circuit assignment table (16 x {WORD netaddr, WORD driver})
+;  Entry n = circuit n: default netaddr n*0x100, driver CKTDR(A+n). Patch
+;  point.
+;------------------------------------------------------------------------------
+CKTAST::
+	WORD	0,CKTDRA#,0x100,CKTDRB#,0x200,CKTDRC#,0x300,CKTDRD#	;0002  circuits 0..3 [fixed]
+
+;------------------------------------------------------------------------------
+;  FWDTBL - message forwarding table
+;  Byte pairs (foreign circuit, domestic circuit) for explicit forwarding via
+;  NETFWD, terminated by 0xFF; default all 0xFF = empty (33 bytes).
+;------------------------------------------------------------------------------
+FWDTBL::
+	BYTE	0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF	;0012 [fixed]
+
+;------------------------------------------------------------------------------
+;  NMBCKT - number of network circuits (byte), default 1
+;------------------------------------------------------------------------------
+NMBCKT::
+	BYTE	1			;0063 1 circuit
+
+	END

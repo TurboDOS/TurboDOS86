@@ -1,0 +1,127 @@
+;##############################################################################
+;  MEMBER CPS16X_SOMCPS   (source file CPS16X.O, module SOMCPS)
+;##############################################################################
+;==============================================================================
+;  MODULE SOMCPS - Slave sign-on message with circuit and node number
+;------------------------------------------------------------------------------
+;  Provides the USRSOM patch point (Impl. Guide p4-12: custom sign-on text
+;  terminated by $ and displayed after the normal TurboDOS sign-on) and two
+;  routines that insert decimal numbers into it. SCDCPS (slave circuit
+;  driver) calls PTMCKT/PTMNOD from its initialisation (CKTIN_) with AL =
+;  master circuit number / this slave's node number read from the mailbox, so
+;  the slave prints e.g. "Circuit: 1, Node: 3". The text area is 0x50 zero
+;  bytes (reserved, nothing printed) followed by "\r\nCircuit: " + 3 digit
+;  cells + ", Node: " + 3 digit cells + "$". Unused digit cells stay 0
+;  (leading zeros suppressed).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x0040 bytes, Data# 0x006A bytes
+;
+;  PUBLIC SYMBOLS
+;    PTMCKT   Code+0000  AL = circuit number (0-255): store its decimal
+;                           digits (leading zeros suppressed) into the
+;                           "Circuit:" cell of USRSOM. Preserves DI; destroys
+;                           AX,BX,CX,DX.
+;    PTMNOD   Code+000B  AL = node number (0-255): store its decimal digits
+;                           into the "Node:" cell of USRSOM. Preserves DI;
+;                           destroys AX,BX,CX,DX.
+;    USRSOM   Data+0000  Sign-on message, $ terminated: 80 bytes of zero
+;                           padding, then CR LF "Circuit: nnn, Node: nnn$".
+;==============================================================================
+	MODULE	"SOMCPS"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  USRSOM - sign-on text ($ terminated): 0x00-0x4F zero padding (80 bytes,
+;  patchable), 0x50-0x5A CR LF "Circuit: ", 0x5B-0x5D circuit digit cells,
+;  0x5E-0x65 ", Node: ", 0x66-0x68 node digit cells, 0x69 terminator $.
+;------------------------------------------------------------------------------
+USRSOM::
+	BYTE	0,0,0,0,0,0,0,0		;0000
+	BYTE	0,0,0,0,0,0,0,0		;0008
+	BYTE	0,0,0,0,0,0,0,0		;0010 (zero padding continues)
+	BYTE	0,0,0,0,0,0,0,0		;0018
+	BYTE	0,0,0,0,0,0,0,0		;0020
+	BYTE	0,0,0,0,0,0,0,0		;0028
+	BYTE	0,0,0,0,0,0,0,0		;0030
+	BYTE	0,0,0,0,0,0,0,0		;0038
+	BYTE	0,0,0,0,0,0,0,0		;0040
+	BYTE	0,0,0,0,0,0,0,0		;0048
+	BYTE	"\r\nCircuit: "		;0050
+
+;------------------------------------------------------------------------------
+;  CKTDIG - 3 cells receiving the circuit number digits; followed by the text
+;  ", Node: " (0x5E..0x65).
+;------------------------------------------------------------------------------
+CKTDIG:
+	BYTE	0,"\0\0, Node: "	;005B 3 digit cells, then ", Node: "
+
+;------------------------------------------------------------------------------
+;  NODDIG - 3 cells receiving the node number digits, then the $ terminator
+;  (0x24) of USRSOM.
+;------------------------------------------------------------------------------
+NODDIG:
+	BYTE	0,0,0,0x24		;0066 3 digit cells + terminator $
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  PTMCKT - format AL as decimal at CKTDIG.
+;  ENTRY: AL = value. EXIT: digits stored, DI preserved.
+;------------------------------------------------------------------------------
+PTMCKT::
+	PUSH	DI			;0000  57
+	MOV	DI,&CKTDIG		;0001  BF 5B 00          DI = &digit cell
+	XOR	AH,AH			;0004  30 E4             AX = value (AH = 0)
+	CALL	DECCNV			;0006  E8 0D 00
+	POP	DI			;0009  5F
+	RET				;000A  C3
+
+;------------------------------------------------------------------------------
+;  PTMNOD - format AL as decimal at NODDIG.
+;  ENTRY: AL = value. EXIT: digits stored, DI preserved.
+;------------------------------------------------------------------------------
+PTMNOD::
+	PUSH	DI			;000B  57
+	MOV	DI,&NODDIG		;000C  BF 66 00          DI = &digit cell
+	XOR	AH,AH			;000F  30 E4
+	CALL	DECCNV			;0011  E8 02 00
+	POP	DI			;0014  5F
+	RET				;0015  C3
+
+;------------------------------------------------------------------------------
+;  DECCNV - convert AX (0-255) to up to 3 decimal digits at [DI++].
+;  ENTRY: AX = value, DI = output cell. BL = 0 means "no digit printed yet"
+;  (suppress leading zeros); the units digit is always stored.
+;------------------------------------------------------------------------------
+DECCNV:
+	XOR	BL,BL			;0016  30 DB             BL = leading-zero flag
+	MOV	CX,=0x64		;0018  B9 64 00          divisor 100
+	CALL	DIGIT			;001B  E8 0C 00
+	MOV	CX,=0xA			;001E  B9 0A 00          divisor 10
+	CALL	DIGIT			;0021  E8 06 00
+	MOV	CX,=1			;0024  B9 01 00          divisor 1 (units): always print
+	OR	BL,=0xFF		;0027  80 CB FF          force printing from now on
+
+;------------------------------------------------------------------------------
+;  DIGIT - AX / CX: store quotient as ASCII digit unless it is a leading
+;  zero; remainder (in DX) is moved to AX for the next digit.
+;------------------------------------------------------------------------------
+DIGIT:
+	XOR	DX,DX			;002A  31 D2
+	DIV	CX			;002C  F7 F1             AL = quotient digit, DX = remainder
+	OR	AL,AL			;002E  08 C0             zero digit ...
+	JNE	L0036			;0030  75 04
+	OR	BL,BL			;0032  08 DB             ... and still leading: skip it
+	JE	L003E			;0034  74 08
+L0036:
+	ADD	AL,=0x30		;0036  04 30             make ASCII
+	MOV	[DI],AL			;0038  88 05             store digit
+	INC	DI			;003A  47
+	OR	BL,=0xFF		;003B  80 CB FF          digits are no longer leading
+L003E:
+	XCHG	AX,DX			;003E  92                AX = remainder
+	RET				;003F  C3
+
+	END

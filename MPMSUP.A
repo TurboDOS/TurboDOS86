@@ -1,0 +1,185 @@
+;##############################################################################
+;  MEMBER MPMSUP   (source file MPMSUP.O, module MPMSUP)
+;##############################################################################
+;==============================================================================
+;  MODULE MPMSUP - MPMSUP - MP/M-compatibility C-functions 134-143, 153, 159-161
+;------------------------------------------------------------------------------
+;  Optional module (impl guide p1-10: 'MPMSUP: to support C-fcns 134-143,
+;  153, 160 and 161') called by OSNTRY for the C-function numbers above 0x85
+;  that the kernel does not handle itself (OSNTRY: after the PFNFCN (0x98)
+;  and DT3FCN (0x9B) special cases it does CALL MPMFCN with AL = C-function
+;  number, then uses the returned flags). MPMFCN is therefore a combined
+;  dispatcher/handler: for the single functions it performs them directly
+;  (and returns AL=0, CF=0 so that OSNTRY simply returns), and for the
+;  queue/delay range it returns a table pointer for OSNTRY's own table
+;  dispatch.
+;  Table dispatch: for C-functions 134..142 MPMFCN returns AL = function -
+;  0x86 (0..8), BX = &QTAB and CF = 1 if AL < 9 (CMP AL,9); OSNTRY then does
+;  BX := QTAB[AL] and, unless that is 0 or an undefined external (TSTUND),
+;  jumps to it. QTAB entries: 134 MQFCN (Make Queue), 135 OQFCN (Open Queue),
+;  136 DQFCN (Delete Queue), 137 URQFCN (Read Queue), 138 CRQFCN (Conditional
+;  Read Queue), 139 UWQFCN (Write Queue), 140 CWQFCN (Conditional Write
+;  Queue) - all from the optional queue manager QUEMGR; 141 DLYFCN (Delay: BX
+;  := user DX = ticks, JMP DELAY), 142 DSPFCN (Dispatch: DELAY with 0 ticks =
+;  courtesy dispatch). If QUEMGR is not linked the queue entries are
+;  undefined externals and the call is ignored. C-function 143 (Terminate) is
+;  not in this module (handled in LCLUSR as warm start).
+;  Single functions: 153 GCNFCN (Get Console Number): returns AL = (low byte
+;  of the network address CKTAST + RCNOFF) & RCNMSK, i.e. a console number
+;  derived from the processor's network node address (patch points RCNOFF
+;  default 0 and RCNMSK default 0xFF, impl guide p2-?); the caller's CX slot
+;  (0x53[SI]) is cleared. 159 FLSFCN (MP/M flush list buffer (?)): tail-jumps
+;  to T-function 28 Signal End-of-Print. 160 SLFCN (Set List): saves the user
+;  DL as the list device number LSTDEV (0xFF initially = none). 161 CALFCN
+;  (Conditional Attach List): if a list device was set, issues T-function 27
+;  Get/Set Print Mode with DL = -1 (mode unchanged), CH = -1 (spool drive
+;  unchanged) and DH = LSTDEV + 1 (printer assignment A=1..P=16), i.e. routes
+;  list output to that printer; always returns AL = 0.
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x0066 bytes, Data# 0x0015 bytes
+;
+;  PUBLIC SYMBOLS
+;    MPMFCN   Code+0000  Dispatcher/handler for MP/M C-functions: AL =
+;                           C-function number (called by OSNTRY).
+;                           153/159/160/161: executes the function and returns
+;                           AL=0 (CF=0); 134-142: returns AL = function-0x86, BX
+;                           = &QTAB, CF=1 if in range (OSNTRY then jumps through
+;                           the table); others: AL = out-of-range, CF=0
+;                           (ignored)
+;    RCNOFF   Data+0000  Patch point (BYTE, default 0): offset added to the
+;                           network node address in C-function 153 (Get Console
+;                           Number)
+;    RCNMSK   Data+0001  Patch point (BYTE, default 0xFF): mask ANDed with
+;                           the sum in C-function 153
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CKTAST#  NETTBL: circuit assignment table, 4 bytes per circuit:
+;              byte 0 node number on the circuit, byte 1 circuit
+;              number, word driver entry
+;    CRQFCN#  QUEMGR: C-function 138 Conditional Read Queue
+;    CWQFCN#  QUEMGR: C-function 140 Conditional Write Queue
+;    DELAY#   Delay process: BX=ticks (0 = courtesy dispatch)
+;    DQFCN#   QUEMGR: C-function 136 Delete Queue
+;    MQFCN#   QUEMGR: C-function 134 Make Queue
+;    OQFCN#   QUEMGR: C-function 135 Open Queue
+;    URQFCN#  QUEMGR: C-function 137 Read Queue
+;    UWQFCN#  QUEMGR: C-function 139 Write Queue
+;    XTNTRY#  Recursive kernel entry for T-functions (callable from
+;              inside kernel / USRFCN)
+;==============================================================================
+	MODULE	"MPMSUP"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  RCNOFF (byte, default 0) and RCNMSK (byte, default 0xFF): console-number
+;  derivation (patch points). LSTDEV (Data+2, byte, initial 0xFF): list
+;  device number set by C-function 160, 0xFF = none.
+;------------------------------------------------------------------------------
+RCNOFF::
+	BYTE	0			;0000
+RCNMSK::
+	BYTE	0xFF			;0001
+LSTDEV:
+	BYTE	0xFF			;0002
+
+;------------------------------------------------------------------------------
+;  QTAB - dispatch table for C-functions 134-142 (word entries, index =
+;  function - 134): MQFCN, OQFCN, DQFCN, URQFCN, CRQFCN, UWQFCN, CWQFCN
+;  (QUEMGR), DLYFCN (141), DSPFCN (142). Nine entries.
+;------------------------------------------------------------------------------
+QTAB:
+	WORD	MQFCN#,OQFCN#,DQFCN#,URQFCN#,CRQFCN#,UWQFCN#,CWQFCN#,DLYFCN	;0003
+	WORD	DSPFCN			;0013
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  MPMFCN - see module description.
+;  ENTRY: AL = C-function number, SI = process area.
+;  EXIT: AL = 0/CF=0 after executing 153, 159, 160, 161; otherwise AL =
+;  number - 0x86, BX = &QTAB, CF = (AL < 9).
+;------------------------------------------------------------------------------
+MPMFCN::
+	CMP	AL,=0x99		;0000  3C 99             C-function 153?
+	JE	GCNFCN			;0002  74 20
+	CMP	AL,=0x9F		;0004  3C 9F             C-function 159?
+	JE	FLSFCN			;0006  74 32
+	CMP	AL,=0xA0		;0008  3C A0             C-function 160?
+	JE	SLFCN			;000A  74 33
+	CMP	AL,=0xA1		;000C  3C A1             C-function 161?
+	JE	CALFCN			;000E  74 3D
+	SUB	AL,=0x86		;0010  2C 86             134..142 -> index 0..8
+	MOV	BX,&QTAB		;0012  BB 03 00          BX = &QTAB
+	CMP	AL,=9			;0015  3C 09             CF = 1 if index < 9 (in range)
+	RET				;0017  C3
+
+;------------------------------------------------------------------------------
+;  DLYFCN - C-function 141 Delay: BX := user DX (0x55[SI]) = number of ticks;
+;  JMP DELAY.
+;  DSPFCN (0x1E) - C-function 142 Dispatch: BX := 0; JMP DELAY (0 ticks =
+;  courtesy dispatch).
+;------------------------------------------------------------------------------
+DLYFCN:
+	MOV	BX,0x55[SI]		;0018  8B 5C 55          BX = ticks (user DX)
+	JMP	DELAY#			;001B  E9 00 00          delay process
+DSPFCN:
+	MOV	BX,=0			;001E  BB 00 00          0 ticks = courtesy dispatch
+	JMP	DELAY#			;0021  E9 00 00          delay process
+
+;------------------------------------------------------------------------------
+;  GCNFCN - C-function 153 Get Console Number: 0x53[SI] (user CX) := 0; AL :=
+;  (CKTAST low byte + RCNOFF) AND RCNMSK; 0x4F[SI] := AL; AL := 0.
+;------------------------------------------------------------------------------
+GCNFCN:
+	MOV	WORD 0x53[SI],=0	;0024  C7 44 53 00 00    clear caller's CX
+	MOV	BX,RCNOFF		;0029  8B 1E 00 00       BL = RCNOFF, BH = RCNMSK
+	MOV	AL,CKTAST#		;002D  A0 00 00          network node address (CKTAST low byte)
+	ADD	AL,BL			;0030  00 D8             + offset
+	AND	AL,BH			;0032  20 F8             & mask
+	MOV	0x4F[SI],AL		;0034  88 44 4F          return console number
+	XOR	AL,AL			;0037  30 C0             AL = 0, no error
+	RET				;0039  C3
+
+;------------------------------------------------------------------------------
+;  FLSFCN - C-function 159: CL := 28; tail-jump to XTNTRY = T-function 28
+;  Signal End-of-Print.
+;------------------------------------------------------------------------------
+FLSFCN:
+	MOV	CL,=0x1C		;003A  B1 1C             T-function 28 = Signal End-of-Print
+	JMP	XTNTRY#			;003C  E9 00 00          tail call
+
+;------------------------------------------------------------------------------
+;  SLFCN - C-function 160 Set List: user CX slot := 0; LSTDEV := user DL
+;  (0x55[SI]); AL := 0.
+;------------------------------------------------------------------------------
+SLFCN:
+	MOV	WORD 0x53[SI],=0	;003F  C7 44 53 00 00    clear caller's CX
+	MOV	AL,0x55[SI]		;0044  8A 44 55          user DL = list device
+	MOV	LSTDEV,AL		;0047  A2 02 00          remember it
+	XOR	AL,AL			;004A  30 C0             AL = 0
+	RET				;004C  C3
+
+;------------------------------------------------------------------------------
+;  CALFCN - C-function 161 Conditional Attach List: user CX slot := 0; DH :=
+;  LSTDEV + 1; if no list device (LSTDEV = 0xFF -> DH = 0) return; else DL :=
+;  -1, CH := -1, T-function 27 (Get/Set Print Mode) assigns printer DH; AL :=
+;  0.
+;------------------------------------------------------------------------------
+CALFCN:
+	MOV	WORD 0x53[SI],=0	;004D  C7 44 53 00 00    clear caller's CX
+	MOV	DH,LSTDEV		;0052  8A 36 02 00       DH = list device + 1
+	INC	DH			;0056  FE C6             0xFF + 1 = 0: none set
+	JE	CALRET			;0058  74 0B
+	MOV	DL,=0xFF		;005A  B2 FF             DL = -1: print mode unchanged
+	MOV	CH,=0xFF		;005C  B5 FF             CH = -1: spool drive unchanged
+	MOV	CL,=0x1B		;005E  B1 1B             T-function 27 Get/Set Print Mode
+	CALL	XTNTRY#			;0060  E8 00 00          assign list device as printer
+	XOR	AL,AL			;0063  30 C0             AL = 0
+CALRET:
+	RET				;0065  C3
+
+	END

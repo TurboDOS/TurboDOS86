@@ -1,0 +1,940 @@
+;==============================================================================
+;  MODULE MEMMGR - Memory manager
+;------------------------------------------------------------------------------
+;  Two independent allocators live in this module. (1) The KERNEL HEAP:
+;  ALLOC/DEALOC (T-functions 3/4) hand out small byte segments for buffers,
+;  queues, locks, process areas, etc. from the 'dynamic workspace' that sits
+;  in the system data segment immediately above the resident (size OSMLEN
+;  paragraphs, optionally capped by OSMTOP). Segments are carved downward
+;  from the top of that area; every segment is preceded by a length word;
+;  freed segments are kept on a doubly linked free list (head FREELST),
+;  coalesced with neighbours, and re-absorbed into the untouched area if they
+;  touch it (impl guide p4-2: best-fit, concatenation of neighbours).
+;  (2) The TPA ALLOCATOR: C-functions 53-58 manage the remaining
+;  paragraph-granular main memory (the regions described by the MEMTBL table,
+;  minus the resident and dynamic workspace) with five-byte Memory Control
+;  Blocks (MCB: +0 base paragraph, +2 length in paragraphs, +4 ext byte; pgmr
+;  C-function 53-57). Two 8-entry tables of 5-byte MCB-like entries are kept:
+;  TPAFREE (free regions, ext 0) and TPAUSED (allocated regions, ext =
+;  ownership level at time of allocation). The level byte MOBYTE is bumped by
+;  INCMOB/DECMOB around program loads (PGMLOD) so that when a program
+;  terminates the memory of its descendants can be released (C-function 57
+;  with ext=-1).
+;  MEMNIT (cold start, called from SYSNIT) subtracts the resident image and
+;  the dynamic workspace from the first MEMTBL region and sets the heap
+;  limits. The heap pool bounds are in bytes relative to the data segment:
+;  HEAPBOT = EndData (first free byte after the data), HEAPTOP = current
+;  lower end of the never-allocated area (it moves down as ALLOC carves from
+;  the top and up again when DEALOC returns a top-most block).
+;  Register interface summary: ALLOC: BX=size -> BX=&segment, AL=0 ok / FF no
+;  memory. DEALOC: BX=&segment, AL=0. C-functions use DS:DX=&MCB (caller's
+;  registers saved in the process area, see STRUCTURES.md); AL result in
+;  0x4F[SI] (0=ok, FF=failed).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x048D bytes, Data# 0x006B bytes
+;
+;  PUBLIC SYMBOLS
+;    MEMNIT   Code+0000  Cold-start init (called by SYSNIT, no registers):
+;                           shrinks MEMTBL region 0 by the resident image +
+;                           dynamic workspace and initialises HEAPBOT/HEAPTOP
+;    AMFCN    Code+0060  T-function 3 Allocate Memory: DX=size ->
+;                           BX=&segment, AL=0/FF (OSNTRY dispatch). Thin wrapper
+;                           over ALLOC; only for resident processes
+;    ALLOC    Code+006D  Allocate heap segment: BX=size in bytes (min 4) ->
+;                           BX=&segment (length word at -2[BX], not zeroed),
+;                           AL=0 ok / AL=FF no memory. Best fit from free list,
+;                           else carve from the top of the virgin area. Destroys
+;                           AX,CX,DX
+;    DMFCN    Code+00F8  T-function 4 Deallocate Memory: DX=&segment from
+;                           T-function 3 (OSNTRY dispatch). Thin wrapper over
+;                           DEALOC
+;    DEALOC   Code+00FB  Deallocate heap segment: BX=&segment returned by
+;                           ALLOC. Coalesces with free neighbours, returns space
+;                           to the virgin area if it touches it. AL=0. Destroys
+;                           AX,BX,DX
+;    RRMFCN   Code+0172  C-function 53 Allocate Maximum Memory: DS:DX=&MCB;
+;                           allocates largest free region <= MCB-Length (from
+;                           the top of the region), returns base+length,
+;                           MCB-Ext:=1; AL=0/FF
+;    RAMFCN   Code+017D  C-function 54 Allocate Absolute Maximum Memory:
+;                           DS:DX=&MCB; largest free region starting at MCB-Base
+;                           and <= MCB-Length; length returned; AL=0/FF
+;    ARMFCN   Code+0188  C-function 55 Allocate Memory: DS:DX=&MCB; allocates
+;                           exactly MCB-Length paragraphs (best fit), returns
+;                           MCB-Base; AL=0/FF
+;    AAMFCN   Code+0191  C-function 56 Allocate Absolute Memory: DS:DX=&MCB;
+;                           allocates MCB-Length paragraphs at MCB-Base exactly;
+;                           AL=0/FF
+;    FMSFCN   Code+0232  C-function 57 Free Memory: DS:DX=&MCB; MCB-Ext=0
+;                           frees just the named region, -1 frees all memory of
+;                           the calling program's descendants; AL=0/FF
+;    FAMFCN   Code+02FB  C-function 58 Free All Memory: clears both TPA
+;                           tables and re-creates the free table from MEMTBL
+;                           (done at warm start)
+;    INCMOB   Code+0483  Increment memory-ownership level MOBYTE (called by
+;                           PGMLOD before loading a child program)
+;    DECMOB   Code+0488  Decrement memory-ownership level MOBYTE (called by
+;                           PGMLOD after a child program ends)
+;    OSMLEN   Data+0000  Length (paragraphs) of dynamic workspace above the
+;                           resident (default 128 = 2K) [patch point]
+;    OSMTOP   Data+0002  Absolute upper bound (paragraph) for the dynamic
+;                           workspace; 0 = none [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    EndCode# TLINK-defined: byte length of the Code segment (used to
+;              place the data segment after the code)
+;    EndData# TLINK-defined: byte length of this image's Data segment
+;              (first free byte of the data segment = bottom of the
+;              dynamic workspace)
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LNKBEG#  Link node at BEGINNING of list: BX=&list head, DX=&node
+;    MEMTBL#  memory table (patch point), returned by GETSEGB
+;    Mod8080# TLINK-defined: non-zero if an 8080 emulation module is
+;              linked; then the data segment is not placed after the
+;              code and EndCode is not added
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;==============================================================================
+	MODULE	"MEMMGR"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  OSMLEN - patch point: paragraphs reserved for the dynamic workspace above
+;  the resident. Default in this build 0x100 paragraphs (4K); other manual
+;  text suggests 128 (2K) as the nominal default. Impl guide patch points.
+;------------------------------------------------------------------------------
+OSMLEN::
+	WORD	0x100			;0000
+
+;------------------------------------------------------------------------------
+;  OSMTOP - patch point: absolute paragraph ceiling for the dynamic
+;  workspace; 0 = no ceiling. MEMNIT limits the workspace end to it.
+;------------------------------------------------------------------------------
+OSMTOP::
+	WORD	0			;0002
+
+;------------------------------------------------------------------------------
+;  FREELST - head of the heap free list (forward,back pointers, initialised
+;  empty = points to itself). Nodes are the free segments themselves: their
+;  first 2 words are the list linkage; the word at -2 is the block length
+;  including the length word.
+;------------------------------------------------------------------------------
+FREELST:
+	WORD	FREELST,FREELST		;0004
+
+;------------------------------------------------------------------------------
+;  HEAPBOT - lowest byte of the dynamic workspace (= EndData, data offset).
+;  ALLOC from virgin space fails if it would go below this.
+;------------------------------------------------------------------------------
+HEAPBOT:
+	WORD	0			;0008
+
+;------------------------------------------------------------------------------
+;  HEAPTOP - offset of the lowest never-allocated byte boundary: the virgin
+;  area is HEAPBOT..HEAPTOP; ALLOC carves downward from here and DEALOC of a
+;  block that touches it returns the block. Initial value set by MEMNIT =
+;  EndData + workspace bytes (0xFFFF if that wraps to 0).
+;------------------------------------------------------------------------------
+HEAPTOP:
+	WORD	0			;000A
+
+;------------------------------------------------------------------------------
+;  REQSIZ - requested size of the current ALLOC (min 4); temp
+;------------------------------------------------------------------------------
+REQSIZ:
+	WORD	0			;000C
+
+;------------------------------------------------------------------------------
+;  BESTBLK - best-fit candidate (ALLOC) / block being freed (DEALOC); also
+;  candidate region entry in the TPA search
+;------------------------------------------------------------------------------
+BESTBLK:
+	WORD	0			;000E
+
+;------------------------------------------------------------------------------
+;  BESTDIF - smallest leftover (ALLOC) or best slack/shortfall in paragraphs
+;  (TPA search); init -1 / 0
+;------------------------------------------------------------------------------
+BESTDIF:
+	WORD	0			;0010
+
+;------------------------------------------------------------------------------
+;  EMPTYSL - first empty slot found by ADDRGN (0 = none)
+;------------------------------------------------------------------------------
+EMPTYSL:
+	WORD	0			;0012
+
+;------------------------------------------------------------------------------
+;  FITSTAT - state of the TPA region search: 0 none found, 1 only partial fit
+;  (shorter than requested) found, FF full fit found
+;------------------------------------------------------------------------------
+FITSTAT:
+	BYTE	0			;0014
+
+;------------------------------------------------------------------------------
+;  MOBYTE - memory-ownership level byte (?: name inferred from
+;  INCMOB/DECMOB). Tag stored in the ext byte of every allocated TPA region;
+;  incremented per program nesting by PGMLOD.
+;------------------------------------------------------------------------------
+MOBYTE:
+	BYTE	0			;0015
+
+;------------------------------------------------------------------------------
+;  TPAFREE - table of 8 free TPA regions, 5 bytes each: +0 base paragraph, +2
+;  length (paragraphs; 0 = empty slot), +4 ext (0). Adjacent entries with the
+;  same ext are merged by ADDRGN. Filled from MEMTBL by FAMFCN.
+;------------------------------------------------------------------------------
+TPAFREE:
+	RES	0x28			;0016
+
+;------------------------------------------------------------------------------
+;  TPAUSED - table of 8 allocated TPA regions, same 5-byte layout; ext =
+;  owner level (MOBYTE at allocation time).
+;------------------------------------------------------------------------------
+TPAUSED:
+	RES	0x28			;003E
+
+;------------------------------------------------------------------------------
+;  WRKMCB - system-side copy of the caller's 5-byte MCB (base word, length
+;  word at +2) ; WRKEXT is its ext byte at +4
+;------------------------------------------------------------------------------
+WRKMCB:
+	RES	4			;0066
+WRKEXT:
+	RES	1			;006A
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  MEMNIT - cold-start initialisation of the memory manager (called from
+;  SYSNIT).
+;  ENTRY: DS = system data segment. EXIT: MEMTBL region 0 reduced,
+;  HEAPBOT/HEAPTOP set.
+;  NOTES: 1) HEAPBOT := EndData. 2) paragraphs to remove from region 0 =
+;  EndData/16 (+ EndCode/16 unless Mod8080: the code segment lies below the
+;  data). 3) workspace end = MEMTBL base + OSMLEN, capped by OSMTOP, and
+;  capped so the data segment does not exceed 64K (0x1000 paragraphs from
+;  DS). 4) the workspace paragraphs are also removed from region 0 so the TPA
+;  never overlaps it. 5) HEAPTOP := EndData + workspace bytes (FFFF if that
+;  wraps).
+;------------------------------------------------------------------------------
+MEMNIT::
+	MOV	AX,&EndData#		;0000  B8 00 00          HEAPBOT = end of data segment image
+	MOV	HEAPBOT,AX		;0003  A3 08 00
+	MOV	CL,=4			;0006  B1 04             AX = data bytes / 16 = paragraphs
+	SHR	AX,CL			;0008  D3 E8
+	MOV	CX,&Mod8080#		;000A  B9 00 00          8080 emulation present? then data not after code
+	TEST	CX,CX			;000D  85 C9
+	JNE	L001A			;000F  75 09
+	MOV	DX,&EndCode#		;0011  BA 00 00          paragraphs of the code segment
+	MOV	CL,=4			;0014  B1 04
+	SHR	DX,CL			;0016  D3 EA
+	ADD	AX,DX			;0018  01 D0
+L001A:
+	CALL	SHRNK0			;001A  E8 3A 00          remove resident from MEMTBL region 0
+	MOV	AX,MEMTBL#+1		;001D  A1 01 00          AX = region 0 base paragraph
+	ADD	AX,OSMLEN		;0020  03 06 00 00       + OSMLEN = end of workspace
+	CMP	WORD OSMTOP,=0		;0024  83 3E 02 00 00    OSMTOP given and below end?
+	JE	L0034			;0029  74 09
+	CMP	OSMTOP,AX		;002B  39 06 02 00
+	JAE	L0034			;002F  73 03
+	MOV	AX,OSMTOP		;0031  A1 02 00          limit workspace end to OSMTOP
+L0034:
+	MOV	CX,DS			;0034  8C D9             CX = paras from DS to workspace end
+	NEG	CX			;0036  F7 D9
+	ADD	CX,AX			;0038  01 C1
+	SUB	CX,=0x1000		;003A  81 E9 00 10       more than 64K (0x1000 paras)?
+	JB	L0042			;003E  72 02
+	SUB	AX,CX			;0040  29 C8             clip so data segment stays within 64K
+L0042:
+	SUB	AX,MEMTBL#+1		;0042  2B 06 01 00       AX = workspace paragraphs
+	CALL	SHRNK0			;0046  E8 0E 00          remove workspace from region 0 as well
+	MOV	CL,=4			;0049  B1 04
+	SHL	AX,CL			;004B  D3 E0             to bytes
+	ADD	AX,&EndData#		;004D  05 00 00          HEAPTOP = EndData + workspace bytes
+	JNE	L0053			;0050  75 01
+	DEC	AX			;0052  48                64K wrap -> FFFF
+L0053:
+	MOV	HEAPTOP,AX		;0053  A3 0A 00          set top of virgin area
+	RET				;0056  C3
+
+;------------------------------------------------------------------------------
+;  SHRNK0 - MEMTBL region 0 := region 0 minus AX paragraphs at its start.
+;  ENTRY: AX = paragraphs. EXIT: base += AX, length -= AX (MEMTBL+1,
+;  MEMTBL+3).
+;------------------------------------------------------------------------------
+SHRNK0:
+	MOV	BX,&MEMTBL#+1		;0057  BB 01 00          BX = &region 0 base
+	ADD	[BX],AX			;005A  01 07             base += AX
+	SUB	2[BX],AX		;005C  29 47 02          length -= AX
+	RET				;005F  C3
+
+;------------------------------------------------------------------------------
+;  AMFCN - T-function 3: DX (saved at 0x55[SI]) = size; calls ALLOC; returns
+;  BX (0x51[SI]) = &segment and AL (0x4F[SI]) = result.
+;------------------------------------------------------------------------------
+AMFCN::
+	MOV	BX,0x55[SI]		;0060  8B 5C 55          T3: DX = size
+	CALL	ALLOC			;0063  E8 07 00
+	MOV	0x51[SI],BX		;0066  89 5C 51          return BX = &segment
+	MOV	0x4F[SI],AL		;0069  88 44 4F          AL = result
+	RET				;006C  C3
+
+;------------------------------------------------------------------------------
+;  ALLOC - allocate a heap segment (impl guide p4-2).
+;  ENTRY: BX = size in bytes. EXIT: AL=0, BX=&segment (a length word precedes
+;  it at -2[BX]; size field = request+2, min 4+2) ; AL=FF if no memory (BX
+;  undefined).
+;  NOTES: pass 1 scans FREELST for the best-fitting free block (smallest
+;  leftover): an exact fit is unlinked and returned; otherwise the allocation
+;  is cut from the high end of the free block (leftover < 6 bytes -> whole
+;  block is taken). If nothing fits, the segment is taken from the virgin
+;  area just below HEAPTOP (fails if it would go below HEAPBOT). Memory is
+;  not zeroed. Not reentrant by itself: callers run with the dispatcher
+;  disabled/in the kernel (?).
+;  CALLERS: BUFMGR CMDINT DOMGR DSPCHR DSPOOL FFOMGR FILLOK NETMGR NETSVC
+;  SPOOLR (xref).
+;------------------------------------------------------------------------------
+ALLOC::
+	MOV	REQSIZ,BX		;006D  89 1E 0C 00       remember size
+	MOV	DX,=4			;0071  BA 04 00          min size 4 (room for list links)
+	SUB	BX,DX			;0074  29 D3
+	JAE	L007C			;0076  73 04
+	MOV	REQSIZ,DX		;0078  89 16 0C 00
+L007C:
+	MOV	WORD BESTDIF,=-1	;007C  C7 06 10 00 FF FF BESTDIF = -1 (no candidate yet)
+	MOV	WORD BESTBLK,=0		;0082  C7 06 0E 00 00 00 BESTBLK = none
+	MOV	BX,&FREELST		;0088  BB 04 00          scan free list
+FRELP:
+	MOV	BX,[BX]			;008B  8B 1F
+	CMP	BX,&FREELST		;008D  81 FB 04 00
+	JE	FRENDF			;0091  74 1E
+	MOV	DX,-2[BX]		;0093  8B 57 FE          DX = length of this free block
+	MOV	AX,REQSIZ		;0096  A1 0C 00          AX = request + 2 (length word)
+	INC	AX			;0099  40
+	INC	AX			;009A  40
+	SUB	DX,AX			;009B  29 C2             DX = leftover
+	JE	TAKEBLK			;009D  74 2F             exact fit
+	JB	FRELP			;009F  72 EA             too small
+	CMP	BESTDIF,DX		;00A1  39 16 10 00       worse than best so far?
+	JB	FRELP			;00A5  72 E4
+	MOV	BESTDIF,DX		;00A7  89 16 10 00       new best-fit candidate
+	MOV	BESTBLK,BX		;00AB  89 1E 0E 00
+	JMPS	FRELP			;00AF  EB DA
+FRENDF:
+	MOV	BX,BESTBLK		;00B1  8B 1E 0E 00       candidate chosen?
+	TEST	BX,BX			;00B5  85 DB
+	JE	VIRGIN			;00B7  74 1D             none: use virgin area
+	MOV	AX,BESTDIF		;00B9  A1 10 00          AX = leftover of candidate
+	CMP	AX,=6			;00BC  3D 06 00          remainder < 6: take whole block
+	JB	TAKEBLK			;00BF  72 0D
+	MOV	-2[BX],AX		;00C1  89 47 FE          shrink free block to the remainder
+	ADD	BX,AX			;00C4  01 C3             BX = new segment (top part of block)
+	MOV	DX,REQSIZ		;00C6  8B 16 0C 00       DX = total length incl. length word
+	INC	DX			;00CA  42
+	INC	DX			;00CB  42
+	JMPS	SETLEN			;00CC  EB 24
+TAKEBLK:
+	CALL	UNLINK#			;00CE  E8 00 00          unlink the free block (exact fit)
+	MOV	BX,DX			;00D1  89 D3             BX = &segment (DX from UNLINK)
+	XOR	AL,AL			;00D3  30 C0
+	RET				;00D5  C3
+VIRGIN:
+	MOV	BX,HEAPTOP		;00D6  8B 1E 0A 00       BX = HEAPTOP
+	MOV	DX,REQSIZ		;00DA  8B 16 0C 00
+	INC	DX			;00DE  42
+	INC	DX			;00DF  42
+	SUB	BX,DX			;00E0  29 D3             HEAPTOP - needed bytes
+	MOV	AL,=0xFF		;00E2  B0 FF             AL = FF in case of failure
+	JB	ALLRET			;00E4  72 11
+	CMP	BX,HEAPBOT		;00E6  3B 1E 08 00       below HEAPBOT -> out of memory
+	JB	ALLRET			;00EA  72 0B
+	MOV	HEAPTOP,BX		;00EC  89 1E 0A 00       new HEAPTOP
+	INC	BX			;00F0  43
+	INC	BX			;00F1  43
+SETLEN:
+	MOV	-2[BX],DX		;00F2  89 57 FE          store length word before the segment
+	XOR	AL,AL			;00F5  30 C0
+ALLRET:
+	RET				;00F7  C3
+
+;------------------------------------------------------------------------------
+;  DMFCN - T-function 4: DX (0x55[SI]) = &segment; falls into DEALOC.
+;------------------------------------------------------------------------------
+DMFCN::
+	MOV	BX,0x55[SI]		;00F8  8B 5C 55
+
+;------------------------------------------------------------------------------
+;  DEALOC - deallocate a heap segment.
+;  ENTRY: BX = &segment (as returned by ALLOC). EXIT: AL=0.
+;  NOTES: loop 1 merges with any free block that immediately follows or
+;  precedes it (unlinking the neighbour and restarting) so that the free list
+;  holds maximal blocks; the final block is linked at the head of FREELST.
+;  Loop 2 then checks every free block; one that ends exactly at HEAPTOP
+;  (virgin area boundary) is merged back into the virgin area (HEAPTOP +=
+;  length) and unlinked, repeating until none touch. Invalid pointers corrupt
+;  the heap (no validation).
+;------------------------------------------------------------------------------
+DEALOC::
+	MOV	BESTBLK,BX		;00FB  89 1E 0E 00       BESTBLK = segment being freed
+	MOV	DX,-2[BX]		;00FF  8B 57 FE          DX = its length
+MRGSCN:
+	MOV	BX,FREELST		;0102  8B 1E 04 00       scan free list for neighbours
+MRGLP:
+	CMP	BX,&FREELST		;0106  81 FB 04 00
+	JE	LNKFRE			;010A  74 35
+	MOV	AX,BESTBLK		;010C  A1 0E 00          AX = end of the freed segment
+	ADD	AX,DX			;010F  01 D0
+	CMP	AX,BX			;0111  39 D8             a free block starts there?
+	JE	MRGNXT			;0113  74 0F
+	MOV	AX,-2[BX]		;0115  8B 47 FE          AX = end of this free block
+	ADD	AX,BX			;0118  01 D8
+	CMP	AX,BESTBLK		;011A  3B 06 0E 00       ends where the freed segment starts?
+	JE	MRGPRV			;011E  74 15
+	MOV	BX,[BX]			;0120  8B 1F
+	JMPS	MRGLP			;0122  EB E2
+MRGNXT:
+	ADD	DX,-2[BX]		;0124  03 57 FE          free block follows: absorb its length
+	PUSH	DX			;0127  52
+	CALL	UNLINK#			;0128  E8 00 00          unlink it
+	POP	DX			;012B  5A
+	MOV	BX,BESTBLK		;012C  8B 1E 0E 00       update length word of freed segment
+	MOV	-2[BX],DX		;0130  89 57 FE
+	JMPS	MRGSCN			;0133  EB CD
+MRGPRV:
+	PUSH	DX			;0135  52                free block precedes: unlink it
+	CALL	UNLINK#			;0136  E8 00 00          Unlink node from its list: BX=&node (no search needed, doubly linked)
+	MOV	BX,DX			;0139  89 D3             BX = the preceding block
+	POP	DX			;013B  5A
+	ADD	-2[BX],DX		;013C  01 57 FE          it absorbs freed length; retry with it
+	JMPS	DEALOC			;013F  EB BA
+LNKFRE:
+	MOV	DX,BESTBLK		;0141  8B 16 0E 00       no more neighbours: link at head of free list
+	MOV	BX,&FREELST		;0145  BB 04 00          BX = &FREELST
+	CALL	LNKBEG#			;0148  E8 00 00          Link node at BEGINNING of list: BX=&list head, DX=&node
+TOPSCN:
+	MOV	BX,FREELST		;014B  8B 1E 04 00       does any free block touch the virgin area?
+TOPLP:
+	CMP	BX,&FREELST		;014F  81 FB 04 00
+	JE	DEARET			;0153  74 1A
+	MOV	AX,BX			;0155  89 D8             AX = block start (length word)
+	DEC	AX			;0157  48
+	DEC	AX			;0158  48
+	CMP	AX,HEAPTOP		;0159  3B 06 0A 00       = HEAPTOP?
+	JE	TOPMRG			;015D  74 04
+	MOV	BX,[BX]			;015F  8B 1F
+	JMPS	TOPLP			;0161  EB EC
+TOPMRG:
+	MOV	AX,-2[BX]		;0163  8B 47 FE          absorb block into virgin area
+	ADD	HEAPTOP,AX		;0166  01 06 0A 00       HEAPTOP += length
+	CALL	UNLINK#			;016A  E8 00 00          unlink the block
+	JMPS	TOPSCN			;016D  EB DC
+DEARET:
+	XOR	AL,AL			;016F  30 C0             AL = 0
+	RET				;0171  C3
+
+;------------------------------------------------------------------------------
+;  RRMFCN - C-function 53 Allocate Maximum Memory (relative, BP=0). Find
+;  largest region <= request; on success carve it from the top of the best
+;  free region.
+;------------------------------------------------------------------------------
+RRMFCN::
+	MOV	BP,=0			;0172  BD 00 00          BP=0 relative
+	CALL	TPAMAX			;0175  E8 22 00          search free TPA regions (max)
+	TEST	AL,AL			;0178  84 C0
+	JNE	ALLTOP			;017A  75 56             found -> allocate from top
+	RET				;017C  C3
+
+;------------------------------------------------------------------------------
+;  RAMFCN - C-function 54 Allocate Absolute Maximum Memory (BP=1: region must
+;  start at MCB-Base).
+;------------------------------------------------------------------------------
+RAMFCN::
+	MOV	BP,=1			;017D  BD 01 00          BP=1 absolute
+	CALL	TPAMAX			;0180  E8 17 00
+	TEST	AL,AL			;0183  84 C0
+	JNE	ALLABS			;0185  75 61             found -> allocate at MCB-Base
+	RET				;0187  C3
+
+;------------------------------------------------------------------------------
+;  ARMFCN - C-function 55 Allocate Memory (BP=0): exact length or fail.
+;------------------------------------------------------------------------------
+ARMFCN::
+	MOV	BP,=0			;0188  BD 00 00          BP=0
+	CALL	TPAEXC			;018B  E8 33 00          search (exact)
+	JE	ALLTOP			;018E  74 42
+	RET				;0190  C3
+
+;------------------------------------------------------------------------------
+;  AAMFCN - C-function 56 Allocate Absolute Memory (BP=1): exact length at
+;  exact base or fail.
+;------------------------------------------------------------------------------
+AAMFCN::
+	MOV	BP,=1			;0191  BD 01 00          BP=1
+	CALL	TPAEXC			;0194  E8 2A 00
+	JE	ALLABS			;0197  74 4F
+	RET				;0199  C3
+
+;------------------------------------------------------------------------------
+;  TPAMAX - search for the 'maximum' variants: like FNDFRE but accepts a
+;  partial fit.
+;  ENTRY: BP=0 relative /1 absolute; DS:DX MCB at 0x55/0x5D[SI]. EXIT: AL=0
+;  and 0x4F[SI]=FF if nothing; else AL=FF, BX=region entry in TPAFREE,
+;  DX=WRKMCB with MCB-Length reduced to what is available, WRKEXT:=1.
+;------------------------------------------------------------------------------
+TPAMAX:
+	MOV	WORD 0x53[SI],=0	;019A  C7 44 53 00 00    clear saved CX slot
+	CALL	FNDFRE			;019F  E8 F8 01          find a fitting free region
+	TEST	AL,AL			;01A2  84 C0             none?
+	JE	TPAFAIL			;01A4  74 16
+	XCHG	BX,DX			;01A6  87 DA             BX = WRKMCB, DX = region entry
+	INC	AL			;01A8  FE C0             AL: FF full, 1 partial
+	JE	L01B2			;01AA  74 06             full fit: keep length
+	MOV	AX,BESTDIF		;01AC  A1 10 00          partial: AX = shortfall
+	SUB	2[BX],AX		;01AF  29 47 02          reduce MCB-Length by shortfall
+L01B2:
+	MOV	BYTE WRKEXT,=1		;01B2  C6 06 6A 00 01    MCB-Ext := 1 (as defined for C-function 53)
+	XCHG	BX,DX			;01B7  87 DA
+	MOV	AL,=0xFF		;01B9  B0 FF             AL=FF: found
+	RET				;01BB  C3
+TPAFAIL:
+	MOV	BYTE 0x4F[SI],=0xFF	;01BC  C6 44 4F FF       AL result = -1
+	RET				;01C0  C3
+
+;------------------------------------------------------------------------------
+;  TPAEXC - search for the exact-size variants: calls FNDFRE; AL=FF (full
+;  fit) -> ZF=1 return (caller allocates), else 0x4F[SI]:=FF and ZF=0.
+;------------------------------------------------------------------------------
+TPAEXC:
+	MOV	WORD 0x53[SI],=0	;01C1  C7 44 53 00 00    clear saved CX slot
+	CALL	FNDFRE			;01C6  E8 D1 01          find exact fit
+	INC	AL			;01C9  FE C0             only AL=FF acceptable
+	JE	TPARET			;01CB  74 04
+	MOV	BYTE 0x4F[SI],=0xFF	;01CD  C6 44 4F FF       else error
+TPARET:
+	RET				;01D1  C3
+
+;------------------------------------------------------------------------------
+;  ALLTOP - relative allocation: take the region from the TOP of free entry
+;  BX (new base = entry end - length), shrink the entry, then ADDUSD.
+;------------------------------------------------------------------------------
+ALLTOP:
+	MOV	AX,[BX]			;01D2  8B 07             AX = region end
+	ADD	AX,2[BX]		;01D4  03 47 02          + length
+	XCHG	BX,DX			;01D7  87 DA             BX = WRKMCB
+	SUB	AX,2[BX]		;01D9  2B 47 02          minus request length = new base
+	MOV	[BX],AX			;01DC  89 07             WRKMCB base := top part of region
+	MOV	AX,2[BX]		;01DE  8B 47 02          AX = allocated length
+	XCHG	BX,DX			;01E1  87 DA             BX = region entry
+	SUB	2[BX],AX		;01E3  29 47 02          region shrinks by that much
+	JMPS	ADDUSD			;01E6  EB 41
+
+;------------------------------------------------------------------------------
+;  ALLABS - absolute allocation: split free entry BX into leading remnant
+;  (shrunk in place), allocated middle (WRKMCB) and trailing remnant
+;  (re-added to TPAFREE with ext 0), then ADDUSD.
+;------------------------------------------------------------------------------
+ALLABS:
+	MOV	CX,[BX]			;01E8  8B 0F             CX = end of region
+	ADD	CX,2[BX]		;01EA  03 4F 02
+	XCHG	BX,DX			;01ED  87 DA             BX = WRKMCB
+	MOV	AX,[BX]			;01EF  8B 07             AX = wanted base
+	XCHG	BX,DX			;01F1  87 DA
+	SUB	AX,[BX]			;01F3  2B 07             AX = leading remnant length
+	MOV	2[BX],AX		;01F5  89 47 02          region entry length := remnant
+	MOV	BX,DX			;01F8  89 D3             BX = WRKMCB (save it)
+	PUSH	[BX]			;01FA  FF 37             save base
+	PUSH	2[BX]			;01FC  FF 77 02          save length
+	MOV	AX,[BX]			;01FF  8B 07
+	ADD	AX,2[BX]		;0201  03 47 02          base := end of wanted block
+	MOV	[BX],AX			;0204  89 07
+	SUB	CX,AX			;0206  29 C1             CX = trailing remnant length
+	MOV	2[BX],CX		;0208  89 4F 02          WRKMCB = trailing remnant
+	PUSH	BX			;020B  53
+	MOV	AL,MOBYTE		;020C  A0 15 00          save MOBYTE; free regions have ext 0
+	PUSH	AX			;020F  50
+	MOV	BYTE MOBYTE,=0		;0210  C6 06 15 00 00    MOBYTE := 0
+	MOV	DX,BX			;0215  89 DA
+	MOV	BX,&TPAFREE		;0217  BB 16 00          BX = TPAFREE
+	CALL	ADDRGN			;021A  E8 12 01          add trailing remnant to free table
+	POP	AX			;021D  58
+	MOV	MOBYTE,AL		;021E  A2 15 00          restore MOBYTE
+	POP	BX			;0221  5B
+	POP	2[BX]			;0222  8F 47 02          restore the real MCB
+	POP	[BX]			;0225  8F 07
+	MOV	DX,BX			;0227  89 DA
+
+;------------------------------------------------------------------------------
+;  ADDUSD - add WRKMCB to TPAUSED (ext = MOBYTE) and return it to the
+;  caller's MCB (PUTMCB).
+;------------------------------------------------------------------------------
+ADDUSD:
+	MOV	BX,&TPAUSED		;0229  BB 3E 00          BX = TPAUSED
+	CALL	ADDRGN			;022C  E8 00 01          record allocated region
+	JMP	PUTMCB			;022F  E9 39 02          return MCB to caller
+
+;------------------------------------------------------------------------------
+;  FMSFND - C-function 57 Free Memory. The level of the caller is found as
+;  the TPAUSED entry that contains the MCB's own address (DS:DX as
+;  paragraph); then either frees all regions owned by deeper levels
+;  (MCB-Ext=-1) or the single named region (which must lie inside an
+;  allocated entry of level >= caller's) and returns it to TPAFREE.
+;  ENTRY: DS:DX=&MCB. EXIT: AL=0, or FF (0x4F[SI]) if the MCB is not in
+;  allocated memory or the region is not allocated.
+;  NOTES: the free-all path frees entries with ext > the caller's level; the
+;  'all memory of the calling program' wording of the manual may include its
+;  own level through a different convention (?).
+;------------------------------------------------------------------------------
+FMSFCN::
+	MOV	WORD 0x53[SI],=0	;0232  C7 44 53 00 00    clear saved CX slot
+	MOV	DX,0x55[SI]		;0237  8B 54 55          DX = MCB offset (caller DX)
+	MOV	CL,=4			;023A  B1 04             to paragraphs
+	SHR	DX,CL			;023C  D3 EA
+	ADD	DX,0x5D[SI]		;023E  03 54 5D          + caller DS = linear paragraph of MCB
+	MOV	BX,&TPAUSED		;0241  BB 3E 00          search TPAUSED for entry holding MCB
+	MOV	CX,=8			;0244  B9 08 00
+L0247:
+	MOV	AX,2[BX]		;0247  8B 47 02
+	TEST	AX,AX			;024A  85 C0
+	JE	L0258			;024C  74 0A             empty slot
+	CMP	DX,[BX]			;024E  3B 17             below base?
+	JB	L0258			;0250  72 06
+	ADD	AX,[BX]			;0252  03 07
+	CMP	DX,AX			;0254  39 C2             inside entry?
+	JB	FMSFND			;0256  72 0A
+L0258:
+	ADD	BX,=5			;0258  83 C3 05          next 5-byte entry
+	LOOP	L0247			;025B  E2 EA
+	MOV	BYTE 0x4F[SI],=0xFF	;025D  C6 44 4F FF       not found: error
+	RET				;0261  C3
+FMSFND:
+	MOV	AL,MOBYTE		;0262  A0 15 00          save MOBYTE
+	PUSH	AX			;0265  50
+	MOV	AL,4[BX]		;0266  8A 47 04          MOBYTE := level of caller's region
+	MOV	MOBYTE,AL		;0269  A2 15 00
+	CALL	GETMCB			;026C  E8 F6 01          copy MCB to WRKMCB
+	CMP	BYTE WRKEXT,=0xFF	;026F  80 3E 6A 00 FF    MCB-Ext = -1: free all of descendants?
+	JNE	FMSONE			;0274  75 28
+	MOV	BX,&TPAUSED		;0276  BB 3E 00          scan all allocated entries
+	MOV	CX,=8			;0279  B9 08 00
+FMSALL:
+	MOV	AX,2[BX]		;027C  8B 47 02
+	TEST	AX,AX			;027F  85 C0
+	JE	L0297			;0281  74 14
+	MOV	AL,MOBYTE		;0283  A0 15 00          AL = caller's level
+	CMP	AL,4[BX]		;0286  3A 47 04          entries with ext > level are freed
+	JAE	L0297			;0289  73 0C
+	PUSH	BX			;028B  53
+	PUSH	CX			;028C  51
+	CALL	FRERGN			;028D  E8 4C 00          add entry to the free table
+	POP	CX			;0290  59
+	POP	BX			;0291  5B
+	MOV	WORD 2[BX],=0		;0292  C7 47 02 00 00    empty this slot
+L0297:
+	ADD	BX,=5			;0297  83 C3 05
+	LOOP	FMSALL			;029A  E2 E0
+	JMPS	FMSRET			;029C  EB 58
+FMSONE:
+	DEC	BYTE MOBYTE		;029E  FE 0E 15 00       single region: search level >= caller's
+	CALL	FNDUSD			;02A2  E8 6F 01          find containing allocated entry
+	JB	FMSERR			;02A5  72 4B             not allocated: error
+	MOV	CX,[BX]			;02A7  8B 0F             CX = end of entry
+	ADD	CX,2[BX]		;02A9  03 4F 02
+	MOV	2[BX],AX		;02AC  89 47 02          entry length := part before the region
+	MOV	AL,4[BX]		;02AF  8A 47 04          MOBYTE := entry level for the tail
+	MOV	MOBYTE,AL		;02B2  A2 15 00
+	MOV	BX,DX			;02B5  89 D3             BX = WRKMCB
+	PUSH	[BX]			;02B7  FF 37
+	PUSH	2[BX]			;02B9  FF 77 02
+	MOV	AX,[BX]			;02BC  8B 07
+	ADD	AX,2[BX]		;02BE  03 47 02
+	MOV	[BX],AX			;02C1  89 07
+	SUB	CX,AX			;02C3  29 C1
+	MOV	2[BX],CX		;02C5  89 4F 02          tail length = old end - region end
+	PUSH	BX			;02C8  53
+	MOV	DX,BX			;02C9  89 DA
+	MOV	BX,&TPAUSED		;02CB  BB 3E 00          BX = TPAUSED
+	CALL	ADDRGN			;02CE  E8 5E 00          re-add tail as allocated
+	POP	BX			;02D1  5B
+	POP	2[BX]			;02D2  8F 47 02
+	POP	[BX]			;02D5  8F 07
+	CALL	FRERGN			;02D7  E8 02 00          put freed region on the free list
+	JMPS	FMSRET			;02DA  EB 1A
+FRERGN:
+	MOV	AL,MOBYTE		;02DC  A0 15 00          save MOBYTE; ext 0 for free regions
+	PUSH	AX			;02DF  50
+	MOV	BYTE MOBYTE,=0		;02E0  C6 06 15 00 00
+	MOV	DX,BX			;02E5  89 DA
+	MOV	BX,&TPAFREE		;02E7  BB 16 00
+	CALL	ADDRGN			;02EA  E8 42 00          add region to TPAFREE
+	POP	AX			;02ED  58
+	MOV	MOBYTE,AL		;02EE  A2 15 00          restore MOBYTE
+	RET				;02F1  C3
+FMSERR:
+	MOV	BYTE 0x4F[SI],=0xFF	;02F2  C6 44 4F FF       AL = -1
+FMSRET:
+	POP	AX			;02F6  58                restore MOBYTE of caller
+	MOV	MOBYTE,AL		;02F7  A2 15 00
+	RET				;02FA  C3
+
+;------------------------------------------------------------------------------
+;  FAMFCN - C-function 58 Free All Memory: zero TPAFREE and TPAUSED,
+;  MOBYTE:=0, then add every region of MEMTBL (CL = count, entries from
+;  MEMTBL+1 step 4) to TPAFREE.
+;------------------------------------------------------------------------------
+FAMFCN::
+	MOV	BX,&TPAUSED		;02FB  BB 3E 00          clear allocated table
+	CALL	CLRTBL			;02FE  E8 24 00
+	MOV	BX,&TPAFREE		;0301  BB 16 00          clear free table
+	CALL	CLRTBL			;0304  E8 1E 00
+	MOV	BYTE MOBYTE,=0		;0307  C6 06 15 00 00    MOBYTE := 0
+	MOV	CL,MEMTBL#		;030C  8A 0E 00 00       CL = number of MEMTBL regions
+	MOV	CH,=0			;0310  B5 00
+	MOV	DX,&MEMTBL#+1		;0312  BA 01 00          DX = &first region (base,length)
+L0315:
+	PUSH	DX			;0315  52
+	PUSH	CX			;0316  51
+	MOV	BX,&TPAFREE		;0317  BB 16 00          BX = TPAFREE
+	CALL	ADDRGN			;031A  E8 12 00          add region as free
+	POP	CX			;031D  59
+	POP	DX			;031E  5A
+	ADD	DX,=4			;031F  83 C2 04          next MEMTBL pair (4 bytes)
+	LOOP	L0315			;0322  E2 F1
+	RET				;0324  C3
+
+;------------------------------------------------------------------------------
+;  CLRTBL - zero 0x28 bytes (one 8-entry table) at BX.
+;------------------------------------------------------------------------------
+CLRTBL:
+	MOV	CX,=0x28		;0325  B9 28 00          8 entries * 5 bytes
+L0328:
+	MOV	BYTE [BX],=0		;0328  C6 07 00
+	INC	BX			;032B  43
+	LOOP	L0328			;032C  E2 FA
+	RET				;032E  C3
+
+;------------------------------------------------------------------------------
+;  ADDRGN - add region DX (pointer to base,length words) to table BX with ext
+;  = MOBYTE; merges with an existing entry of equal ext if adjacent (either
+;  side), else takes the first empty slot (length 0). If the table is full
+;  the region is silently dropped.
+;  ENTRY: BX=table, DX=&region. Destroys AX,CX,BX.
+;------------------------------------------------------------------------------
+ADDRGN:
+	MOV	WORD EMPTYSL,=0		;032F  C7 06 12 00 00 00 no empty slot yet
+	MOV	CX,=8			;0335  B9 08 00
+L0338:
+	CMP	WORD 2[BX],=0		;0338  83 7F 02 00       entry empty?
+	JE	ADDEMP			;033C  74 2F
+	MOV	AL,MOBYTE		;033E  A0 15 00          same ext?
+	CMP	AL,4[BX]		;0341  3A 47 04
+	JNE	ADDNXT			;0344  75 32
+	MOV	AX,2[BX]		;0346  8B 47 02          AX = entry end
+	ADD	AX,[BX]			;0349  03 07
+	XCHG	BX,DX			;034B  87 DA             BX = new region
+	CMP	AX,[BX]			;034D  3B 07             entry ends where new begins?
+	JE	GROWEN			;034F  74 13
+	MOV	AX,2[BX]		;0351  8B 47 02          AX = end of new region
+	ADD	AX,[BX]			;0354  03 07
+	XCHG	BX,DX			;0356  87 DA
+	CMP	AX,[BX]			;0358  3B 07             new ends where entry begins?
+	JNE	ADDNXT			;035A  75 1C
+	XCHG	BX,DX			;035C  87 DA
+	CALL	GROWEN			;035E  E8 03 00          extend entry downward by new length
+	SUB	[BX],AX			;0361  29 07             entry base -= new length
+	RET				;0363  C3
+GROWEN:
+	MOV	AX,2[BX]		;0364  8B 47 02          entry length += new length
+	XCHG	BX,DX			;0367  87 DA
+	ADD	2[BX],AX		;0369  01 47 02
+	RET				;036C  C3
+ADDEMP:
+	MOV	AX,EMPTYSL		;036D  A1 12 00          remember first empty slot
+	TEST	AX,AX			;0370  85 C0
+	JNE	ADDNXT			;0372  75 04
+	MOV	EMPTYSL,BX		;0374  89 1E 12 00       EMPTYSL = this slot
+ADDNXT:
+	ADD	BX,=5			;0378  83 C3 05
+	LOOP	L0338			;037B  E2 BB
+	MOV	BX,EMPTYSL		;037D  8B 1E 12 00       nothing merged: use empty slot
+	TEST	BX,BX			;0381  85 DB
+	JE	ADDRET			;0383  74 14
+	MOV	AL,MOBYTE		;0385  A0 15 00
+	MOV	4[BX],AL		;0388  88 47 04          slot ext := MOBYTE
+	XCHG	BX,DX			;038B  87 DA
+	MOV	AX,[BX]			;038D  8B 07             copy base
+	MOV	CX,2[BX]		;038F  8B 4F 02          copy length
+	XCHG	BX,DX			;0392  87 DA
+	MOV	[BX],AX			;0394  89 07
+	MOV	2[BX],CX		;0396  89 4F 02
+ADDRET:
+	RET				;0399  C3
+
+;------------------------------------------------------------------------------
+;  FNDFRE - search TPAFREE for a region satisfying WRKMCB (BP=0: any base,
+;  BP=1: at WRKMCB base).
+;  ENTRY: BP=0/1, copies caller MCB to WRKMCB first. EXIT: AL=FF full fit
+;  (BX=best entry (smallest slack), BESTDIF=slack; exact fit returns at once
+;  with BESTDIF=0), AL=1 only a shorter region (BX=entry giving the most
+;  memory, BESTDIF=shortfall), AL=0 none.
+;------------------------------------------------------------------------------
+FNDFRE:
+	PUSH	BP			;039A  55
+	CALL	GETMCB			;039B  E8 C7 00          copy caller MCB into WRKMCB
+	POP	BP			;039E  5D
+	MOV	BX,&TPAFREE		;039F  BB 16 00          scan free table
+	MOV	DX,&WRKMCB		;03A2  BA 66 00          candidate MCB
+	MOV	BYTE FITSTAT,=0		;03A5  C6 06 14 00 00    FITSTAT := 0
+	MOV	CX,=8			;03AA  B9 08 00          8 entries
+FNDLP:
+	TEST	BP,BP			;03AD  85 ED             relative: use entry base as wanted base
+	JNE	L03B9			;03AF  75 08
+	MOV	AX,[BX]			;03B1  8B 07
+	XCHG	BX,DX			;03B3  87 DA
+	MOV	[BX],AX			;03B5  89 07
+	XCHG	BX,DX			;03B7  87 DA
+L03B9:
+	CALL	INRGN			;03B9  E8 77 00          does region contain wanted base?
+	JB	FNDNXT			;03BC  72 30
+	NEG	AX			;03BE  F7 D8             AX = space from base to end of entry
+	ADD	AX,2[BX]		;03C0  03 47 02
+	XCHG	BX,DX			;03C3  87 DA             minus wanted length
+	SUB	AX,2[BX]		;03C5  2B 47 02
+	XCHG	BX,DX			;03C8  87 DA
+	JAE	FNDGE			;03CA  73 2F             enough?
+	CMP	BYTE FITSTAT,=0xFF	;03CC  80 3E 14 00 FF    already have a full fit?
+	JE	FNDNXT			;03D1  74 1B
+	NEG	AX			;03D3  F7 D8             shortfall
+	CMP	BYTE FITSTAT,=1		;03D5  80 3E 14 00 01
+	MOV	BYTE FITSTAT,=1		;03DA  C6 06 14 00 01    FITSTAT := partial
+	JNE	FNDREC			;03DF  75 06
+FNDBIG:
+	CMP	AX,BESTDIF		;03E1  3B 06 10 00       keep the smaller shortfall
+	JAE	FNDNXT			;03E5  73 07
+FNDREC:
+	MOV	BESTDIF,AX		;03E7  A3 10 00          new best
+	MOV	BESTBLK,BX		;03EA  89 1E 0E 00       BESTBLK = entry
+FNDNXT:
+	ADD	BX,=5			;03EE  83 C3 05
+	LOOP	FNDLP			;03F1  E2 BA
+	MOV	AL,FITSTAT		;03F3  A0 14 00          AL = fit status
+	MOV	BX,BESTBLK		;03F6  8B 1E 0E 00       BX = best entry
+	RET				;03FA  C3
+FNDGE:
+	JE	FNDEXA			;03FB  74 0E             slack >= 0 ; zero = exact
+	CMP	BYTE FITSTAT,=0xFF	;03FD  80 3E 14 00 FF    FITSTAT := full fit (FF)
+	MOV	BYTE FITSTAT,=0xFF	;0402  C6 06 14 00 FF
+	JNE	FNDREC			;0407  75 DE
+	JMPS	FNDBIG			;0409  EB D6
+FNDEXA:
+	MOV	WORD BESTDIF,=0		;040B  C7 06 10 00 00 00 exact fit: BESTDIF = 0
+	MOV	AL,=0xFF		;0411  B0 FF
+	RET				;0413  C3
+
+;------------------------------------------------------------------------------
+;  FNDUSD - find the TPAUSED entry (ext > MOBYTE after the DEC) that wholly
+;  contains WRKMCB; EXIT CF=0 ZF=1 found (BX=entry, AX=offset of the region
+;  within it), CF=1 not found.
+;------------------------------------------------------------------------------
+FNDUSD:
+	MOV	BX,&TPAUSED		;0414  BB 3E 00          BX = TPAUSED
+	MOV	DX,&WRKMCB		;0417  BA 66 00          DX = WRKMCB
+	MOV	CX,=8			;041A  B9 08 00
+L041D:
+	MOV	AL,MOBYTE		;041D  A0 15 00          level test
+	CMP	AL,4[BX]		;0420  3A 47 04          entry must have ext > MOBYTE
+	JAE	FUNXT			;0423  73 07
+	CALL	INRGN			;0425  E8 0B 00          does it contain the region?
+	JB	FUNXT			;0428  72 02
+	JE	L0432			;042A  74 06
+FUNXT:
+	ADD	BX,=5			;042C  83 C3 05
+	LOOP	L041D			;042F  E2 EC
+	STC				;0431  F9
+L0432:
+	RET				;0432  C3
+
+;------------------------------------------------------------------------------
+;  INRGN - test whether WRKMCB (DX) lies in table entry BX. EXIT: CF=1
+;  empty/not within; CF=0,ZF=1 completely inside, AX=base offset within
+;  entry; CF=0,ZF=0 starts inside but extends past the end.
+;------------------------------------------------------------------------------
+INRGN:
+	MOV	AX,2[BX]		;0433  8B 47 02          AX = entry length
+	OR	AX,AX			;0436  09 C0             empty entry
+	JE	INRGNO			;0438  74 29
+	XCHG	BX,DX			;043A  87 DA             AX = wanted base
+	MOV	AX,[BX]			;043C  8B 07
+	XCHG	BX,DX			;043E  87 DA
+	SUB	AX,[BX]			;0440  2B 07             minus entry base
+	JB	INRGRT			;0442  72 20             wanted base below entry: no
+	PUSH	AX			;0444  50
+	MOV	AX,[BX]			;0445  8B 07
+	ADD	AX,2[BX]		;0447  03 47 02          + entry length = entry end
+	PUSH	CX			;044A  51
+	MOV	CX,AX			;044B  89 C1             CX = entry end
+	XCHG	BX,DX			;044D  87 DA
+	MOV	AX,[BX]			;044F  8B 07             AX = wanted base
+	SUB	AX,CX			;0451  29 C8             wanted base minus entry end
+	POP	CX			;0453  59
+	JAE	INRGX			;0454  73 0A             beyond end: no
+	NEG	AX			;0456  F7 D8             AX = space left to the end
+	CMP	AX,2[BX]		;0458  3B 47 02          < wanted length?
+	JB	INRGX			;045B  72 03
+	CMP	AX,AX			;045D  39 C0             fits completely: ZF=1
+	STC				;045F  F9
+INRGX:
+	XCHG	BX,DX			;0460  87 DA
+	POP	AX			;0462  58
+INRGNO:
+	CMC				;0463  F5
+INRGRT:
+	RET				;0464  C3
+
+;------------------------------------------------------------------------------
+;  GETMCB - copy the caller's 5-byte MCB into WRKMCB (via LDIR).
+;------------------------------------------------------------------------------
+GETMCB:
+	CALL	MCBPTR			;0465  E8 0C 00
+	JMP	LDIR#			;0468  E9 00 00          Block move AX:BX -> BP:DX, CX bytes
+
+;------------------------------------------------------------------------------
+;  PUTMCB - copy WRKMCB back to the caller's MCB (via LDIR).
+;------------------------------------------------------------------------------
+PUTMCB:
+	CALL	MCBPTR			;046B  E8 06 00
+	XCHG	BX,DX			;046E  87 DA
+	XCHG	AX,BP			;0470  95
+	JMP	LDIR#			;0471  E9 00 00          Block move AX:BX -> BP:DX, CX bytes
+
+;------------------------------------------------------------------------------
+;  MCBPTR - set up LDIR registers: AX:BX = caller MCB (saved DS:DX), BP:DX =
+;  &WRKMCB, CX=5.
+;------------------------------------------------------------------------------
+MCBPTR:
+	MOV	BX,0x55[SI]		;0474  8B 5C 55          BX = caller MCB offset (DX)
+	MOV	AX,0x5D[SI]		;0477  8B 44 5D          AX = caller DS
+	MOV	DX,&WRKMCB		;047A  BA 66 00          DX = &WRKMCB
+	MOV	BP,DS			;047D  8C DD             BP = system DS
+	MOV	CX,=5			;047F  B9 05 00          5 bytes
+	RET				;0482  C3
+
+;------------------------------------------------------------------------------
+;  INCMOB - increment MOBYTE (ownership level). Called by PGMLOD.
+;------------------------------------------------------------------------------
+INCMOB::
+	INC	BYTE MOBYTE		;0483  FE 06 15 00
+	RET				;0487  C3
+
+;------------------------------------------------------------------------------
+;  DECMOB - decrement MOBYTE. Called by PGMLOD.
+;------------------------------------------------------------------------------
+DECMOB::
+	DEC	BYTE MOBYTE		;0488  FE 0E 15 00
+	RET				;048C  C3
+
+	END

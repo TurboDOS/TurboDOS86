@@ -1,0 +1,1136 @@
+;==============================================================================
+;  MODULE CMDINT - Command interpreter
+;------------------------------------------------------------------------------
+;  Runs in the local-user process (called from LCLUSR WARMST). CMDINT prompts
+;  ('[uu]D}' - user number if non-zero tens digit, drive letter, CLPCHR),
+;  reads a command line with C-function 10 (or takes the next piece of a
+;  pending/saved line), parses the command name with C-function 152 (Parse
+;  Filename), loads the command file with Open (C-15) + Program Load (C-59) -
+;  default type CMD, and builds the Base Page: the first two argument file
+;  names parsed into FCB1/FCB2 images (0x5C/0x6C) and the rest of the line as
+;  command tail (0x80). It then RETURNs; LCLUSR runs the loaded program.
+;  Command lines may contain several commands separated by CLSCHR (default
+;  0x5C). The unprocessed remainder is kept in the buffer (CLPTR). A line
+;  starting with CLSCHR is executed 'quietly' (no echo, QUIET flag). SRHDRV
+;  (patch point) names a second drive searched when the command is not found
+;  on the current drive. A bare 'd:' or 'uu:' changes drive/user.
+;  Do-file / submit support: DOMGR saves the current line with SAVCLB
+;  (pushing a node: link, flag, quiet flag, length, text on the list SAVLST),
+;  SETCBF requests restoration, CLRCLB frees all saved lines; CKCBST reports
+;  whether a line is pending. SCLFCN (T-function 18 Send Command Line) queues
+;  a program-supplied line; CHNFCN (C-function 47) chains to another program;
+;  PFNFCN implements C-function 152 Parse Filename.
+;  Command buffer (CLBUF, allocated by CLBNIT, CLBLEN+3 bytes): byte0 = max
+;  length (for C-fn 10), byte1 = length read, text from byte2. Base-page
+;  image in Data: BPFCB1 (0x5C), BPFCB2 (0x6C), 4 zero bytes, BPLEN (0x80),
+;  BPTAIL (0x81..0xFF); copied to the loaded program's base page (segment
+;  PGMSEG) with LDIR.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x05D1 bytes, Data# 0x00EE bytes
+;
+;  PUBLIC SYMBOLS
+;    CLBNIT   Code+0000  Allocate command line buffer (CLBLEN+3 bytes) and
+;                           store its address in CLBUF; byte0 = CLBLEN. Called
+;                           by LCLNIT
+;    CMDINT   Code+0015  Command interpreter main routine: prompt, read/parse
+;                           a command, load program and build base page; returns
+;                           to LCLUSR. Never prompts when a saved/pending line
+;                           exists
+;    PFNFCN   Code+02FB  C-function 152 Parse Filename (dispatched by
+;                           OSNTRY): saved DX = &PFCB {string offset, FCB
+;                           offset}; returns BX=0 end of line / -1 error /
+;                           delimiter offset, DX = delimiter address
+;    CHNFCN   Code+0491  Handler for C-function 47 (Chain to Program)
+;                           (dispatched by OSNTRY)
+;    SCLFCN   Code+04E2  Handler for T-function 18 (Send Command Line)
+;                           (dispatched by OSNTRY)
+;    SETCBF   Code+0535  Set 'restore saved command line' flag (CLBFLG=FF):
+;                           next CMDINT cycle pops the most recently saved line
+;                           (SAVLST). Called by DOMGR
+;    CLRCLB   Code+053B  Clear/free all saved command lines on SAVLST (UNLINK
+;                           + DEALOC each). Called by DOMGR and SCLFCN with DX=0
+;    SAVCLB   Code+054E  Save the current pending command line (CLPTR) and
+;                           its flags on SAVLST; ZF=1 ok, ZF=0 AL<>0 no memory;
+;                           clears CLBFLG and CLPTR. Called by DOMGR
+;    CKCBST   Code+05AE  Command-line status: ZF=1 if no current line and no
+;                           saved lines, ZF=0 (BX<>0 or list non-empty)
+;                           otherwise. Called by AUTLOD
+;    CLBLEN   Data+0010  Command line buffer length (default 157: two 80-char
+;                           lines) [patch point]
+;    CLSCHR   Data+0011  Command line separator character [patch point]
+;    CLPCHR   Data+0012  Command line prompt character [patch point]
+;    SRHDRV   Data+0013  Search drive for command files if not found on the
+;                           current drive: 0 = none, 1..16 = A..P, 0xFF = system
+;                           disk [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    CINTRY#  LCLUSR local function entry: AL=0 T-function / AL<>0
+;              C-function, CL=function number, registers as for
+;              OTNTRY/OCNTRY
+;    CLRCDC#  LCLUSR: cancel do-file and pending command
+;    DEALOC#  Deallocate memory segment: BX=&segment (from ALLOC);
+;              merges with free neighbours
+;    DSKSAV#  LCLUSR saved default drive
+;    ENADSP#  DSPCHR re-enable preemption
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LNKBEG#  Link node at BEGINNING of list: BX=&list head, DX=&node
+;    MSG001#  LCLMSG ' <-- ' + BEL
+;    MSG002#  LCLMSG 'Invalid command'
+;    MSG003#  LCLMSG 'Command not found'
+;    MSG004#  LCLMSG 'Program load unsuccessful'
+;    MSG005#  LCLMSG 'Non-privileged user'
+;    SYSDSK#  system disk number
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;    UPRCAS#  Convert AL to upper case
+;    USRSAV#  LCLUSR saved default user
+;    WARMST#  LCLUSR warm start entry (BIOS WBOOT)
+;==============================================================================
+	MODULE	"CMDINT"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  CMDINT data.
+;  +0x00 SAVLST  list head (fwd,back) of saved command-line nodes: +0
+;  link(4), +4 CLBFLG copy, +5 QUIET copy, +6 length, +7 text (no NUL);
+;  newest first.
+;  +0x04 PFCBIN  Parse Filename control block used with C-152: word0 = input
+;  string offset (updated to delimiter+1), word1 = &CMDFCB.
+;  +0x08 CLBUF   address of the command line buffer (see CLBNIT).  +0x0A
+;  CLPTR  pointer to the next unprocessed command text, 0 = none.
+;  +0x0C PGMSEG  base-page segment of the loaded program (C-59 result). 
+;  +0x0E TAILPT pointer to the command tail (text after the command name).
+;  +0x10 CLBLEN  buffer length 0x9D [patch].  +0x11 CLSCHR '\' command
+;  separator [patch].  +0x12 CLPCHR '}' prompt character [patch].  +0x13
+;  SRHDRV search drive [patch].
+;  +0x14 CLBFLG  FF = restore a saved line at the next prompt (SETCBF), also
+;  copy of the flag stored in saved nodes.  +0x15 QUIET  FF = current line is
+;  quiet (started with CLSCHR): no echo/prompt/errors output.
+;  +0x16 PFFCB   16-byte work FCB of PFNFCN: +0 drive, +1..8 name, +9..0xB
+;  type, +0xD user (PFUSR 0x23), +0xF user-given flag (PFUFLG 0x25).
+;  +0x26 CMDFCB  0x21-byte FCB of the command being loaded (drive, CMDNAM
+;  0x27, CMDF7 0x2C = name byte 6, CMDTYP 0x2F, CMDEXT 0x32, CMDUSR 0x33 user
+;  number, CMDUFL 0x35 user-specified flag, CMDCR 0x46 current record).
+;  +0x4A BPFCB1 / +0x5A BPFCB2 / +0x6A..6D 4 zero bytes / +0x6E BPLEN / +0x6F
+;  BPTAIL (to BPLAST 0xED): image of base page bytes 0x5C..0xFF (FCB1, FCB2,
+;  0x7C..7F, tail length, tail text).
+;------------------------------------------------------------------------------
+SAVLST:
+	WORD	SAVLST,SAVLST		;0000
+PFCBIN:
+	WORD	0,CMDFCB		;0004
+CLBUF:
+	WORD	0			;0008
+CLPTR:
+	WORD	0			;000A
+PGMSEG:
+	WORD	0			;000C
+TAILPT:
+	WORD	0			;000E
+CLBLEN::
+	BYTE	0x9D			;0010
+CLSCHR::
+	BYTE	0x5C			;0011
+CLPCHR::
+	BYTE	0x7D			;0012
+SRHDRV::
+	BYTE	0			;0013
+CLBFLG:
+	BYTE	0			;0014
+QUIET:
+	BYTE	0			;0015
+PFFCB:
+	RES	1			;0016
+PFNAME:
+	RES	8			;0017
+PFTYPE:
+	RES	4			;001F
+PFUSR:
+	RES	2			;0023
+PFUFLG:
+	RES	1			;0025
+CMDFCB:
+	RES	1			;0026
+CMDNAM:
+	RES	5			;0027
+CMDF7:
+	RES	3			;002C
+CMDTYP:
+	RES	3			;002F
+CMDEXT:
+	RES	1			;0032
+CMDUSR:
+	RES	2			;0033
+CMDUFL:
+	RES	0x11			;0035
+CMDCR:
+	RES	4			;0046
+BPFCB1:
+	RES	0x10			;004A
+BPFCB2:
+	RES	0x14			;005A
+BPLEN:
+	RES	1			;006E
+BPTAIL:
+	RES	0x7E			;006F
+BPLAST:
+	RES	1			;00ED
+BPEND:
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  CLBNIT - allocate the command line buffer.
+;  EXIT: CLBUF = &segment from ALLOC (CLBLEN+3 bytes), [CLBUF] = CLBLEN
+;  (maximum length byte for C-function 10).  AL<>0 (ALLOC error) is not
+;  tested.
+;  CALLED BY: LCLUSR LCLNIT.
+;------------------------------------------------------------------------------
+CLBNIT::
+	MOV	BL,CLBLEN		;0000  8A 1E 10 00       BL = CLBLEN (patch point)
+	MOV	BH,=0			;0004  B7 00
+	PUSH	BX			;0006  53                keep size
+	ADD	BX,=3			;0007  83 C3 03          + length byte, count byte, NUL
+	CALL	ALLOC#			;000A  E8 00 00          allocate buffer
+	MOV	CLBUF,BX		;000D  89 1E 08 00       CLBUF = buffer
+	POP	AX			;0011  58
+	MOV	[BX],AL			;0012  88 07             [buf] = max length
+	RET				;0014  C3
+
+;------------------------------------------------------------------------------
+;  CMDINT - one pass of the command interpreter: obtain a command line, parse
+;  and load the program, build its base page.
+;  ENTRY: none (called from LCLUSR WARMST).  EXIT: returns after a program
+;  has been loaded (PGMSEG, base page ready) or after a drive/user change
+;  (WARMST is jumped to instead).  Errors print '<command> <-- ' MSGnnn,
+;  CLRCDC and jump to WARMST.
+;  STEPS: 1 prompt (CRLF, user if >=10 or tens digit, drive letter, CLPCHR);
+;  2 CLPTR<>0 -> continue with the rest of the current line (echoed unless
+;  QUIET); else if CLBFLG set pop SAVLST (restore flags, copy text to CLBUF,
+;  free node by T-function 4); else read a new line (C-function 10), empty
+;  line -> WARMST, line starting with CLSCHR sets QUIET; 3 parse command name
+;  (C-152) into CMDFCB; empty name = drive/user change (CHGDRV); default type
+;  'CMD'; check/set user (SETUSR); open + load (OPENCM/LOADPG), on not-found
+;  retry on SRHDRV drive; 4 build BPFCB1/BPFCB2 by parsing up to two further
+;  file names, copy tail text uppercased up to CLSCHR or end into BPTAIL, set
+;  BPLEN; 5 save the remaining line pointer (SAVPTR) and LDIR the 0xA4-byte
+;  image to PGMSEG:0x5C.
+;------------------------------------------------------------------------------
+CMDINT::
+	MOV	DX,=0x24		;0015  BA 24 00          DX = '$'
+	MOV	CL,=0x6E		;0018  B1 6E             C-function 110 delimiter
+	CALL	CCALL			;001A  E8 D5 02          set delimiter
+	CALL	CRLF			;001D  E8 AB 02          new line
+	CALL	GETUSR			;0020  E8 C7 02          get user number
+	MOV	CL,=0x2F		;0023  B1 2F             CL = '/' (tens digit - 1)
+L0025:
+	INC	CL			;0025  FE C1             divide AL by 10
+	SUB	AL,=0x0A		;0027  2C 0A
+	JAE	L0025			;0029  73 FA
+	ADD	AL,=0x3A		;002B  04 3A             units digit
+	PUSH	AX			;002D  50
+	MOV	AL,CL			;002E  88 C8
+	CMP	AL,=0x30		;0030  3C 30             tens digit zero?
+	JE	L0037			;0032  74 03
+	CALL	PUTCH			;0034  E8 9B 02          print tens digit
+L0037:
+	POP	AX			;0037  58
+	CALL	PUTCH			;0038  E8 97 02          print units digit
+	CALL	GETDRV			;003B  E8 B2 02          get current drive
+	ADD	AL,=0x41		;003E  04 41             -> letter
+	CALL	PUTCH			;0040  E8 8F 02
+	MOV	AL,CLPCHR		;0043  A0 12 00          CLPCHR prompt char
+	CALL	PUTCH			;0046  E8 89 02
+CMDLP:
+	CALL	CKPTR			;0049  E8 71 05          rest of line pending?
+	JE	CHKSAV			;004C  74 03
+	JMP	ECHOPD			;004E  E9 88 00
+CHKSAV:
+	MOV	BX,&CLBFLG		;0051  BB 14 00          BX = &CLBFLG
+	MOV	AL,[BX]			;0054  8A 07
+	TEST	AL,AL			;0056  84 C0             restore saved line requested?
+	JE	NOSAV			;0058  74 4A
+	MOV	BYTE [BX],=0		;005A  C6 07 00          clear request
+	CALL	CKLST			;005D  E8 54 05          list empty?
+	JE	NOSAV			;0060  74 42
+	CALL	UNLINK#			;0062  E8 00 00          unlink newest saved line
+	PUSH	DX			;0065  52
+	ADD	DX,=4			;0066  83 C2 04          skip link
+	MOV	BX,CLBUF		;0069  8B 1E 08 00       BX = buffer
+	INC	BX			;006D  43                BX = buffer+2 text area
+	INC	BX			;006E  43
+	XCHG	BX,DX			;006F  87 DA
+	MOV	AL,[BX]			;0071  8A 07             saved CLBFLG
+	INC	BX			;0073  43
+	MOV	CLBFLG,AL		;0074  A2 14 00
+	MOV	AL,[BX]			;0077  8A 07             saved QUIET
+	INC	BX			;0079  43
+	MOV	QUIET,AL		;007A  A2 15 00
+	MOV	CL,[BX]			;007D  8A 0F             CL = length
+	INC	BX			;007F  43
+	TEST	CL,CL			;0080  84 C9
+	JE	L009C			;0082  74 18
+	MOV	CH,=0			;0084  B5 00
+	MOV	CLPTR,DX		;0086  89 16 0A 00       CLPTR = text
+	XCHG	BX,DX			;008A  87 DA
+	PUSH	BX			;008C  53
+	ADD	BX,CX			;008D  01 CB             add NUL
+	MOV	BYTE [BX],=0		;008F  C6 07 00
+	POP	BX			;0092  5B
+	XCHG	BX,DX			;0093  87 DA
+	MOV	AX,DS			;0095  8C D8
+	MOV	BP,DS			;0097  8C DD
+	CALL	LDIR#			;0099  E8 00 00          copy text into buffer
+L009C:
+	POP	DX			;009C  5A
+	MOV	CL,=4			;009D  B1 04             T-function 4 Deallocate Memory
+	CALL	TCALL			;009F  E8 54 02          free the node
+	JMPS	CMDLP			;00A2  EB A5
+NOSAV:
+	CMP	BYTE QUIET,=0		;00A4  80 3E 15 00 00    was QUIET set?
+	MOV	BYTE QUIET,=0		;00A9  C6 06 15 00 00    clear it
+	JE	RDLINE			;00AE  74 03
+	JMP	CMDINT			;00B0  E9 62 FF          quiet line done: reprompt
+RDLINE:
+	MOV	DX,CLBUF		;00B3  8B 16 08 00       DX = buffer
+	PUSH	DX			;00B7  52
+	MOV	CL,=0x0A		;00B8  B1 0A             C-function 10 Read Console Buffer
+	CALL	CCALL			;00BA  E8 35 02
+	POP	BX			;00BD  5B
+	INC	BX			;00BE  43                BX = length byte
+	MOV	CL,[BX]			;00BF  8A 0F
+	TEST	CL,CL			;00C1  84 C9             empty line?
+	JNE	HAVLIN			;00C3  75 03
+	JMP	WARMST#			;00C5  E9 00 00          yes: restart
+HAVLIN:
+	MOV	CH,=0			;00C8  B5 00
+	INC	BX			;00CA  43
+	MOV	CLPTR,BX		;00CB  89 1E 0A 00       CLPTR = text
+	CALL	CKQUIET			;00CF  E8 F2 04          quiet if starts with CLSCHR
+	ADD	BX,CX			;00D2  01 CB             CX = length
+	MOV	BYTE [BX],=0		;00D4  C6 07 00          NUL terminate
+	JMPS	PARSEC			;00D7  EB 03
+ECHOPD:
+	CALL	ECHOCL			;00D9  E8 84 01          echo pending text
+PARSEC:
+	MOV	AX,CLPTR		;00DC  A1 0A 00          PFCB input = current text
+	MOV	PFCBIN,AX		;00DF  A3 04 00
+	CALL	PARSEF			;00E2  E8 A6 01          parse command name -> CMDFCB
+	JNE	L00EA			;00E5  75 03
+	JMP	ERRINV			;00E7  E9 07 01          error -> Invalid command
+L00EA:
+	MOV	TAILPT,DX		;00EA  89 16 0E 00       TAILPT = delimiter after name
+	MOV	AL,CMDNAM		;00EE  A0 27 00          first char of name
+	CMP	AL,=0x20		;00F1  3C 20             blank: drive/user change only
+	JNE	CHKTYP			;00F3  75 03
+	JMP	CHGDRV			;00F5  E9 D0 00
+
+;------------------------------------------------------------------------------
+;  CHKTYP - default the file type: if CMDTYP is blank set it to 'CMD'
+;  (0x43,0x4D,0x44).
+;------------------------------------------------------------------------------
+CHKTYP:
+	MOV	BX,&CMDTYP		;00F8  BB 2F 00          BX = &type
+	MOV	AL,[BX]			;00FB  8A 07
+	CMP	AL,=0x20		;00FD  3C 20             blank type?
+	JNE	CHKUSR			;00FF  75 0B
+	MOV	BYTE [BX],=0x43		;0101  C6 07 43          type = 'CMD'
+	INC	BX			;0104  43
+	MOV	BYTE [BX],=0x4D		;0105  C6 07 4D
+	INC	BX			;0108  43
+	MOV	BYTE [BX],=0x44		;0109  C6 07 44
+CHKUSR:
+	MOV	AL,CMDUFL		;010C  A0 35 00          user number given?
+	TEST	AL,AL			;010F  84 C0
+	JE	OPENCM			;0111  74 06
+	MOV	AL,CMDUSR		;0113  A0 33 00          AL = user
+	CALL	SETUSR			;0116  E8 11 01          set/verify user
+
+;------------------------------------------------------------------------------
+;  OPENCM - open and load the command file: set f7' attribute bit (CMDF7 bit
+;  7), extent 0, C-function 15 Open File (AL<>0 -> NOTFND), CMDCR=0,
+;  C-function 59 Program Load (AX=-1 -> ERRLD), PGMSEG := BX, re-check user
+;  (USRSAV).
+;------------------------------------------------------------------------------
+OPENCM:
+	OR	BYTE CMDF7,=0x80	;0119  80 0E 2C 00 80    set bit 7 of name byte 6
+	MOV	BYTE CMDEXT,=0		;011E  C6 06 32 00 00    extent = 0
+	MOV	DX,&CMDFCB		;0123  BA 26 00
+	MOV	CL,=0x0F		;0126  B1 0F             C-function 15 Open File
+	CALL	CCALL			;0128  E8 C7 01
+	TEST	AL,AL			;012B  84 C0             not found?
+	JE	LOADPG			;012D  74 03
+	JMP	NOTFND			;012F  E9 C4 00
+LOADPG:
+	MOV	CMDCR,AL		;0132  A2 46 00          current record = 0
+	MOV	DX,&CMDFCB		;0135  BA 26 00
+	MOV	CL,=0x3B		;0138  B1 3B             C-function 59 Program Load
+	CALL	CCALL			;013A  E8 B5 01
+	INC	AX			;013D  40                AX = -1 ?
+	JNE	LOADED			;013E  75 03
+	JMP	ERRLD			;0140  E9 E2 00
+LOADED:
+	MOV	PGMSEG,BX		;0143  89 1E 0C 00       PGMSEG = base page segment
+	MOV	AL,USRSAV#		;0147  A0 00 00          restore logged user
+	CALL	SETUSR			;014A  E8 DD 00
+	MOV	BX,&BPFCB1		;014D  BB 4A 00          BX = &BPFCB1
+	CALL	INITFC			;0150  E8 1D 03          blank FCB1
+	CALL	INITFC			;0153  E8 1A 03          blank FCB2
+	CALL	ZERO4			;0156  E8 24 03          zero 0x7C..0x7F
+	CALL	CKSEP			;0159  E8 3F 01          more args (no separator)?
+	JE	COPYTL			;015C  74 1B
+	CALL	PARSEF			;015E  E8 2A 01          parse 1st argument
+	JE	COPYTL			;0161  74 16
+	MOV	DX,&BPFCB1		;0163  BA 4A 00          -> FCB1
+	CALL	CPFCB			;0166  E8 15 01          copy FCB
+	CALL	CKSEP			;0169  E8 2F 01          another argument?
+	JE	COPYTL			;016C  74 0B
+	CALL	PARSEF			;016E  E8 1A 01          parse 2nd argument
+	JE	COPYTL			;0171  74 06
+	MOV	DX,&BPFCB2		;0173  BA 5A 00          -> FCB2
+	CALL	CPFCB			;0176  E8 05 01
+COPYTL:
+	MOV	DX,&BPTAIL		;0179  BA 6F 00          DX = &BPTAIL
+	MOV	BX,TAILPT		;017C  8B 1E 0E 00       BX = text after command name
+L0180:
+	CALL	GETCH			;0180  E8 25 01          next char (uppercased)
+	JB	ENDTL			;0183  72 12             end of command
+	XCHG	BX,DX			;0185  87 DA             store in tail
+	MOV	[BX],AL			;0187  88 07
+	INC	BX			;0189  43
+	XCHG	BX,DX			;018A  87 DA
+	CMP	DX,&BPLAST		;018C  81 FA ED 00       tail buffer full?
+	JB	L0180			;0190  72 EE
+SKIPTL:
+	CALL	GETCH			;0192  E8 13 01          skip rest of command
+	JAE	SKIPTL			;0195  73 FB
+ENDTL:
+	XCHG	BX,DX			;0197  87 DA             BX = text end ptr
+	PUSH	BX			;0199  53
+L019A:
+	MOV	BYTE [BX],=0		;019A  C6 07 00          zero-fill remainder of tail
+	INC	BX			;019D  43
+	CMP	BX,&BPEND		;019E  81 FB EE 00
+	JB	L019A			;01A2  72 F6
+	POP	BX			;01A4  5B                BX = last char
+	DEC	BX			;01A5  4B
+	SUB	BX,&BPLEN		;01A6  81 EB 6E 00       - &BPLEN
+	MOV	BPLEN,BL		;01AA  88 1E 6E 00       BPLEN = tail length
+	XCHG	BX,DX			;01AE  87 DA
+	CALL	SAVPTR			;01B0  E8 0B 01          save pointer to rest of line
+	MOV	AX,DS			;01B3  8C D8             AX = source segment (DS)
+	MOV	BX,&BPFCB1		;01B5  BB 4A 00          BX = base page image
+	MOV	BP,PGMSEG		;01B8  8B 2E 0C 00       BP = program base page segment
+	MOV	DX,=0x5C		;01BC  BA 5C 00          destination offset 0x5C
+	MOV	CX,=0xA4		;01BF  B9 A4 00          0xA4 bytes (0x5C..0xFF)
+	CALL	LDIR#			;01C2  E8 00 00          copy to base page
+	JMP	CRLF			;01C5  E9 03 01          CRLF and return
+
+;------------------------------------------------------------------------------
+;  CHGDRV - command line consisted of 'd:' and/or 'uu:' only: new drive =
+;  CMDFCB drive-1 into DSKSAV (if given), new user (checked by SETUSR) into
+;  USRSAV (if given); skip the rest of the line to the next separator, save
+;  pointer, WARMST.
+;------------------------------------------------------------------------------
+CHGDRV:
+	MOV	AL,CMDFCB		;01C8  A0 26 00          drive given?
+	DEC	AL			;01CB  FE C8             -> 0-based
+	JS	L01D2			;01CD  78 03             set default drive
+	MOV	DSKSAV#,AL		;01CF  A2 00 00
+L01D2:
+	MOV	AL,CMDUFL		;01D2  A0 35 00          user given?
+	TEST	AL,AL			;01D5  84 C0
+	JE	SKIPCM			;01D7  74 09
+	MOV	AL,CMDUSR		;01D9  A0 33 00          user number
+	CALL	SETUSR			;01DC  E8 4B 00          verify/set user
+	MOV	USRSAV#,AL		;01DF  A2 00 00          set default user
+SKIPCM:
+	MOV	BX,TAILPT		;01E2  8B 1E 0E 00       skip remaining command text
+L01E6:
+	CALL	GETCH			;01E6  E8 BF 00
+	JAE	L01E6			;01E9  73 FB
+	CALL	SAVPTR			;01EB  E8 D0 00          save pointer
+	JMP	WARMST#			;01EE  E9 00 00          restart
+ERRINV:
+	MOV	DX,&MSG002#		;01F1  BA 00 00
+	JMPS	CMDERR			;01F4  EB 4E
+
+;------------------------------------------------------------------------------
+;  NOTFND - command not found (open failed). If no drive was given and
+;  SRHDRV<>0: use SRHDRV (0xFF = system disk+1) unless it equals the current
+;  drive, store it in CMDFCB and retry at OPENCM; else ERRNF (MSG003 'Command
+;  not found').
+;------------------------------------------------------------------------------
+NOTFND:
+	MOV	AL,CMDFCB		;01F6  A0 26 00          drive given in command?
+	TEST	AL,AL			;01F9  84 C0
+	JNE	ERRNF			;01FB  75 23
+	MOV	AL,SRHDRV		;01FD  A0 13 00          search drive set?
+	TEST	AL,AL			;0200  84 C0
+	JE	ERRNF			;0202  74 1C
+	CMP	AL,=0xFF		;0204  3C FF             FF: system disk
+	JNE	L020D			;0206  75 05
+	MOV	AL,SYSDSK#		;0208  A0 00 00          system disk + 1
+	INC	AL			;020B  FE C0
+L020D:
+	PUSH	AX			;020D  50
+	CALL	GETDRV			;020E  E8 DF 00          current drive
+	INC	AL			;0211  FE C0
+	MOV	CL,AL			;0213  88 C1
+	POP	AX			;0215  58                same as search drive?
+	CMP	AL,CL			;0216  38 C8
+	JE	ERRNF			;0218  74 06
+	MOV	CMDFCB,AL		;021A  A2 26 00          retry on search drive
+	JMP	OPENCM			;021D  E9 F9 FE          reopen
+ERRNF:
+	MOV	DX,&MSG003#		;0220  BA 00 00          Command not found
+	JMPS	CMDERR			;0223  EB 1F
+ERRLD:
+	MOV	DX,&MSG004#		;0225  BA 00 00          Program load unsuccessful
+	JMPS	CMDERR			;0228  EB 1A
+
+;------------------------------------------------------------------------------
+;  SETUSR - make the user number in AL current for the command: if C-32 (get)
+;  already returns AL, return; else set user with C-32 and re-read; still
+;  different -> error MSG005 'Non-privileged user'.
+;  ENTRY: AL = wanted user.  EXIT: returns normally if OK, else jumps to
+;  CMDERR.
+;------------------------------------------------------------------------------
+SETUSR:
+	MOV	DL,AL			;022A  88 C2             DL = wanted user
+	PUSH	DX			;022C  52
+	CALL	GETUSR			;022D  E8 BA 00          current user
+	POP	DX			;0230  5A
+	CMP	AL,DL			;0231  38 D0             already ok
+	JE	CRET			;0233  74 48
+	PUSH	DX			;0235  52
+	CALL	SETUSC			;0236  E8 B3 00          set user
+	CALL	GETUSR			;0239  E8 AE 00          read back
+	POP	DX			;023C  5A
+	CMP	AL,DL			;023D  38 D0
+	JE	CRET			;023F  74 3C
+	MOV	DX,&MSG005#		;0241  BA 00 00          Non-privileged user
+
+;------------------------------------------------------------------------------
+;  CMDERR - common error exit: ENTRY DX = message ('$'-terminated). Clears
+;  QUIET, prints CRLF, the offending command line (ECHOCL, control chars as
+;  ^X), MSG001 ' <-- ' + BEL, the message, then CLRCDC (cancel do-file and
+;  command line) and WARMST.
+;------------------------------------------------------------------------------
+CMDERR:
+	MOV	BYTE QUIET,=0		;0244  C6 06 15 00 00    no quiet output
+	PUSH	DX			;0249  52
+	CALL	CRLF			;024A  E8 7E 00          newline
+	CALL	ECHOCL			;024D  E8 10 00          echo command line
+	MOV	DX,&MSG001#		;0250  BA 00 00          ' <-- ' + BEL
+	CALL	PUTSTR			;0253  E8 89 00
+	POP	DX			;0256  5A
+	CALL	PUTSTR			;0257  E8 85 00          error text
+	CALL	CLRCDC#			;025A  E8 00 00          cancel do-file/command line
+	JMP	WARMST#			;025D  E9 00 00          restart system
+
+;------------------------------------------------------------------------------
+;  ECHOCL - echo the command text at CLPTR up to separator/NUL (control chars
+;  shown as '^' + char+0x40).
+;------------------------------------------------------------------------------
+ECHOCL:
+	MOV	BX,CLPTR		;0260  8B 1E 0A 00       BX = pending text
+L0264:
+	CALL	GETCH			;0264  E8 41 00          next char, CF at end
+	JB	CRET			;0267  72 14
+	PUSH	BX			;0269  53
+	CMP	AL,=0x20		;026A  3C 20             control char?
+	JAE	L0277			;026C  73 09
+	ADD	AL,=0x40		;026E  04 40             show as ^X
+	PUSH	AX			;0270  50
+	MOV	AL,=0x5E		;0271  B0 5E             '^'
+	CALL	PUTCH			;0273  E8 5C 00
+	POP	AX			;0276  58
+L0277:
+	CALL	PUTCH			;0277  E8 58 00
+	POP	BX			;027A  5B
+	JMPS	L0264			;027B  EB E7
+CRET:
+	RET				;027D  C3
+
+;------------------------------------------------------------------------------
+;  CPFCB - copy the 16-byte FCB header CMDFCB to DX (DS:DX, via LDIR).
+;------------------------------------------------------------------------------
+CPFCB:
+	MOV	BX,&CMDFCB		;027E  BB 26 00          BX = &CMDFCB
+	MOV	CX,=0x10		;0281  B9 10 00          16 bytes
+	MOV	AX,DS			;0284  8C D8
+	MOV	BP,DS			;0286  8C DD
+	JMP	LDIR#			;0288  E9 00 00          copy to DS:DX
+
+;------------------------------------------------------------------------------
+;  PARSEF - parse next file name at PFCBIN with C-function 152 into CMDFCB.
+;  EXIT: PFCBIN word0 = BX+1 (position after the delimiter), ZF=1 if BX=-1
+;  (error).
+;------------------------------------------------------------------------------
+PARSEF:
+	MOV	DX,&PFCBIN		;028B  BA 04 00          DX = &PFCB
+	MOV	CL,=0x98		;028E  B1 98             C-function 152 Parse Filename
+	CALL	CCALL			;0290  E8 5F 00
+	INC	BX			;0293  43                -1 -> 0 = error
+	MOV	PFCBIN,BX		;0294  89 1E 04 00       input pos = after delimiter
+	TEST	BX,BX			;0298  85 DB
+	RET				;029A  C3
+
+;------------------------------------------------------------------------------
+;  CKSEP - ZF=1 if there is no further text (BX=0 after DEC) or the delimiter
+;  at PFCBIN-1 is CLSCHR.
+;------------------------------------------------------------------------------
+CKSEP:
+	MOV	BX,PFCBIN		;029B  8B 1E 04 00       BX = delimiter address
+	DEC	BX			;029F  4B                0 = end of text
+	JE	CRET			;02A0  74 DB
+	MOV	AL,CLSCHR		;02A2  A0 11 00          CLSCHR?
+	CMP	AL,[BX]			;02A5  3A 07
+	RET				;02A7  C3
+
+;------------------------------------------------------------------------------
+;  GETCH - fetch next command char at [BX]: CF=1 if it is CLSCHR or NUL (end
+;  of command), else AL = upper-cased char, BX advanced.
+;------------------------------------------------------------------------------
+GETCH:
+	MOV	AL,CLSCHR		;02A8  A0 11 00          separator?
+	CMP	AL,[BX]			;02AB  3A 07
+	STC				;02AD  F9                CF=1: end of command
+	JE	CRET			;02AE  74 CD
+	MOV	AL,[BX]			;02B0  8A 07             NUL?
+	TEST	AL,AL			;02B2  84 C0
+	STC				;02B4  F9
+	JE	CRET			;02B5  74 C6
+	INC	BX			;02B7  43                advance
+	CALL	UPRCAS#			;02B8  E8 00 00          upper-case
+	OR	AL,AL			;02BB  08 C0
+	RET				;02BD  C3
+
+;------------------------------------------------------------------------------
+;  SAVPTR - after scanning a command: CLPTR := BX+1, or 0 if the terminator
+;  was NUL (AL=0).
+;------------------------------------------------------------------------------
+SAVPTR:
+	INC	BX			;02BE  43                skip separator
+	TEST	AL,AL			;02BF  84 C0
+	JNE	L02C6			;02C1  75 03
+	MOV	BX,=0			;02C3  BB 00 00          NUL: no more text
+L02C6:
+	MOV	CLPTR,BX		;02C6  89 1E 0A 00
+	RET				;02CA  C3
+
+;------------------------------------------------------------------------------
+;  Console helpers: CRLF (CR,LF), PUTCH (AL via C-function 4, suppressed when
+;  QUIET), PUTSTR (DX via C-function 9, suppressed when QUIET), GETUSR (C-32
+;  DL=FF -> AL), SETUSC (C-32 set DL), GETDRV (C-25), CCALL (AL=FF) / TCALL
+;  (AL=0) / CALLK: JMP CINTRY with CL given.
+;------------------------------------------------------------------------------
+CRLF:
+	MOV	AL,=0x0D		;02CB  B0 0D
+	CALL	PUTCH			;02CD  E8 02 00
+	MOV	AL,=0x0A		;02D0  B0 0A
+PUTCH:
+	CMP	BYTE QUIET,=0		;02D2  80 3E 15 00 00    quiet?
+	JNE	CRET			;02D7  75 A4
+	MOV	DL,AL			;02D9  88 C2             DL = char
+	MOV	CL,=4			;02DB  B1 04             C-function 4 Raw Console Output
+	JMPS	CCALL			;02DD  EB 13
+PUTSTR:
+	CMP	BYTE QUIET,=0		;02DF  80 3E 15 00 00    quiet?
+	JNE	CRET			;02E4  75 97
+	MOV	CL,=9			;02E6  B1 09             C-function 9 Print String
+	JMPS	CCALL			;02E8  EB 08
+GETUSR:
+	MOV	DL,=0xFF		;02EA  B2 FF             DL = FF: get
+SETUSC:
+	MOV	CL,=0x20		;02EC  B1 20             C-function 32 Get/Set User
+	JMPS	CCALL			;02EE  EB 02
+GETDRV:
+	MOV	CL,=0x19		;02F0  B1 19             C-function 25 Return Current Disk
+CCALL:
+	MOV	AL,=0xFF		;02F2  B0 FF             AL = FF: C-function
+	JMPS	CALLK			;02F4  EB 02
+TCALL:
+	XOR	AL,AL			;02F6  30 C0             AL = 0: T-function
+CALLK:
+	JMP	CINTRY#			;02F8  E9 00 00          via LCLUSR CINTRY
+
+;------------------------------------------------------------------------------
+;  PFNFCN - C-function 152 Parse Filename.
+;  ENTRY: saved registers: DX (0x55[SI]) = &PFCB in caller DS: +0 string
+;  offset, +2 FCB offset.  EXIT (written to the frame): BX = 0 end of line
+;  (';' or NUL), 0xFFFF error, else offset of the stopping delimiter; DX =
+;  address of the delimiter; CX=0.
+;  Parses [uu:|d:|uud:|duu:]name[.type] into the caller's FCB: drive
+;  (0=default,1..16=A..P), 8-char name and 3-char type blank-padded, '*'
+;  expands to '?', user 0..31 into FCB+0xD with flag at +0xF (bytes 0..11
+;  cleared/blanked first by INITFC).  Delimiters: space, control char, ',',
+;  '=', ';' and CLSCHR.  A local FCB (PFFCB) is built then copied (16 bytes)
+;  to the caller.
+;------------------------------------------------------------------------------
+PFNFCN::
+	MOV	WORD 0x53[SI],=0	;02FB  C7 44 53 00 00    CX := 0
+	MOV	BX,0x55[SI]		;0300  8B 5C 55          BX = caller DX = &PFCB
+	MOV	ES,0x5D[SI]		;0303  8E 44 5D          ES = caller DS
+	ES MOV	DX,[BX]			;0306  26 8B 17          DX = input string offset
+	ES MOV	BX,2[BX]		;0309  26 8B 5F 02       BX = FCB offset
+	PUSH	BX			;030D  53                save FCB offset
+	PUSH	DS			;030E  1E
+	MOV	AX,ES			;030F  8C C0             DS = caller segment
+	MOV	DS,AX			;0311  8E D8
+	CALL	INITFC			;0313  E8 5A 01          init caller FCB header
+	POP	DS			;0316  1F
+	MOV	BX,&PFFCB		;0317  BB 16 00          BX = &PFFCB
+	CALL	INITFC			;031A  E8 53 01          init local work FCB
+	MOV	BX,DX			;031D  89 D3             BX = input pointer
+	MOV	WORD 0x55[SI],=0	;031F  C7 44 55 00 00    delimiter address returned in DX
+PFSKP:
+	ES MOV	AL,[BX]			;0324  26 8A 07          skip leading spaces
+	CMP	AL,=0x20		;0327  3C 20
+	JNE	L032E			;0329  75 03
+	INC	BX			;032B  43
+	JMPS	PFSKP			;032C  EB F6
+L032E:
+	MOV	DX,BX			;032E  89 DA             DX = first char
+PFNM:
+	MOV	BX,&PFNAME		;0330  BB 17 00          BX = &PFNAME
+	PUSH	BX			;0333  53
+	CALL	BLANK8			;0334  E8 50 01          blank name field
+	POP	BX			;0337  5B
+	MOV	CX,=8			;0338  B9 08 00          max 8 chars
+	CALL	PFCOPY			;033B  E8 DA 00          copy name token
+	JB	PFEOL			;033E  72 43             end of line
+	JE	PFCOL			;0340  74 11             delimiter hit
+	TEST	CX,CX			;0342  85 C9
+	JNE	PFEND			;0344  75 29             name too long?
+	CALL	PFGETC			;0346  E8 F2 00          next char
+	JB	PFEOL			;0349  72 38
+	JE	PFEND			;034B  74 22
+	CMP	AL,=0x2E		;034D  3C 2E             '.': type follows
+	JE	PFEXT			;034F  74 06
+	JMPS	PFERR			;0351  EB 45
+PFCOL:
+	CMP	AL,=0x3A		;0353  3C 3A             ':' : prefix before
+	JE	PFPFX			;0355  74 49
+PFEXT:
+	MOV	BX,&PFTYPE		;0357  BB 1F 00          BX = &PFTYPE
+	MOV	CX,=3			;035A  B9 03 00          max 3 chars
+	CALL	PFCOPY			;035D  E8 B8 00          copy type token
+	JB	PFEOL			;0360  72 21
+	JE	PFERR			;0362  74 34
+	TEST	CX,CX			;0364  85 C9
+	JNE	PFEND			;0366  75 07
+	CALL	PFGETC			;0368  E8 D0 00
+	JB	PFEOL			;036B  72 16
+	JNE	PFERR			;036D  75 29
+PFEND:
+	MOV	BX,DX			;036F  89 D3             BX = input pointer
+L0371:
+	CMP	AL,=0x20		;0371  3C 20             skip trailing blanks
+	JNE	PFEND2			;0373  75 09
+	CALL	PFGETC			;0375  E8 C3 00
+	JB	PFEOL			;0378  72 09
+	JE	L0371			;037A  74 F5
+	XCHG	BX,DX			;037C  87 DA
+PFEND2:
+	DEC	DX			;037E  4A                back up to delimiter
+	XCHG	BX,DX			;037F  87 DA
+	JMPS	PFDONE			;0381  EB 03
+PFEOL:
+	MOV	BX,=0			;0383  BB 00 00          BX = 0 (end of line)
+PFDONE:
+	POP	DX			;0386  5A                DX = FCB offset
+	PUSH	BX			;0387  53
+	MOV	BX,&PFFCB		;0388  BB 16 00          BX = &PFFCB
+	MOV	CX,=0x10		;038B  B9 10 00          16 bytes
+	MOV	AX,DS			;038E  8C D8
+	MOV	BP,ES			;0390  8C C5
+	CALL	LDIR#			;0392  E8 00 00          copy to caller FCB
+	POP	BX			;0395  5B
+	JMPS	PFRET			;0396  EB 04
+PFERR:
+	POP	BX			;0398  5B                discard
+	MOV	BX,=-1			;0399  BB FF FF          BX = -1 error
+PFRET:
+	MOV	0x4F[SI],BX		;039C  89 5C 4F          result BX in frame
+	RET				;039F  C3
+
+;------------------------------------------------------------------------------
+;  PFPFX - a ':' was seen after the first token: interpret it as user/drive
+;  prefix: digits accumulate in PFUSR (max 31, flag in PFUFLG), one letter
+;  A..P gives the drive (PFFCB); reparse the real name after it (loop to
+;  PFNM).
+;------------------------------------------------------------------------------
+PFPFX:
+	MOV	AL,=8			;03A0  B0 08             expected digits: 8 - name chars
+	SUB	AL,CL			;03A2  28 C8
+	JE	PFERR			;03A4  74 F2             no name before ':' -> error
+	MOV	CL,AL			;03A6  88 C1
+	MOV	BX,&PFNAME		;03A8  BB 17 00
+PFDIG:
+	MOV	AL,[BX]			;03AB  8A 07             next char of prefix
+	INC	BX			;03AD  43
+	CMP	AL,=0x30		;03AE  3C 30             digit?
+	JB	PFERR			;03B0  72 E6
+	CMP	AL,=0x3A		;03B2  3C 3A
+	JAE	PFLET			;03B4  73 3C             >'9': letter
+	SUB	AL,=0x30		;03B6  2C 30             binary value
+	MOV	AH,AL			;03B8  88 C4
+	MOV	AL,PFUFLG		;03BA  A0 25 00          user flag
+	INC	AL			;03BD  FE C0
+	JE	PFERR			;03BF  74 D7
+	MOV	BYTE PFUFLG,=1		;03C1  C6 06 25 00 01    user specified
+	PUSH	CX			;03C6  51
+	MOV	AL,PFUSR		;03C7  A0 23 00          AL = user*10 + digit, with overflow checks
+	MOV	CH,AL			;03CA  88 C5
+	ADD	AL,AL			;03CC  00 C0
+	JB	PFBAD			;03CE  72 1F
+	ADD	AL,AL			;03D0  00 C0
+	JB	PFBAD			;03D2  72 1B
+	ADD	AL,CH			;03D4  00 E8
+	JB	PFBAD			;03D6  72 17
+	ADD	AL,AL			;03D8  00 C0
+	JB	PFBAD			;03DA  72 13
+	ADD	AL,AH			;03DC  00 E0
+	JB	PFBAD			;03DE  72 0F
+	CMP	AL,=0x20		;03E0  3C 20             max user 31
+	JAE	PFBAD			;03E2  73 0B
+	MOV	PFUSR,AL		;03E4  A2 23 00          store user
+	POP	CX			;03E7  59
+	CMP	CX,=1			;03E8  83 F9 01
+	JE	PFNXT			;03EB  74 1A
+	JMPS	PFLOOP			;03ED  EB 24
+PFBAD:
+	POP	CX			;03EF  59
+	JMPS	PFERR			;03F0  EB A6
+PFLET:
+	CMP	AL,=0x41		;03F2  3C 41             letter A..P?
+	JB	PFERR			;03F4  72 A2
+	CMP	AL,=0x51		;03F6  3C 51
+	JAE	PFERR			;03F8  73 9E
+	SUB	AL,=0x40		;03FA  2C 40             -> 1..16
+	MOV	AH,PFFCB		;03FC  8A 26 16 00       drive already set?
+	TEST	AH,AH			;0400  84 E4
+	JNE	PFERR			;0402  75 94
+	MOV	PFFCB,AL		;0404  A2 16 00          store drive
+PFNXT:
+	MOV	AL,PFUFLG		;0407  A0 25 00          user flag toggle
+	DEC	AL			;040A  FE C8
+	JNE	PFLOOP			;040C  75 05
+	DEC	AL			;040E  FE C8
+	MOV	PFUFLG,AL		;0410  A2 25 00
+PFLOOP:
+	LOOP	PFDIG			;0413  E2 96             next prefix char
+	JMP	PFNM			;0415  E9 18 FF          parse the name proper
+
+;------------------------------------------------------------------------------
+;  PFCOPY - copy a token into the FCB field at BX, CX = max chars. Stops
+;  (CF/ZF set) at ':' '.' or delimiters; '*' fills the rest of the field with
+;  '?'.  EXIT: CF=1 end of line, ZF=1 stopped by delimiter.
+;------------------------------------------------------------------------------
+PFCOPY:
+	CALL	PFGETC			;0418  E8 20 00          next input char
+	JB	PFCRET			;041B  72 1D
+	JE	PFCEND			;041D  74 19
+	CMP	AL,=0x3A		;041F  3C 3A             ':' ends token
+	JE	PFCRET			;0421  74 17
+	CMP	AL,=0x2E		;0423  3C 2E             '.' ends token
+	JE	PFCRET			;0425  74 13
+	CMP	AL,=0x2A		;0427  3C 2A             '*' wildcard
+	JE	PFWILD			;0429  74 07
+	MOV	[BX],AL			;042B  88 07             store char
+	INC	BX			;042D  43
+	LOOP	PFCOPY			;042E  E2 E8
+	JMPS	PFCEND			;0430  EB 06
+PFWILD:
+	MOV	BYTE [BX],=0x3F		;0432  C6 07 3F          fill with '?'
+	INC	BX			;0435  43
+	LOOP	PFWILD			;0436  E2 FA
+PFCEND:
+	OR	AL,AL			;0438  08 C0
+PFCRET:
+	RET				;043A  C3
+
+;------------------------------------------------------------------------------
+;  PFGETC - fetch next input char from ES:[DX] (caller segment), DX advanced.
+;  Space/control/';'/'='/','/CLSCHR end the token (ZF=1; ';' also CF=1);
+;  remembers the first delimiter address in 0x55[SI] (saved DX). Lower case
+;  converted by UPRCAS.
+;------------------------------------------------------------------------------
+PFGETC:
+	XCHG	BX,DX			;043B  87 DA             DX = input pointer
+	ES MOV	AL,[BX]			;043D  26 8A 07          AL = char
+	INC	BX			;0440  43
+	XCHG	BX,DX			;0441  87 DA
+	CMP	AL,=0x20		;0443  3C 20             blank/control: delimiter
+	JE	PFDELM			;0445  74 1B
+	JB	PFDELM			;0447  72 19
+	CMP	AL,=0x3B		;0449  3C 3B             ';' : CF=1
+	STC				;044B  F9
+	JE	PFDELM			;044C  74 14
+	CMP	AL,=0x3D		;044E  3C 3D             '='
+	JE	PFDELM			;0450  74 10
+	CMP	AL,=0x2C		;0452  3C 2C             ','
+	JE	PFDELM			;0454  74 0C
+	CMP	AL,CLSCHR		;0456  3A 06 11 00       CLSCHR
+	JE	PFDELM			;045A  74 06
+	CALL	UPRCAS#			;045C  E8 00 00          upper-case
+	OR	AL,AL			;045F  08 C0
+	RET				;0461  C3
+PFDELM:
+	PUSHF				;0462  9C                remember delimiter address once
+	CMP	WORD 0x55[SI],=0	;0463  83 7C 55 00
+	JNE	PFGRET			;0467  75 05
+	DEC	DX			;0469  4A
+	MOV	0x55[SI],DX		;046A  89 54 55
+	INC	DX			;046D  42
+PFGRET:
+	POPF				;046E  9D
+	RET				;046F  C3
+
+;------------------------------------------------------------------------------
+;  INITFC - initialise a 16-byte FCB header at BX: drive=0, name = 8 blanks,
+;  type = 3 blanks, 4 zero bytes (entry points BLANK8 / BLANKN / ZERO4 for
+;  the parts).
+;------------------------------------------------------------------------------
+INITFC:
+	MOV	BYTE [BX],=0		;0470  C6 07 00          drive = 0
+	INC	BX			;0473  43
+	CALL	BLANK8			;0474  E8 10 00          blank name
+	MOV	CX,=3			;0477  B9 03 00          blank type
+	CALL	BLANKN			;047A  E8 0D 00
+ZERO4:
+	MOV	CX,=4			;047D  B9 04 00          4 bytes of zeros
+ZERLP:
+	MOV	BYTE [BX],=0		;0480  C6 07 00
+	INC	BX			;0483  43
+	LOOP	ZERLP			;0484  E2 FA
+	RET				;0486  C3
+BLANK8:
+	MOV	CX,=8			;0487  B9 08 00          8 blanks
+BLANKN:
+	MOV	BYTE [BX],=0x20		;048A  C6 07 20          CX blanks
+	INC	BX			;048D  43
+	LOOP	BLANKN			;048E  E2 FA
+	RET				;0490  C3
+
+;------------------------------------------------------------------------------
+;  CHNFCN - C-function 47 Chain to Program.
+;  ENTRY: saved DL (0x55[SI]) = 0 revert to original disk/user, 0xFF keep;
+;  command line (NUL terminated) at the caller's DMA address (0x6C:0x6A). 
+;  Builds a length-prefixed line in front of it (temporarily overwriting two
+;  bytes), queues it with QUECL (same path as SCLFCN, saves the current
+;  line), then restarts via ENADSP/WARMST.  If DL=0xFF the current drive/user
+;  are kept in DSKSAV/USRSAV.
+;------------------------------------------------------------------------------
+CHNFCN::
+	MOV	ES,0x6C[SI]		;0491  8E 44 6C          ES:BX = caller DMA (command line)
+	MOV	BX,0x6A[SI]		;0494  8B 5C 6A
+	PUSH	BX			;0497  53                remember start
+	MOV	CL,=0			;0498  B1 00             count length
+CHSCN:
+	ES MOV	AL,[BX]			;049A  26 8A 07
+	TEST	AL,AL			;049D  84 C0
+	JE	CHSC2			;049F  74 05
+	INC	BX			;04A1  43
+	INC	CL			;04A2  FE C1             max 127
+	JNS	CHSCN			;04A4  79 F4
+CHSC2:
+	POP	BX			;04A6  5B                BX = start
+	TEST	CL,CL			;04A7  84 C9             empty line?
+	JE	CHEXIT			;04A9  74 1D
+	DEC	BX			;04AB  4B                two bytes before the text
+	DEC	BX			;04AC  4B
+	ES PUSH	[BX]			;04AD  26 FF 37          save them
+	MOV	AL,CLSCHR		;04B0  A0 11 00          insert CLSCHR
+	ES MOV	1[BX],AL		;04B3  26 88 47 01
+	INC	CL			;04B7  FE C1             length + separator
+	ES MOV	[BX],CL			;04B9  26 88 0F          length byte
+	PUSH	BX			;04BC  53
+	PUSH	ES			;04BD  06
+	CALL	QUECL			;04BE  E8 33 00          queue like T-function 18
+	POP	ES			;04C1  07
+	POP	BX			;04C2  5B
+	ES POP	[BX]			;04C3  26 8F 07          restore overwritten bytes
+	JNE	CHRET			;04C6  75 19             failed?
+CHEXIT:
+	MOV	AL,0x55[SI]		;04C8  8A 44 55          DL=FF keep disk/user?
+	INC	AL			;04CB  FE C0
+	JNE	CHWARM			;04CD  75 0C
+	MOV	AL,0x69[SI]		;04CF  8A 44 69          DL=0: revert to original
+	MOV	DSKSAV#,AL		;04D2  A2 00 00          -> default drive
+	MOV	AL,0x6E[SI]		;04D5  8A 44 6E          original user
+	MOV	USRSAV#,AL		;04D8  A2 00 00          -> default user
+CHWARM:
+	CALL	ENADSP#			;04DB  E8 00 00          re-enable dispatching
+	JMP	WARMST#			;04DE  E9 00 00          restart (loads next command)
+CHRET:
+	RET				;04E1  C3
+
+;------------------------------------------------------------------------------
+;  SCLFCN - T-function 18 Send Command Line.
+;  ENTRY: saved DX = buffer address (length byte then text) in caller DS;
+;  DX=0 cancels (CLRCLB).  A zero length does nothing.  The line replaces the
+;  current command buffer after saving the old one (SAVCLB); text is
+;  truncated to CLBLEN, NUL terminated, CLPTR points at it and the quiet flag
+;  is derived from a leading CLSCHR (CKQUIET).  Failure (no memory) returns
+;  AL<>0 in 0x4F[SI].
+;------------------------------------------------------------------------------
+SCLFCN::
+	MOV	BX,0x55[SI]		;04E2  8B 5C 55          BX = caller DX
+	TEST	BX,BX			;04E5  85 DB             0: cancel
+	JE	CLRCLB			;04E7  74 52
+	MOV	ES,0x5D[SI]		;04E9  8E 44 5D          ES = caller DS
+	ES MOV	AL,[BX]			;04EC  26 8A 07          length byte
+	TEST	AL,AL			;04EF  84 C0             zero length: nothing to do
+	JNE	QUECL			;04F1  75 01
+	RET				;04F3  C3
+QUECL:
+	PUSH	BX			;04F4  53                save current line first
+	PUSH	ES			;04F5  06
+	CALL	SAVCLB			;04F6  E8 55 00          push on SAVLST
+	POP	ES			;04F9  07
+	POP	BX			;04FA  5B
+	JE	QUEC2			;04FB  74 04             ok?
+	MOV	0x4F[SI],AL		;04FD  88 44 4F          error code to caller
+	RET				;0500  C3
+QUEC2:
+	ES MOV	CL,[BX]			;0501  26 8A 0F          CL = length
+	INC	BX			;0504  43
+	MOV	AL,CLBLEN		;0505  A0 10 00          max CLBLEN
+	CMP	AL,CL			;0508  38 C8
+	JAE	QUEC3			;050A  73 02
+	MOV	CL,AL			;050C  88 C1
+QUEC3:
+	MOV	CH,=0			;050E  B5 00             CX = length
+	MOV	DX,CLBUF		;0510  8B 16 08 00       buffer
+	INC	DX			;0514  42
+	XCHG	BX,DX			;0515  87 DA
+	MOV	[BX],CL			;0517  88 0F             store length
+	INC	BX			;0519  43
+	MOV	CLPTR,BX		;051A  89 1E 0A 00       CLPTR = text
+	PUSH	BX			;051E  53
+	ADD	BX,CX			;051F  01 CB
+	MOV	BYTE [BX],=0		;0521  C6 07 00          NUL terminator
+	POP	BX			;0524  5B
+	XCHG	BX,DX			;0525  87 DA
+	PUSH	DX			;0527  52
+	MOV	AX,ES			;0528  8C C0             AX = caller segment
+	MOV	BP,DS			;052A  8C DD
+	CALL	LDIR#			;052C  E8 00 00          copy text
+	POP	BX			;052F  5B
+	CALL	CKQUIET			;0530  E8 91 00          quiet if CLSCHR first
+	XOR	AL,AL			;0533  30 C0             AL = 0 ok
+
+;------------------------------------------------------------------------------
+;  SETCBF - CLBFLG := 0xFF (see publics).  Called by DOMGR when a do-file
+;  ends/EOF so the saved line is restored.
+;------------------------------------------------------------------------------
+SETCBF::
+	MOV	BYTE CLBFLG,=0xFF	;0535  C6 06 14 00 FF    restore request = FF
+	RET				;053A  C3
+
+;------------------------------------------------------------------------------
+;  CLRCLB - discard every saved command line: reset CLPTR/CLBFLG, then loop:
+;  unlink first node of SAVLST and DEALOC it until the list is empty.
+;------------------------------------------------------------------------------
+CLRCLB::
+	CALL	CLBRST			;053B  E8 64 00          reset pointers
+CLBFRE:
+	CALL	CKLST			;053E  E8 73 00          any saved line?
+	JE	CLBRET			;0541  74 0A
+	CALL	UNLINK#			;0543  E8 00 00          unlink
+	MOV	BX,DX			;0546  89 D3
+	CALL	DEALOC#			;0548  E8 00 00          free it
+	JMPS	CLBFRE			;054B  EB F1
+CLBRET:
+	RET				;054D  C3
+
+;------------------------------------------------------------------------------
+;  SAVCLB - push the pending line on SAVLST.  Node = ALLOC(7+len): link at
+;  +0, +4 CLBFLG, +5 QUIET, +6 length, text copied to +7.  Then CLBFLG=0,
+;  CLPTR=0 (CLBRST).  EXIT ZF=1 ok, ZF=0 failure.
+;------------------------------------------------------------------------------
+SAVCLB::
+	CALL	CKCBST			;054E  E8 5D 00          nothing pending?
+	JE	CLBRST			;0551  74 4F
+	MOV	CL,=0			;0553  B1 00             CL = 0
+	CALL	CKPTR			;0555  E8 65 00          CLPTR set?
+	JE	SAVAL			;0558  74 0B
+L055A:
+	MOV	AL,[BX]			;055A  8A 07             count chars to NUL
+	TEST	AL,AL			;055C  84 C0
+	JE	SAVAL			;055E  74 05
+	INC	CL			;0560  FE C1
+	INC	BX			;0562  43
+	JMPS	L055A			;0563  EB F5
+SAVAL:
+	MOV	CH,=0			;0565  B5 00
+	MOV	BX,=7			;0567  BB 07 00          node = 7 + length bytes
+	ADD	BX,CX			;056A  01 CB
+	PUSH	CX			;056C  51
+	CALL	ALLOC#			;056D  E8 00 00          allocate node
+	POP	CX			;0570  59
+	TEST	AL,AL			;0571  84 C0
+	JNE	CLBRST			;0573  75 2D             no memory
+	PUSH	BX			;0575  53
+	ADD	BX,=4			;0576  83 C3 04          BX = &flag
+	MOV	AL,CLBFLG		;0579  A0 14 00          save CLBFLG
+	MOV	[BX],AL			;057C  88 07
+	INC	BX			;057E  43
+	MOV	AL,QUIET		;057F  A0 15 00          save QUIET
+	MOV	[BX],AL			;0582  88 07
+	INC	BX			;0584  43
+	MOV	[BX],CL			;0585  88 0F             save length
+	TEST	CL,CL			;0587  84 C9
+	JE	SAVLNK			;0589  74 0E
+	INC	BX			;058B  43
+	MOV	DX,BX			;058C  89 DA             DX = &text
+	MOV	BX,CLPTR		;058E  8B 1E 0A 00       BX = CLPTR
+	MOV	AX,DS			;0592  8C D8
+	MOV	BP,DS			;0594  8C DD
+	CALL	LDIR#			;0596  E8 00 00          copy text
+SAVLNK:
+	POP	DX			;0599  5A                DX = node
+	MOV	BX,&SAVLST		;059A  BB 00 00          BX = &SAVLST
+	CALL	LNKBEG#			;059D  E8 00 00          link at head
+	XOR	AL,AL			;05A0  30 C0             ZF=1 ok
+CLBRST:
+	MOV	BYTE CLBFLG,=0		;05A2  C6 06 14 00 00    no saved request
+	MOV	WORD CLPTR,=0		;05A7  C7 06 0A 00 00 00 no current line
+	RET				;05AD  C3
+
+;------------------------------------------------------------------------------
+;  CKCBST - see publics.  CKLST (0x05B4): ZF=1 if SAVLST empty; CKPTR
+;  (0x05BD): sets ZF from CLPTR; CKQUIET (0x05C4): QUIET := FF if [BX] is
+;  CLSCHR.
+;------------------------------------------------------------------------------
+CKCBST::
+	CALL	CKPTR			;05AE  E8 0C 00          current line?
+	JE	CKLST			;05B1  74 01
+	RET				;05B3  C3
+CKLST:
+	MOV	BX,SAVLST		;05B4  8B 1E 00 00       BX = list head
+	CMP	BX,&SAVLST		;05B8  81 FB 00 00       empty list -> ZF=1
+	RET				;05BC  C3
+CKPTR:
+	MOV	BX,CLPTR		;05BD  8B 1E 0A 00       BX = CLPTR
+	TEST	BX,BX			;05C1  85 DB
+	RET				;05C3  C3
+CKQUIET:
+	MOV	AL,CLSCHR		;05C4  A0 11 00          leading CLSCHR?
+	CMP	AL,[BX]			;05C7  3A 07
+	JNE	CKQRET			;05C9  75 05
+	MOV	BYTE QUIET,=0xFF	;05CB  C6 06 15 00 FF    -> quiet line
+CKQRET:
+	RET				;05D0  C3
+
+	END

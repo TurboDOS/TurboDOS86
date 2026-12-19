@@ -1,0 +1,1600 @@
+;==============================================================================
+;  MODULE FILLOK - File and record interlocks (open-file table, file locks, record locks)
+;------------------------------------------------------------------------------
+;  Maintains the system-wide table of open file entries (OFT) that implements
+;  MP/M-style file sharing in the master, the per-file interlock used while
+;  the directory is manipulated, and byte-range record locks for C-functions
+;  42 (Lock Record) and 43 (Unlock Record). Called by FILMGR, FILSUP, FFOMGR
+;  (FIFO files), DRVLOK and NONFIL; LKRFCN/FRRFCN are the C-function handlers
+;  dispatched by OSNTRY.
+;  Open-file entry (0x39 bytes, ALLOC'd by CRFCBP, linked on the system list
+;  OFTLST): +0 fwd, +2 back link; +4 flags (0x80 = waiting for the file
+;  interlock, 0x40 = holds the file interlock (LOKFIL), 0x20 = created by a
+;  T-function request); +5 open-mode byte copied from 0x8C[SI] (value from
+;  table GETTSV; 0x2C = shared); +6 user number (0 for global files);
+;  +7..+0x26 private image of the caller's FCB, bytes 0..0x1F (+7 drive+1,
+;  +8..+0x12 name/type, +0x13 EX, +0x14 S1, +0x15 S2, +0x16 RC, +0x17..+0x26
+;  disk map); +0x2B list head of record locks (fwd,back); +0x2F semaphore
+;  (count word, list head +0x31/+0x33) used by LOKFIL/FREFIL for the file
+;  interlock; +0x35..+0x38 4 bytes returned by GETTFL for FILMGR (?).
+;  Each process keeps its own entries contiguous in the list: 0x77[SI] =
+;  number of entries it owns, 0x78[SI] = its first (anchor) entry; new
+;  entries are inserted after the anchor. The iterators FND1FP/FNDNXT
+;  therefore skip the caller's own block and see only other processes'
+;  entries ('foreign' entries). 0x75[SI] = current entry pointer used by all
+;  routines here.
+;  Record lock node (0x12 bytes, MAKLOK): +0/+2 links on the entry's lock
+;  list, +4 32-bit start (byte offset = record number * 128), +8 32-bit
+;  length in bytes, +0xC semaphore (count, list head) on which processes wait
+;  for the lock to be released (compat flag bit 6 'suspend'). LOKOFF/LOKLEN
+;  (Data) hold the range being tested; 0xFFFFFF in the FCB random record
+;  field means all-inclusive lock (offset 0, length FFFFFFFF). Lock tests are
+;  done by FNDLOK against one entry's list; CKLCOM tests all foreign entries
+;  of the same file (waiting or returning AL=FF).
+;  Process-area fields used: 0x69 default drive, 0x6E user number,
+;  0x75/0x77/0x78 as above, 0x8A compat flags copy (bit7 permissive, bit6
+;  suspend, bit5 global-write, bit4 mixed-mode, bit3 logical; bits 1,0 = FCB
+;  attributes f6,f5 set by SELFCB), 0x8B multi-sector count - 1, 0x8C
+;  open-mode flags, 0x55/0x5D saved DX/DS = caller FCB offset/segment,
+;  0x4F[SI] result AL.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x087E bytes, Data# 0x001A bytes
+;
+;  PUBLIC SYMBOLS
+;    GETTSV   Code+0000  Decode the caller's open mode (0x8A[SI] bits 1,0 =
+;                           FCB f6,f5, permissive 0x80, mixed-mode 0x10) into a
+;                           mode code 0..4 and return AL = OPNMOD[code] (the
+;                           open-mode flag byte for 0x8C/entry+5).
+;    VALOPN   Code+0030  Validate and register an open: close own duplicate
+;                           entries (CLSFP), check every foreign entry of the
+;                           same file for open-mode conflict (rotated 0x8C &
+;                           entry+5), then create the entry (CRFCBP) and store
+;                           the mode byte. AL=0 ok, FF conflict, else ALLOC
+;                           error.
+;    CRFCBP   Code+0065  Create open-file entry for caller's FCB (0x55/0x5D):
+;                           ALLOC 0x39 bytes, fill key (user, drive, FCB copy),
+;                           empty lock list and semaphore, link into OFTLST
+;                           after the process anchor, count in 0x77. AL=0 ok
+;                           BX=entry+4 / AL<>0 no memory. Sets entry flag 0x20
+;                           if called from a T-function.
+;    FFPCOM   Code+00CF  Common key setup: BX=entry+2 -> stores user number
+;                           (0 if FCB S1 bit 0x20 = global) at +6 and drive+1 at
+;                           +7; returns BX=caller FCB+1, DX=entry+8.
+;    LOKFIL   Code+0106  Acquire the file interlock: mark entry 0x80, wait
+;                           while another entry for the same file (11-byte
+;                           match) holds 0x40, then set 0x40 on own entry and
+;                           take its semaphore. Pair with FREFIL.
+;    FREFIL   Code+013F  Release the file interlock: clear 0x40 on entry
+;                           0x75[SI] and SIGNAL its semaphore until no waiter
+;                           remains. Preserves AX,DX.
+;    OMFXIT   Code+0154  Common exit of open/make: SAVFCB, set 0x8C bits from
+;                           CKFRO, clear 0x80 flag, and for global files without
+;                           global-write permission clear write bits of entry+5.
+;    CPYFCB   Code+019D  Look through foreign entries for the same extent
+;                           (14-byte key) and update from/with their FCB image
+;                           so the directory need not be re-read (called by
+;                           OPNEXT). Result AL: FF refreshed, 1, 0xFF-1... see
+;                           header (?).
+;    UPDAFP   Code+0206  After a process changes its FCB (extent/record
+;                           count/disk map), propagate EX, RC and the 16-byte
+;                           disk map to every foreign entry of the same
+;                           file/extent group; flags the entry holding a higher
+;                           extent with S1 image bit 0x80. AL=FF if such an
+;                           entry exists, else 0.
+;    SETAAF   Code+0298  Set S1-image flag 0x40 in all foreign entries
+;                           matching the file (11-byte match), telling them
+;                           their cached FCB is stale (?).
+;    RESFCB   Code+02B4  Restore caller FCB from this process's open entry
+;                           (find with S1 bit 0x20 clear, then set; auto-open
+;                           with OPNFIL if not found), via RESCUR. AL=0 ok else
+;                           error. CL=EX, CH=S2 of the restored FCB.
+;    RESCUR   Code+030D  Copy the entry's saved FCB image (entry+8, 0x1F
+;                           bytes) back to the caller's FCB+1. AL=0.
+;    ASWEXT   Code+0315  Assure FCB is positioned on extent CL (EX) / CH
+;                           (S2): if different from the FCB's, CLSEXT the old
+;                           extent, set EX/S2 and OPNEXT; then SAVFCB. AL=0 ok.
+;    SAVFCB   Code+0343  Save the caller's FCB+1.. (0x1F bytes) into the
+;                           entry (entry+8). AL=0.
+;    CLSAFP   Code+035F  Close all files of this process: for every own entry
+;                           close the file (via its saved FCB) and delete the
+;                           entry. Called by NONFIL at program termination.
+;    CLSFP    Code+0372  Close and delete all own entries that match the
+;                           caller's FCB.
+;    DAFCBP   Code+03B1  Delete the entry 0x75[SI]: free its record locks,
+;                           fix process anchor/count, UNLINK, DEALOC.
+;    CKFCBW   Code+03FD  Check/claim write access for the FCB: AL=0 ok (entry
+;                           flagged as writer), FF if file opened read-only or
+;                           another process already writes it (mixed modes) (?).
+;    CKOPND   Code+0460  Is a drive in use by other processes: AL = drive
+;                           (low nibble); AL=FF if a foreign entry is open on
+;                           it, else 0. Used by DRVLOK/FILMGR.
+;    FNDFFP   Code+0482  Find first entry (any process, own included)
+;                           matching the caller's FCB, 11-byte key. AL=FF found,
+;                           BX=entry+7; AL=0 none.
+;    FNDNFP   Code+048D  Find next entry after 0x75[SI] (see FNDFFP).
+;    CKOPNF   Code+04A7  Is the file open by another process: AL=FF if a
+;                           foreign entry has the same name/type, else 0 (0x75
+;                           preserved).
+;    FND1FP   Code+04B3  Find first foreign entry whose key equals the
+;                           caller's FCB (11 bytes: name+type); AL=FF found
+;                           (0x75[SI]=entry), 0 none.
+;    FNDNXT   Code+04C2  Find next foreign entry matching (continues from
+;                           0x75[SI]) using CMPLEN bytes; AL=FF/0.
+;    CMPFFO   Code+04F5  Compare caller FCB with entry (DX=entry+2): user,
+;                           drive and CMPLEN bytes of name/type/EX(masked by
+;                           EXM)/S2; wildcard '?' in FCB matches. ZF=1 and AL=FF
+;                           on match. Also used by FFOMGR.
+;    LKRFCN   Code+059A  C-function 42 Lock Record: for each of (0x8B[SI]+1)
+;                           records from the FCB random record number, position
+;                           the file, test for conflicting locks of other
+;                           processes (waits or AL=8), add lock node. On error
+;                           undoes locks made by this call; result in 0x4F[SI].
+;    MAKLOK   Code+060B  Create lock node for the range LOKOFF/LOKLEN and
+;                           link it at the front of the current entry's lock
+;                           list. AL=0 ok / ALLOC error.
+;    CKWSLK   Code+0641  Check a sequential write against record locks: set
+;                           random record from current position (SRRFCN), call
+;                           CKWRLK, restore random record. AL=0 ok / FF locked.
+;    CKWRLK   Code+0670  Check a (random) write against record locks of other
+;                           processes: AL=FF locked, 0 free. Skipped (AL=0) for
+;                           FIFO files, files not opened shared, logical-lock
+;                           compat flag or suspend flag.
+;    CKLCOM   Code+068E  Common conflict test: scan all foreign entries of
+;                           the file for a lock overlapping LOKOFF/LOKLEN. AL=0
+;                           none; AL=FF conflict (after waiting on the lock
+;                           semaphore and rescanning if compat bit 6 suspend is
+;                           set).
+;    FRRFCN   Code+06C8  C-function 43 Unlock Record: for each record of the
+;                           multi-sector count find the exactly matching lock in
+;                           the entry's list and release it (FRELEP);
+;                           positioning errors returned in 0x4F[SI].
+;    FRELEP   Code+070B  Release lock node BX: SIGNAL its semaphore until no
+;                           waiter, UNLINK, DEALOC.
+;    FNDLOK   Code+07B0  Search the lock list of entry 0x75[SI] for a lock
+;                           overlapping LOKOFF/LOKLEN. AL=0 none, 1 overlap, FF
+;                           identical range; BX=lock node when found.
+;    GETTFL   Code+0862  BX = entry+0x35 (4-byte T-function area of the
+;                           entry, used by FILMGR) (?)
+;    GETTFF   Code+0869  ZF=0 if entry 0x75[SI] was created under a
+;                           T-function (flag 0x20)
+;    LOKOFF   Data+0000  32-bit byte offset of the lock range being
+;                           tested/created (record number * 128)
+;    LOKLEN   Data+0004  32-bit byte length of that range (0x80 for one
+;                           record, FFFFFFFF = whole file)
+;    CMPLEN   Data+000E  Number of FCB bytes (11 = name+type; 14 = through
+;                           S2) that CMPFFO compares
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    CKFRO#   FILSUP: file read-only attribute check (ZF=1 writable)
+;    CKLERR#  FILMGR: translate extent-change error to AL
+;    CKLEXT#  FILMGR: check whether the FCB's extent covers the
+;              record; CF=1 error, AL<>0 needs other extent
+;    CLSEXT#  FILSUP: write FCB extent back to directory
+;    CLSFIL#  FILMGR: close file (C-function 16 handler)
+;    DEALOC#  Deallocate memory segment: BX=&segment (from ALLOC);
+;              merges with free neighbours
+;    GETCRA#  FILCOM: ES:BX = &FCB.CR
+;    GETEXM#  FILSUP: AL = extent mask EXM of the drive
+;    GETF1A#  FFOMGR: BX=&FCB[1], ZF=0 if f1' bit 7 set (FIFO file)
+;    GETFXA#  FILCOM: ES:BX = &FCB.EX
+;    GETS1A#  FILCOM: ES:BX = &FCB.S1
+;    GETXDR#  Translate drive AL (logical) to local drive index
+;              (DSKAST)
+;    INCRRN#  FILCOM: increment 24-bit random record number in FCB
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LNKBEG#  Link node at BEGINNING of list: BX=&list head, DX=&node
+;    OPNCOM#  FILSUP: common directory open of the extent addressed by
+;              BX
+;    OPNEXT#  FILSUP: open extent
+;    OPNFIL#  FILMGR: open file (AL = open mode byte)
+;    RDRECC#  FILSUP: check current record readable
+;    RESRRN#  FILCOM: restore random record number saved by SAVRRN
+;    SAVRRN#  FILCOM: save FCB random record number on stack (returns
+;              through DX)
+;    SELFCB#  FILSUP: select drive/user/mode flags for the FCB; AL<>0
+;              error
+;    SIGNAL#  Signal semaphore: BX=&semaphore; increments count, wakes
+;              longest waiter
+;    SRRFCN#  FILMGR: C-function 36 Set Random Record
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;    UPDCOM#  FILSUP: update directory entry from FCB image at BX
+;    WAIT#    Wait on semaphore: BX=&semaphore; decrements count,
+;              blocks if count<0
+;==============================================================================
+	MODULE	"FILLOK"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  FILLOK DATA
+;  LOKOFF dword, LOKLEN dword, LOKTMP dword (0x08 scratch result of 32-bit
+;  add/sub), CPYENT word (0x0C), CMPLEN byte (0x0E), UPDEX byte (0x0F), UPDRC
+;  byte (0x10), OFTLST list head (0x11, empty = points to itself), OPNMOD
+;  table (0x15).
+;------------------------------------------------------------------------------
+LOKOFF::
+	WORD	0,0			;0000
+LOKLEN::
+	WORD	0,0			;0004
+LOKTMP:
+	WORD	0,0			;0008
+CPYENT:
+	WORD	0			;000C
+CMPLEN::
+	BYTE	0			;000E
+UPDEX:
+	BYTE	0			;000F
+UPDRC:
+	BYTE	0			;0010
+
+;------------------------------------------------------------------------------
+;  OFTLST: head of the system-wide open-file entry list (fwd, back). Each
+;  process's entries are contiguous.
+;------------------------------------------------------------------------------
+OFTLST:
+	WORD	OFTLST,OFTLST		;0011
+
+;------------------------------------------------------------------------------
+;  OPNMOD: open-mode flag bytes indexed by the mode code from GETTSV
+;  (referenced as &L0015 in GETTSV; relocation is to Data): 0 EC exclusive, 1
+;  2C shared, 2 68 read-only, 3 09 permissive, 4 28 read-only/mixed (inferred
+;  from conflict test in VALOPN). Two entries conflict if (rol4(mine) &
+;  theirs) <> 0.
+;------------------------------------------------------------------------------
+OPNMOD:
+	BYTE	0xEC,",h\t("		;0015
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  GETTSV: map open attributes to open-mode byte.
+;  ENTRY: SI; 0x8A[SI] bits 1,0 = f6,f5 of FCB, bit 7 permissive, bit 4
+;  mixed-mode.
+;  EXIT: AL = OPNMOD[mode] (EC/2C/68/09/28).
+;  CALLERS: FILMGR (open, make).
+;------------------------------------------------------------------------------
+GETTSV::
+	MOV	AL,0x8A[SI]		;0000  8A 84 8A 00       AL = low bits: f6f5 attributes
+	AND	AL,=3			;0004  24 03
+	JE	L001B			;0006  74 13             00 or 11: default/permissive pair
+	CMP	AL,=3			;0008  3C 03
+	JE	L001B			;000A  74 0F
+	CMP	AL,=1			;000C  3C 01             01 shared
+	JE	TSVEND			;000E  74 14
+	TEST	BYTE 0x8A[SI],=0x10	;0010  F6 84 8A 00 10    10: mixed-mode flag?
+	JE	TSVEND			;0015  74 0D
+	MOV	AL,=4			;0017  B0 04             mixed-mode read-only: code 4
+	JMPS	TSVEND			;0019  EB 09
+L001B:
+	TEST	BYTE 0x8A[SI],=0x80	;001B  F6 84 8A 00 80    permissive flag swaps 0 <-> 3
+	JE	TSVEND			;0020  74 02
+	XOR	AL,=3			;0022  34 03             mode 0<->3
+TSVEND:
+	MOV	DL,AL			;0024  88 C2
+	MOV	DH,=0			;0026  B6 00
+	MOV	BX,&OPNMOD		;0028  BB 15 00          BX = &mode table (Data OPNMOD)
+	ADD	BX,DX			;002B  01 D3
+	MOV	AL,[BX]			;002D  8A 07             AL = open-mode byte
+	RET				;002F  C3
+
+;------------------------------------------------------------------------------
+;  VALOPN: validate/register open.
+;  EXIT: AL=0 ok; AL=FF open-mode conflict with another process; AL<>0 other
+;  = no memory. BX=entry+4 on success.
+;  CALLS: CLSFP, FND1FP, CRFCBP.
+;------------------------------------------------------------------------------
+VALOPN::
+	CALL	CLSFP			;0030  E8 3F 03          close own matching entries first
+	CALL	FND1FP			;0033  E8 7D 04          find first foreign entry for file
+VOLOOP:
+	TEST	AL,AL			;0036  84 C0             none left: no conflict
+	JE	VOCRT			;0038  74 1C
+	CALL	ENTFLG			;003A  E8 33 08          BX=entry+4
+	INC	BX			;003D  43                BX = entry+5 mode byte
+	MOV	AL,0x8C[SI]		;003E  8A 84 8C 00       my mode
+	ROL	AL,=1			;0042  D0 C0             swap nibbles (rol 4)
+	ROL	AL,=1			;0044  D0 C0
+	ROL	AL,=1			;0046  D0 C0
+	ROL	AL,=1			;0048  D0 C0
+	AND	AL,[BX]			;004A  22 07             conflict with their mode?
+	JNE	VOCNFL			;004C  75 05
+	CALL	FNDNXT			;004E  E8 71 04          no: next foreign entry
+	JMPS	VOLOOP			;0051  EB E3
+VOCNFL:
+	MOV	AL,=0xFF		;0053  B0 FF             AL=FF: open-mode conflict
+	RET				;0055  C3
+VOCRT:
+	CALL	CRFCBP			;0056  E8 0C 00          create the entry
+	TEST	AL,AL			;0059  84 C0
+	JNE	L0064			;005B  75 07
+	INC	BX			;005D  43
+	MOV	AH,0x8C[SI]		;005E  8A A4 8C 00       AH = my open-mode byte
+	MOV	[BX],AH			;0062  88 27             entry+5 = mode
+L0064:
+	RET				;0064  C3
+
+;------------------------------------------------------------------------------
+;  CRFCBP: create open-file entry (see doc for layout).
+;------------------------------------------------------------------------------
+CRFCBP::
+	MOV	BX,=0x39		;0065  BB 39 00          entry size 0x39
+	CALL	ALLOC#			;0068  E8 00 00          ALLOC
+	TEST	AL,AL			;006B  84 C0
+	JNE	CRXIT			;006D  75 5F             out of memory
+	MOV	0x75[SI],BX		;006F  89 5C 75          0x75 = current entry
+	PUSH	BX			;0072  53
+	INC	BX			;0073  43
+	INC	BX			;0074  43
+	CALL	FFPCOM			;0075  E8 57 00          key setup, copy name; DX=entry+8
+	MOV	AX,0x5D[SI]		;0078  8B 44 5D          AX = caller FCB segment
+	MOV	BP,DS			;007B  8C DD             BP = DS (dest)
+	CALL	CPYENF			;007D  E8 C6 02          copy 0x1F FCB bytes into entry+8
+	INC	DX			;0080  42                DX = entry+8+1F+4 = +0x2B
+	INC	DX			;0081  42
+	INC	DX			;0082  42
+	INC	DX			;0083  42
+	MOV	BX,DX			;0084  89 D3
+	MOV	[BX],DL			;0086  88 17             +0x2B lock list head: fwd = self
+	INC	BX			;0088  43
+	MOV	[BX],DH			;0089  88 37             ...
+	INC	BX			;008B  43                back = self
+	MOV	[BX],DL			;008C  88 17
+	INC	BX			;008E  43
+	MOV	[BX],DH			;008F  88 37
+	INC	BX			;0091  43
+	MOV	BYTE [BX],=1		;0092  C6 07 01          +0x2F semaphore count = 1
+	INC	BX			;0095  43
+	MOV	[BX],AL			;0096  88 07             +0x30 = 0
+	INC	BX			;0098  43
+	MOV	DX,BX			;0099  89 DA             +0x31 sem list head
+	MOV	[BX],DL			;009B  88 17
+	INC	BX			;009D  43
+	MOV	[BX],DH			;009E  88 37
+	INC	BX			;00A0  43
+	MOV	[BX],DL			;00A1  88 17
+	INC	BX			;00A3  43
+	MOV	[BX],DH			;00A4  88 37
+	POP	DX			;00A6  5A                DX = entry
+	MOV	BX,0x78[SI]		;00A7  8B 5C 78          BX = process anchor
+	MOV	AL,0x77[SI]		;00AA  8A 44 77          AL = own entry count
+	INC	BYTE 0x77[SI]		;00AD  FE 44 77          count++
+	TEST	AL,AL			;00B0  84 C0
+	JNE	CRLNK			;00B2  75 06             already has entries: link after anchor
+	MOV	0x78[SI],DX		;00B4  89 54 78          first one: becomes anchor
+	MOV	BX,&OFTLST		;00B7  BB 11 00          link after list head
+CRLNK:
+	CALL	LNKBEG#			;00BA  E8 00 00          insert entry
+	CALL	ENTFLG			;00BD  E8 B0 07          BX = entry+4
+	XOR	AL,AL			;00C0  30 C0
+	MOV	[BX],AL			;00C2  88 07             flags = 0
+	TEST	BYTE 0x89[SI],=0x10	;00C4  F6 84 89 00 10    C-function?
+	JNE	CRXIT			;00C9  75 03
+	OR	BYTE [BX],=0x20		;00CB  80 0F 20          T-function: flag 0x20
+CRXIT:
+	RET				;00CE  C3
+
+;------------------------------------------------------------------------------
+;  FFPCOM: store key (user, drive+1) and return pointers for the FCB copy.
+;------------------------------------------------------------------------------
+FFPCOM::
+	ADD	BX,=4			;00CF  83 C3 04          BX = entry+6
+	PUSH	BX			;00D2  53
+	CALL	GETS1A#			;00D3  E8 00 00          BX = FCB+? S1 address (ES:)
+	MOV	AL,0x6E[SI]		;00D6  8A 44 6E          user number
+	TEST	AL,AL			;00D9  84 C0
+	JE	L00E5			;00DB  74 08
+	ES TEST	BYTE [BX],=0x20		;00DD  26 F6 07 20       S1 bit 0x20 (global)?
+	JE	L00E5			;00E1  74 02
+	XOR	AL,AL			;00E3  30 C0             global: user 0
+L00E5:
+	POP	BX			;00E5  5B
+	MOV	[BX],AL			;00E6  88 07             entry+6 = user
+	INC	BX			;00E8  43
+	MOV	DX,BX			;00E9  89 DA
+	MOV	BX,0x55[SI]		;00EB  8B 5C 55          BX = caller FCB offset
+	ES MOV	AL,[BX]			;00EE  26 8A 07          FCB drive byte
+	INC	BX			;00F1  43
+	DEC	AL			;00F2  FE C8             0 = default drive -> -1
+	JNS	L00F9			;00F4  79 03
+	MOV	AL,0x69[SI]		;00F6  8A 44 69          default drive 0x69
+L00F9:
+	CALL	GETXDR#			;00F9  E8 00 00          local drive index
+	INC	AL			;00FC  FE C0             +1: 0 means none
+	XCHG	BX,DX			;00FE  87 DA
+	MOV	[BX],AL			;0100  88 07             entry+7 = drive+1
+	INC	BX			;0102  43
+	XCHG	BX,DX			;0103  87 DA
+	RET				;0105  C3
+
+;------------------------------------------------------------------------------
+;  LOKFIL: per-file interlock acquire (serialises directory/extent operations
+;  on one file across processes).
+;------------------------------------------------------------------------------
+LOKFIL::
+	CALL	ENTFLG			;0106  E8 67 07          mark entry: waiting for interlock
+	OR	BYTE [BX],=0x80		;0109  80 0F 80
+	MOV	BX,0x75[SI]		;010C  8B 5C 75          BX = this entry
+	PUSH	BX			;010F  53
+LKFLP:
+	CALL	FND1FP			;0110  E8 A0 03          scan foreign entries of the file
+LKFNXT:
+	TEST	AL,AL			;0113  84 C0             none left?
+	JE	LKFGOT			;0115  74 15
+	CALL	ENTFLG			;0117  E8 56 07
+	TEST	BYTE [BX],=0x40		;011A  F6 07 40          holds interlock (0x40)?
+	JNE	LKFWT			;011D  75 05
+	CALL	FNDNXT			;011F  E8 A0 03          no: next
+	JMPS	LKFNXT			;0122  EB EF
+LKFWT:
+	CALL	ENTSEM			;0124  E8 50 07          BX = holder's semaphore
+	CALL	WAIT#			;0127  E8 00 00          wait until released
+	JMPS	LKFLP			;012A  EB E4             re-scan
+LKFGOT:
+	POP	BX			;012C  5B                restore current entry
+	MOV	0x75[SI],BX		;012D  89 5C 75
+	CALL	ENTFLG			;0130  E8 3D 07
+	AND	BYTE [BX],=0x7F		;0133  80 27 7F          clear 'waiting'
+	OR	BYTE [BX],=0x40		;0136  80 0F 40          set 'holds interlock'
+	CALL	ENTSEM			;0139  E8 3B 07          own semaphore
+	JMP	WAIT#			;013C  E9 00 00          take it (tail call)
+
+;------------------------------------------------------------------------------
+;  FREFIL: per-file interlock release.
+;------------------------------------------------------------------------------
+FREFIL::
+	PUSH	AX			;013F  50
+	PUSH	DX			;0140  52
+	CALL	ENTFLG			;0141  E8 2C 07          BX = entry+4
+	AND	BYTE [BX],=0xBF		;0144  80 27 BF          clear 0x40 interlock flag
+FRESIG:
+	CALL	ENTSEM			;0147  E8 2D 07          BX = &sem
+	CALL	SIGNAL#			;014A  E8 00 00          wake one waiter
+	TEST	AL,AL			;014D  84 C0
+	JNE	FRESIG			;014F  75 F6             repeat while waiters woke
+	POP	DX			;0151  5A
+	POP	AX			;0152  58
+	RET				;0153  C3
+
+;------------------------------------------------------------------------------
+;  OMFXIT: exit sequence for open/make-file.
+;------------------------------------------------------------------------------
+OMFXIT::
+	CALL	SAVFCB			;0154  E8 EC 01          save FCB into entry
+	MOV	AX,0x5D[SI]		;0157  8B 44 5D
+	MOV	ES,AX			;015A  8E C0
+	MOV	BX,0x55[SI]		;015C  8B 5C 55
+	CALL	CKFRO#			;015F  E8 00 00          read-only check on FCB (ES:BX)
+	JE	OMFNXT			;0162  74 11
+	AND	BYTE 0x8C[SI],=0xFB	;0164  80 A4 8C 00 FB    clear bit 0x04
+	TEST	BYTE 0x8C[SI],=2	;0169  F6 84 8C 00 02    mode bit 2?
+	JE	OMFNXT			;016E  74 05
+	OR	BYTE 0x8C[SI],=0x40	;0170  80 8C 8C 00 40    set 0x40
+OMFNXT:
+	CALL	GETS1A#			;0175  E8 00 00          S1 byte
+	ES TEST	BYTE [BX],=0x20		;0178  26 F6 07 20       global-file flag
+	PUSHF				;017C  9C
+	CALL	ENTFLG			;017D  E8 F0 06
+	AND	BYTE [BX],=0x7F		;0180  80 27 7F          clear 'waiting' flag
+	POPF				;0183  9D
+	JE	OMFRET			;0184  74 16
+	CALL	GETF1A#			;0186  E8 00 00          FIFO file?
+	JNE	OMFRET			;0189  75 11
+	TEST	BYTE 0x8A[SI],=0x20	;018B  F6 84 8A 00 20    global-write compat flag?
+	JNE	OMFRET			;0190  75 0A
+	CALL	ENTFLG			;0192  E8 DB 06
+	INC	BX			;0195  43
+	AND	BYTE [BX],=0xFB		;0196  80 27 FB          clear write bit 4 of mode
+	AND	BYTE [BX],=0xFE		;0199  80 27 FE          clear bit 0
+OMFRET:
+	RET				;019C  C3
+
+;------------------------------------------------------------------------------
+;  CPYFCB: extent-sharing helper for OPNEXT.
+;  NOTES: scans foreign entries with 14-byte key (name,type,EX group,S2) that
+;  are not busy (flags 0xC0 clear); calls OPNCOM on the entry's FCB image;
+;  entries needing close have CLSEXT called. Exact result codes not fully
+;  traced (?).
+;------------------------------------------------------------------------------
+CPYFCB::
+	MOV	BX,0x75[SI]		;019D  8B 5C 75          save current entry
+	PUSH	BX			;01A0  53
+	MOV	WORD CPYENT,=0		;01A1  C7 06 0C 00 00 00 no entry saved yet
+	CALL	FND14			;01A7  E8 0D 03          first entry with 14-byte key
+CPLOOP:
+	TEST	AL,AL			;01AA  84 C0
+	JE	CPEND			;01AC  74 37
+	CALL	ENTFLG			;01AE  E8 BF 06          flags
+	TEST	BYTE [BX],=0xC0		;01B1  F6 07 C0          busy (0x80/0x40)? skip
+	JNE	CPNEXT			;01B4  75 2A
+	MOV	BX,0x75[SI]		;01B6  8B 5C 75
+	PUSH	BX			;01B9  53
+	MOV	DX,=0x13		;01BA  BA 13 00
+	ADD	BX,DX			;01BD  01 D3
+	CALL	OPNCOM#			;01BF  E8 00 00          OPNCOM on entry's EX field
+	POP	DX			;01C2  5A
+	TEST	AL,AL			;01C3  84 C0
+	JE	CPUPD			;01C5  74 2D             AL=0: found
+	MOV	BX,=0x14		;01C7  BB 14 00
+	ADD	BX,DX			;01CA  01 D3
+	TEST	BYTE [BX],=0x80		;01CC  F6 07 80          S1 image bit 7?
+	JE	CPSAVE			;01CF  74 0B
+	PUSH	DX			;01D1  52
+	CALL	ENTIN			;01D2  E8 FC 01
+	CALL	CLSEXT#			;01D5  E8 00 00          close extent
+	CALL	ENTOUT			;01D8  E8 15 02
+	POP	DX			;01DB  5A
+CPSAVE:
+	MOV	CPYENT,DX		;01DC  89 16 0C 00       remember entry
+CPNEXT:
+	CALL	FNDNXT			;01E0  E8 DF 02          next entry
+	JMPS	CPLOOP			;01E3  EB C5
+CPEND:
+	MOV	DX,CPYENT		;01E5  8B 16 0C 00       DX = remembered entry
+	TEST	DX,DX			;01E9  85 D2
+	JE	CPXIT			;01EB  74 0C
+	CALL	CPUPDC			;01ED  E8 0E 00          update directory from its image
+	MOV	AL,=1			;01F0  B0 01             AL=1
+	JMPS	CPXIT			;01F2  EB 05
+CPUPD:
+	CALL	CPUPDC			;01F4  E8 07 00
+	MOV	AL,=0xFF		;01F7  B0 FF             AL=FF
+CPXIT:
+	POP	BX			;01F9  5B                restore current entry
+	MOV	0x75[SI],BX		;01FA  89 5C 75
+	RET				;01FD  C3
+CPUPDC:
+	MOV	BX,=7			;01FE  BB 07 00          BX = entry+7 (FCB image)
+	ADD	BX,DX			;0201  01 D3
+	JMP	UPDCOM#			;0203  E9 00 00          update directory entry (tail call)
+
+;------------------------------------------------------------------------------
+;  UPDAFP: propagate FCB updates (EX, RC, disk map) to foreign entries of the
+;  same file.
+;------------------------------------------------------------------------------
+UPDAFP::
+	MOV	BX,0x75[SI]		;0206  8B 5C 75          save current entry
+	PUSH	BX			;0209  53
+	MOV	WORD CPYENT,=0		;020A  C7 06 0C 00 00 00 no 'higher extent' entry
+	CALL	GETFXA#			;0210  E8 00 00          caller FCB EX
+	ES MOV	AL,[BX]			;0213  26 8A 07
+	MOV	UPDEX,AL		;0216  A2 0F 00          UPDEX = EX
+	INC	BX			;0219  43
+	ES AND	BYTE [BX],=0x7F		;021A  26 80 27 7F       clear S1 bit 7 (dirty/stale)
+	INC	BX			;021E  43
+	INC	BX			;021F  43
+	ES MOV	AL,[BX]			;0220  26 8A 07          caller RC
+	MOV	UPDRC,AL		;0223  A2 10 00          UPDRC = RC
+	CALL	FND14			;0226  E8 8E 02          first foreign entry, 14-byte key
+UPLOOP:
+	TEST	AL,AL			;0229  84 C0
+	JE	UPEND			;022B  74 54
+	MOV	BX,0x75[SI]		;022D  8B 5C 75
+	MOV	DX,=0x13		;0230  BA 13 00          +0x13 = entry EX
+	ADD	BX,DX			;0233  01 D3
+	MOV	AL,UPDEX		;0235  A0 0F 00          my EX
+	CMP	AL,[BX]			;0238  3A 07             my EX >= entry EX?
+	JAE	UPCMP			;023A  73 10
+	MOV	AL,[BX]			;023C  8A 07             entry has later extent
+	MOV	UPDEX,AL		;023E  A2 0F 00
+	MOV	DX,BX			;0241  89 DA
+	MOV	BX,0x75[SI]		;0243  8B 5C 75
+	MOV	CPYENT,BX		;0246  89 1E 0C 00       remember it
+	MOV	BX,DX			;024A  89 D3
+UPCMP:
+	PUSHF				;024C  9C                entry S1 image: clear bit 7
+	INC	BX			;024D  43
+	AND	BYTE [BX],=0x7F		;024E  80 27 7F
+	INC	BX			;0251  43
+	INC	BX			;0252  43
+	POPF				;0253  9D
+	JAE	L025D			;0254  73 07             above or equal
+	MOV	AL,[BX]			;0256  8A 07             later extent: take its RC
+	MOV	UPDRC,AL		;0258  A2 10 00
+	JMPS	UPCOPY			;025B  EB 0C
+L025D:
+	JNE	L0266			;025D  75 07             equal EX?
+	MOV	AL,UPDRC		;025F  A0 10 00          same extent: entry RC = my RC
+	MOV	[BX],AL			;0262  88 07
+	JMPS	UPCOPY			;0264  EB 03
+L0266:
+	MOV	BYTE [BX],=0x80		;0266  C6 07 80          earlier extent is full: RC = 0x80
+UPCOPY:
+	INC	BX			;0269  43
+	MOV	DX,BX			;026A  89 DA
+	MOV	BX,0x55[SI]		;026C  8B 5C 55
+	MOV	CX,=0x10		;026F  B9 10 00          copy 0x10 disk map bytes
+	ADD	BX,CX			;0272  01 CB
+	MOV	AX,0x5D[SI]		;0274  8B 44 5D          caller FCB segment
+	MOV	BP,DS			;0277  8C DD
+	CALL	LDIR#			;0279  E8 00 00          caller FCB+16 -> entry+0x17
+	CALL	FNDNXT			;027C  E8 43 02          next foreign entry
+	JMPS	UPLOOP			;027F  EB A8
+UPEND:
+	POP	BX			;0281  5B                restore current entry
+	MOV	0x75[SI],BX		;0282  89 5C 75
+	MOV	BX,CPYENT		;0285  8B 1E 0C 00       later-extent entry or 0
+	MOV	AL,BH			;0289  88 F8
+	OR	AL,BL			;028B  08 D8
+	JE	UPXIT			;028D  74 08
+	ADD	BX,=0x14		;028F  83 C3 14          S1 image (+0x14)
+	OR	BYTE [BX],=0x80		;0292  80 0F 80          set 0x80 marker
+	MOV	AL,=0xFF		;0295  B0 FF             AL=FF: later extent exists
+UPXIT:
+	RET				;0297  C3
+
+;------------------------------------------------------------------------------
+;  SETAAF: mark all foreign entries for the file.
+;------------------------------------------------------------------------------
+SETAAF::
+	PUSH	0x75[SI]		;0298  FF 74 75          keep current entry
+	CALL	FND1FP			;029B  E8 15 02          first foreign entry for file
+SALOOP:
+	TEST	AL,AL			;029E  84 C0
+	JE	SAXIT			;02A0  74 0E
+	MOV	BX,0x75[SI]		;02A2  8B 5C 75
+	ADD	BX,=0x14		;02A5  83 C3 14          S1 image
+	OR	BYTE [BX],=0x40		;02A8  80 0F 40          set 0x40
+	CALL	FNDNXT			;02AB  E8 14 02          next
+	JMPS	SALOOP			;02AE  EB EE
+SAXIT:
+	POP	0x75[SI]		;02B0  8F 44 75
+	RET				;02B3  C3
+
+;------------------------------------------------------------------------------
+;  RESFCB: re-establish caller FCB from open entry.
+;  NOTES: look for own entry (FNDOWN) with S1 bit 0x20 clear, then set; if
+;  neither, implicitly re-open with OPNFIL mode 09 (permissive, if 0x8A bit7)
+;  or EC.
+;------------------------------------------------------------------------------
+RESFCB::
+	CALL	GETS1A#			;02B4  E8 00 00          S1 byte of caller FCB
+	ES AND	BYTE [BX],=0xDF		;02B7  26 80 27 DF       clear bit 0x20
+	CALL	FNDOWN			;02BB  E8 7B 01          find own entry
+	TEST	AL,AL			;02BE  84 C0
+	JE	RFTRY2			;02C0  74 05
+	CALL	CKEGLB			;02C2  E8 3E 00          entry S1 bit 0x20 clear?
+	JE	RFFOUND			;02C5  74 2C
+RFTRY2:
+	CALL	GETS1A#			;02C7  E8 00 00          try with bit set
+	ES OR	BYTE [BX],=0x20		;02CA  26 80 0F 20       set caller S1 bit 0x20
+	CALL	FNDOWN			;02CE  E8 68 01          find own entry
+	TEST	AL,AL			;02D1  84 C0
+	JE	RFOPEN			;02D3  74 05
+	CALL	CKEGLB			;02D5  E8 2B 00
+	JNE	RFFOUND			;02D8  75 19
+RFOPEN:
+	CALL	GETS1A#			;02DA  E8 00 00          restore bit
+	ES AND	BYTE [BX],=0xDF		;02DD  26 80 27 DF
+	MOV	AL,=9			;02E1  B0 09             mode 09 permissive
+	TEST	BYTE 0x8A[SI],=0x80	;02E3  F6 84 8A 00 80
+	JNE	L02EC			;02E8  75 02
+	MOV	AL,=0xEC		;02EA  B0 EC             mode EC exclusive
+L02EC:
+	CALL	OPNFIL#			;02EC  E8 00 00          re-open the file
+	TEST	AL,AL			;02EF  84 C0
+	JNE	RFXIT			;02F1  75 0F
+RFFOUND:
+	CALL	GETFXA#			;02F3  E8 00 00          CL=EX
+	ES MOV	CL,[BX]			;02F6  26 8A 0F
+	ES MOV	CH,2[BX]		;02F9  26 8A 6F 02       CH=S2
+	PUSH	CX			;02FD  51
+	CALL	RESCUR			;02FE  E8 0C 00          copy entry FCB to caller
+	POP	CX			;0301  59
+RFXIT:
+	RET				;0302  C3
+CKEGLB:
+	MOV	BX,0x75[SI]		;0303  8B 5C 75          BX = entry+0x14
+	ADD	BX,=0x14		;0306  83 C3 14
+	TEST	BYTE [BX],=0x20		;0309  F6 07 20          S1 image bit 0x20?
+	RET				;030C  C3
+
+;------------------------------------------------------------------------------
+;  RESCUR: entry -> caller FCB copy.
+;------------------------------------------------------------------------------
+RESCUR::
+	CALL	CPYPTR			;030D  E8 3F 00          setup for entry->FCB copy
+	XCHG	BX,DX			;0310  87 DA             swap src/dst
+	XCHG	AX,BP			;0312  95
+	JMPS	CPYENF			;0313  EB 31             copy
+
+;------------------------------------------------------------------------------
+;  ASWEXT: make FCB extent equal CL/CH.
+;------------------------------------------------------------------------------
+ASWEXT::
+	CALL	GETFXA#			;0315  E8 00 00          caller FCB EX
+	ES MOV	AL,[BX]			;0318  26 8A 07
+	CMP	AL,CL			;031B  38 C8             same EX as requested?
+	JNE	ASWSET			;031D  75 08
+	ES MOV	AL,2[BX]		;031F  26 8A 47 02       S2
+	SUB	AL,CH			;0323  28 E8             same S2?
+	JE	ASWXIT			;0325  74 1B
+ASWSET:
+	PUSH	CX			;0327  51
+	PUSH	BX			;0328  53
+	PUSH	ES			;0329  06
+	CALL	CLSEXT#			;032A  E8 00 00          close current extent
+	POP	ES			;032D  07
+	POP	BX			;032E  5B
+	POP	CX			;032F  59
+	TEST	AL,AL			;0330  84 C0
+	JNE	ASWXIT			;0332  75 0E
+	ES MOV	[BX],CL			;0334  26 88 0F          EX := CL
+	ES MOV	2[BX],CH		;0337  26 88 6F 02       S2 := CH
+	CALL	OPNEXT#			;033B  E8 00 00          open the extent
+	TEST	AL,AL			;033E  84 C0
+	JE	SAVFCB			;0340  74 01             ok: save FCB image
+ASWXIT:
+	RET				;0342  C3
+
+;------------------------------------------------------------------------------
+;  SAVFCB: caller FCB -> entry copy.
+;------------------------------------------------------------------------------
+SAVFCB::
+	CALL	CPYPTR			;0343  E8 09 00          setup caller FCB -> entry
+CPYENF:
+	MOV	CX,=0x1F		;0346  B9 1F 00          0x1F bytes
+	CALL	LDIR#			;0349  E8 00 00          copy
+	XOR	AL,AL			;034C  30 C0             AL=0
+	RET				;034E  C3
+
+;------------------------------------------------------------------------------
+;  CPYPTR: setup for FCB copy: DX=entry+8, BX=caller FCB+1, AX=caller
+;  segment, BP=DS.
+;------------------------------------------------------------------------------
+CPYPTR:
+	MOV	DX,0x75[SI]		;034F  8B 54 75
+	ADD	DX,=8			;0352  83 C2 08
+	MOV	BX,0x55[SI]		;0355  8B 5C 55
+	INC	BX			;0358  43
+	MOV	AX,0x5D[SI]		;0359  8B 44 5D
+	MOV	BP,DS			;035C  8C DD
+	RET				;035E  C3
+
+;------------------------------------------------------------------------------
+;  CLSAFP: close all files of the process.
+;------------------------------------------------------------------------------
+CLSAFP::
+	MOV	AL,0x77[SI]		;035F  8A 44 77          entries remaining?
+	TEST	AL,AL			;0362  84 C0
+	JE	L0371			;0364  74 0B
+	MOV	BX,0x78[SI]		;0366  8B 5C 78          anchor entry
+	MOV	0x75[SI],BX		;0369  89 5C 75          current entry
+	CALL	CLSENT			;036C  E8 10 00          close and delete
+	JMPS	CLSAFP			;036F  EB EE
+L0371:
+	RET				;0371  C3
+
+;------------------------------------------------------------------------------
+;  CLSFP: close and delete all own entries matching FCB.
+;------------------------------------------------------------------------------
+CLSFP::
+	CALL	FNDOWN			;0372  E8 C4 00          own entry matching FCB?
+	TEST	AL,AL			;0375  84 C0
+	JE	CLSXIT			;0377  74 05
+	CALL	CLSENT			;0379  E8 03 00          close and delete it
+	JMPS	CLSFP			;037C  EB F4
+CLSXIT:
+	RET				;037E  C3
+
+;------------------------------------------------------------------------------
+;  CLSENT: close the file of entry 0x75[SI] (using its FCB image, via a
+;  temporary context switch ENTIN/ENTOUT, with abort address cleared and an
+;  ERRXIT return frame) and fall into DAFCBP.
+;------------------------------------------------------------------------------
+CLSENT:
+	CALL	ENTIN			;037F  E8 4F 00          switch to entry's private FCB/user
+	MOV	AL,0x8A[SI]		;0382  8A 84 8A 00       save 0x8A compat flags
+	PUSH	AX			;0386  50
+	PUSH	0x65[SI]		;0387  FF 74 65          save abort address
+	MOV	WORD 0x65[SI],=0	;038A  C7 44 65 00 00    no abort handler
+	PUSH	0x61[SI]		;038F  FF 74 61          save SP slot
+	MOV	0x61[SI],SP		;0392  89 64 61          ERRXIT unwinds to here
+	SUB	WORD 0x61[SI],=2	;0395  83 6C 61 02
+	CALL	SELFCB#			;0399  E8 00 00          select FCB (drive, flags)
+	TEST	AL,AL			;039C  84 C0
+	JNE	L03A3			;039E  75 03
+	CALL	CLSFIL#			;03A0  E8 00 00          close the file
+L03A3:
+	POP	0x61[SI]		;03A3  8F 44 61          restore error frame
+	POP	0x65[SI]		;03A6  8F 44 65
+	POP	AX			;03A9  58
+	MOV	0x8A[SI],AL		;03AA  88 84 8A 00       restore compat flags
+	CALL	ENTOUT			;03AE  E8 3F 00          restore caller context
+
+;------------------------------------------------------------------------------
+;  DAFCBP: delete entry (frees its locks via DELLOK, unlinks, DEALOC,
+;  decrements 0x77).
+;------------------------------------------------------------------------------
+DAFCBP::
+	CALL	DELLOK			;03B1  E8 09 03          free the entry's locks
+	MOV	DX,0x75[SI]		;03B4  8B 54 75          DX = entry
+	MOV	BX,0x78[SI]		;03B7  8B 5C 78          anchor
+	CMP	BX,DX			;03BA  39 D3             deleting the anchor?
+	MOV	BX,DX			;03BC  89 D3
+	JNE	DAUNLK			;03BE  75 05
+	MOV	DX,[BX]			;03C0  8B 17             anchor := next entry
+	MOV	0x78[SI],DX		;03C2  89 54 78
+DAUNLK:
+	CALL	UNLINK#			;03C5  E8 00 00          unlink entry
+	MOV	BX,DX			;03C8  89 D3
+	CALL	DEALOC#			;03CA  E8 00 00          free memory
+	DEC	BYTE 0x77[SI]		;03CD  FE 4C 77          own count--
+	RET				;03D0  C3
+
+;------------------------------------------------------------------------------
+;  ENTIN: pseudo-subroutine: saves 0x6E (user), 0x55, 0x5D on the stack, sets
+;  user=entry user, 0x55=entry+7 (private FCB), 0x5D=DS and returns to the
+;  caller (via JMPI DX). ENTOUT undoes it.
+;------------------------------------------------------------------------------
+ENTIN:
+	POP	DX			;03D1  5A                return address
+	MOV	BX,0x75[SI]		;03D2  8B 5C 75
+	ADD	BX,=6			;03D5  83 C3 06          entry+6 user
+	MOV	AL,0x6E[SI]		;03D8  8A 44 6E          save current user
+	PUSH	AX			;03DB  50
+	MOV	AL,[BX]			;03DC  8A 07
+	INC	BX			;03DE  43
+	MOV	0x6E[SI],AL		;03DF  88 44 6E          user := entry user
+	PUSH	0x55[SI]		;03E2  FF 74 55          save caller FCB offset
+	MOV	0x55[SI],BX		;03E5  89 5C 55          offset := entry+7
+	PUSH	0x5D[SI]		;03E8  FF 74 5D          save caller FCB segment
+	MOV	0x5D[SI],DS		;03EB  8C 5C 5D          segment := DS
+	JMPI	DX			;03EE  FF E2             return
+ENTOUT:
+	POP	DX			;03F0  5A                return address
+	POP	0x5D[SI]		;03F1  8F 44 5D          restore FCB segment
+	POP	0x55[SI]		;03F4  8F 44 55          restore FCB offset
+	POP	AX			;03F7  58
+	MOV	0x6E[SI],AL		;03F8  88 44 6E          restore user
+	JMPI	DX			;03FB  FF E2
+
+;------------------------------------------------------------------------------
+;  CKFCBW: write-ownership check.
+;------------------------------------------------------------------------------
+CKFCBW::
+	CALL	GETF1A#			;03FD  E8 00 00          FIFO file?
+	JNE	CWRET			;0400  75 36             yes: no check, AL=0
+	CALL	ENTFLG			;0402  E8 6B 04          BX=entry+4
+	INC	BX			;0405  43                entry+5 mode byte
+	TEST	BYTE [BX],=4		;0406  F6 07 04          bit 4 set: skip
+	JNE	CWRET			;0409  75 2D
+	TEST	BYTE [BX],=1		;040B  F6 07 01          opened with write access (bit 0)?
+	JNE	CWSCAN			;040E  75 03
+	NOT	AL			;0410  F6 D0             no write access: AL=FF
+	RET				;0412  C3
+CWSCAN:
+	PUSH	BX			;0413  53
+	CALL	FND1FP			;0414  E8 9C 00          scan foreign entries
+CWLOOP:
+	TEST	AL,AL			;0417  84 C0
+	JE	CWCLM			;0419  74 0E
+	CALL	ENTFLG			;041B  E8 52 04
+	INC	BX			;041E  43
+	TEST	BYTE [BX],=0x40		;041F  F6 07 40          already has bit 0x40 (writer claim)
+	JNE	CWCLM			;0422  75 05
+	CALL	FNDNXT			;0424  E8 9B 00
+	JMPS	CWLOOP			;0427  EB EE
+CWCLM:
+	POP	BX			;0429  5B
+	JNE	CWXIT			;042A  75 06
+	OR	BYTE [BX],=4		;042C  80 0F 04          first writer: set claim bits
+	OR	BYTE [BX],=0x40		;042F  80 0F 40
+CWXIT:
+	SUB	BX,=5			;0432  83 EB 05          back to entry start
+	MOV	0x75[SI],BX		;0435  89 5C 75
+CWRET:
+	RET				;0438  C3
+
+;------------------------------------------------------------------------------
+;  FNDOWN: search this process's own entries (0x78 anchor, 0x77 count) for
+;  one matching the FCB (11 bytes). AL=FF found (0x75[SI]=entry), AL=0 none.
+;------------------------------------------------------------------------------
+FNDOWN:
+	MOV	AL,0x77[SI]		;0439  8A 44 77          own entry count
+	TEST	AL,AL			;043C  84 C0
+	JE	FOXIT			;043E  74 1F
+	MOV	CL,AL			;0440  88 C1
+	MOV	CH,=0			;0442  B5 00
+	MOV	BYTE CMPLEN,=0x0B	;0444  C6 06 0E 00 0B    compare 11 bytes
+	MOV	BX,0x78[SI]		;0449  8B 5C 78          own anchor
+	MOV	0x75[SI],BX		;044C  89 5C 75
+FOLOOP:
+	PUSH	CX			;044F  51
+	MOV	DX,BX			;0450  89 DA
+	CALL	CMPENT			;0452  E8 9E 00          compare entry with FCB
+	POP	CX			;0455  59
+	JE	FOXIT			;0456  74 07
+	CALL	NXTENT			;0458  E8 FE 03          next own entry
+	LOOP	FOLOOP			;045B  E2 F2
+	XOR	AL,AL			;045D  30 C0             AL=0 not found
+FOXIT:
+	RET				;045F  C3
+
+;------------------------------------------------------------------------------
+;  CKOPND: drive-open check.
+;------------------------------------------------------------------------------
+CKOPND::
+	AND	AL,=0x0F		;0460  24 0F             drive number
+	CALL	GETXDR#			;0462  E8 00 00          local drive index
+	MOV	CL,AL			;0465  88 C1
+	MOV	BX,&OFTLST		;0467  BB 11 00          scan all foreign entries
+	MOV	0x75[SI],BX		;046A  89 5C 75
+CODLP:
+	CALL	NXTFRN			;046D  E8 5D 00          next foreign entry
+	JE	CODXIT			;0470  74 0F
+	MOV	BX,=7			;0472  BB 07 00          entry+7
+	ADD	BX,DX			;0475  01 D3
+	MOV	AL,[BX]			;0477  8A 07             drive+1
+	DEC	AL			;0479  FE C8             same drive?
+	SUB	AL,CL			;047B  28 C8
+	JNE	CODLP			;047D  75 EE
+	NOT	AL			;047F  F6 D0             AL=FF open
+CODXIT:
+	RET				;0481  C3
+
+;------------------------------------------------------------------------------
+;  FNDFFP/FNDNFP: iterate all entries for FCB match (BX=entry+7).
+;------------------------------------------------------------------------------
+FNDFFP::
+	MOV	BYTE CMPLEN,=0x0B	;0482  C6 06 0E 00 0B    11 bytes name+type
+	MOV	BX,&OFTLST		;0487  BB 11 00          start at list head
+	MOV	0x75[SI],BX		;048A  89 5C 75
+FNDNFP::
+	CALL	NXTENT			;048D  E8 C9 03          advance to next entry
+	MOV	DX,BX			;0490  89 DA
+	MOV	BX,&OFTLST		;0492  BB 11 00          end of list?
+	XOR	AL,AL			;0495  30 C0
+	CMP	BX,DX			;0497  39 D3
+	JE	FNFXIT			;0499  74 0B
+	CALL	CMPENT			;049B  E8 55 00          compare with FCB
+	JNE	FNDNFP			;049E  75 ED
+	MOV	BX,0x75[SI]		;04A0  8B 5C 75
+	ADD	BX,=7			;04A3  83 C3 07          BX = entry+7
+FNFXIT:
+	RET				;04A6  C3
+
+;------------------------------------------------------------------------------
+;  CKOPNF: file open elsewhere?
+;------------------------------------------------------------------------------
+CKOPNF::
+	MOV	BX,0x75[SI]		;04A7  8B 5C 75          save current entry
+	PUSH	BX			;04AA  53
+	CALL	FND1FP			;04AB  E8 05 00          find first match
+	POP	BX			;04AE  5B
+	MOV	0x75[SI],BX		;04AF  89 5C 75          restore
+	RET				;04B2  C3
+
+;------------------------------------------------------------------------------
+;  FND1FP/FND14/FNDNXT: foreign entry iterators. FND1FP uses 11-byte key,
+;  FND14 (L04B7) 14-byte key.
+;------------------------------------------------------------------------------
+FND1FP::
+	MOV	AL,=0x0B		;04B3  B0 0B             11-byte compare
+	JMPS	FNDSET			;04B5  EB 02
+FND14:
+	MOV	AL,=0x0E		;04B7  B0 0E             14-byte compare
+FNDSET:
+	MOV	CMPLEN,AL		;04B9  A2 0E 00          CMPLEN = AL
+	MOV	BX,&OFTLST		;04BC  BB 11 00          start from head
+	MOV	0x75[SI],BX		;04BF  89 5C 75
+FNDNXT::
+	CALL	NXTFRN			;04C2  E8 08 00          next foreign entry
+	JE	FNXXIT			;04C5  74 05
+	CALL	CMPENT			;04C7  E8 29 00          compare
+	JNE	FNDNXT			;04CA  75 F6
+FNXXIT:
+	RET				;04CC  C3
+
+;------------------------------------------------------------------------------
+;  NXTFRN: advance 0x75[SI] to next foreign entry (skips own block); ZF=1 at
+;  end of list. DX=entry.
+;------------------------------------------------------------------------------
+NXTFRN:
+	CALL	NXTENT			;04CD  E8 89 03          advance
+	MOV	DX,BX			;04D0  89 DA
+	MOV	BX,0x78[SI]		;04D2  8B 5C 78          anchor of own block
+	TEST	AL,AL			;04D5  84 C0
+	CMP	BX,DX			;04D7  39 D3
+	JNE	NFEND			;04D9  75 10             reached own block?
+	MOV	AL,0x77[SI]		;04DB  8A 44 77          skip all own entries
+	TEST	AL,AL			;04DE  84 C0
+	JE	NFEND			;04E0  74 09
+NFSKIP:
+	CALL	NXTENT			;04E2  E8 74 03
+	DEC	AL			;04E5  FE C8             count--
+	JNE	NFSKIP			;04E7  75 F9
+	MOV	DX,BX			;04E9  89 DA
+NFEND:
+	MOV	BX,&OFTLST		;04EB  BB 11 00          head: end of list
+	XOR	AL,AL			;04EE  30 C0
+	CMP	BX,DX			;04F0  39 D3
+	RET				;04F2  C3
+
+;------------------------------------------------------------------------------
+;  CMPENT/CMPFFO: compare entry with FCB. ZF=1,AL=FF match.
+;  NOTES: user (0 if S1 0x20 set), drive, then CMPLEN bytes of FCB[1..]:
+;  bytes 1-11 compared with high bit masked and '?' wildcard, byte 12 (EX)
+;  compared after masking with GETEXM, byte 13 (S1) skipped, byte 14 (S2)
+;  exact.
+;------------------------------------------------------------------------------
+CMPENT:
+	INC	DX			;04F3  42                DX += 2 (to entry+4)
+	INC	DX			;04F4  42
+CMPFFO::
+	ADD	DX,=4			;04F5  83 C2 04          DX = entry+6 (user byte)
+	PUSH	DX			;04F8  52
+	MOV	AH,0x6E[SI]		;04F9  8A 64 6E          AH = my user number
+	TEST	AH,AH			;04FC  84 E4
+	JE	CMPUSR			;04FE  74 0B
+	CALL	GETS1A#			;0500  E8 00 00          global file (S1 bit 0x20)?
+	ES TEST	BYTE [BX],=0x20		;0503  26 F6 07 20
+	JE	CMPUSR			;0507  74 02
+	XOR	AH,AH			;0509  30 E4             then user 0
+CMPUSR:
+	POP	BX			;050B  5B
+	MOV	AL,[BX]			;050C  8A 07
+	CMP	AL,AH			;050E  38 E0             same user?
+	JNE	CMPNO			;0510  75 4F
+	INC	BX			;0512  43                BX = FCB offset
+	MOV	DX,0x55[SI]		;0513  8B 54 55
+	XCHG	BX,DX			;0516  87 DA
+	ES MOV	AL,[BX]			;0518  26 8A 07          FCB drive byte
+	XCHG	BX,DX			;051B  87 DA
+	DEC	AL			;051D  FE C8             0 -> default drive
+	JNS	L0524			;051F  79 03
+	MOV	AL,0x69[SI]		;0521  8A 44 69          default drive
+L0524:
+	CALL	GETXDR#			;0524  E8 00 00          local drive index
+	INC	AL			;0527  FE C0
+	CMP	AL,[BX]			;0529  3A 07             same drive+1 as entry?
+	JNE	CMPNO			;052B  75 34
+	MOV	CL,CMPLEN		;052D  8A 0E 0E 00       CL = byte count
+	MOV	CH,=0			;0531  B5 00
+	MOV	AH,=1			;0533  B4 01             AH = byte number
+CMPLP:
+	INC	DX			;0535  42                advance both pointers
+	INC	BX			;0536  43
+	CMP	AH,=0x0C		;0537  80 FC 0C          byte 12: extent
+	JE	CMPEX			;053A  74 26
+	CMP	AH,=0x0D		;053C  80 FC 0D          byte 13: S1 ignored
+	JE	CMPNXT			;053F  74 50
+	CMP	AH,=0x0E		;0541  80 FC 0E          byte 14: S2
+	JE	CMPS2			;0544  74 40
+	XCHG	BX,DX			;0546  87 DA
+	ES MOV	AL,[BX]			;0548  26 8A 07
+	XCHG	BX,DX			;054B  87 DA
+	AND	AL,=0x7F		;054D  24 7F             strip high bit
+	CMP	AL,=0x3F		;054F  3C 3F             '?' matches
+	JE	CMPNXT			;0551  74 3E
+	PUSH	CX			;0553  51
+	MOV	CL,AL			;0554  88 C1
+	MOV	AL,[BX]			;0556  8A 07
+	AND	AL,=0x7F		;0558  24 7F
+	CMP	AL,CL			;055A  38 C8             compare name/type chars
+	POP	CX			;055C  59
+	JNE	CMPNO			;055D  75 02
+	JMPS	CMPNXT			;055F  EB 30
+CMPNO:
+	RET				;0561  C3
+CMPEX:
+	XCHG	BX,DX			;0562  87 DA             FCB EX
+	ES MOV	AL,[BX]			;0564  26 8A 07
+	XCHG	BX,DX			;0567  87 DA
+	AND	AL,=0x7F		;0569  24 7F
+	CMP	AL,=0x3F		;056B  3C 3F             '?' matches
+	JE	CMPOK			;056D  74 26
+	PUSH	CX			;056F  51
+	MOV	CL,AL			;0570  88 C1
+	CALL	GETEXM#			;0572  E8 00 00          extent mask
+	NOT	AL			;0575  F6 D0             ~mask
+	PUSH	AX			;0577  50
+	AND	AL,CL			;0578  20 C8
+	MOV	CL,AL			;057A  88 C1
+	POP	AX			;057C  58
+	AND	AL,[BX]			;057D  22 07             entry EX & ~mask
+	CMP	AL,CL			;057F  38 C8             same extent group?
+	POP	CX			;0581  59
+	JNE	CMPNO			;0582  75 DD
+	JMPS	CMPNXT			;0584  EB 0B
+CMPS2:
+	XCHG	BX,DX			;0586  87 DA
+	ES MOV	AL,[BX]			;0588  26 8A 07          S2 exact compare
+	XCHG	BX,DX			;058B  87 DA
+	CMP	AL,[BX]			;058D  3A 07
+	JNE	CMPNO			;058F  75 D0
+CMPNXT:
+	INC	AH			;0591  FE C4             next byte
+	LOOP	CMPLP			;0593  E2 A0
+CMPOK:
+	XOR	AL,AL			;0595  30 C0             AL=FF match
+	NOT	AL			;0597  F6 D0
+	RET				;0599  C3
+
+;------------------------------------------------------------------------------
+;  LKRFCN: C-function 42 Lock Record. See doc. Errors: 1,3,4,6 positioning
+;  (via POSREC), 8 locked by another, ALLOC failure code.
+;------------------------------------------------------------------------------
+LKRFCN::
+	CALL	SELFCB#			;059A  E8 00 00          select FCB (drive/mode flags)
+	CALL	RESFCB			;059D  E8 14 FD          entry for FCB; copy to caller
+	TEST	AL,AL			;05A0  84 C0
+	JNE	LKERR0			;05A2  75 3E
+	CALL	CKSHR			;05A4  E8 A7 02          shared-mode entry?
+	JNE	LKRET			;05A7  75 3C
+	CALL	SAVRRN#			;05A9  E8 00 00          save random record
+	MOV	CL,0x8B[SI]		;05AC  8A 8C 8B 00       CX = multi-sector count
+	MOV	CH,=0			;05B0  B5 00
+	INC	CX			;05B2  41                records to lock
+LKREC:
+	PUSH	CX			;05B3  51
+	CALL	POSREC			;05B4  E8 BA 01          position file at record
+	TEST	AL,AL			;05B7  84 C0
+	JNE	LKERR			;05B9  75 2B
+	CALL	LOKRNG			;05BB  E8 63 01          build lock range
+	CALL	FNDLOK			;05BE  E8 EF 01          already locked by us (same range)?
+	INC	AL			;05C1  FE C0             FF -> done
+	JE	LKNREC			;05C3  74 10
+	CALL	CKLCOM			;05C5  E8 C6 00          others' locks conflict?
+	TEST	AL,AL			;05C8  84 C0
+	MOV	AL,=8			;05CA  B0 08             error 8 locked by another
+	JNE	LKERR			;05CC  75 18
+	CALL	MAKLOK			;05CE  E8 3A 00          create lock
+	TEST	AL,AL			;05D1  84 C0
+	JNE	LKERR			;05D3  75 11
+LKNREC:
+	CALL	CKALL			;05D5  E8 C6 01          all-inclusive lock?
+	POP	CX			;05D8  59
+	JE	LKFIN			;05D9  74 2C
+	CALL	INCRRN#			;05DB  E8 00 00          next record
+	LOOP	LKREC			;05DE  E2 D3
+	JMPS	LKFIN			;05E0  EB 25
+LKERR0:
+	MOV	0x4F[SI],AL		;05E2  88 44 4F
+LKRET:
+	RET				;05E5  C3
+LKERR:
+	MOV	0x4F[SI],AL		;05E6  88 44 4F          error code to caller
+	POP	CX			;05E9  59
+	MOV	AL,0x8B[SI]		;05EA  8A 84 8B 00       records done = count - remaining
+	INC	AL			;05EE  FE C0
+	SUB	AL,CL			;05F0  28 C8
+	JE	LKFIN			;05F2  74 13
+	MOV	CL,AL			;05F4  88 C1
+LKUNDO:
+	PUSH	CX			;05F6  51
+	CALL	LKHEAD			;05F7  E8 4D 02          BX = lock list head
+	MOV	BX,[BX]			;05FA  8B 1F             first (newest) lock
+	CALL	UNLINK#			;05FC  E8 00 00          remove it again
+	MOV	BX,DX			;05FF  89 D3
+	CALL	DEALOC#			;0601  E8 00 00          free it
+	POP	CX			;0604  59
+	LOOP	LKUNDO			;0605  E2 EF
+LKFIN:
+	CALL	RESRRN#			;0607  E8 00 00          restore random record
+	RET				;060A  C3
+
+;------------------------------------------------------------------------------
+;  MAKLOK: allocate a lock node and link it into the entry.
+;------------------------------------------------------------------------------
+MAKLOK::
+	MOV	BX,=0x12		;060B  BB 12 00          0x12-byte lock node
+	CALL	ALLOC#			;060E  E8 00 00          Allocate memory segment: BX=size(bytes) -> BX=&segment (length word precedes it), AL=0 ok / <>0 no memory; segment not zeroed
+	TEST	AL,AL			;0611  84 C0
+	JNE	MAKXIT			;0613  75 2B
+	PUSH	BX			;0615  53
+	ADD	BX,=4			;0616  83 C3 04          DX = node+4
+	MOV	DX,BX			;0619  89 DA
+	MOV	BX,&LOKOFF		;061B  BB 00 00          BX=&LOKOFF
+	MOV	CX,=8			;061E  B9 08 00          copy 8 bytes: offset+length
+	MOV	AX,DS			;0621  8C D8
+	MOV	BP,DS			;0623  8C DD
+	CALL	LDIR#			;0625  E8 00 00          Block move AX:BX -> BP:DX, CX bytes
+	MOV	BX,DX			;0628  89 D3
+	MOV	WORD [BX],=0		;062A  C7 07 00 00       semaphore count 0?
+	LEA	AX,2[BX]		;062E  8D 47 02          sem list head empty
+	MOV	2[BX],AX		;0631  89 47 02
+	MOV	4[BX],AX		;0634  89 47 04
+	CALL	LKHEAD			;0637  E8 0D 02          BX = lock list head
+	POP	DX			;063A  5A
+	CALL	LNKBEG#			;063B  E8 00 00          link at front
+	XOR	AL,AL			;063E  30 C0
+MAKXIT:
+	RET				;0640  C3
+
+;------------------------------------------------------------------------------
+;  CKWSLK: sequential-write lock check.
+;------------------------------------------------------------------------------
+CKWSLK::
+	CALL	GETCRA#			;0641  E8 00 00          BX=&current record
+	INC	BX			;0644  43
+	ES MOV	AL,[BX]			;0645  26 8A 07
+	INC	BX			;0648  43
+	PUSH	AX			;0649  50                save r0
+	ES MOV	AL,[BX]			;064A  26 8A 07
+	INC	BX			;064D  43
+	PUSH	AX			;064E  50
+	ES MOV	AL,[BX]			;064F  26 8A 07          ...
+	PUSH	AX			;0652  50
+	PUSH	BX			;0653  53
+	PUSH	ES			;0654  06
+	CALL	SRRFCN#			;0655  E8 00 00          set random record from sequential position
+	CALL	CKWRLK			;0658  E8 15 00          check lock
+	MOV	CL,AL			;065B  88 C1
+	POP	ES			;065D  07
+	POP	BX			;065E  5B
+	POP	AX			;065F  58
+	ES MOV	[BX],AL			;0660  26 88 07          restore
+	DEC	BX			;0663  4B
+	POP	AX			;0664  58
+	ES MOV	[BX],AL			;0665  26 88 07
+	DEC	BX			;0668  4B
+	POP	AX			;0669  58
+	ES MOV	[BX],AL			;066A  26 88 07
+	MOV	AL,CL			;066D  88 C8
+	RET				;066F  C3
+
+;------------------------------------------------------------------------------
+;  CKWRLK: write lock check.
+;------------------------------------------------------------------------------
+CKWRLK::
+	CALL	GETF1A#			;0670  E8 00 00          FIFO: no check
+	JNE	CKWXIT			;0673  75 18
+	CALL	CKSHR			;0675  E8 D6 01          not shared: no check
+	JNE	CKWXIT			;0678  75 13
+	TEST	BYTE 0x8A[SI],=8	;067A  F6 84 8A 00 08    logical flag: no check
+	JNE	CKWXIT			;067F  75 0C
+	TEST	BYTE 0x8A[SI],=0x40	;0681  F6 84 8A 00 40    suspend flag: no check
+	JNE	CKWXIT			;0686  75 05
+	CALL	LOKRNG			;0688  E8 96 00          build range
+	JMPS	CKLCOM			;068B  EB 01
+CKWXIT:
+	RET				;068D  C3
+
+;------------------------------------------------------------------------------
+;  CKLCOM: foreign lock conflict test.
+;------------------------------------------------------------------------------
+CKLCOM::
+	MOV	BX,0x75[SI]		;068E  8B 5C 75          save current entry
+	PUSH	BX			;0691  53
+CKLRT:
+	CALL	FND1FP			;0692  E8 1E FE          first foreign entry
+CKLNX:
+	TEST	AL,AL			;0695  84 C0
+	JE	CKLXIT			;0697  74 1F
+	CALL	FNDLOK			;0699  E8 14 01          lock overlap?
+	TEST	AL,AL			;069C  84 C0
+	JNE	CKLBSY			;069E  75 05
+	CALL	FNDNXT			;06A0  E8 1F FE          no: next
+	JMPS	CKLNX			;06A3  EB F0
+CKLBSY:
+	MOV	AL,=0xFF		;06A5  B0 FF             AL=FF conflict
+	TEST	BYTE 0x8A[SI],=0x40	;06A7  F6 84 8A 00 40    suspend flag?
+	JE	CKLXIT			;06AC  74 0A
+	MOV	DX,=0xC			;06AE  BA 0C 00          BX = lock node + 0xC sem
+	ADD	BX,DX			;06B1  01 D3
+	CALL	WAIT#			;06B3  E8 00 00          wait for release
+	JMPS	CKLRT			;06B6  EB DA
+CKLXIT:
+	POP	BX			;06B8  5B
+	MOV	0x75[SI],BX		;06B9  89 5C 75
+	RET				;06BC  C3
+
+;------------------------------------------------------------------------------
+;  DELLOK: free all lock nodes of the entry (FRELEP loop).
+;------------------------------------------------------------------------------
+DELLOK:
+	CALL	LKFRST			;06BD  E8 79 01          first lock node
+	JE	L06C7			;06C0  74 05
+	CALL	FRELEP			;06C2  E8 46 00          free it
+	JMPS	DELLOK			;06C5  EB F6
+L06C7:
+	RET				;06C7  C3
+
+;------------------------------------------------------------------------------
+;  FRRFCN: C-function 43 Unlock Record.
+;------------------------------------------------------------------------------
+FRRFCN::
+	CALL	SELFCB#			;06C8  E8 00 00          select FCB
+	CALL	RESFCB			;06CB  E8 E6 FB          restore FCB from entry
+	TEST	AL,AL			;06CE  84 C0
+	JNE	FRERR0			;06D0  75 2E
+	CALL	SAVRRN#			;06D2  E8 00 00          save random record
+	MOV	CL,0x8B[SI]		;06D5  8A 8C 8B 00
+	MOV	CH,=0			;06D9  B5 00
+	INC	CX			;06DB  41
+FRREC:
+	PUSH	CX			;06DC  51
+	CALL	POSREC			;06DD  E8 91 00          position file
+	POP	CX			;06E0  59
+	TEST	AL,AL			;06E1  84 C0
+	JNE	FRERR			;06E3  75 1F
+	PUSH	CX			;06E5  51
+	CALL	LOKRNG			;06E6  E8 38 00          build range
+	CALL	FNDLOK			;06E9  E8 C4 00          find identical lock
+	INC	AL			;06EC  FE C0
+	JNE	FRNREC			;06EE  75 03
+	CALL	FRELEP			;06F0  E8 18 00          release it
+FRNREC:
+	CALL	CKALL			;06F3  E8 A8 00          all-inclusive?
+	POP	CX			;06F6  59
+	JE	FRFIN			;06F7  74 0E
+	CALL	INCRRN#			;06F9  E8 00 00          next record
+	LOOP	FRREC			;06FC  E2 DE
+	JMPS	FRFIN			;06FE  EB 07
+FRERR0:
+	MOV	0x4F[SI],AL		;0700  88 44 4F
+	RET				;0703  C3
+FRERR:
+	MOV	0x4F[SI],AL		;0704  88 44 4F
+FRFIN:
+	CALL	RESRRN#			;0707  E8 00 00          FILCOM: restore random record number saved by SAVRRN
+	RET				;070A  C3
+
+;------------------------------------------------------------------------------
+;  FRELEP: release lock node.
+;------------------------------------------------------------------------------
+FRELEP::
+	PUSH	BX			;070B  53                save lock node
+	ADD	BX,=0xC			;070C  83 C3 0C          BX = node+0xC semaphore
+FRELSG:
+	PUSH	BX			;070F  53
+	CALL	SIGNAL#			;0710  E8 00 00          wake waiter
+	POP	BX			;0713  5B
+	TEST	AL,AL			;0714  84 C0
+	JNE	FRELSG			;0716  75 F7             until none woken
+	POP	BX			;0718  5B
+	CALL	UNLINK#			;0719  E8 00 00          unlink node
+	MOV	BX,DX			;071C  89 D3
+	JMP	DEALOC#			;071E  E9 00 00          free memory (tail call)
+
+;------------------------------------------------------------------------------
+;  LOKRNG: build LOKOFF/LOKLEN from FCB random record (R0..R2): LOKOFF =
+;  R*128 as 32-bit (top byte comes out as (R2>>1)*2 - apparent quirk), LOKLEN
+;  = 0x80; if R=FFFFFF (all-inclusive) use LOKALL (offset 0, length
+;  FFFFFFFF).
+;------------------------------------------------------------------------------
+LOKRNG:
+	CALL	CKALL			;0721  E8 7A 00          all-inclusive?
+	JE	LOKALL			;0724  74 32
+	CALL	GETCRA#			;0726  E8 00 00          BX = FCB CR address
+	INC	BX			;0729  43
+	MOV	DX,&LOKOFF		;072A  BA 00 00          destination LOKOFF
+	MOV	CX,=3			;072D  B9 03 00          3 bytes
+	XOR	AL,AL			;0730  30 C0
+LRLOOP:
+	ES MOV	AH,[BX]			;0732  26 8A 27          AH = next record byte
+	INC	BX			;0735  43
+	SHR	AH,=1			;0736  D0 EC             shift record number left 7 -> bytes
+	RCR	AL,=1			;0738  D0 D8
+	XCHG	BX,DX			;073A  87 DA
+	MOV	[BX],AL			;073C  88 07
+	INC	BX			;073E  43
+	XCHG	BX,DX			;073F  87 DA
+	MOV	AL,AH			;0741  88 E0
+	ADD	AL,AL			;0743  00 C0
+	LOOP	LRLOOP			;0745  E2 EB
+	XCHG	BX,DX			;0747  87 DA             top byte
+	MOV	[BX],AL			;0749  88 07
+	MOV	BX,&LOKLEN		;074B  BB 04 00          LOKLEN = 0x80 (one record)
+	MOV	WORD [BX],=0x80		;074E  C7 07 80 00
+	MOV	WORD 2[BX],=0		;0752  C7 47 02 00 00
+	RET				;0757  C3
+LOKALL:
+	MOV	BX,&LOKOFF		;0758  BB 00 00          LOKOFF = 0
+	MOV	WORD [BX],=0		;075B  C7 07 00 00
+	MOV	WORD 2[BX],=0		;075F  C7 47 02 00 00
+	MOV	BX,&LOKLEN		;0764  BB 04 00          LOKLEN = FFFFFFFF
+	MOV	WORD [BX],=-1		;0767  C7 07 FF FF
+	MOV	WORD 2[BX],=-1		;076B  C7 47 02 FF FF
+	RET				;0770  C3
+
+;------------------------------------------------------------------------------
+;  POSREC: position file for a lock request like a Read Random: nothing for
+;  FIFO, logical compat flag or all-inclusive record; else CKLEXT (extent
+;  check), OPNEXT/SAVFCB on extent change, then RDRECC. AL = 0 ok / 1,3,4,6
+;  as C-function 33.
+;------------------------------------------------------------------------------
+POSREC:
+	CALL	GETF1A#			;0771  E8 00 00          FIFO file: no positioning
+	JNE	PRXIT			;0774  75 27
+	TEST	BYTE 0x8A[SI],=8	;0776  F6 84 8A 00 08    logical flag: no positioning
+	JNE	PRXIT			;077B  75 20
+	CALL	CKALL			;077D  E8 1E 00          all-inclusive: none
+	JE	PRXIT			;0780  74 1B
+	CALL	CKLEXT#			;0782  E8 00 00          check extent for record
+	JB	PRXIT			;0785  72 16
+	TEST	AL,AL			;0787  84 C0             AL<>0: other extent
+	JE	PRREAD			;0789  74 0A
+	CALL	OPNEXT#			;078B  E8 00 00          open other extent
+	TEST	AL,AL			;078E  84 C0
+	JNE	PRERR			;0790  75 06
+	CALL	SAVFCB			;0792  E8 AE FB          save FCB
+PRREAD:
+	JMP	RDRECC#			;0795  E9 00 00          read record (positions)
+PRERR:
+	CALL	CKLERR#			;0798  E8 00 00          error
+	MOV	AL,=4			;079B  B0 04             AL=4 missing extent
+PRXIT:
+	RET				;079D  C3
+
+;------------------------------------------------------------------------------
+;  CKALL: ZF=1 if FCB random record = FFFFFF (all-inclusive lock).
+;------------------------------------------------------------------------------
+CKALL:
+	CALL	GETCRA#			;079E  E8 00 00          BX=&R0
+	INC	BX			;07A1  43
+	ES MOV	AL,[BX]			;07A2  26 8A 07          R0
+	INC	BX			;07A5  43
+	ES AND	AL,[BX]			;07A6  26 22 07          & R1
+	INC	BX			;07A9  43
+	ES AND	AL,[BX]			;07AA  26 22 07          & R2
+	INC	AL			;07AD  FE C0             ZF=1 if FFFFFF
+	RET				;07AF  C3
+
+;------------------------------------------------------------------------------
+;  FNDLOK: lock overlap search.
+;------------------------------------------------------------------------------
+FNDLOK::
+	CALL	LKFRST			;07B0  E8 86 00          first lock node
+FLLOOP:
+	JE	FLEND			;07B3  74 3A
+	PUSH	BX			;07B5  53
+	PUSH	CX			;07B6  51
+	ADD	BX,=4			;07B7  83 C3 04          DX = node.offset
+	MOV	DX,BX			;07BA  89 DA
+	MOV	BX,&LOKOFF		;07BC  BB 00 00          BX = &LOKOFF
+	CALL	SUB32			;07BF  E8 56 00          node.off - req.off
+	JE	FLSAME			;07C2  74 0E             equal start
+	JAE	FLABOV			;07C4  73 18             node starts later
+	MOV	BX,&LOKTMP		;07C6  BB 08 00          node starts earlier: node.len + diff
+	CALL	ADD32			;07C9  E8 2B 00
+	JAE	FLNEXT			;07CC  73 22             no carry: ends before
+	JE	FLNEXT			;07CE  74 20
+	JMPS	FLOVL			;07D0  EB 19
+FLSAME:
+	MOV	BX,&LOKLEN		;07D2  BB 04 00          same start: compare length
+	CALL	SUB32			;07D5  E8 40 00
+	JNE	FLNEXT			;07D8  75 16
+	MOV	AL,=0xFF		;07DA  B0 FF             AL=FF identical range
+	JMPS	FLXIT			;07DC  EB 0F
+FLABOV:
+	MOV	DX,&LOKLEN		;07DE  BA 04 00          req.len vs distance
+	MOV	BX,&LOKTMP		;07E1  BB 08 00
+	CALL	SUB32			;07E4  E8 31 00          req.len - diff
+	JB	FLNEXT			;07E7  72 07
+	JE	FLNEXT			;07E9  74 05
+FLOVL:
+	MOV	AL,=1			;07EB  B0 01             AL=1 overlap
+FLXIT:
+	POP	CX			;07ED  59
+	POP	BX			;07EE  5B
+FLEND:
+	RET				;07EF  C3
+FLNEXT:
+	POP	CX			;07F0  59
+	POP	BX			;07F1  5B
+	CALL	LKNEXT			;07F2  E8 49 00          next lock
+	JMPS	FLLOOP			;07F5  EB BC
+
+;------------------------------------------------------------------------------
+;  ADD32: 4-byte [DX]+[BX] -> LOKTMP, CF carry, ZF result==0.
+;------------------------------------------------------------------------------
+ADD32:
+	MOV	BP,&LOKTMP		;07F7  BD 08 00          BP = &LOKTMP
+	MOV	CX,=4			;07FA  B9 04 00          4 bytes
+	XOR	AX,AX			;07FD  31 C0
+ADDLP:
+	XCHG	BX,DX			;07FF  87 DA
+	MOV	AL,[BX]			;0801  8A 07
+	INC	BX			;0803  43
+	XCHG	BX,DX			;0804  87 DA
+	ADC	AL,[BX]			;0806  12 07             add with carry
+	INC	BX			;0808  43
+	MOV	0[BP],AL		;0809  88 46 00
+	INC	BP			;080C  45
+	PUSHF				;080D  9C
+	OR	AH,AL			;080E  08 C4
+	POPF				;0810  9D
+	LOOP	ADDLP			;0811  E2 EC
+	INC	AH			;0813  FE C4
+	DEC	AH			;0815  FE CC
+	RET				;0817  C3
+
+;------------------------------------------------------------------------------
+;  SUB32: 4-byte [DX]-[BX] -> LOKTMP, CF borrow, ZF equal.
+;------------------------------------------------------------------------------
+SUB32:
+	MOV	BP,&LOKTMP		;0818  BD 08 00          BP = &LOKTMP
+	MOV	CX,=4			;081B  B9 04 00
+	XOR	AX,AX			;081E  31 C0
+SUBLP:
+	XCHG	BX,DX			;0820  87 DA
+	MOV	AL,[BX]			;0822  8A 07
+	INC	BX			;0824  43
+	XCHG	BX,DX			;0825  87 DA
+	SBB	AL,[BX]			;0827  1A 07             subtract with borrow
+	INC	BX			;0829  43
+	MOV	0[BP],AL		;082A  88 46 00
+	INC	BP			;082D  45
+	PUSHF				;082E  9C
+	OR	AH,AL			;082F  08 C4
+	POPF				;0831  9D
+	LOOP	SUBLP			;0832  E2 EC
+	INC	AH			;0834  FE C4             ZF = all bytes zero
+	DEC	AH			;0836  FE CC
+	RET				;0838  C3
+
+;------------------------------------------------------------------------------
+;  LKFRST/LKNEXT: BX = first/next lock node of the current entry; ZF=1 at end
+;  (CX = list head).
+;------------------------------------------------------------------------------
+LKFRST:
+	CALL	LKHEAD			;0839  E8 0B 00          BX = lock list head
+	MOV	CX,BX			;083C  89 D9             CX = head
+LKNEXT:
+	MOV	DX,[BX]			;083E  8B 17             BX = next lock
+	XCHG	BX,DX			;0840  87 DA
+	XOR	AL,AL			;0842  30 C0
+	CMP	BX,CX			;0844  39 CB             ZF=1 at end
+	RET				;0846  C3
+
+;------------------------------------------------------------------------------
+;  LKHEAD: BX = entry+0x2B (lock list head).
+;------------------------------------------------------------------------------
+LKHEAD:
+	MOV	BX,0x75[SI]		;0847  8B 5C 75          entry+0x2B
+	ADD	BX,=0x2B		;084A  83 C3 2B
+	RET				;084D  C3
+
+;------------------------------------------------------------------------------
+;  CKSHR: ZF=1 if entry open-mode byte (+5) = 0x2C (shared mode).
+;------------------------------------------------------------------------------
+CKSHR:
+	CALL	ENTFLG			;084E  E8 1F 00          entry+4
+	INC	BX			;0851  43                mode byte (+5)
+	MOV	AL,[BX]			;0852  8A 07
+	CMP	AL,=0x2C		;0854  3C 2C             = 2C (shared)?
+	MOV	AL,=0			;0856  B0 00
+	RET				;0858  C3
+
+;------------------------------------------------------------------------------
+;  NXTENT: 0x75[SI] = next entry in OFTLST (BX too).
+;------------------------------------------------------------------------------
+NXTENT:
+	MOV	BX,0x75[SI]		;0859  8B 5C 75          0x75 = next entry
+	MOV	BX,[BX]			;085C  8B 1F
+	MOV	0x75[SI],BX		;085E  89 5C 75
+	RET				;0861  C3
+
+;------------------------------------------------------------------------------
+;  GETTFL / GETTFF.
+;------------------------------------------------------------------------------
+GETTFL::
+	MOV	BX,0x75[SI]		;0862  8B 5C 75          entry+0x35
+	ADD	BX,=0x35		;0865  83 C3 35
+	RET				;0868  C3
+GETTFF::
+	CALL	ENTFLG			;0869  E8 04 00          entry+4
+	TEST	BYTE [BX],=0x20		;086C  F6 07 20          T-function flag
+	RET				;086F  C3
+
+;------------------------------------------------------------------------------
+;  ENTFLG: BX = entry+4 (flags). ENTSEM (0x877): BX = entry+0x2F.
+;------------------------------------------------------------------------------
+ENTFLG:
+	MOV	BX,0x75[SI]		;0870  8B 5C 75          entry+4
+	ADD	BX,=4			;0873  83 C3 04
+	RET				;0876  C3
+ENTSEM:
+	MOV	BX,0x75[SI]		;0877  8B 5C 75          entry+0x2F
+	ADD	BX,=0x2F		;087A  83 C3 2F
+	RET				;087D  C3
+
+	END

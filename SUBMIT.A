@@ -1,0 +1,150 @@
+;##############################################################################
+;  MEMBER SUBMIT   (source file SUBMIT.O, module SUBMIT)
+;##############################################################################
+;==============================================================================
+;  MODULE SUBMIT - SUBMIT - CP/M $$$.SUB batch emulation at warm start
+;------------------------------------------------------------------------------
+;  Optional module (impl guide p1-10: 'SUBMIT: to emulate CP/M processing of
+;  $$$.SUB'; distribution list p3-10). At each warm start LCLUSR WARMST calls
+;  SUBMIT before the warm-start autoload and the command interpreter (CALL
+;  SUBMIT; AL<>0 means a command line was supplied and the autoload is
+;  skipped). If the (default drive, current user) directory contains the CP/M
+;  submit file '$$$.SUB', every record of that file (each is a 128-byte
+;  command-line record: count byte + text, written by CP/M SUBMIT in reverse
+;  order) is read sequentially into the 128-byte buffer and passed to the
+;  command interpreter with T-function 18 (Send Command Line, DS:DX = record;
+;  it is stacked on the active line); at end of file the $$$.SUB file is
+;  closed and deleted, as CP/M's CCP does. The result is AL = 0xFF when the
+;  file was processed, AL = 0 when there was no $$$.SUB or the module is
+;  disabled.
+;  Enable flag: the byte at Data+0x80 is 0 after loading, so SUBMIT does
+;  nothing until ENASUB sets it to 0xFF; ENASUB is called by SYSNIT when the
+;  system is entered a second time (end of cold start/warm start entry: CALL
+;  ENASUB then JMP WARMST), so $$$.SUB is not processed during the very first
+;  start-up. After a $$$.SUB has been seen (or the file is absent) SUBMIT
+;  clears the flag again, so the file is processed only at one warm start per
+;  enabling.
+;  Data layout: Data+0x00 = 128-byte record buffer (DMA area); Data+0x80 =
+;  enable flag; Data+0x81 (SUBFN, public) = 36-byte FCB: drive 0, name '$$$  
+;  ', type 'SUB', then EX/S1/S2/RC/allocation (0x14 bytes) and CR at
+;  Data+0xA1 (current record, set to 0 after the open).
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x005A bytes, Data# 0x00A5 bytes
+;
+;  PUBLIC SYMBOLS
+;    SUBMIT   Code+0000  Warm-start hook: if enabled (Data+0x80<>0) opens
+;                           '$$$.SUB' (C-function 15, FCB SUBFN); if absent:
+;                           AL=0 and flag cleared; else reads all records
+;                           (C-function 20 into the buffer, DMA set with
+;                           C-functions 51/26) and sends each one with
+;                           T-function 18; at EOF closes (C-function 16) and
+;                           deletes (C-function 19) the file, AL = 0xFF; the
+;                           enable flag is cleared. No parameters
+;    ENASUB   Code+0054  Enable the submit processing: sets the flag at
+;                           Data+0x80 to 0xFF (called by SYSNIT when entered the
+;                           second time, before WARMST)
+;    SUBFN    Data+0081  FCB of the submit file, 36 bytes: drive 0 (default),
+;                           '$$$     SUB'; patchable file name (public data)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    OCNTRY#  Operating-system entry for C-functions (CP/M-compatible
+;              calls): CL=C-function number
+;    OTNTRY#  Operating-system entry for T-functions
+;              (TurboDOS-specific calls): CL=T-function number
+;==============================================================================
+	MODULE	"SUBMIT"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  RECBUF - 128-byte buffer receiving the $$$.SUB records (set as DMA address
+;  with C-functions 51 and 26). ENAFLG (Data+0x80) - enable flag, 0 = SUBMIT
+;  inactive, 0xFF = active (set by ENASUB, cleared by SUBMIT).
+;------------------------------------------------------------------------------
+RECBUF:
+	RES	0x80			;0000
+ENAFLG:
+	BYTE	0			;0080
+
+;------------------------------------------------------------------------------
+;  SUBFN - FCB of $$$.SUB: byte 0 drive 0 (= default drive), bytes 1-8 '$$$  
+;  ', bytes 9-11 'SUB', followed by EX, S1, S2, RC, d0-d15 (0x14 bytes of
+;  zeroes) and FCBCR (Data+0xA1) = current record, plus the three random
+;  record bytes. Public so that the file name can be patched.
+;------------------------------------------------------------------------------
+SUBFN::
+	BYTE	"\0$$$     SUB"		;0081
+	RES	0x14			;008D
+FCBCR:
+	RES	4			;00A1
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  SUBMIT - see module description.
+;  ENTRY: none (SI = process area of the local user); called from LCLUSR
+;  WARMST.
+;  EXIT: AL = 0xFF if a $$$.SUB was run (command lines sent), AL = 0 if
+;  disabled or no file.
+;  LOGIC: if ENAFLG = 0 return. C-function 15 Open File on SUBFN; AL = 0xFF
+;  (not found) -> DISABLE with AL = 0. FCBCR := 0; DMA := RECBUF; RDLOOP:
+;  C-function 20 Read Sequential; if AL = 0 send the record with T-function
+;  18 and repeat; at EOF (AL <> 0) FINISH: C-function 16 Close, C-function 19
+;  Delete, AL := 0xFF. DISABLE: ENAFLG := 0.
+;  NOTES: T-function 18 (pgmr p5-20: DS:DX = buffer whose first byte is the
+;  line length, text follows; the currently active command line is stacked
+;  and the new one activated) stacks each record; since CP/M SUBMIT writes
+;  $$$.SUB with the last command first, the stacking restores the original
+;  execution order (inferred).
+;------------------------------------------------------------------------------
+SUBMIT::
+	MOV	AL,ENAFLG		;0000  A0 80 00          enabled?
+	TEST	AL,AL			;0003  84 C0
+	JE	SUBRET			;0005  74 4C             no: nothing to do
+	MOV	DX,&SUBFN		;0007  BA 81 00          DX = &$$$.SUB FCB
+	MOV	CL,=0x0F		;000A  B1 0F             C-function 15: Open File
+	CALL	OCNTRY#			;000C  E8 00 00          C-function 15: Open File
+	INC	AL			;000F  FE C0             AL = 0xFF (not found) -> 0
+	JE	DISABLE			;0011  74 3B             no file: disable and return AL = 0
+	MOV	BYTE FCBCR,=0		;0013  C6 06 A1 00 00    FCB current record := 0
+	MOV	DX,DS			;0018  8C DA             DMA segment = DS
+	MOV	CL,=0x33		;001A  B1 33             C-function 51: Set DMA Base
+	CALL	OCNTRY#			;001C  E8 00 00          C-function 51: Set DMA Base
+	MOV	DX,&RECBUF		;001F  BA 00 00          DMA offset = record buffer
+	MOV	CL,=0x1A		;0022  B1 1A             C-function 26: Set DMA Offset
+	CALL	OCNTRY#			;0024  E8 00 00          C-function 26: Set DMA Offset
+RDLOOP:
+	MOV	DX,&SUBFN		;0027  BA 81 00          read the next command record
+	MOV	CL,=0x14		;002A  B1 14             C-function 20: Read Sequential
+	CALL	OCNTRY#			;002C  E8 00 00          C-function 20: Read Sequential
+	TEST	AL,AL			;002F  84 C0             end of file?
+	JNE	FINISH			;0031  75 0A
+	MOV	DX,&RECBUF		;0033  BA 00 00          DX = record buffer (command line)
+	MOV	CL,=0x12		;0036  B1 12             T-function 18: Send Command Line
+	CALL	OTNTRY#			;0038  E8 00 00          T-function 18: Send Command Line
+	JMPS	RDLOOP			;003B  EB EA             next record
+FINISH:
+	MOV	DX,&SUBFN		;003D  BA 81 00          EOF: close and delete $$$.SUB
+	PUSH	DX			;0040  52                keep FCB address for the delete
+	MOV	CL,=0x10		;0041  B1 10             C-function 16: Close File
+	CALL	OCNTRY#			;0043  E8 00 00          C-function 16: Close File
+	POP	DX			;0046  5A
+	MOV	CL,=0x13		;0047  B1 13             C-function 19: Delete File
+	CALL	OCNTRY#			;0049  E8 00 00          C-function 19: Delete File
+	MOV	AL,=0xFF		;004C  B0 FF             AL = 0xFF: command lines supplied
+DISABLE:
+	MOV	BYTE ENAFLG,=0		;004E  C6 06 80 00 00    disable until ENASUB
+SUBRET:
+	RET				;0053  C3
+
+;------------------------------------------------------------------------------
+;  ENASUB - ENAFLG := 0xFF; RET.
+;------------------------------------------------------------------------------
+ENASUB::
+	MOV	BYTE ENAFLG,=0xFF	;0054  C6 06 80 00 FF    enable submit processing
+	RET				;0059  C3
+
+	END

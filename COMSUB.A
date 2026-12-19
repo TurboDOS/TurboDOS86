@@ -1,0 +1,333 @@
+;==============================================================================
+;  MODULE COMSUB - Common subroutines
+;------------------------------------------------------------------------------
+;  Common subroutines used in all configurations: UndCode/UndData default
+;  targets for unresolved externals (and TSTUND to detect them), reverse
+;  drive translation DEXLAT, decimal output DECOUT, bidirectional list
+;  linking (UNLINK, LNKEND, LNKBEG - the two-word forward/back linkage
+;  described in impl guide p4-3), in-line message output DMS/DMSBX, UPRCAS,
+;  bit-vector helper CALCBV, inter-segment block moves LDIR/LDDR, and GETSDS
+;  (DS := system data segment). All routines are register-interface,
+;  non-recursive and need no stack other than PUSH/POP of saved registers;
+;  none of them touches the dispatcher.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x00E9 bytes, Data# 0x0004 bytes
+;
+;  PUBLIC SYMBOLS
+;    UndCode  Code+0000  Default target for undefined code externals: AL=0,
+;                           ZF=1, RET
+;    TSTUND   Code+0003  Test BX against &UndData: ZF=1 if the external was
+;                           unresolved (function not linked); AL=0
+;    DEXLAT   Code+000A  BX=&DSKAST,AH=remote drive,DX=net addr -> AL=local
+;                           drive index A..P (0..15) or 0xFF
+;    SHL7BX   Code+0030  BX := BX*128, preserves CX
+;    DECOUT   Code+0037  Display BX as unsigned decimal on the console
+;                           (CONOUT); destroys AX,BX,CX,DX
+;    UNLINK   Code+0075  BX=&node -> removed from its doubly linked list;
+;                           exit DX=&node, BX=&prev, AX=&next
+;    LNKEND   Code+0083  BX=&list head, DX=&node -> node linked at END of
+;                           list
+;    LNKBEG   Code+0086  BX=&list head (or predecessor node), DX=&node ->
+;                           node linked directly after BX
+;    DMS      Code+0099  In-line message output: CALL DMS# followed by
+;                           NUL-terminated text, returns after the NUL
+;    DMSBX    Code+009F  BX=&NUL-terminated message in the code segment ->
+;                           displayed via CONOUT; BX past NUL
+;    UPRCAS   Code+00AF  AL := upper case of AL
+;    CALCBV   Code+00BA  AL=drive (low nibble) -> BX = 1 << AL (drive bit
+;                           vector)
+;    LDIR     Code+00C8  Block move forward: AX:BX=source seg:off, BP:DX=dest
+;                           seg:off, CX=count; exit BX,DX advanced
+;    LDDR     Code+00CB  Block move backward (BX,DX at last bytes); same
+;                           register interface as LDIR
+;    GETSDS   Code+00E3  DS := CS:SYSDAT (system data segment); all other
+;                           registers preserved
+;    UndData  Data+0000  Default for undefined data externals: two zero words
+;                           (never store into it)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CONOUT#  Raw console output: char in CL
+;    SYSDAT#  Code-segment word holding the paragraph address of the
+;              system data segment (SYSNIT Code+0). COMSUB:GETSDS loads
+;              DS from it
+;==============================================================================
+	MODULE	"COMSUB"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  UndData - two zero words: default for every undefined DATA external, so
+;  loading an unlinked variable gives 0. Never store into it.
+;------------------------------------------------------------------------------
+UndData::
+	WORD	0,0			;0000
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  UndCode - default target of every undefined CODE external (TLINK resolves
+;  missing code references here).
+;  ENTRY: any. EXIT: AL=0, ZF=1 (XOR AL,AL), RET. So calling an unlinked
+;  optional module is harmless and reports 'nothing done/ok'.
+;------------------------------------------------------------------------------
+UndCode::
+	XOR	AL,AL			;0000  30 C0             AL=0, ZF=1: 'nothing done'
+	RET				;0002  C3
+
+;------------------------------------------------------------------------------
+;  TSTUND - test whether BX is the 'undefined external' default.
+;  ENTRY: BX = address read from a table/variable that may name an unlinked
+;  module. EXIT: ZF=1 if BX == &UndData (i.e. the symbol was unresolved),
+;  AL=0. Used by OSNTRY before jumping to a dispatch-table entry.
+;------------------------------------------------------------------------------
+TSTUND::
+	XOR	AL,AL			;0003  30 C0             AL=0
+	CMP	BX,&UndData		;0005  81 FB 00 00       ZF=1 if BX is the UndData default
+	RET				;0009  C3
+
+;------------------------------------------------------------------------------
+;  DEXLAT - reverse-translate a remote drive reference through the disk
+;  assignment table DSKAST.
+;  ENTRY: BX = &table (DSKAST: 16 entries of 3 bytes = byte + word, drive
+;  letters A..P); AH = remote drive number (0..15); DX = network address
+;  (word) of the remote processor.
+;  EXIT: AL = index 0..15 (local drive letter A..P) of the first entry that
+;  is a remote reference (bit 7 of the entry byte set, low nibble == AH) with
+;  word == DX; AL = 0xFF if there is none.
+;  NOTES: entries with byte 0xFF or bit 7 clear (local drive) are skipped.
+;  Callers: FILCOM (DSKERR), NETSVC (server maps requester drive to local
+;  drive). Clobbers BX,CX,AL.
+;------------------------------------------------------------------------------
+DEXLAT::
+	MOV	CX,=0x10		;000A  B9 10 00          16 entries of 3 bytes (flag byte + word)
+DXLOOP:
+	MOV	AL,[BX]			;000D  8A 07             flag byte of next entry
+	INC	BX			;000F  43
+	INC	AL			;0010  FE C0             0xFF -> unused entry
+	JE	DXNEXT			;0012  74 15
+	DEC	AL			;0014  FE C8             restore AL
+	JNS	DXNEXT			;0016  79 11             bit7 clear = local drive: skip
+	AND	AL,=0x0F		;0018  24 0F             low nibble = remote drive number
+	CMP	AL,AH			;001A  38 E0             match remote drive number in AH?
+	JNE	DXNEXT			;001C  75 0B
+	CMP	DX,[BX]			;001E  3B 17             match network address in DX?
+	JNE	DXNEXT			;0020  75 07
+	MOV	AL,CL			;0022  88 C8             AL = 16 - CL = entry index (drive A=0..)
+	NEG	AL			;0024  F6 D8
+	ADD	AL,=0x10		;0026  04 10
+	RET				;0028  C3
+DXNEXT:
+	INC	BX			;0029  43                skip the word part of the entry
+	INC	BX			;002A  43
+	LOOP	DXLOOP			;002B  E2 E0
+	MOV	AL,=0xFF		;002D  B0 FF             no match: AL=0xFF
+	RET				;002F  C3
+
+;------------------------------------------------------------------------------
+;  SHL7BX - BX := BX * 128 (shift left 7). Preserves CX. Used by DSKMGR
+;  (sector number -> byte offset for 128-byte records).
+;------------------------------------------------------------------------------
+SHL7BX::
+	PUSH	CX			;0030  51
+	MOV	CL,=7			;0031  B1 07
+	SHL	BX,CL			;0033  D3 E3
+	POP	CX			;0035  59
+	RET				;0036  C3
+
+;------------------------------------------------------------------------------
+;  DECOUT - display BX as an unsigned decimal number (0..65535) on the
+;  console via CONOUT.
+;  ENTRY: BX = value. EXIT: BX, AX, CX, DX destroyed. Leading zeros
+;  suppressed (AH = 'digit printed' flag), a value of zero prints '0'.
+;------------------------------------------------------------------------------
+DECOUT::
+	MOV	AH,=0			;0037  B4 00             AH=0: no digit printed yet
+	MOV	DX,=0x2710		;0039  BA 10 27          divisor 10000
+	CALL	DECDIG			;003C  E8 17 00
+	MOV	DX,=0x3E8		;003F  BA E8 03          1000
+	CALL	DECDIG			;0042  E8 11 00
+	MOV	DX,=0x64		;0045  BA 64 00          100
+	CALL	DECDIG			;0048  E8 0B 00
+	MOV	DX,=0xA			;004B  BA 0A 00          10
+	CALL	DECDIG			;004E  E8 05 00
+	INC	AH			;0051  FE C4             AH<>0: always print last digit
+	MOV	DX,=1			;0053  BA 01 00          divisor 1
+DECDIG:
+	MOV	CL,=0xFF		;0056  B1 FF             CL = quotient counter
+DIGDIV:
+	INC	CL			;0058  FE C1
+	SUB	BX,DX			;005A  29 D3             BX -= divisor until borrow
+	JAE	DIGDIV			;005C  73 FA
+	ADD	BX,DX			;005E  01 D3             undo last subtraction: BX = remainder
+	TEST	CL,CL			;0060  84 C9             digit 0 so far and ...
+	JNE	DIGPRT			;0062  75 04
+	TEST	AH,AH			;0064  84 E4             ... nothing printed yet: suppress leading zero
+	JE	DIGRET			;0066  74 0C
+DIGPRT:
+	ADD	CL,=0x30		;0068  80 C1 30          to ASCII
+	PUSH	AX			;006B  50
+	PUSH	BX			;006C  53
+	CALL	CONOUT#			;006D  E8 00 00          console output of CL
+	POP	BX			;0070  5B
+	POP	AX			;0071  58
+	INC	AH			;0072  FE C4             flag: a digit has been printed
+DIGRET:
+	RET				;0074  C3
+
+;------------------------------------------------------------------------------
+;  UNLINK - remove a node from its doubly linked list (no search needed).
+;  ENTRY: BX = &node (word 0 = forward link, word 1 = backward link). EXIT:
+;  DX = &node, BX = &previous node, AX = &next node. The node's own links are
+;  left unchanged. Clobbers AX,BX,DX.
+;  NOTES: a list head has the same two-word layout, so an empty list's links
+;  point to the head itself. Impl guide p4-3.
+;------------------------------------------------------------------------------
+UNLINK::
+	MOV	DX,[BX]			;0075  8B 17             DX = forward link
+	MOV	AX,2[BX]		;0077  8B 47 02          AX = backward link
+	XCHG	BX,DX			;007A  87 DA
+	MOV	2[BX],AX		;007C  89 47 02          fwd->back = back
+	XCHG	AX,BX			;007F  93
+	MOV	[BX],AX			;0080  89 07             back->fwd = fwd
+	RET				;0082  C3
+
+;------------------------------------------------------------------------------
+;  LNKEND - link a node at the END of a list.
+;  ENTRY: BX = &list head, DX = &node. EXIT: node linked before the head (BX
+;  = &node, DX = old next = head, CX = old last). Clobbers AX,BX,CX,DX.
+;  NOTES: loads BX := backward link of the head (the current last node) and
+;  falls into LNKBEG, which links DX *after* node BX.
+;------------------------------------------------------------------------------
+LNKEND::
+	MOV	BX,2[BX]		;0083  8B 5F 02          BX = last node of list (head's back link)
+
+;------------------------------------------------------------------------------
+;  LNKBEG - link a node at the BEGINNING of a list (more precisely: link DX
+;  immediately after the node/head at BX).
+;  ENTRY: BX = &list head (or any node to insert after), DX = &node to
+;  insert. EXIT: BX = &node, DX = old next node, CX = &predecessor. Clobbers
+;  AX,BX,CX,DX.
+;  NOTES: used with a poll list (LNKPOL), free-memory list (DEALOC) and the
+;  delay list.
+;------------------------------------------------------------------------------
+LNKBEG::
+	MOV	AX,[BX]			;0086  8B 07             AX = old successor of BX
+	MOV	[BX],DX			;0088  89 17             BX->fwd = new node
+	XCHG	AX,BX			;008A  93
+	MOV	CX,2[BX]		;008B  8B 4F 02          CX = old successor's back link (= BX)
+	MOV	2[BX],DX		;008E  89 57 02          successor->back = new node
+	XCHG	BX,DX			;0091  87 DA
+	MOV	[BX],DX			;0093  89 17             new node fwd = old successor
+	MOV	2[BX],CX		;0095  89 4F 02          new node back = predecessor
+	RET				;0098  C3
+
+;------------------------------------------------------------------------------
+;  DMS - Display Message String, text in-line after the CALL.
+;  USAGE: CALL DMS# / BYTE 'text',0 / ...next instruction. ENTRY: none (the
+;  return address points at the message). EXIT: control continues after the
+;  terminating NUL; BX destroyed (registers otherwise as DMSBX). The message
+;  is read through CS (it lives in the code segment).
+;------------------------------------------------------------------------------
+DMS::
+	POP	BX			;0099  5B                BX = address of in-line message
+	CALL	DMSBX			;009A  E8 02 00          print it, BX -> byte after NUL
+	JMPI	BX			;009D  FF E3             return to the instruction after the message
+
+;------------------------------------------------------------------------------
+;  DMSBX - display the NUL-terminated message at CS:BX on the console
+;  (CONOUT, CL=char for each byte).
+;  ENTRY: BX = &message in the Code segment. EXIT: BX = past the NUL; other
+;  registers as CONOUT leaves them (CX,AX clobbered).
+;------------------------------------------------------------------------------
+DMSBX::
+	CS MOV	CL,[BX]			;009F  2E 8A 0F          fetch next message byte from code segment
+	INC	BX			;00A2  43
+	TEST	CL,CL			;00A3  84 C9             NUL terminates
+	JE	DMSRET			;00A5  74 07
+	PUSH	BX			;00A7  53
+	CALL	CONOUT#			;00A8  E8 00 00          print CL
+	POP	BX			;00AB  5B
+	JMPS	DMSBX			;00AC  EB F1
+DMSRET:
+	RET				;00AE  C3
+
+;------------------------------------------------------------------------------
+;  UPRCAS - convert AL to upper case. ENTRY: AL=char. EXIT: AL='a'..'z' ->
+;  'A'..'Z', otherwise unchanged. Flags clobbered.
+;------------------------------------------------------------------------------
+UPRCAS::
+	CMP	AL,=0x61		;00AF  3C 61             upper-case conversion: only 'a'..'z'
+	JB	UPRRET			;00B1  72 06
+	CMP	AL,=0x7B		;00B3  3C 7B
+	JAE	UPRRET			;00B5  73 02
+	SUB	AL,=0x20		;00B7  2C 20
+UPRRET:
+	RET				;00B9  C3
+
+;------------------------------------------------------------------------------
+;  CALCBV - calculate the bit-vector bit for a drive number.
+;  ENTRY: AL = drive number (low nibble used, 0..15). EXIT: BX = 1 << (AL &
+;  0x0F) (login/read-only vector bit of that drive), AL destroyed. Used by
+;  drive-lock/login-vector code (BUFMGR, DRVLOK, DSPOOL, FILMGR ...).
+;------------------------------------------------------------------------------
+CALCBV::
+	AND	AL,=0x0F		;00BA  24 0F             drive number 0..15
+	MOV	BX,=1			;00BC  BB 01 00          build 1 << n
+CBVLP:
+	DEC	AL			;00BF  FE C8
+	JS	CBVRET			;00C1  78 04
+	SHL	BX,=1			;00C3  D1 E3
+	JMPS	CBVLP			;00C5  EB F8
+CBVRET:
+	RET				;00C7  C3
+
+;------------------------------------------------------------------------------
+;  LDIR - block move forwards (REP MOVSB with DF=0).
+;  ENTRY: AX = source segment, BX = source offset, BP = destination segment,
+;  DX = destination offset, CX = byte count. EXIT: BX = source offset after
+;  last byte, DX = destination offset after last byte; SI,DI,DS,ES preserved.
+;  NOTES: general inter-segment copy used for moving data between user and
+;  system segments (e.g. 0x5D[SI] = user DS).
+;------------------------------------------------------------------------------
+LDIR::
+	CLD				;00C8  FC                direction: forwards
+	JMPS	BLKMOV			;00C9  EB 01
+
+;------------------------------------------------------------------------------
+;  LDDR - same as LDIR but moves backwards (DF=1): BX,DX must point at the
+;  LAST bytes of the source and destination blocks; on exit they point one
+;  byte before the blocks.
+;------------------------------------------------------------------------------
+LDDR::
+	STD				;00CB  FD                direction: backwards
+BLKMOV:
+	PUSH	SI			;00CC  56
+	PUSH	DI			;00CD  57
+	PUSH	DS			;00CE  1E
+	PUSH	ES			;00CF  06
+	MOV	SI,BX			;00D0  89 DE             SI = source offset
+	MOV	DI,DX			;00D2  89 D7             DI = destination offset
+	MOV	DS,AX			;00D4  8E D8             DS = source segment
+	MOV	ES,BP			;00D6  8E C5             ES = destination segment
+	REP MOVS	BYTE		;00D8  F3 A4             copy CX bytes
+	MOV	BX,SI			;00DA  89 F3             return updated pointers in BX,DX
+	MOV	DX,DI			;00DC  89 FA
+	POP	ES			;00DE  07
+	POP	DS			;00DF  1F
+	POP	DI			;00E0  5F
+	POP	SI			;00E1  5E
+	RET				;00E2  C3
+
+;------------------------------------------------------------------------------
+;  GETSDS - set DS to the system data segment: DS := CS:SYSDAT. Preserves
+;  everything else. Must be called by interrupt service routines before
+;  touching system data (impl guide p4-6).
+;------------------------------------------------------------------------------
+GETSDS::
+	CS MOV	DS,SYSDAT#		;00E3  2E 8E 1E 00 00    DS := system data segment paragraph
+	RET				;00E8  C3
+
+	END

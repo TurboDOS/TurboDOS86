@@ -1,0 +1,10 @@
+# build outputs (recreated by the scripts in build/)
+build/stdmastr/
+build/others/
+build/tables/
+build/packages/
+build/run-*/
+build/originals-backup/
+*.o
+*.LST
+__pycache__/

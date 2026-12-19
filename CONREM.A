@@ -1,0 +1,339 @@
+;##############################################################################
+;  MEMBER CONREM   (source file CONREM.O, module CONREM)
+;##############################################################################
+;==============================================================================
+;  MODULE CONREM - remote console driver for a network master (supports the MASTER command)
+;------------------------------------------------------------------------------
+;  Console driver CONDR_ for a network master that has no console of its own
+;  (Impl. Guide p1-7/p1-10: 'CONREM Remote console driver for network master
+;  to support MASTER command', used instead of CONDR_). The 'console' is a
+;  pair of byte queues serviced by a slave processor through T-function 33,
+;  Remote Console I/O (Programmer's Guide p5-36), which the MASTER command on
+;  the slave issues. T-function 33: entry DL = one console input character (0
+;  if none) and DH = 0 to detach / -1 to attach the remote console; it
+;  returns, at the caller's current DMA address, a count byte followed by up
+;  to 127 bytes of console output; AL = 0 if CONREM is not present, 1
+;  successful (this code returns -1 = FF in the saved AL, see RCFCN), -1 if
+;  executing in the master itself (0x67[SI] nonzero).
+;  Input queue: circular buffer of CIBSZ bytes (default 0x40, allocated by
+;  RCDNIT) with INBASE base, INPUT put pointer, INGET get pointer and INCNT =
+;  number of queued characters; fed by RCFCN with the DL character. Receiving
+;  ATNCHR empties the queue first (attention flushes type-ahead). DL=1
+;  (CONIN) waits on semaphore INSEM when the queue is empty (RCFCN signals it
+;  only if its count byte shows a waiting reader).
+;  Output queue: OUTCNT (count byte) followed by OUTBUF (0x7F bytes); OUTPTR
+;  = next free byte. While no remote console is attached (ATTACH = 0) output
+;  characters are swallowed. DL=10 (OUTCND) appends a character if there is
+;  room (returns AL=FF accepted, AL=0 if the buffer is full); DL=2 (OUTWAI)
+;  loops until accepted, waiting on semaphore OUTSEM with a poll routine
+;  (POLRTN, node POLNOD, 1.43 style node with routine address at +4) that
+;  signals when the count drops below 0x7F. RCFCN copies count byte + text to
+;  the caller's DMA address and empties the buffer. DL=8/9 output CR LF.
+;  Console number (CH) is ignored. Hardware-free: all state lives in this
+;  module's data.
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x0162 bytes, Data# 0x009F bytes
+;
+;  PUBLIC SYMBOLS
+;    RCDNIT   Code+0000  Remote console initialisation (call from the
+;                           HDWNIT/init chain; no caller in this package): ALLOC
+;                           CIBSZ bytes for the input queue and set
+;                           INBASE/INPUT/INGET. Destroys AX,BX
+;    RCFCN    Code+0014  T-function 33 Remote Console I/O handler (dispatched
+;                           by NETREQ): SI = process area; frame DL (0x55[SI]) =
+;                           input char or 0, DH (0x56[SI]) =
+;                           attach(-1)/detach(0); returns buffered console
+;                           output at the DMA address (count byte + text); frame
+;                           AL (0x4F[SI]) = -1 (or the master flag 0x67[SI])
+;    CONDR_   Code+00AB  Console driver entry (Impl. Guide p5-3): DL = 0
+;                           status (AL=0/FF, CL=char), 1 input, 2 output CL, 8/9
+;                           error mode (CR LF), 10 conditional output; CH
+;                           ignored
+;    CIBSZ    Data+0000  Console input buffer size in bytes (word, default
+;                           0x40) - patch point
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    ATNCHR#  CONTBL patch point: attention character (default
+;              Ctrl-S); flushes the remote input queue
+;    DMS#     Display Message String: NUL-terminated text follows the
+;              CALL in-line
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LNKPOL#  Link poll routine onto dispatcher poll list: DX=&poll
+;              node (UNLINK removes it)
+;    SIGNAL#  Signal semaphore: BX=&semaphore; increments count, wakes
+;              longest waiter
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;    WAIT#    Wait on semaphore: BX=&semaphore; decrements count,
+;              blocks if count<0
+;==============================================================================
+	MODULE	"CONREM"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  CIBSZ - input queue size patch point (0x40).
+;------------------------------------------------------------------------------
+CIBSZ::
+	WORD	0x40			;0000  default input buffer size 0x40 (patch point)
+INBASE:
+	WORD	0			;0002  INBASE
+INCNT:
+	WORD	0			;0004  INCNT: chars queued
+INPUT:
+	WORD	0			;0006  INPUT: put pointer
+INGET:
+	WORD	0			;0008  INGET: get pointer
+OUTPTR:
+	WORD	OUTBUF			;000A  OUTPTR: output buffer write pointer
+ATTACH:
+	BYTE	0			;000C ATTACH: remote console attached flag
+
+;------------------------------------------------------------------------------
+;  OUTCNT/OUTBUF - output queue: byte count at +0xD followed by 0x7F bytes of
+;  text at +0xE, copied as a unit to the caller by RCFCN. Pointer OUTPTR
+;  (+0xA) = next free byte.
+;  Semaphores: INSEM at +0x8D (count word, list at +0x8F), OUTSEM at +0x93
+;  (list +0x95); poll node POLNOD at +0x99 = (0,0,&POLRTN).
+;------------------------------------------------------------------------------
+OUTCNT:
+	BYTE	0			;000D OUTCNT: bytes in output buffer (precedes text)
+OUTBUF:
+	RES	0x7F			;000E
+INSEM:
+	WORD	0			;008D  INSEM count (input available)
+D008F:
+	WORD	D008F,D008F		;008F
+OUTSEM:
+	WORD	0			;0093  OUTSEM count (room in output buffer)
+D0095:
+	WORD	D0095,D0095		;0095
+POLNOD:
+	WORD	0,0,POLRTN		;0099
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  RCDNIT - allocate the remote console input queue.
+;  EXIT: INBASE = INPUT = INGET = &buffer (empty). CALLS: ALLOC#. (AL from
+;  ALLOC is ignored.)
+;------------------------------------------------------------------------------
+RCDNIT::
+	MOV	BX,CIBSZ		;0000  8B 1E 00 00       BX = input buffer size
+	CALL	ALLOC#			;0004  E8 00 00          allocate input buffer (BX = &buffer)
+	MOV	INBASE,BX		;0007  89 1E 02 00       INBASE = buffer base
+	MOV	INPUT,BX		;000B  89 1E 06 00       INPUT = put pointer
+	MOV	INGET,BX		;000F  89 1E 08 00       INGET = get pointer (buffer empty)
+	RET				;0013  C3
+
+;------------------------------------------------------------------------------
+;  RCFCN - T-function 33 Remote Console I/O (Programmer's Guide p5-36).
+;  ENTRY: SI = process area. Frame: 0x55[SI] (DL) = console input char (0 =
+;  none), 0x56[SI] (DH) = attach (-1) / detach (0), 0x6A/0x6C[SI] = caller
+;  DMA offset/segment.
+;  EXIT: caller's DMA area receives OUTCNT (count byte) + that many bytes of
+;  console output; the output queue is then emptied. Frame AL 0x4F[SI] =
+;  0x67[SI] (nonzero: executing in the master, returns immediately) else FF.
+;  NOTES: manual says AL=1 for success; this code returns FF (decoded: MOV
+;  BYTE 0x4F[SI],FF) (?). A change of attach state resets the output buffer.
+;------------------------------------------------------------------------------
+RCFCN::
+	MOV	AL,0x67[SI]		;0014  8A 44 67          0x67[SI]: nonzero = running in the master itself
+	TEST	AL,AL			;0017  84 C0             test it
+	JE	FEEDIN			;0019  74 04             0: not the master, continue
+	MOV	0x4F[SI],AL		;001B  88 44 4F          return that value (-1) in AL
+	RET				;001E  C3                done: not a remote console
+FEEDIN:
+	MOV	AL,0x55[SI]		;001F  8A 44 55          AL = DL argument = console input char (0 = none)
+	TEST	AL,AL			;0022  84 C0             none: skip input
+	JE	ATTCHK			;0024  74 52             no input char: go to attach handling
+	MOV	CL,AL			;0026  88 C1             CL = char
+	MOV	AL,ATNCHR#		;0028  A0 00 00          AL = ATNCHR (patch point)
+	CMP	AL,CL			;002B  38 C8             input char is the attention char?
+	JNE	QINPUT			;002D  75 0E             no: just queue it
+	MOV	BX,INPUT		;002F  8B 1E 06 00       ... discard all queued input: get = put
+	MOV	INGET,BX		;0033  89 1E 08 00       INGET = INPUT
+	MOV	WORD INCNT,=0		;0037  C7 06 04 00 00 00 INCNT = 0
+QINPUT:
+	MOV	BX,CIBSZ		;003D  8B 1E 00 00       BX = buffer size
+	MOV	DX,INCNT		;0041  8B 16 04 00       DX = count of queued chars
+	INC	DX			;0045  42                count+1
+	CMP	BX,DX			;0046  39 D3             buffer full (size < count+1)?
+	JB	ATTCHK			;0048  72 2E             yes: drop the char
+	MOV	INCNT,DX		;004A  89 16 04 00       count++
+	MOV	BX,INPUT		;004E  8B 1E 06 00       BX = put pointer
+	MOV	[BX],CL			;0052  88 0F             store char
+	INC	BX			;0054  43                put+1
+	MOV	DX,BX			;0055  89 DA             DX = put+1
+	MOV	BX,CIBSZ		;0057  8B 1E 00 00       BX = size
+	DEC	BX			;005B  4B                BX = last buffer address
+	ADD	BX,INBASE		;005C  03 1E 02 00       + base
+	CMP	BX,DX			;0060  39 D3             past the end?
+	JAE	L0068			;0062  73 04             no
+	MOV	DX,INBASE		;0064  8B 16 02 00       wrap to base
+L0068:
+	MOV	INPUT,DX		;0068  89 16 06 00       update put pointer
+	MOV	BX,&INSEM		;006C  BB 8D 00          BX = &INSEM
+	MOV	AL,[BX]			;006F  8A 07             AL = semaphore count byte (nonzero = reader waiting)
+	TEST	AL,AL			;0071  84 C0             zero: nobody waiting
+	JE	ATTCHK			;0073  74 03
+	CALL	SIGNAL#			;0075  E8 00 00          wake the DL=1 reader
+ATTCHK:
+	MOV	BX,&ATTACH		;0078  BB 0C 00          BX = &ATTACH
+	MOV	AL,0x56[SI]		;007B  8A 44 56          AL = DH argument = 0 detach / -1 attach
+	CMP	AL,[BX]			;007E  3A 07             compare with old ATTACH state
+	MOV	[BX],AL			;0080  88 07             ATTACH = new state
+	JE	SENDOUT			;0082  74 03             unchanged: skip
+	CALL	RSTOUT			;0084  E8 14 00          attach state changed: reset output queue
+SENDOUT:
+	MOV	DX,0x6A[SI]		;0087  8B 54 6A          DX = DMA offset of the caller
+	MOV	BP,0x6C[SI]		;008A  8B 6C 6C          BP = DMA segment of the caller
+	MOV	BX,&OUTCNT		;008D  BB 0D 00          BX = &OUTCNT (count byte, then text)
+	MOV	CL,[BX]			;0090  8A 0F             CL = count
+	INC	CL			;0092  FE C1             +1 for the count byte itself
+	MOV	CH,=0			;0094  B5 00             CX = count+1
+	MOV	AX,DS			;0096  8C D8             AX = DS (source segment)
+	CALL	LDIR#			;0098  E8 00 00          copy count byte + text to caller's DMA area
+
+;------------------------------------------------------------------------------
+;  RSTOUT - empty the output queue (OUTCNT=0, OUTPTR=&OUTBUF) and set the
+;  saved AL to FF. Falls out of RCFCN after the copy; also called when ATTACH
+;  changes.
+;------------------------------------------------------------------------------
+RSTOUT:
+	MOV	BYTE OUTCNT,=0		;009B  C6 06 0D 00 00    OUTCNT = 0: buffer emptied
+	MOV	WORD OUTPTR,&OUTBUF	;00A0  C7 06 0A 00 0E 00 OUTPTR = &OUTBUF
+	MOV	BYTE 0x4F[SI],=0xFF	;00A6  C6 44 4F FF       AL = -1 returned in the saved frame (0x4F[SI])
+	RET				;00AA  C3
+
+;------------------------------------------------------------------------------
+;  CONDR_ - console driver dispatch on DL (Impl. Guide p5-3). DL=0 CONST, 1
+;  CONIN, 2 OUTWAI, 8/9 ERRMODE (CR LF via DMS#), 10 OUTCND; other values
+;  return.
+;------------------------------------------------------------------------------
+CONDR_::
+	MOV	AL,DL			;00AB  88 D0             AL = operation DL
+	TEST	AL,AL			;00AD  84 C0             DL=0: status
+	JE	CONST			;00AF  74 1C             -> CONST
+	CMP	AL,=0x0A		;00B1  3C 0A             DL=10: conditional output
+	JE	OUTCND			;00B3  74 5D             -> OUTCND
+	DEC	AL			;00B5  FE C8             DL=1: input
+	JE	CONIN			;00B7  74 27             -> CONIN
+	DEC	AL			;00B9  FE C8             DL=2: output
+	JE	OUTWAI			;00BB  74 79             -> OUTWAI
+	SUB	AL,=6			;00BD  2C 06             DL=8 error mode in
+	JE	ERRMODE			;00BF  74 05             -> CR LF
+	DEC	AL			;00C1  FE C8             DL=9 error mode out
+	JE	ERRMODE			;00C3  74 01             -> CR LF
+	RET				;00C5  C3                other: nothing (AL <> 0 unspecified)
+ERRMODE:
+	CALL	DMS#			;00C6  E8 00 00          DL=8/9: emit CR LF (simple console, Impl. Guide p5-3)
+	BYTE	0x0D,0x0A,0		;00C9
+	RET				;00CC  C3
+
+;------------------------------------------------------------------------------
+;  CONST - DL=0: AL=0 if INCNT=0 else AL=FF and CL = next queued char (not
+;  consumed).
+;------------------------------------------------------------------------------
+CONST:
+	XOR	AL,AL			;00CD  30 C0             AL = 0: no char
+	MOV	BX,INCNT		;00CF  8B 1E 04 00       BX = INCNT (chars queued)
+	TEST	BX,BX			;00D3  85 DB             anything queued?
+	JE	CRET			;00D5  74 08             no: return AL=0
+	MOV	BX,INGET		;00D7  8B 1E 08 00       BX = get pointer
+	MOV	CL,[BX]			;00DB  8A 0F             CL = next char (not consumed)
+	NOT	AL			;00DD  F6 D0             AL = FF: char available
+CRET:
+	RET				;00DF  C3
+
+;------------------------------------------------------------------------------
+;  CONIN - DL=1: wait (WAIT# on INSEM) until a char is queued, then remove it
+;  (INCNT--, get pointer advances with wrap) and return it in AL.
+;------------------------------------------------------------------------------
+CONIN:
+	CALL	CONST			;00E0  E8 EA FF          status: char available?
+	TEST	AL,AL			;00E3  84 C0             char queued?
+	JNE	CIGET			;00E5  75 08             yes: consume it
+	MOV	BX,&INSEM		;00E7  BB 8D 00          no: BX = &INSEM
+	CALL	WAIT#			;00EA  E8 00 00          wait for the remote side to deliver input
+	JMPS	CONIN			;00ED  EB F1             and look again
+CIGET:
+	DEC	WORD INCNT		;00EF  FF 0E 04 00       count--
+	MOV	BX,INGET		;00F3  8B 1E 08 00       BX = get pointer
+	MOV	AL,[BX]			;00F7  8A 07             AL = char
+	INC	BX			;00F9  43                get+1
+	MOV	DX,BX			;00FA  89 DA             DX
+	MOV	BX,CIBSZ		;00FC  8B 1E 00 00       BX = size
+	DEC	BX			;0100  4B                -1
+	ADD	BX,INBASE		;0101  03 1E 02 00       + base: last address
+	CMP	BX,DX			;0105  39 D3             past the end?
+	JAE	L010D			;0107  73 04             no
+	MOV	DX,INBASE		;0109  8B 16 02 00       wrap
+L010D:
+	MOV	INGET,DX		;010D  89 16 08 00       update get pointer
+	RET				;0111  C3
+
+;------------------------------------------------------------------------------
+;  OUTCND - DL=10 conditional output of CL: not attached -> accepted and
+;  dropped (AL=FF); buffer full (OUTCNT >= 0x7F) -> AL=0; else CL appended at
+;  OUTPTR, OUTCNT++ (interrupts disabled around the update since RCFCN may
+;  run), AL=FF.
+;------------------------------------------------------------------------------
+OUTCND:
+	CMP	BYTE ATTACH,=0		;0112  80 3E 0C 00 00    attached to a remote console?
+	JE	ACCEPT			;0117  74 1A             no: swallow the char (accepted)
+	CMP	BYTE OUTCNT,=0x7F	;0119  80 3E 0D 00 7F    output buffer full (count >= 0x7F)?
+	MOV	AL,=0			;011E  B0 00             AL = 0: not accepted
+	JAE	L0135			;0120  73 13             yes: not accepted
+	CLI				;0122  FA                no interrupt while updating
+	MOV	BX,OUTPTR		;0123  8B 1E 0A 00       BX = OUTPTR
+	MOV	[BX],CL			;0127  88 0F             append char
+	INC	BX			;0129  43                OUTPTR++
+	MOV	OUTPTR,BX		;012A  89 1E 0A 00       OUTPTR = new
+	INC	BYTE OUTCNT		;012E  FE 06 0D 00       OUTCNT++
+	STI				;0132  FB                interrupts on
+ACCEPT:
+	MOV	AL,=0xFF		;0133  B0 FF             AL = FF: accepted
+L0135:
+	RET				;0135  C3
+
+;------------------------------------------------------------------------------
+;  OUTWAI - DL=2 output of CL, waiting if necessary: retries OUTCND; when
+;  full links the poll node POLNOD and waits on OUTSEM, then tries again.
+;------------------------------------------------------------------------------
+OUTWAI:
+	CALL	OUTCND			;0136  E8 D9 FF          try conditional output
+	TEST	AL,AL			;0139  84 C0             accepted?
+	JNE	L014D			;013B  75 10             yes: done
+	PUSH	CX			;013D  51                save char
+	MOV	DX,&POLNOD		;013E  BA 99 00          DX = &poll node
+	CALL	LNKPOL#			;0141  E8 00 00          poll for free output space
+	MOV	BX,&OUTSEM		;0144  BB 93 00          BX = &OUTSEM
+	CALL	WAIT#			;0147  E8 00 00          wait until polled routine says buffer has room
+	POP	CX			;014A  59                restore char
+	JMPS	OUTWAI			;014B  EB E9             try again
+L014D:
+	RET				;014D  C3
+
+;------------------------------------------------------------------------------
+;  POLRTN - poll routine: when OUTCNT < 0x7F unlink POLNOD and SIGNAL OUTSEM
+;  (wakes the blocked writer).
+;------------------------------------------------------------------------------
+POLRTN:
+	MOV	AL,OUTCNT		;014E  A0 0D 00          AL = output count
+	CMP	AL,=0x7F		;0151  3C 7F             buffer full?
+	JAE	POLRET			;0153  73 0C             yes: keep polling
+	MOV	BX,&POLNOD		;0155  BB 99 00          BX = &POLNOD
+	CALL	UNLINK#			;0158  E8 00 00          unlink the poll routine
+	MOV	BX,&OUTSEM		;015B  BB 93 00          BX = &OUTSEM
+	JMP	SIGNAL#			;015E  E9 00 00          wake the writer (tail call)
+POLRET:
+	RET				;0161  C3
+
+	END

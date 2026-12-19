@@ -1,0 +1,111 @@
+;==============================================================================
+;  MODULE RTCMGR - Real-time clock manager
+;------------------------------------------------------------------------------
+;  Holds the system date and time in Data: JDATE (word, Julian day count,
+;  base 31-Dec-1947, 0x8001 = 'not set' initial value), SECS, MINS, HOURS
+;  (bytes; 24 hour). The clock driver ISR (Impl. Guide p5-14) calls RTCSEC
+;  once per second to advance the time; T-functions 9 (Set) and 10 (Get Date
+;  and Time) read/write the same variables through the saved caller frame.
+;  The tick counter returned in CL by T-function 10 is the low byte of TICCNT
+;  (DSPCHR). The clock driver may preset the variables at cold start from a
+;  battery clock.
+;  Note: MINS/HOURS are adjacent so the caller's DX (DL=minutes, DH=hours) is
+;  moved as one word.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x005F bytes, Data# 0x0005 bytes
+;
+;  PUBLIC SYMBOLS
+;    SDTFCN   Code+0000  Handler for T-function 9 (Set Date and Time)
+;                           (dispatched by OSNTRY)
+;    RDTFCN   Code+0013  Handler for T-function 10 (Get Date and Time)
+;                           (dispatched by OSNTRY)
+;    RTCSEC   Code+002C  Clock ISR calls once per second: advance
+;                           SECS/MINS/HOURS/JDATE
+;    JDATE    Data+0000  Julian date, base 31-Dec-1947, 0x8001 = not set
+;    SECS     Data+0002  seconds 0-59
+;    MINS     Data+0003  minutes 0-59
+;    HOURS    Data+0004  hours 0-23
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    TICCNT#  DSPCHR: free-running tick counter (low byte returned by
+;              T-function 10)
+;==============================================================================
+	MODULE	"RTCMGR"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+JDATE::
+	WORD	0x8001			;0000
+SECS::
+	BYTE	0			;0002
+MINS::
+	BYTE	0			;0003
+HOURS::
+	BYTE	0			;0004
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  SDTFCN - T-function 9 Set Date and Time
+;  ENTRY (frame): BX=0x51 Julian date, DL(0x55)=minutes, DH(0x56)=hours,
+;  CH(0x54)=seconds. Stores JDATE, MINS:HOURS, SECS.
+;------------------------------------------------------------------------------
+SDTFCN::
+	MOV	AX,0x51[SI]		;0000  8B 44 51          BX frame: Julian date
+	MOV	JDATE,AX		;0003  A3 00 00          store JDATE
+	MOV	AX,0x55[SI]		;0006  8B 44 55          DX frame: DH hours : DL minutes
+	MOV	MINS,AX			;0009  A3 03 00          MINS and HOURS together
+	MOV	AL,0x54[SI]		;000C  8A 44 54          CH frame: seconds
+	MOV	SECS,AL			;000F  A2 02 00
+	RET				;0012  C3
+
+;------------------------------------------------------------------------------
+;  RDTFCN - T-function 10 Get Date and Time
+;  EXIT (frame): BX=JDATE, DL=minutes, DH=hours, CH=seconds, CL=low byte of
+;  TICCNT (system tick count).
+;------------------------------------------------------------------------------
+RDTFCN::
+	MOV	AX,JDATE		;0013  A1 00 00          JDATE to frame BX
+	MOV	0x51[SI],AX		;0016  89 44 51
+	MOV	AX,MINS			;0019  A1 03 00          minutes+hours to frame DX
+	MOV	0x55[SI],AX		;001C  89 44 55
+	MOV	AL,SECS			;001F  A0 02 00          seconds to frame CH
+	MOV	0x54[SI],AL		;0022  88 44 54
+	MOV	AL,TICCNT#		;0025  A0 00 00          low byte of tick counter
+	MOV	0x53[SI],AL		;0028  88 44 53          to frame CL
+	RET				;002B  C3
+
+;------------------------------------------------------------------------------
+;  RTCSEC - advance clock by one second
+;  Called by the clock driver ISR once a second (DS = system data).
+;  Increments SECS, ripple to MINS and HOURS (60/60/24); on midnight rollover
+;  increments JDATE unless it is still 0x8001 (date not set). Destroys AL,BX.
+;------------------------------------------------------------------------------
+RTCSEC::
+	MOV	BX,&SECS		;002C  BB 02 00          BX = &SECS
+	INC	BYTE [BX]		;002F  FE 07             seconds++
+	MOV	AL,[BX]			;0031  8A 07
+	CMP	AL,=0x3C		;0033  3C 3C             minute full?
+	JB	RTCRET			;0035  72 27
+	MOV	BYTE [BX],=0		;0037  C6 07 00          SECS=0
+	INC	BX			;003A  43                BX = &MINS
+	INC	BYTE [BX]		;003B  FE 07             minutes++
+	MOV	AL,[BX]			;003D  8A 07
+	CMP	AL,=0x3C		;003F  3C 3C             hour full?
+	JB	RTCRET			;0041  72 1B
+	MOV	BYTE [BX],=0		;0043  C6 07 00          MINS=0
+	INC	BX			;0046  43                BX = &HOURS
+	INC	BYTE [BX]		;0047  FE 07             hours++
+	MOV	AL,[BX]			;0049  8A 07
+	CMP	AL,=0x18		;004B  3C 18             day full (24h)?
+	JB	RTCRET			;004D  72 0F
+	MOV	BYTE [BX],=0		;004F  C6 07 00          HOURS=0
+	CMP	WORD JDATE,=0x8001	;0052  81 3E 00 00 01 80 date unset (0x8001)?
+	JE	RTCRET			;0058  74 04
+	INC	WORD JDATE		;005A  FF 06 00 00       next day
+RTCRET:
+	RET				;005E  C3
+
+	END

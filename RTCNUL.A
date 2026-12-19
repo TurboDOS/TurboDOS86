@@ -1,0 +1,167 @@
+;##############################################################################
+;  MEMBER RTCNUL   (source file RTCNUL.O, module RTCNUL)
+;##############################################################################
+;==============================================================================
+;  MODULE RTCNUL - null real-time-clock driver (no periodic interrupt source)
+;------------------------------------------------------------------------------
+;  Implementor's Guide (Module Hierarchy, p1-7): 'RTCNUL: Null real-time
+;  clock driver, used in configurations where there is no periodic interrupt
+;  source'; optional module 'wherever no RTC driver is available'. A real
+;  clock driver (see CPS*_RTC*) is an ISR that calls DLYTIC# every tick,
+;  RTCSEC# every second and exits through ISRXIT# (time slice). RTCNUL has no
+;  hardware, so it fakes the two things the kernel needs from a clock:
+;  (1) DELAY ticks: RTCNIT links a poll routine (POLRTN) on the dispatcher
+;  poll list. The dispatcher runs it on every dispatch; every 256th run it
+;  tail-jumps to DLYTIC# so that DELAY# requests still expire (a tick
+;  therefore means 'about 256 dispatches', not real time; the system
+;  date/time is never advanced because RTCSEC is never called).
+;  (2) Time slicing: without a clock ISR nothing would ever preempt a
+;  process. SETDR1 (called by OSNTRY at every C/T-function entry) and SETDR2
+;  (called by LCLUSR / at function exit) request a deferred dispatch (SETDRF
+;  = DSPFLG bit 0x80, serviced at the next ENADSP/DSPIFR) so that processes
+;  switch at C/T-function boundaries. To keep console output fast, the
+;  character-output C-functions (2 Console Output, 4 Raw Console Output, 5
+;  List Output, 6 Direct Console I/O with DL<0xFD = output) only request it
+;  on every 32nd call.
+;  Data: POLNOD (poll node: fwd, back, routine address; 1.43 style, routine
+;  address at +4) and two byte counters.
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x0052 bytes, Data# 0x0008 bytes
+;
+;  PUBLIC SYMBOLS
+;    RTCNIT   Code+0000  Clock initialisation (called from HDWNIT): links the
+;                           poll node POLNOD on the dispatcher poll list via
+;                           LNKPOL# (tail jump). No registers on entry; destroys
+;                           DX
+;    SETDR1   Code+0010  Entry hook called by OSNTRY at each C/T-function
+;                           entry: AL = FF if a C-function (0x89[SI] bit 0x10)
+;                           else 0, CL = function number (0x53[SI]), DL = DL
+;                           argument (0x55[SI]); falls into SETDR2
+;    SETDR2   Code+0021  Hook (also called from LCLUSR at function exit with
+;                           AL = C-function flag, CL = function, DL = arg): asks
+;                           for a deferred dispatch (SETDRF#) every time, except
+;                           for character output C-functions where only every
+;                           32nd call
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    DLYTIC#  DSPCHR/DSPSGL: clock tick hook (TICCNT++)
+;    LNKPOL#  Link poll routine onto dispatcher poll list: DX=&poll
+;              node (UNLINK removes it)
+;    SETDRF#  DSPCHR: set deferred-dispatch request flag (DSPFLG |=
+;              0x80); serviced by next ENADSP/DSPIFR
+;==============================================================================
+	MODULE	"RTCNUL"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  POLNOD - dispatcher poll node (linked by RTCNIT).
+;  LAYOUT: word fwd, word back (set by LNKPOL), word +4 = address of the poll
+;  routine POLRTN (called each dispatch with BX = &POLNOD, Impl. Guide p4-7
+;  'Poll Routines').
+;  NOTES: unlike a normal poll routine this one never UNLINKs itself - it
+;  must keep running forever.
+;------------------------------------------------------------------------------
+POLNOD:
+	WORD	0,0,POLRTN		;0000
+
+;------------------------------------------------------------------------------
+;  POLCNT - byte counter of poll-routine executions; its wrap from 255 to 0
+;  produces one pseudo clock tick (DLYTIC#).
+;------------------------------------------------------------------------------
+POLCNT:
+	BYTE	0			;0006
+
+;------------------------------------------------------------------------------
+;  OUTCNT - byte counter of character-output C-functions seen by SETDR2; a
+;  deferred dispatch is requested when bit 0x20 is set (every 32nd call),
+;  then it is cleared.
+;------------------------------------------------------------------------------
+OUTCNT:
+	BYTE	0			;0007
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  RTCNIT - null clock initialisation.
+;  ENTRY: called from HDWNIT (NITIPC) during cold start with interrupts
+;  disabled.
+;  EXIT: tail-jumps to LNKPOL# with DX = &POLNOD (links the poll routine on
+;  the poll list).
+;  CALLS: LNKPOL#.
+;------------------------------------------------------------------------------
+RTCNIT::
+	MOV	DX,&POLNOD		;0000  BA 00 00          DX = &poll node
+	JMP	LNKPOL#			;0003  E9 00 00          link on poll list (tail call)
+
+;------------------------------------------------------------------------------
+;  POLRTN - poll routine (run by the dispatcher at every dispatch).
+;  Increments POLCNT; when it wraps to zero (every 256th poll) jumps to
+;  DLYTIC# (signals one system tick to the delay list; DS is already the
+;  system data segment inside the dispatcher). Otherwise just RET.
+;  NOTES: tick rate depends on dispatch frequency; the date/time (RTCMGR) is
+;  never updated by RTCNUL.
+;------------------------------------------------------------------------------
+POLRTN:
+	INC	BYTE POLCNT		;0006  FE 06 06 00       count this poll
+	JNE	POLRET			;000A  75 03             not wrapped: nothing to do
+	JMP	DLYTIC#			;000C  E9 00 00          every 256 polls: one system tick (tail call)
+POLRET:
+	RET				;000F  C3
+
+;------------------------------------------------------------------------------
+;  SETDR1 - pre-function hook (called from OSNTRY OTNTRY/OCNTRY path with SI
+;  = process area, DISDSP already done).
+;  ENTRY: process-area frame: 0x89[SI] bit 0x10 = C-function (not
+;  T-function), 0x53[SI] = CL (function number), 0x55[SI] = DL.
+;  EXIT: loads AL = FF (C-function) or 0 (T-function), CL, DL and falls into
+;  SETDR2.
+;  CALLS: falls through to SETDR2.
+;------------------------------------------------------------------------------
+SETDR1::
+	MOV	AL,=0xFF		;0010  B0 FF             AL = C-function flag: FF
+	TEST	BYTE 0x89[SI],=0x10	;0012  F6 84 89 00 10    C-function (0x89 bit 0x10)?
+	JNE	L001B			;0017  75 02             yes: keep FF
+	XOR	AL,AL			;0019  30 C0             T-function: AL = 0
+L001B:
+	MOV	CL,0x53[SI]		;001B  8A 4C 53          CL = function number from frame
+	MOV	DL,0x55[SI]		;001E  8A 54 55          DL = argument from frame
+
+;------------------------------------------------------------------------------
+;  SETDR2 - decide whether to request a dispatch.
+;  ENTRY: AL = 0 for a T-function (always request), nonzero for a C-function;
+;  CL = function number, DL = DL argument.
+;  EXIT: either returns with no action (every call but the 32nd of a
+;  character-output C-function) or sets DSPFLG bit 0x80 via SETDRF# (tail
+;  jump) so the next ENADSP/DSPIFR performs a task switch.
+;  NOTES: output functions are CL=2 (Console Output), 4 (Raw Console Output),
+;  5 (List Output) and 6 (Direct Console I/O) when DL<0xFD (a character, not
+;  an input request).
+;------------------------------------------------------------------------------
+SETDR2::
+	TEST	AL,AL			;0021  84 C0             T-function? then always request dispatch
+	JE	DODISP			;0023  74 24             -> DODISP
+	CMP	CL,=2			;0025  80 F9 02          C-fn 2 Console Output
+	JE	CNTOUT			;0028  74 14
+	CMP	CL,=4			;002A  80 F9 04          C-fn 4 Raw Console Output
+	JE	CNTOUT			;002D  74 0F
+	CMP	CL,=5			;002F  80 F9 05          C-fn 5 List Output
+	JE	CNTOUT			;0032  74 0A
+	CMP	CL,=6			;0034  80 F9 06          C-fn 6 Direct Console I/O
+	JNE	DODISP			;0037  75 10
+	CMP	DL,=0xFD		;0039  80 FA FD          DL >= 0xFD = input request: treat as other
+	JAE	DODISP			;003C  73 0B
+CNTOUT:
+	INC	BYTE OUTCNT		;003E  FE 06 07 00       character output: count it
+	TEST	BYTE OUTCNT,=0x20	;0042  F6 06 07 00 20    every 32nd (bit 0x20)?
+	JE	SDRET			;0047  74 08             no: skip, no dispatch request
+DODISP:
+	MOV	BYTE OUTCNT,=0		;0049  C6 06 07 00 00    reset output counter
+	JMP	SETDRF#			;004E  E9 00 00          request deferred dispatch (DSPFLG |= 0x80), tail call
+SDRET:
+	RET				;0051  C3                return, no request
+
+	END

@@ -1,0 +1,259 @@
+;==============================================================================
+;  MODULE NONFIL - Non-file functions
+;------------------------------------------------------------------------------
+;  Responsible for functions that are not file-oriented: version number, date
+;  and time, serial number, etc.
+;  Handlers here are called from OSNTRY with the caller's registers saved in
+;  the process area (0x4F AX, 0x51 BX, 0x53 CX, 0x55 DX, 0x5D DS, 0x6A/0x6C
+;  DMA offset/segment); they return values by storing into that frame.
+;  Date/time packets use Julian days relative to 31 Dec 1977 while the kernel
+;  clock (T-function 9/10) counts from 0x2ACE days earlier (?, constant
+;  added/subtracted); hours/minutes/seconds are BCD in the packet and binary
+;  in the kernel.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x00FE bytes, Data# 0x0003 bytes
+;
+;  PUBLIC SYMBOLS
+;    ROSFCN   Code+0000  Handler for T-function 0 (Reset Operating System)
+;                           (dispatched by OSNTRY)
+;    RVNFCN   Code+000D  Handler for C-function 12 (Return Version)
+;                           (dispatched by OSNTRY)
+;    DT1FCN   Code+001D  Handler for C-function 104 (Set Date and Time)
+;                           (dispatched by OSNTRY)
+;    DT2FCN   Code+0060  Handler for C-function 105 (Get Date and Time)
+;                           (dispatched by OSNTRY)
+;    DT3FCN   Code+0067  C-function 155: Get Date and Time (variant 3)
+;                           handler
+;    SRCFCN   Code+00AC  Handler for C-function 108 (Get/Set Return Code)
+;                           (dispatched by OSNTRY)
+;    CLOFCN   Code+00BF  Handler for C-function 0 (System Reset) (dispatched
+;                           by OSNTRY)
+;    ROUFCN   Code+00C5  Handler for T-function 12 (Return Serial Number)
+;                           (dispatched by OSNTRY)
+;    EXTFCN   Code+00E2  Handler for T-function 41 (User-Defined Function)
+;                           (dispatched by OSNTRY)
+;    CPMVER   Data+0000  CP/M BDOS version number returned by C-function 12
+;                           in BL (default 0x31) [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CKTAST#  NETTBL circuit assignment table (4 bytes per circuit:
+;              WORD net addr, WORD driver entry)
+;    CLSAFP#  FILLOK: close all files and unlock all records of the
+;              current process
+;    COMPAT#  System compatibility flag byte (patch point), copied to
+;              0x8A[SI]
+;    FREDRV#  DRVLOK: free all drives locked by this process
+;    Origin#  Linker constant: TurboDOS origin number (serial number)
+;    USRFCN#  Implementor-supplied user function (T-function 41);
+;              ES:CX -> 128-byte record
+;    Unit#    Linker constant: TurboDOS unit number (serial number)
+;    XTNTRY#  Recursive kernel entry for T-functions (callable from
+;              inside kernel / USRFCN)
+;==============================================================================
+	MODULE	"NONFIL"
+;Origin/Unit supplied by serialization [fixed]
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  CPMVER - CP/M BDOS version returned by C-function 12 in BL; default 0x31
+;  [patch point].
+;------------------------------------------------------------------------------
+CPMVER::
+	BYTE	0x31			;0000
+
+;------------------------------------------------------------------------------
+;  RETCODE - program return code word (C-function 108); initial 0.
+;------------------------------------------------------------------------------
+RETCODE:
+	WORD	0			;0001
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  ROSFCN - T-function 0 Reset Operating System (also run at each warm
+;  start).
+;  Resets compatibility flags 0x8A[SI] to COMPAT, calls CLSAFP (FILLOK: close
+;  all files, unlock records of this process) and jumps to FREDRV (DRVLOK:
+;  unlock all drives).
+;------------------------------------------------------------------------------
+ROSFCN::
+	MOV	AL,COMPAT#		;0000  A0 00 00          default compat flags
+	MOV	0x8A[SI],AL		;0003  88 84 8A 00       restore for this process
+	CALL	CLSAFP#			;0007  E8 00 00          close files, release record locks
+	JMP	FREDRV#			;000A  E9 00 00          then unlock drives
+
+;------------------------------------------------------------------------------
+;  RVNFCN - C-function 12 Return Version.
+;  EXIT: AL = CPMVER (BL), BH untouched (manual: 0) (?), DX = first CKTAST
+;  word (this processor's network address), ES = DS = system data segment
+;  (TurboDOS base).
+;------------------------------------------------------------------------------
+RVNFCN::
+	MOV	AX,CKTAST#		;000D  A1 00 00          network address of this processor
+	MOV	0x55[SI],AX		;0010  89 44 55          returned in DX
+	MOV	AL,CPMVER		;0013  A0 00 00          BDOS version
+	MOV	0x4F[SI],AL		;0016  88 44 4F
+	MOV	0x5F[SI],DS		;0019  8C 5C 5F          ES := system data segment
+	RET				;001C  C3
+
+;------------------------------------------------------------------------------
+;  DT1FCN - C-function 104 Set Date and Time.
+;  ENTRY: DS:DX -> 4-byte packet (date word, BCD hour, BCD minute). Converts
+;  BCD to binary, date += 0x2ACE, seconds = 0 and tail-calls T-function 9
+;  (Set Date and Time) via XTNTRY.
+;------------------------------------------------------------------------------
+DT1FCN::
+	MOV	BX,0x55[SI]		;001D  8B 5C 55          BX = packet
+	MOV	ES,0x5D[SI]		;0020  8E 44 5D          ES:BX caller packet
+	ES MOV	DX,[BX]			;0023  26 8B 17          date word
+	PUSH	DX			;0026  52
+	ES MOV	AL,2[BX]		;0027  26 8A 47 02       BCD hours
+	CALL	BCD2BIN			;002B  E8 17 00
+	MOV	DH,AL			;002E  88 C6             DH = binary hours
+	ES MOV	AL,3[BX]		;0030  26 8A 47 03       BCD minutes
+	CALL	BCD2BIN			;0034  E8 0E 00
+	MOV	DL,AL			;0037  88 C2             DL = binary minutes
+	POP	BX			;0039  5B
+	ADD	BX,=0x2ACE		;003A  81 C3 CE 2A       date to kernel epoch
+	MOV	CH,=0			;003E  B5 00             seconds = 0
+	MOV	CL,=9			;0040  B1 09             T-function 9 set date and time
+	JMP	XTNTRY#			;0042  E9 00 00          T-function 9: Set Date and Time
+
+;------------------------------------------------------------------------------
+;  BCD2BIN - AL = two BCD digits -> AL = binary 0..99 (tens*10 + units); uses
+;  CH.
+;------------------------------------------------------------------------------
+BCD2BIN:
+	PUSH	AX			;0045  50
+	ROR	AL,=1			;0046  D0 C8             isolate tens digit
+	ROR	AL,=1			;0048  D0 C8
+	ROR	AL,=1			;004A  D0 C8
+	ROR	AL,=1			;004C  D0 C8
+	AND	AL,=0x0F		;004E  24 0F             units digit
+	MOV	CH,AL			;0050  88 C5
+	POP	AX			;0052  58
+	AND	AL,=0x0F		;0053  24 0F             CH = tens+1
+	INC	CH			;0055  FE C5
+BCDLP:
+	DEC	CH			;0057  FE CD
+	JE	BCDRET			;0059  74 04
+	ADD	AL,=0x0A		;005B  04 0A             add 10 per ten
+	JMPS	BCDLP			;005D  EB F8
+BCDRET:
+	RET				;005F  C3
+
+;------------------------------------------------------------------------------
+;  DT2FCN - C-function 105 Get Date and Time: fills packet at DS:DX, returns
+;  seconds (BCD) in AL.
+;  DT3FCN - C-function 155 Get Date and Time (variant): same, but also stores
+;  the BCD seconds in packet byte 4.
+;------------------------------------------------------------------------------
+DT2FCN::
+	CALL	GETTIM			;0060  E8 0C 00
+	MOV	0x4F[SI],AL		;0063  88 44 4F          return seconds
+	RET				;0066  C3
+DT3FCN::
+	CALL	GETTIM			;0067  E8 05 00
+	ES MOV	4[BX],AL		;006A  26 88 47 04       store seconds at packet+4
+	RET				;006E  C3
+
+;------------------------------------------------------------------------------
+;  GETTIM - call T-function 10 Get Date and Time, store date-0x2ACE and BCD
+;  hours/minutes into the caller's packet (ES:BX, BX preserved at exit), AL =
+;  BCD seconds.
+;------------------------------------------------------------------------------
+GETTIM:
+	MOV	CL,=0x0A		;006F  B1 0A             T-function 10 get date/time
+	CALL	XTNTRY#			;0071  E8 00 00          T-function 10: Get Date and Time
+	SUB	BX,=0x2ACE		;0074  81 EB CE 2A       back to packet epoch
+	MOV	AX,BX			;0078  89 D8
+	MOV	BX,0x55[SI]		;007A  8B 5C 55          BX = packet
+	MOV	ES,0x5D[SI]		;007D  8E 44 5D
+	ES MOV	[BX],AX			;0080  26 89 07          store date
+	MOV	AL,DH			;0083  88 F0             hours
+	CALL	BIN2BCD			;0085  E8 0F 00
+	ES MOV	2[BX],AL		;0088  26 88 47 02       BCD hours
+	MOV	AL,DL			;008C  88 D0             minutes
+	CALL	BIN2BCD			;008E  E8 06 00
+	ES MOV	3[BX],AL		;0091  26 88 47 03       BCD minutes
+	MOV	AL,CH			;0095  88 E8             seconds
+
+;------------------------------------------------------------------------------
+;  BIN2BCD - AL = binary 0..99 -> AL = BCD; uses CL.
+;------------------------------------------------------------------------------
+BIN2BCD:
+	MOV	CL,=0xFF		;0097  B1 FF             CL counts tens
+B2BLP:
+	INC	CL			;0099  FE C1
+	SUB	AL,=0x0A		;009B  2C 0A             subtract 10 until borrow
+	JAE	B2BLP			;009D  73 FA
+	ADD	AL,=0x0A		;009F  04 0A             units
+	SHL	CL,=1			;00A1  D0 E1             tens << 4
+	SHL	CL,=1			;00A3  D0 E1
+	SHL	CL,=1			;00A5  D0 E1
+	SHL	CL,=1			;00A7  D0 E1
+	OR	AL,CL			;00A9  08 C8             BCD result
+	RET				;00AB  C3
+
+;------------------------------------------------------------------------------
+;  SRCFCN - C-function 108 Get/Set Program Return Code.
+;  ENTRY: DX = 0xFFFF get (returned in BX via AX), else set to DX. Used e.g.
+;  across C-function 47 chain.
+;------------------------------------------------------------------------------
+SRCFCN::
+	MOV	AX,0x55[SI]		;00AC  8B 44 55          DX
+	CMP	AX,=-1			;00AF  3D FF FF          -1 = get
+	JE	GETRC			;00B2  74 04
+	MOV	RETCODE,AX		;00B4  A3 01 00          set return code
+	RET				;00B7  C3
+GETRC:
+	MOV	AX,RETCODE		;00B8  A1 01 00          get: return in AX frame
+	MOV	0x4F[SI],AX		;00BB  89 44 4F
+	RET				;00BE  C3
+
+;------------------------------------------------------------------------------
+;  CLOFCN - C-function 0 System Reset: clears the logged-off flag (0x40) in
+;  0x89[SI].
+;------------------------------------------------------------------------------
+CLOFCN::
+	AND	BYTE 0x89[SI],=0xBF	;00BF  80 A4 89 00 BF    clear logged-off state
+	RET				;00C4  C3
+
+;------------------------------------------------------------------------------
+;  ROUFCN - T-function 12 Return Serial Number: CL = 0x14 (version 1.4), CH =
+;  0x80 if privileged log-on else 0, DX = Unit number, BX = Origin number
+;  (both linker constants, impl guide).
+;------------------------------------------------------------------------------
+ROUFCN::
+	MOV	BYTE 0x53[SI],=0x14	;00C5  C6 44 53 14       CL = version 1.4
+	XOR	AL,AL			;00C9  30 C0
+	TEST	BYTE 0x89[SI],=0x80	;00CB  F6 84 89 00 80    privileged log-on?
+	JE	L00D4			;00D0  74 02
+	OR	AL,=0x80		;00D2  0C 80             CH = 0x80
+L00D4:
+	MOV	0x54[SI],AL		;00D4  88 44 54          CH in frame
+	MOV	WORD 0x55[SI],&Unit#	;00D7  C7 44 55 00 00    DX = unit number
+	MOV	WORD 0x51[SI],&Origin#	;00DC  C7 44 51 00 00    BX = origin number
+	RET				;00E1  C3
+
+;------------------------------------------------------------------------------
+;  EXTFCN - T-function 41 User-Defined Function: calls the implementor's
+;  USRFCN with BX = user BX, CX = DMA offset, ES = DMA segment (ES:CX ->
+;  128-byte record), DX = user DX; results AX,BX,CX,DX stored back into the
+;  frame.
+;------------------------------------------------------------------------------
+EXTFCN::
+	MOV	BX,0x51[SI]		;00E2  8B 5C 51          user BX
+	MOV	CX,0x6A[SI]		;00E5  8B 4C 6A          CX = DMA offset
+	MOV	DX,0x55[SI]		;00E8  8B 54 55          user DX
+	MOV	ES,0x6C[SI]		;00EB  8E 44 6C          ES:CX = 128-byte record
+	CALL	USRFCN#			;00EE  E8 00 00          implementor's routine
+	MOV	0x55[SI],DX		;00F1  89 54 55          return DX
+	MOV	0x53[SI],CX		;00F4  89 4C 53          return CX
+	MOV	0x51[SI],BX		;00F7  89 5C 51          return BX
+	MOV	0x4F[SI],AX		;00FA  89 44 4F          return AX
+	RET				;00FD  C3
+
+	END

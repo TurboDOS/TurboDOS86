@@ -1,0 +1,76 @@
+;##############################################################################
+;  MEMBER LSTPAR   (source file LSTPAR.O, module LSTPAR)
+;##############################################################################
+;==============================================================================
+;  MODULE LSTPAR - LSTPAR - parallel printer driver (front end to PAROUT)
+;------------------------------------------------------------------------------
+;  Printer driver in the TurboDOS format (impl guide p5-5, Printer Driver):
+;  public entry LSTDR_ is called by LSTMGR/DSPOOL through the printer
+;  assignment table PTRAST (LSTDRA) with CH = printer channel byte from
+;  PTRAST, DL = operation (2 = print the character in CL, 7 =
+;  end-of-print-job action), CL = character. This module only maps the two
+;  operations onto the parallel port output routine PAROUT of the CP-Z186
+;  serial/parallel driver SPDCPZ (CPZ186B_SPDCPZ): DL=2 -> PAROUT prints CL;
+;  DL=7 -> sends a form feed (the byte LSTPFF, default 0x0C) as end-of-print
+;  action. Other DL values return doing nothing. The channel byte CH is
+;  ignored (one parallel port).
+;  LSTPFF is a patch point: it is the immediate operand of the instruction
+;  MOV CL,imm8 at Code+0x000D (bytes B1 0C), so the listing shows the opcode
+;  0xB1 as a BYTE and LSTPFF on the operand; patching it changes the
+;  end-of-print character (0 would print a NUL; there is no way to inhibit it
+;  other than a different driver). Both exits are tail jumps (JMP PAROUT), so
+;  the result of PAROUT is the result of the driver (none defined for printer
+;  drivers).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x0014 bytes
+;
+;  PUBLIC SYMBOLS
+;    LSTDR_   Code+0000  Printer driver entry: DL=2 print character CL (JMP
+;                           PAROUT with DL=2); DL=7 end-of-print: print LSTPFF
+;                           (form feed) via PAROUT; any other DL: RET. CH =
+;                           printer channel (ignored), no result
+;    LSTPFF   Code+000E  Patch point: BYTE form-feed character sent at end of
+;                           print job (op 7), default 0x0C (CTRL-L); it is the
+;                           operand of MOV CL,imm8 at Code+0x0D
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    PAROUT#  SPDCPZ parallel port output: CL = character to print;
+;              waits (semaphore) until the port is ready, returns
+;              nothing
+;==============================================================================
+	MODULE	"LSTPAR"
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  LSTDR_ - printer driver entry (impl guide p5-5).
+;  ENTRY: DL = 2 print character in CL; DL = 7 end-of-print-job action; CH =
+;  printer channel (unused here).
+;  EXIT: no result; CX/DX as modified by PAROUT.
+;  CALLS: PAROUT (SPDCPZ): CL = character to print, DL = 2 (the DL value is
+;  passed through but PAROUT does not look at it, (?)).
+;------------------------------------------------------------------------------
+LSTDR_::
+	CMP	DL,=2			;0000  80 FA 02          operation 2 = print character?
+	JNE	TSTEOP			;0003  75 02
+	JMPS	TOPAR			;0005  EB 0A             yes: go print CL
+TSTEOP:
+	CMP	DL,=7			;0007  80 FA 07          operation 7 = end of print job?
+	JE	EOPJOB			;000A  74 01             yes: form feed
+	RET				;000C  C3                other operations: nothing to do
+
+;------------------------------------------------------------------------------
+;  EOPJOB - end of print job: CL := LSTPFF (form feed, patch point; the
+;  opcode B1 is at 0x0D and its operand byte at 0x0E carries the public
+;  label), DL := 2, fall into the print path.
+;------------------------------------------------------------------------------
+EOPJOB:
+	BYTE	0xB1			;000D (opcode MOV CL,imm8) CL = LSTPFF at 0x0E
+LSTPFF::
+	BYTE	0x0C			;000E
+	MOV	DL,=2			;000F  B2 02             print as ordinary character
+TOPAR:
+	JMP	PAROUT#			;0011  E9 00 00          parallel port output (SPDCPZ), CL = char
+
+	END

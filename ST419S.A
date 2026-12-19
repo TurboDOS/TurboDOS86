@@ -1,0 +1,59 @@
+;##############################################################################
+;  MEMBER ST419S   (source file ST419S.O, module ST419S)
+;##############################################################################
+;==============================================================================
+;  MODULE ST419S - disk specification table (DST) for a Seagate ST-419 class hard disk (name-based inference)
+;------------------------------------------------------------------------------
+;  Contains the single public DSTHD_: one 16-byte disk specification table
+;  (DST) in the format defined by the Implementor's Guide, Disk Driver
+;  (p5-7): when a disk driver is called with OPCODE=2 (determine disk type)
+;  it returns the address of an 11-byte DST in the PDR's DSTADR field and
+;  TurboDOS then stores a copy at 16[SI]..26[SI] of the process area. The two
+;  bytes of data in the DST that follow the standard 11 are driver-specific
+;  extensions (compare the EQUs XLTBL=0xB, TYPCOD=0xD, GAPLEN=0xE in module
+;  DST58I).
+;  Decoded fields (standard part, Impl. Guide): +0 BLKSIZ = 0x84: bits 2-0 =
+;  4 -> allocation block 2K, bit 7 = fixed (non-removable) disk, bit 6 clear
+;  (extents not limited to 16K). +1 NMBLKS = 0x1C98 = 7320 blocks (about 14.3
+;  MB at 2K). +3 NMBDIR = 0x80 = 128 directory blocks. +4 SECSIZ = 2 ->
+;  512-byte sectors (0=128,...). +5 SECTRK = 0x66 = 102 sectors per track (a
+;  'track' here is a whole cylinder: 6 heads x 17 sectors). +7 MTRKDSK =
+;  0x132 = 306 tracks (cylinders, as on the ST-419). +9 RESTRK = 1 reserved
+;  (boot) track.
+;  Driver-specific tail (+0xB..+0xF, by analogy with DST58I, (?)): +0xB word
+;  0 (no sector translation table), +0xD byte 1 (drive type code), +0xE word
+;  0x0011 = 17 (physical sectors per head-track, (?)).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Data# 0x0010 bytes
+;
+;  PUBLIC SYMBOLS
+;    DSTHD_   Data+0000  16-byte hard disk DST: 2K blocks, 7320 blocks, 128
+;                           dir blocks, 512-byte sectors, 102 sectors/track x
+;                           306 tracks, 1 reserved track, fixed disk (no user in
+;                           this package; referenced from a disk driver)
+;==============================================================================
+	MODULE	"ST419S"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  DSTHD_ - disk specification table (DST), standard part per Impl. Guide
+;  p5-7 followed by driver-specific bytes.
+;  FIELDS: +0 BLKSIZ 0x84 (bit7 fixed disk, size code 4 = 2K) | +1 NMBLKS
+;  word 0x1C98 | +3 NMBDIR 0x80 | +4 SECSIZ 2 (512 bytes) | +5 SECTRK word
+;  0x66 | +7 MTRKDSK word 0x132 | +9 RESTRK word 1 | +0xB.. driver specific:
+;  word 0, byte 1, word 0x11.
+;  NOTES: the listing shows BYTE/WORD lines that split these fields
+;  differently (0x84,0x1C98,0x80,2,0x66,0x132,1,0,0,1,0x11); the first 11
+;  bytes are the DST proper.
+;------------------------------------------------------------------------------
+DSTHD_::
+	BYTE	0x84			;0000 BLKSIZ: 2K blocks (4) + bit7 fixed disk
+	WORD	0x1C98			;0001  NMBLKS = 7320 blocks
+	BYTE	0x80,2			;0003 NMBDIR = 128 dir blocks; SECSIZ = 2 (512 bytes)
+	WORD	0x66,0x132,1		;0005  SECTRK=102, MTRKDSK=306, RESTRK=1
+	BYTE	0,0,1			;000B driver-specific: no xlate table (word 0); type code 1
+	WORD	0x11			;000E  driver-specific word 0x11 (17) (?)
+
+	END

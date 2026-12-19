@@ -1,0 +1,1187 @@
+;##############################################################################
+;  MEMBER NETREQ   (source file NETREQ.O, module NETREQ)
+;##############################################################################
+;==============================================================================
+;  MODULE NETREQ - Network requester (client side) - C/T-function redirector
+;------------------------------------------------------------------------------
+;  Network requester (client side of the TurboDOS network)
+;  Called by OSNTRY before every C-/T-function is decoded (OSNTRY: CALL
+;  NETREQ#, CF=1 on return = 'function was handled over the network, do not
+;  execute it locally'). NETREQ decides, per function, whether the function
+;  must be executed by another processor (a drive / printer / queue / console
+;  that belongs to a remote master or is reached through the default
+;  destination DEFDID) and if so packs the caller's registers, FCB and
+;  128-byte record into a network message, sends it with SNDREQ (NETMGR),
+;  waits for the reply (RCVREP/RRRMSG) and unpacks it into the caller's saved
+;  register frame, FCB and DMA buffer. It is the client counterpart of NETSVC
+;  (SVCMGR), which executes such messages on the owning master.
+;  Interface to OSNTRY: ENTRY SI=process area (saved caller registers
+;  0x4F..0x5F), 0x53[SI]=CL function number, 0x89[SI] bit 0x10 = 1 for a
+;  C-function / 0 for a T-function. EXIT CF=1: handled (result in the saved
+;  registers), CF=0: process locally. The function is looked up in one of two
+;  tables of words in the DATA segment: CFNTAB (C-functions 0..0x3B, 60
+;  words) or TFNTAB (T-functions 0..0x31, 50 words). A zero word = always
+;  local. A non-zero word is the address of a small handler that returns AL=0
+;  (execute locally), AL=1 (completely handled, result already in registers)
+;  or any other value (typically 0xFF: perform the generic exchange XCHREQ
+;  with the destination chosen by the handler). A special case outside the
+;  tables: T-function 0x40 (64) goes to NETFWD (message forwarding, module
+;  NETFWD).
+;  Generic exchange (XCHREQ at 0x53): ALOCMB buffer, PRCREQ (build request),
+;  SNDREQ, GETREP (wait for reply), PRCREP (unpack), free buffer.
+;  Destination: 0x8D[SI] = network address word (low byte node, high byte
+;  circuit number); it is preset to DEFDID (default destination) at entry and
+;  replaced by the owner's address when the drive/printer/queue is remote
+;  (ASTLKP). 0x88[SI] bit 2 is set while a request is being sent (tells
+;  GETREP and later code that the destination is remote). 0x27[SI] holds the
+;  (remote) drive number during the exchange.
+;  Request message built by PRCREQ (impl guide p5-9/5-10 header; 8086 buffer
+;  offsets from the buffer start, +0..3 = linkage): +4 MSGLEN (0x13 = 19 for
+;  a plain request: 11-byte header + 8 body bytes; +0x25 if FCB data, +0x80
+;  if record data), +5 MSGDID word, +7 MSGPID (process id 0x4E[SI]), +8
+;  MSGSID word, +0xA MSGOID word, +0xC MSGOPR, +0xD MSGLVL (forwarding
+;  level), +0xE MSGFCD = format code taken from the function format table
+;  (CP1FMT for C-functions / TDXFMT for T-functions of module MSGFMT; bit 3
+;  request has FCB data, bit 4 request has record, bit 5 reply has FCB data,
+;  bit 6 reply has record, bit 1 last message of session (set for T-function
+;  0), bit 0 first message of session (set by NOTESV when a new server is
+;  contacted), bit 2 continuation follows, bit 7 reply); body: +0xF AL, +0x10
+;  CL (function number), +0x11 CH, +0x12 DL, +0x13 DH, +0x14 BL, +0x15 BH,
+;  +0x16 user number byte (0x6E[SI] low 5 bits, bit 5 = T-function, bit 7 =
+;  0x89[SI] bit 5 flag, bit 6 = bit 7 flag when both), then optionally +0x17
+;  FCB drive byte (1-based, '?' kept), +0x18..0x3A the 35 other FCB bytes,
+;  +0x3B compatibility flags 0x8A[SI], then the 128-byte record at +0x3C (or
+;  +0x17 when the message has no FCB part).
+;  Reply: PRCREP copies the reply's AL (+0xF), CX (+0x10), DX (+0x12), BX
+;  (+0x14) back into the saved frame 0x4F/0x53/0x55/0x51[SI]; if MSGFCD bit 5
+;  it copies the 35 FCB bytes back to the caller's FCB (DX saved in 0x5D:DX),
+;  if bit 6 it copies the 128-byte record back to the caller's DMA address
+;  0x6C:0x6A[SI]. A reply of length 11 (MSGLEN=0x0B) is an abort notice from
+;  the server (NETSVC SVABRT): the buffer is freed and ERRXIT is taken. A
+;  reply of length 20 (0x14) is a remote error report (NETSVC SVERR): the 8
+;  error bytes are copied to the start of the process area, DSKERR is called
+;  with AL=1[SI], DX=remote address and the operator's answer (AL) is
+;  returned to the server in a 12-byte reply.
+;  Server list: the first message of a process to a server (MSGFCD bit 0)
+;  creates an 8-byte node on the list headed at 0x8F[SI]: +0 link, +2 server
+;  address (MSGDID), +4 originator word, +6 originator process id, +7 level;
+;  it lets T-function 0 (Reset OS / log off) send a 'last message of session'
+;  to every server contacted (RSTFCN loop).
+;  Assignment tables used: DSKAST (disks), PTRAST (printers), QUEAST
+;  (queues), 16 entries of 3 bytes each: byte 0xFF = invalid, bit 7 set =
+;  remote (low 7 bits = number on the remote processor, word = its network
+;  address), bit 7 clear = local. Circuit tables CKTAST (NMBCKT entries of 4
+;  bytes: byte 0 = this processor's node number on the circuit, byte 1 =
+;  circuit number, word = driver entry) and FWDTBL (pairs foreign circuit,
+;  domestic circuit, end 0xFF) are used by SETSRC to choose the source
+;  address.
+;  NOTE for the network drivers: nothing here depends on the circuit driver
+;  itself; the driver interface (CL=0 receive / CL=1 send, DX=&message) is
+;  behind NETMGR's SNDREQ/SNDREP/RCVREP.
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x0594 bytes, Data# 0x00DC bytes
+;
+;  PUBLIC SYMBOLS
+;    NETREQ   Code+0000  Network requester entry, called by OSNTRY before
+;                           decoding every C/T-function: SI=process area,
+;                           0x53[SI]=CL function number, 0x89[SI] bit 4 =
+;                           C-function. EXIT CF=1 = handled by network, CF=0 =
+;                           execute locally
+;    REQERR   Code+004E  Fail a network request: AL -> 0x4F[SI] (return
+;                           value), CF=1 (handled). Used by NETFWD
+;    PRCREQ   Code+0084  Build the request message in DI from the saved
+;                           registers of the caller: FCD from CP1FMT/TDXFMT,
+;                           AL/CL/CH/DL/DH/BL/BH, user byte, optional FCB
+;                           (+0x17..) and record (+0x3C), MSGLEN; then SETIDS.
+;                           Returns BX=SID, CX=DID (via SETIDS) or AL=FF
+;    PRCREP   Code+014B  Unpack the reply message DI into the caller's saved
+;                           registers (AL,CX,DX,BX), FCB (if FCD bit 5) and DMA
+;                           record (if FCD bit 6)
+;    SETIDS   Code+01A2  Fill the message addressing for DI: DID=0x8D[SI],
+;                           SID/circuit via SETSRC, PID=0x4E[SI], OID/OPR/LVL
+;                           (own, or the remote originator 0x91..0x94[SI] when
+;                           0x89 bit 1 = running for a network user), register
+;                           the server (NOTESV). Returns AL=0, BX=SID, CX=DID;
+;                           AL<>0 if no circuit to the destination
+;    GETNMB   Code+01E5  Wait for the next message of conversation mailbox BX
+;                           (RRRMSG), then handle special replies as GETREP
+;    GETREP   Code+01EA  Wait for the reply of the current process (RCVREP
+;                           with CL=pid, BX=our address, DX=remote address);
+;                           handles 11-byte abort (-> ERRXIT) and 20-byte remote
+;                           error reports (-> DSKERR, answer sent back, wait
+;                           again). AL=0 and BX=&reply, DX=&mailbox, else AL<>0
+;                           (peer crashed)
+;    DMBCOM   Code+0260  Free message buffer DI (DX=DI; tail jump to DEALMB)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    ALOCMB#  NETMGR: allocate a 0xBC-byte message buffer -> BX
+;    BUFMGR#  Buffer manager module entry (undefined if not linked)
+;    CKTAST#  NETTBL: circuit assignment table, 4 bytes per circuit:
+;              byte 0 node number on the circuit, byte 1 circuit
+;              number, word driver entry
+;    CP1FMT#  MSGFMT: table of message format codes (MSGFCD) per
+;              C-function number
+;    DEALMB#  NETMGR: DX=&message buffer: return it to the free list
+;    DEALOC#  Deallocate memory segment: BX=&segment (from ALLOC);
+;              merges with free neighbours
+;    DEFDID#  NETTBL word: default destination network address (high
+;              byte = circuit); patched here if zero
+;    DEXLAT#  Reverse translate remote drive through DSKAST
+;    DSKAST#  disk assignment table: 16 x (flag byte, word); flag bit
+;              7 = remote
+;    DSKERR#  FILCOM: disk error dialog: AL=drive, DX=-1 local or
+;              server address; returns AL answer (0 retry, -1 abort...)
+;    ERRXIT#  Kernel: unwind to the function's error/abort address
+;              (stack reset to 0x61[SI])
+;    FWDTBL#  NETTBL forwarding table: pairs (foreign circuit,
+;              domestic circuit), 0xFF terminated
+;    GETFD#   FILCOM: AL = drive 0..15 of the caller's FCB (0 / '?' =
+;              current drive)
+;    GETRCA#  FILCOM: ES:BX = &FCB.RC (FCB+15)
+;    GETS2A#  FILCOM: ES:BX = &FCB.S2 (FCB+14)
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    NETFWD#  NETFWD: T-function 64 forward handler
+;    NETLOD#  NETLOD: T-function 15 load file over the network
+;    NETRDF#  NETLOD: remote read
+;    NETWRF#  NETLOD: remote write
+;    NMBCKT#  NETTBL byte: number of circuits
+;    PTRAST#  printer assignment table: 16 x (flag byte, word)
+;    QUEAST#  queue assignment table: 16 x (flag byte, word)
+;    RCFCN#   CONREM: remote console function handler (T-function 33)
+;    RCVREP#  NETMGR: BX=our addr (key1), DX=remote addr (key3),
+;              CL=pid: wait for the reply -> AL=0 BX=&reply DX=&mailbox
+;    ROSFCN#  NONFIL: T-function 0 Reset Operating System handler
+;    RRRMSG#  NETMGR: BX=&mailbox: receive next message of the
+;              conversation (blocks), AL=0 BX=&msg or AL=FF if peer
+;              crashed
+;    RTCSEC#  RTCMGR: advance the clock by one second
+;    SNDREP#  NETMGR: DX=&buffer: send as reply (sets reply bit); AL=0
+;              ok
+;    SNDREQ#  NETMGR: DX=&buffer: send as request (clears reply bit);
+;              AL=0 ok
+;    TDXFMT#  MSGFMT: table of message format codes (MSGFCD) per
+;              T-function number
+;    TSTUND#  COMSUB: ZF=1 if BX is an undefined external
+;    XCHGSD#  NETMGR: DI=&message: swap MSGDID and MSGSID
+;==============================================================================
+	MODULE	"NETREQ"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  CFNTAB - C-function table of NETREQ: 60 words indexed by the C-function
+;  number 0..0x3B (CL=0x53[SI]).
+;  Word = 0: local function, never sent over the network. Non-zero: address
+;  of the remote-aware handler (see below).
+;  Non-zero entries (function: handler): 15 Open File, 16 Close, 19 Delete,
+;  22 Make, 23 Rename, 30 Set File Attributes, 35 Compute File Size, 36 Set
+;  Random Record: FCBCHK (drive of the FCB remote? then generic exchange); 17
+;  Search First: SRCHF; 18 Search Next: SRCHN; 20 Read Sequential and 33 Read
+;  Random: RDFCN (NETRDF); 21 Write Sequential, 34 Write Random, 40 Write
+;  Random Zero Fill: WRFCN (NETWRF); 42 Lock Record, 43 Unlock Record: LOCKFN
+;  (passes the multi-sector count).
+;  Everything else (console, list, disk reset/select, user number, DMA,
+;  allocation ... ) is executed locally.
+;------------------------------------------------------------------------------
+CFNTAB:
+	WORD	0,0,0,0,0,0,0,0		;0000
+	WORD	0,0,0,0,0,0,0,FCBCHK	;0010
+	WORD	FCBCHK,SRCHF,SRCHN,FCBCHK,RDFCN,WRFCN,FCBCHK,FCBCHK	;0020
+	WORD	0,0,0,0,0,0,FCBCHK,0	;0030
+	WORD	0,RDFCN,WRFCN,FCBCHK,FCBCHK,0,0,0	;0040
+	WORD	WRFCN,0,LOCKFN,LOCKFN,0,0,0,0	;0050
+	WORD	0,0,0,0,0,0,0,0		;0060
+	WORD	0,0,0,0			;0070
+
+;------------------------------------------------------------------------------
+;  TFNTAB - T-function table of NETREQ: 50 words indexed by the T-function
+;  number 0..0x31.
+;  Non-zero entries: 0 Reset OS: RSTFCN (reset locally then send 'last
+;  message' to all servers); 9 Set Date/Time, 10 Get Date/Time: CLKFCN
+;  (remote if no RTC manager (RTCSEC undefined)); 11 Rebuild Disk Map, 19
+;  Return Alloc Info, 20 Return Physical Info, 42 Reorg Disk Directory:
+;  DRVDL2 (drive in DL); 15 Load File: LODFCN (NETLOD); 21 Get/Set Drive
+;  Status: DRVSTA; 23 Set Buffer Parameters: BUFFCN (remote if BUFMGR
+;  undefined); 24 Get Buffer Parameters: BUFPRM; 25 Lock/Unlock Drive, 26
+;  Flush/Free Buffers: DRVDL (drive in DL); 29 Get/Set De-Spool Mode: DSPMOD
+;  (printer CH, queue DH); 30 Queue a Print File: QPRFCN; 32 Network List
+;  Out: LSTOUT (printer in DH); 33 Remote Console I/O: RCNFCN (remote if
+;  RCFCN of CONREM not linked); 34..40 Comm status/channel/baud/modem
+;  functions: COMFCN (remote when DH bit 7 set, selecting the default
+;  destination); 41 User-Defined Function: USRFCN2 (routing byte in CH);
+;  44..49 (not in the 1.4 manual: file-system T-functions of 1.43): FCBCHK.
+;------------------------------------------------------------------------------
+TFNTAB:
+	WORD	RSTFCN,0,0,0,0,0,0,0	;0078
+	WORD	0,CLKFCN,CLKFCN,DRVDL2,0,0,0,LODFCN	;0088
+	WORD	0,0,0,DRVDL2,DRVDL2,DRVSTA,0,BUFFCN	;0098
+	WORD	BUFPRM,DRVDL,DRVDL,0,0,DSPMOD,QPRFCN,0	;00A8
+	WORD	LSTOUT,RCNFCN,COMFCN,COMFCN,COMFCN,COMFCN,COMFCN,COMFCN	;00B8
+	WORD	COMFCN,USRFCN2,DRVDL2,0,FCBCHK,FCBCHK,FCBCHK,FCBCHK	;00C8
+	WORD	FCBCHK,FCBCHK		;00D8
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  NETREQ - network requester hook, called by OSNTRY for every function.
+;  ENTRY: SI=process area. AL=0x53[SI] function number; 0x89[SI] bit 0x10: 1
+;  = C-function, 0 = T-function.
+;  EXIT: CF=1 and the result in the saved registers if the function was
+;  handled via the network; CF=0 = execute locally.
+;  NOTES: T-function 0x40 jumps to NETFWD. Functions >= 0x3C (C) / >= 0x32
+;  (T) are always local. For a table entry the handler is called with
+;  0x8D[SI] := DEFDID and 0x88[SI] |= 4 already set; BH=0 entries (a small
+;  constant, none exist in the shipped tables) would skip the handler and go
+;  directly to the generic exchange. Handler result AL: 0 -> CF=0 local; 1 ->
+;  CF=1 done; other -> GENXCH (XCHREQ) and CF=1 (REQERR if the exchange
+;  failed).
+;------------------------------------------------------------------------------
+NETREQ::
+	MOV	AL,0x53[SI]		;0000  8A 44 53          AL = function number (CL of caller)
+	TEST	BYTE 0x89[SI],=0x10	;0003  F6 84 89 00 10    C-function or T-function?
+	JNE	CSEL			;0008  75 0E
+	CMP	AL,=0x40		;000A  3C 40             T-function 0x40 = internal forward request
+	JNE	TSEL			;000C  75 03
+	JMP	NETFWD#			;000E  E9 00 00          -> NETFWD (message forwarding)
+TSEL:
+	MOV	BX,&TFNTAB		;0011  BB 78 00          BX = T-function table (50 entries)
+	CMP	AL,=0x32		;0014  3C 32             valid T-function numbers < 0x32
+	JMPS	SELCHK			;0016  EB 05
+CSEL:
+	MOV	BX,&CFNTAB		;0018  BB 00 00          BX = C-function table (60 entries)
+	CMP	AL,=0x3C		;001B  3C 3C             valid C-function numbers < 0x3C
+SELCHK:
+	JAE	LOCAL			;001D  73 2E             out of range: local
+	MOV	AH,=0			;001F  B4 00
+	ADD	BX,AX			;0021  01 C3             index word table by function number
+	ADD	BX,AX			;0023  01 C3
+	MOV	BX,[BX]			;0025  8B 1F             BX = handler address
+	OR	BX,BX			;0027  09 DB             0 = always local
+	JE	LOCAL			;0029  74 22
+	MOV	AX,DEFDID#		;002B  A1 00 00          default destination (DEFDID)
+	MOV	0x8D[SI],AX		;002E  89 84 8D 00
+	OR	BYTE 0x88[SI],=4	;0032  80 8C 88 00 04    0x88 bit 2: request goes to a server
+	TEST	BH,BH			;0037  84 FF             BH=0: constant entry, no handler
+	JE	GENXCH			;0039  74 0A
+	CALLI	BX			;003B  FF D3             call the function-specific handler
+	OR	AL,AL			;003D  08 C0             AL=0: execute locally
+	JE	LOCAL			;003F  74 0C
+	DEC	AL			;0041  FE C8             AL=1: already handled
+	JE	HANDLD			;0043  74 07
+GENXCH:
+	CALL	XCHREQ			;0045  E8 0B 00          AL=FF etc: generic exchange
+	TEST	AL,AL			;0048  84 C0             AL<>0: failure
+	JNE	REQERR			;004A  75 02
+HANDLD:
+	STC				;004C  F9                CF=1: handled over the network
+LOCAL:
+	RET				;004D  C3                CF=0 here: process locally
+
+;------------------------------------------------------------------------------
+;  REQERR - request failed: 0x4F[SI]:=AL (error/-1 returned to the caller),
+;  CF=1 (handled). Public: also used by NETFWD.
+;------------------------------------------------------------------------------
+REQERR::
+	MOV	0x4F[SI],AL		;004E  88 44 4F          return code for the caller
+	STC				;0051  F9                CF=1: handled
+	RET				;0052  C3
+
+;------------------------------------------------------------------------------
+;  XCHREQ - generic request/reply exchange for the current function.
+;  ENTRY: SI=process area (saved registers, 0x8D[SI] = destination address,
+;  0x27[SI] = drive).
+;  EXIT: AL=0 and caller's registers/FCB/DMA updated; AL<>0 if no route or
+;  peer crashed.
+;  NOTES: ALOCMB buffer -> DI; PRCREQ; SNDREQ (DX=buffer; BX=SID, CX=DID kept
+;  for the wait); GETREP; PRCREP; free buffer (DMBCOM). DI is preserved.
+;------------------------------------------------------------------------------
+XCHREQ:
+	CALL	ALOCMB#			;0053  E8 00 00          get a message buffer
+	PUSH	DI			;0056  57
+	MOV	DI,BX			;0057  89 DF             DI = buffer
+	CALL	PRCREQ			;0059  E8 28 00          build the request message
+	TEST	AL,AL			;005C  84 C0
+	JNE	XCHEND			;005E  75 1D             no route to destination
+	MOV	DX,DI			;0060  89 FA             DX = request
+	POP	DI			;0062  5F                restore caller's DI
+	PUSH	BX			;0063  53                BX = our address (key1)
+	PUSH	CX			;0064  51                CX = destination (key3)
+	CALL	SNDREQ#			;0065  E8 00 00          send the request
+	POP	DX			;0068  5A                DX = destination
+	POP	BX			;0069  5B                BX = our address
+	TEST	AL,AL			;006A  84 C0
+	JNE	XCHRET			;006C  75 15
+	CALL	GETREP			;006E  E8 79 01          wait for the reply
+	TEST	AL,AL			;0071  84 C0
+	JNE	XCHRET			;0073  75 0E
+	PUSH	DI			;0075  57                DI = reply
+	MOV	DI,BX			;0076  89 DF
+	CALL	PRCREP			;0078  E8 D0 00          unpack reply into the caller's frame
+	XOR	AL,AL			;007B  30 C0             AL=0 success
+XCHEND:
+	PUSH	AX			;007D  50                keep result while freeing the buffer
+	CALL	DMBCOM			;007E  E8 DF 01          free the reply (or request) buffer
+	POP	AX			;0081  58
+	POP	DI			;0082  5F
+XCHRET:
+	RET				;0083  C3
+
+;------------------------------------------------------------------------------
+;  PRCREQ - build the request message DI from the caller's saved registers
+;  (see module header for the layout).
+;  ENTRY: SI=process area, DI=&message buffer. EXIT: via SETIDS: AL=0,
+;  BX=SID, CX=DID; AL<>0 on failure.
+;  NOTES: MSGFCD := CP1FMT[fn] (C) or TDXFMT[fn] (T) from MSGFMT. MSGLEN
+;  starts at 0x13; FCB part (FCD bit 3): drive byte 0x17[DI] := FCB drive
+;  (bit 7 stripped; '?' (0x3F) left; else 0x27[SI]+1 = translated drive), 35
+;  FCB bytes copied to +0x18, +0x3B := 0x8A[SI] (file compatibility flags);
+;  MSGLEN += 0x25. Record part (FCD bit 4): 128 bytes from the DMA address
+;  (0x6C:0x6A[SI]) to +0x3C (or +0x17); MSGLEN += 0x80. T-function 0 gets FCD
+;  bit 1 'last message of session'.
+;------------------------------------------------------------------------------
+PRCREQ::
+	MOV	AL,0x53[SI]		;0084  8A 44 53          AL = function number
+	TEST	BYTE 0x89[SI],=0x10	;0087  F6 84 89 00 10    C-function: format table CP1FMT
+	JE	FMTT			;008C  74 05
+	MOV	BX,&CP1FMT#		;008E  BB 00 00          C-function: format table CP1FMT
+	JMPS	FMTIDX			;0091  EB 03
+FMTT:
+	MOV	BX,&TDXFMT#		;0093  BB 00 00          T-function: format table TDXFMT
+FMTIDX:
+	MOV	AH,=0			;0096  B4 00
+	ADD	BX,AX			;0098  01 C3             BX = &fmt[function]
+	MOV	AL,[BX]			;009A  8A 07             MSGFCD of the request
+	MOV	0xE[DI],AL		;009C  88 45 0E          store in header
+	MOV	AL,0x4F[SI]		;009F  8A 44 4F          saved AL
+	MOV	0xF[DI],AL		;00A2  88 45 0F          body +0xF = AL
+	MOV	AX,0x53[SI]		;00A5  8B 44 53          saved CX (CL=function, CH)
+	MOV	0x10[DI],AX		;00A8  89 45 10          body +0x10,+0x11
+	MOV	AX,0x55[SI]		;00AB  8B 44 55          saved DX
+	MOV	0x12[DI],AX		;00AE  89 45 12          body +0x12,+0x13
+	MOV	AX,0x51[SI]		;00B1  8B 44 51          saved BX
+	MOV	0x14[DI],AX		;00B4  89 45 14          body +0x14,+0x15
+	MOV	AL,0x6E[SI]		;00B7  8A 44 6E          AL = user number 0x6E[SI]
+	TEST	BYTE 0x89[SI],=0x20	;00BA  F6 84 89 00 20    remote-user flags of the process
+	JE	USRFLG			;00BF  74 0B
+	OR	AL,=0x80		;00C1  0C 80             user byte bit 7 = flag 0x89 bit 5
+	TEST	BYTE 0x89[SI],=0x80	;00C3  F6 84 89 00 80
+	JE	USRFLG			;00C8  74 02
+	OR	AL,=0x40		;00CA  0C 40             bit 6 = flag 0x89 bit 7
+USRFLG:
+	TEST	BYTE 0x89[SI],=0x10	;00CC  F6 84 89 00 10    C-function?
+	JNE	USRBYT			;00D1  75 02
+	OR	AL,=0x20		;00D3  0C 20             bit 5 = T-function
+USRBYT:
+	MOV	0x16[DI],AL		;00D5  88 45 16          +0x16 = user number and flags
+	MOV	BYTE 4[DI],=0x13	;00D8  C6 45 04 13       MSGLEN = 11 header + 8 body
+	TEST	BYTE 0xE[DI],=8		;00DC  F6 45 0E 08       request includes FCB (FCD bit 3)?
+	JE	RECCHK			;00E0  74 30
+	MOV	BX,0x55[SI]		;00E2  8B 5C 55          BX = caller's FCB pointer (DX)
+	MOV	ES,0x5D[SI]		;00E5  8E 44 5D          ES = caller's DS
+	ES MOV	AL,[BX]			;00E8  26 8A 07          AL = FCB byte 0 (drive)
+	INC	BX			;00EB  43                skip drive byte
+	AND	AL,=0x7F		;00EC  24 7F             drop attribute bit
+	CMP	AL,=0x3F		;00EE  3C 3F             '?' wild-card drive: keep it
+	JE	FCBDRV1			;00F0  74 05
+	MOV	AL,0x27[SI]		;00F2  8A 44 27          else translated drive (0-based) ...
+	INC	AL			;00F5  FE C0             ... + 1 = 1-based
+FCBDRV1:
+	MOV	0x17[DI],AL		;00F7  88 45 17          drive byte +0x17
+	MOV	AX,ES			;00FA  8C C0             AX = FCB segment (source)
+	LEA	DX,0x18[DI]		;00FC  8D 55 18          destination +0x18
+	MOV	BP,DS			;00FF  8C DD             dest segment = DS
+	MOV	CX,=0x23		;0101  B9 23 00          35 FCB bytes (FCB+1..0x23)
+	CALL	LDIR#			;0104  E8 00 00          copy FCB
+	MOV	AL,0x8A[SI]		;0107  8A 84 8A 00       compat flags (0x8A[SI]) ...
+	MOV	0x3B[DI],AL		;010B  88 45 3B          ... to +0x3B
+	ADD	BYTE 4[DI],=0x25	;010E  80 45 04 25       MSGLEN += 0x25
+RECCHK:
+	TEST	BYTE 0xE[DI],=0x10	;0112  F6 45 0E 10       request includes record (FCD bit 4)?
+	JE	LSTFLG			;0116  74 1E
+	MOV	AX,0x6C[SI]		;0118  8B 44 6C          AX:BX = caller's DMA address
+	MOV	BX,0x6A[SI]		;011B  8B 5C 6A
+	LEA	DX,0x3C[DI]		;011E  8D 55 3C          record goes after the FCB part
+	TEST	BYTE 0xE[DI],=8		;0121  F6 45 0E 08
+	JNE	RECSRC			;0125  75 03
+	LEA	DX,0x17[DI]		;0127  8D 55 17          ... or at +0x17 if no FCB
+RECSRC:
+	MOV	BP,DS			;012A  8C DD             BP = destination segment (DS)
+	MOV	CX,=0x80		;012C  B9 80 00          128-byte record
+	CALL	LDIR#			;012F  E8 00 00          copy record
+	ADD	BYTE 4[DI],=0x80	;0132  80 45 04 80       MSGLEN += 0x80
+LSTFLG:
+	TEST	BYTE 0x89[SI],=0x10	;0136  F6 84 89 00 10    T-function 0 (reset)?
+	JNE	TOSETID			;013B  75 0B             C-function: nothing
+	MOV	AL,0x53[SI]		;013D  8A 44 53
+	TEST	AL,AL			;0140  84 C0
+	JNE	TOSETID			;0142  75 04
+	OR	BYTE 0xE[DI],=2		;0144  80 4D 0E 02       FCD bit 1 = last message of session
+TOSETID:
+	JMP	SETIDS			;0148  E9 57 00          set addresses, return
+
+;------------------------------------------------------------------------------
+;  PRCREP - unpack the reply message DI into the caller's saved registers,
+;  FCB and record (see module header).
+;  ENTRY: SI=process area, DI=&reply message. Preserves 0x55[SI] (DX = FCB
+;  pointer) around the register copy.
+;------------------------------------------------------------------------------
+PRCREP::
+	PUSH	0x55[SI]		;014B  FF 74 55          keep caller's DX (FCB pointer)
+	MOV	AX,0x14[DI]		;014E  8B 45 14          reply BX ...
+	MOV	0x51[SI],AX		;0151  89 44 51          ... into saved BX
+	MOV	AX,0x12[DI]		;0154  8B 45 12          reply DX ...
+	MOV	0x55[SI],AX		;0157  89 44 55          ... into saved DX
+	MOV	AX,0x10[DI]		;015A  8B 45 10          reply CX ...
+	MOV	0x53[SI],AX		;015D  89 44 53          ... into saved CX
+	MOV	AL,0xF[DI]		;0160  8A 45 0F          reply AL ...
+	MOV	0x4F[SI],AL		;0163  88 44 4F          ... into return value
+	POP	AX			;0166  58                AX = caller's DX
+	TEST	BYTE 0xE[DI],=0x20	;0167  F6 45 0E 20       reply includes FCB (FCD bit 5)?
+	JE	RPREC			;016B  74 14
+	MOV	0x55[SI],AX		;016D  89 44 55          restore saved DX
+	MOV	DX,AX			;0170  89 C2             DX = FCB+1 (dest offset)
+	INC	DX			;0172  42
+	MOV	BP,0x5D[SI]		;0173  8B 6C 5D          BP = caller's DS
+	LEA	BX,0x18[DI]		;0176  8D 5D 18          source = FCB part of the reply
+	MOV	AX,DS			;0179  8C D8             source segment = DS
+	MOV	CX,=0x23		;017B  B9 23 00          35 bytes
+	CALL	LDIR#			;017E  E8 00 00          copy FCB back
+RPREC:
+	TEST	BYTE 0xE[DI],=0x40	;0181  F6 45 0E 40       reply includes record (FCD bit 6)?
+	JE	PRPEND			;0185  74 1A
+	MOV	AX,DS			;0187  8C D8
+	LEA	BX,0x3C[DI]		;0189  8D 5D 3C          source = record at +0x3C ...
+	TEST	BYTE 0xE[DI],=0x20	;018C  F6 45 0E 20       ... when an FCB part exists
+	JNE	RPRSRC			;0190  75 03
+	LEA	BX,0x17[DI]		;0192  8D 5D 17          ... else at +0x17
+RPRSRC:
+	MOV	BP,0x6C[SI]		;0195  8B 6C 6C          BP:DX = caller's DMA address
+	MOV	DX,0x6A[SI]		;0198  8B 54 6A
+	MOV	CX,=0x80		;019B  B9 80 00          128 bytes
+	CALL	LDIR#			;019E  E8 00 00          copy record back
+PRPEND:
+	RET				;01A1  C3
+
+;------------------------------------------------------------------------------
+;  SETIDS - set the addressing fields of message DI.
+;  ENTRY: DI=&message, 0x8D[SI]=destination. Sets MSGDID=0x8D[SI]; SETSRC
+;  chooses MSGSID (our node on the circuit towards the destination);
+;  MSGPID=process id 0x4E[SI]; MSGOID/OPR/LVL = own SID/pid/0 normally, or
+;  the original requestor 0x91[SI] word, 0x93[SI], 0x94[SI] when 0x89[SI] bit
+;  1 = this process serves a remote user (forwarding level kept); NOTESV
+;  registers the server.
+;  EXIT: AL=0, BX=MSGSID, CX=MSGDID; AL=FF if no circuit leads to the
+;  destination.
+;------------------------------------------------------------------------------
+SETIDS::
+	MOV	AX,0x8D[SI]		;01A2  8B 84 8D 00       AX = destination address
+	MOV	5[DI],AX		;01A6  89 45 05          MSGDID
+	CALL	SETSRC			;01A9  E8 A8 03          SID from circuit tables; AL=0 ok
+	TEST	AL,AL			;01AC  84 C0
+	JNE	SIDERR			;01AE  75 34             no circuit: fail
+	MOV	DX,8[DI]		;01B0  8B 55 08          DX = MSGSID
+	MOV	CL,0x4E[SI]		;01B3  8A 4C 4E          CL = process id
+	MOV	7[DI],CL		;01B6  88 4D 07          MSGPID
+	XOR	AL,AL			;01B9  30 C0             AL = level 0
+	TEST	BYTE 0x89[SI],=2	;01BB  F6 84 89 00 02    0x89 bit 1: running for a network user?
+	JE	SIDOID			;01C0  74 0C
+	MOV	DX,0x91[SI]		;01C2  8B 94 91 00       yes: originator = original requestor
+	MOV	CL,0x93[SI]		;01C6  8A 8C 93 00       originator process id
+	MOV	AL,0x94[SI]		;01CA  8A 84 94 00       originator level
+SIDOID:
+	MOV	0xA[DI],DX		;01CE  89 55 0A          MSGOID
+	MOV	0xC[DI],CL		;01D1  88 4D 0C          MSGOPR
+	MOV	0xD[DI],AL		;01D4  88 45 0D          MSGLVL
+	CALL	NOTESV			;01D7  E8 8B 00          note the server on the session list
+	TEST	AL,AL			;01DA  84 C0
+	JNE	SIDERR			;01DC  75 06
+	MOV	BX,8[DI]		;01DE  8B 5D 08          BX = MSGSID (our address)
+	MOV	CX,5[DI]		;01E1  8B 4D 05          CX = MSGDID
+SIDERR:
+	RET				;01E4  C3
+
+;------------------------------------------------------------------------------
+;  GETNMB - receive the next message of a conversation: BX=&mailbox (key from
+;  the previous GETREP/GETNMB). Falls into the common reply checks.
+;------------------------------------------------------------------------------
+GETNMB::
+	CALL	RRRMSG#			;01E5  E8 00 00          next message of a conversation
+	JMPS	GRCHK			;01E8  EB 06
+
+;------------------------------------------------------------------------------
+;  GETREP - wait for the reply to the request just sent.
+;  ENTRY: BX=our source address (key1), DX=remote address (key3); CL:=process
+;  id 0x4E[SI].
+;  EXIT: AL=0, BX=&reply buffer, DX=&mailbox, or AL<>0 when the peer crashed
+;  (RCVREP/RRRMSG failure).
+;  NOTES: reply MSGLEN 0x0B (11 = header only): server abort (T-function 8 in
+;  NETSVC): free buffer and ERRXIT. MSGLEN 0x14 (20): remote error report:
+;  copy its 8 bytes (+0xF..) to the process area start [SI] (error type
+;  etc.), MSGPID := byte 0x17, then DSKERR with AL=1[SI] (drive), DX=server
+;  address if 0x88 bit 2 else -1; the answer AL is sent back in a 12-byte
+;  reply (XCHGSD, MSGFCD=0, body 0xF=AL, SNDREP) and the wait is repeated.
+;------------------------------------------------------------------------------
+GETREP::
+	MOV	CL,0x4E[SI]		;01EA  8A 4C 4E          CL = pid; BX=our addr, DX=remote addr
+	CALL	RCVREP#			;01ED  E8 00 00          wait for reply (NETMGR RCVREP)
+GRCHK:
+	TEST	AL,AL			;01F0  84 C0             AL<>0: peer crashed
+	JNE	GRFAIL			;01F2  75 64
+	PUSH	DI			;01F4  57                DI = reply buffer
+	MOV	DI,BX			;01F5  89 DF
+	MOV	AL,4[DI]		;01F7  8A 45 04          AL = reply MSGLEN
+	CMP	AL,=0x0B		;01FA  3C 0B             11 = abort reply from server
+	JE	GRABORT			;01FC  74 5B
+	CMP	AL,=0x14		;01FE  3C 14             20 = remote error report
+	JNE	GRNORM			;0200  75 53
+	LEA	BX,0xF[DI]		;0202  8D 5D 0F          source = error bytes at +0xF
+	LEA	DX,[SI]			;0205  8D 14             dest = start of the process area
+	MOV	CX,=8			;0207  B9 08 00          8 bytes of error info
+	MOV	AX,DS			;020A  8C D8
+	MOV	BP,DS			;020C  8C DD
+	CALL	LDIR#			;020E  E8 00 00          copy
+	MOV	AL,0x17[DI]		;0211  8A 45 17          pid field of the report
+	MOV	7[DI],AL		;0214  88 45 07          MSGPID
+	MOV	DX,8[DI]		;0217  8B 55 08          DX = server address ...
+	TEST	BYTE 0x88[SI],=4	;021A  F6 84 88 00 04    ... only if request went to a server
+	JNE	GRDX			;021F  75 03
+	MOV	DX,=-1			;0221  BA FF FF          else -1 = local
+GRDX:
+	MOV	AL,1[SI]		;0224  8A 44 01          AL = drive that failed
+	MOV	BX,SP			;0227  89 E3             preserve DI on the stack ...
+	XCHG	DI,[BX]			;0229  87 3F
+	CALL	DSKERR#			;022B  E8 00 00          disk error dialog (retry/ignore/abort)
+	MOV	BX,SP			;022E  89 E3
+	XCHG	DI,[BX]			;0230  87 3F
+	MOV	0xF[DI],AL		;0232  88 45 0F          answer into the reply body
+	CALL	XCHGSD#			;0235  E8 00 00          swap DID/SID: back to the server
+	MOV	BYTE 4[DI],=0x0C	;0238  C6 45 04 0C       reply length 12
+	MOV	BYTE 0xE[DI],=0		;023C  C6 45 0E 00       MSGFCD = 0
+	MOV	BX,8[DI]		;0240  8B 5D 08          BX = our address
+	MOV	CX,5[DI]		;0243  8B 4D 05          CX = server address
+	MOV	DX,DI			;0246  89 FA
+	POP	DI			;0248  5F
+	PUSH	BX			;0249  53
+	PUSH	CX			;024A  51
+	CALL	SNDREP#			;024B  E8 00 00          send the answer
+	POP	DX			;024E  5A
+	POP	BX			;024F  5B
+	TEST	AL,AL			;0250  84 C0
+	JE	GETREP			;0252  74 96             wait for the real reply again
+	RET				;0254  C3
+GRNORM:
+	POP	DI			;0255  5F                normal reply: restore DI
+	XOR	AL,AL			;0256  30 C0             AL=0
+GRFAIL:
+	RET				;0258  C3
+GRABORT:
+	CALL	DMBCOM			;0259  E8 04 00          server aborted: free buffer ...
+	POP	DI			;025C  5F
+	JMP	ERRXIT#			;025D  E9 00 00          ... and unwind to the abort/error address
+
+;------------------------------------------------------------------------------
+;  DMBCOM - free message buffer DI (DX:=DI, tail-jump to DEALMB). Public:
+;  also used by NETLOD.
+;------------------------------------------------------------------------------
+DMBCOM::
+	MOV	DX,DI			;0260  89 FA             DX = buffer
+	JMP	DEALMB#			;0262  E9 00 00          NETMGR: DX=&message buffer: return it to the free list
+
+;------------------------------------------------------------------------------
+;  NOTESV - note that the current process talks to server DI.DID (first
+;  message of session, T-function 0 excluded).
+;  ENTRY: DI=message with MSGDID +5, MSGOID +0xA, MSGOPR +0xC, MSGLVL +0xD
+;  filled, function number in 0x10[DI]. If the function number is 0 nothing
+;  is done. Searches the list at 0x8F[SI] (8-byte nodes: link, DID, OID, OPR,
+;  LVL) for a matching node; if none, ALLOCs a node, links it at the head and
+;  sets MSGFCD bit 0 (first message of session) so the server creates its
+;  session context.
+;  EXIT: AL=0 (also on memory shortage: no node, but no error).
+;------------------------------------------------------------------------------
+NOTESV:
+	MOV	AL,0x10[DI]		;0265  8A 45 10          function number in body
+	TEST	AL,AL			;0268  84 C0
+	JE	NSEND			;026A  74 5E             function 0: nothing to note
+	MOV	BX,0x8F[SI]		;026C  8B 9C 8F 00       BX = first server node
+NSLOOP:
+	TEST	BX,BX			;0270  85 DB             end of list?
+	JE	NSNEW			;0272  74 24
+	MOV	AX,5[DI]		;0274  8B 45 05          compare MSGDID with node +2
+	CMP	AX,2[BX]		;0277  3B 47 02
+	JNE	NSNEXT			;027A  75 16
+	MOV	AX,0xA[DI]		;027C  8B 45 0A          MSGOID with node +4
+	CMP	AX,4[BX]		;027F  3B 47 04
+	JNE	NSNEXT			;0282  75 0E
+	MOV	AL,0xC[DI]		;0284  8A 45 0C          MSGOPR with node +6
+	CMP	AL,6[BX]		;0287  3A 47 06
+	JNE	NSNEXT			;028A  75 06
+	MOV	AL,0xD[DI]		;028C  8A 45 0D          MSGLVL with node +7 (ZF=1 equal)
+	SUB	AL,7[BX]		;028F  2A 47 07
+NSNEXT:
+	JE	NSEND			;0292  74 36             found: AL=0 return
+	MOV	BX,[BX]			;0294  8B 1F             next node
+	JMPS	NSLOOP			;0296  EB D8
+NSNEW:
+	MOV	BX,=8			;0298  BB 08 00          new 8-byte node
+	CALL	ALLOC#			;029B  E8 00 00          Allocate memory segment: BX=size(bytes) -> BX=&segment (length word precedes it), AL=0 ok / <>0 no memory; segment not zeroed
+	TEST	AL,AL			;029E  84 C0
+	JNE	NSEND			;02A0  75 28             no memory: ignore
+	MOV	AX,5[DI]		;02A2  8B 45 05          node +2 = server address
+	MOV	2[BX],AX		;02A5  89 47 02
+	MOV	AX,0xA[DI]		;02A8  8B 45 0A          node +4 = originator
+	MOV	4[BX],AX		;02AB  89 47 04
+	MOV	AL,0xC[DI]		;02AE  8A 45 0C          node +6 = originator pid
+	MOV	6[BX],AL		;02B1  88 47 06
+	MOV	AL,0xD[DI]		;02B4  8A 45 0D          node +7 = level
+	MOV	7[BX],AL		;02B7  88 47 07
+	MOV	AX,0x8F[SI]		;02BA  8B 84 8F 00       link at head of the list 0x8F[SI]
+	MOV	[BX],AX			;02BE  89 07
+	MOV	0x8F[SI],BX		;02C0  89 9C 8F 00       list head
+	OR	BYTE 0xE[DI],=1		;02C4  80 4D 0E 01       MSGFCD bit 0: first message of session
+	XOR	AL,AL			;02C8  30 C0
+NSEND:
+	RET				;02CA  C3
+
+;------------------------------------------------------------------------------
+;  RSTFCN - T-function 0 (Reset Operating System / log off): run the local
+;  reset (ROSFCN of NONFIL), then for each server on the 0x8F[SI] list
+;  restore its addressing (0x8D, 0x91, 0x93, 0x94), free the node and send a
+;  function-0 message (XCHREQ with 0x53[SI]=0; PRCREQ marks it 'last message
+;  of session'). EXIT AL=1 (handled, CF=1).
+;------------------------------------------------------------------------------
+RSTFCN:
+	CALL	ROSFCN#			;02CB  E8 00 00          local reset first
+RSTLOOP:
+	MOV	BX,0x8F[SI]		;02CE  8B 9C 8F 00       BX = first server node
+	TEST	BX,BX			;02D2  85 DB             none left: done
+	JE	RSTEND			;02D4  74 2E
+	MOV	AX,[BX]			;02D6  8B 07             unlink it from the list
+	MOV	0x8F[SI],AX		;02D8  89 84 8F 00
+	MOV	AX,2[BX]		;02DC  8B 47 02          restore destination ...
+	MOV	0x8D[SI],AX		;02DF  89 84 8D 00
+	MOV	AX,4[BX]		;02E3  8B 47 04          ... originator word ...
+	MOV	0x91[SI],AX		;02E6  89 84 91 00
+	MOV	AL,6[BX]		;02EA  8A 47 06          ... originator pid ...
+	MOV	0x93[SI],AL		;02ED  88 84 93 00
+	MOV	AL,7[BX]		;02F1  8A 47 07          ... and level of that server
+	MOV	0x94[SI],AL		;02F4  88 84 94 00
+	CALL	DEALOC#			;02F8  E8 00 00          free the node
+	MOV	BYTE 0x53[SI],=0	;02FB  C6 44 53 00       function 0 = log off
+	CALL	XCHREQ			;02FF  E8 51 FD          send 'last message of session'
+	JMPS	RSTLOOP			;0302  EB CA
+RSTEND:
+	MOV	AL,=1			;0304  B0 01             AL=1: handled
+	RET				;0306  C3
+
+;------------------------------------------------------------------------------
+;  SRCHF - C-function 17 Search for First: save the FCB pointer (DX) in
+;  0x7A[SI] so that Search Next can reuse it, then as SRCHCM.
+;------------------------------------------------------------------------------
+SRCHF:
+	MOV	AX,0x55[SI]		;0307  8B 44 55          Search First: remember FCB pointer
+	MOV	0x7A[SI],AX		;030A  89 44 7A
+	JMPS	SRCHCM			;030D  EB 06
+
+;------------------------------------------------------------------------------
+;  SRCHN - C-function 18 Search for Next: DX := FCB pointer saved by Search
+;  First (0x7A[SI]), then SRCHCM.
+;------------------------------------------------------------------------------
+SRCHN:
+	MOV	AX,0x7A[SI]		;030F  8B 44 7A          Search Next: reuse it
+	MOV	0x55[SI],AX		;0312  89 44 55
+
+;------------------------------------------------------------------------------
+;  SRCHCM - common part of Search First/Next: FCBCHK decides local/remote
+;  (AL=0 local). For a remote drive the FCB's RC byte (FCB+15, GETRCA) is
+;  temporarily replaced by the remote drive number CL so that the server
+;  knows which drive the search belongs to (?), the generic exchange runs,
+;  the RC byte is restored; failure code kept in 0x4F[SI]. EXIT AL=1 handled.
+;------------------------------------------------------------------------------
+SRCHCM:
+	CALL	FCBCHK			;0315  E8 EA 01          remote drive?
+	JE	SRRET			;0318  74 22             no: local
+	CALL	GETRCA#			;031A  E8 00 00          ES:BX = &FCB.RC (FCB+15)
+	PUSH	BX			;031D  53                save it
+	ES MOV	AL,[BX]			;031E  26 8A 07          old RC value
+	PUSH	AX			;0321  50
+	ES MOV	[BX],CL			;0322  26 88 0F          RC := remote drive number
+	PUSH	ES			;0325  06
+	CALL	XCHREQ			;0326  E8 2A FD          exchange with the server
+	MOV	CL,AL			;0329  88 C1             keep result
+	POP	ES			;032B  07
+	POP	AX			;032C  58
+	POP	BX			;032D  5B
+	ES MOV	[BX],AL			;032E  26 88 07          restore RC
+	MOV	AL,CL			;0331  88 C8             result
+	TEST	AL,AL			;0333  84 C0
+	JE	SRDONE			;0335  74 03
+	MOV	0x4F[SI],AL		;0337  88 44 4F          failure code to caller
+SRDONE:
+	MOV	AL,=1			;033A  B0 01             AL=1 handled
+SRRET:
+	RET				;033C  C3
+
+;------------------------------------------------------------------------------
+;  RDFCN - C-functions 20 Read Sequential and 33 Read Random: FCBCHK; remote
+;  -> NETRDF (NETLOD, multi-record read); AL=1 (handled) or AL=0 local.
+;------------------------------------------------------------------------------
+RDFCN:
+	CALL	FCBCHK			;033D  E8 C2 01          remote drive?
+	JE	RDRET			;0340  74 05
+	CALL	NETRDF#			;0342  E8 00 00          multi-record read from server
+	MOV	AL,=1			;0345  B0 01             handled
+RDRET:
+	RET				;0347  C3
+
+;------------------------------------------------------------------------------
+;  WRFCN - C-functions 21/34/40 (writes): FCBCHK; remote -> NETWRF (NETLOD);
+;  AL=1 or 0 local.
+;------------------------------------------------------------------------------
+WRFCN:
+	CALL	FCBCHK			;0348  E8 B7 01          remote drive?
+	JE	WRRET			;034B  74 05
+	CALL	NETWRF#			;034D  E8 00 00          multi-record write to server
+	MOV	AL,=1			;0350  B0 01             handled
+WRRET:
+	RET				;0352  C3
+
+;------------------------------------------------------------------------------
+;  LOCKFN - C-functions 42 Lock Record / 43 Unlock Record: CH (0x54[SI]) :=
+;  multi-sector count byte 0x8B[SI] (number of records to lock), then FCBCHK
+;  (tail jump) and the generic exchange.
+;------------------------------------------------------------------------------
+LOCKFN:
+	MOV	AL,0x8B[SI]		;0353  8A 84 8B 00       AL = multi-sector count - 1
+	MOV	0x54[SI],AL		;0357  88 44 54          CH = record count for the lock
+	JMP	FCBCHK			;035A  E9 A5 01          remote? (FCBCHK)
+
+;------------------------------------------------------------------------------
+;  DSPMOD - T-function 29 Get/Set De-Spool Mode: CH=printer, DH=queue+1 (0 =
+;  off-line, -1 = unchanged).
+;  The printer CH is looked up in PTRAST (remote? -> destination 0x8D[SI], DL
+;  := remote printer number). If DH selects a queue (not 0xFF / 0) it is
+;  looked up in QUEAST and must live on the SAME server as the printer, else
+;  error AL=-1; DH := remote queue number+1. After the exchange BH (returned
+;  queue) is reverse-translated to the local queue number with DEXLAT on
+;  QUEAST. AL=1 handled; AL=0 if the printer is local.
+;------------------------------------------------------------------------------
+DSPMOD:
+	MOV	AL,0x54[SI]		;035D  8A 44 54          CH = printer
+	MOV	BX,&PTRAST#		;0360  BB 00 00          BX = printer assignment table
+	CALL	ASTLKP			;0363  E8 C2 01          lookup: 0x8D=server, CL=remote printer
+	JB	DSPERR			;0366  72 50             CF: invalid printer
+	JE	DSPRET			;0368  74 54             ZF: local printer
+	MOV	DL,CL			;036A  88 CA             DL = remote printer number
+	MOV	AL,0x56[SI]		;036C  8A 44 56          AL = DH queue selection
+	INC	AL			;036F  FE C0             0xFF: leave queue unchanged
+	JE	DSPSND			;0371  74 20
+	DEC	AL			;0373  FE C8             0: printer off-line
+	JE	DSPSND			;0375  74 1C
+	PUSH	0x8D[SI]		;0377  FF B4 8D 00       save server of the printer
+	DEC	AL			;037B  FE C8             queue number 0..15
+	MOV	BX,&QUEAST#		;037D  BB 00 00          BX = queue assignment table
+	CALL	ASTLKP			;0380  E8 A5 01          lookup queue
+	POP	BX			;0383  5B                BX = server of the printer
+	JB	DSPERR			;0384  72 32
+	JE	DSPERR			;0386  74 30
+	CMP	BX,0x8D[SI]		;0388  3B 9C 8D 00       queue must be on the same server
+	JNE	DSPERR			;038C  75 2A
+	INC	CL			;038E  FE C1             remote queue + 1 ...
+	MOV	0x56[SI],CL		;0390  88 4C 56          ... into DH
+DSPSND:
+	MOV	0x54[SI],DL		;0393  88 54 54          DL = remote printer into CH
+	CALL	XCHREQ			;0396  E8 BA FC          send request
+	TEST	AL,AL			;0399  84 C0
+	JNE	DSPERR			;039B  75 1B             error
+	MOV	AH,0x52[SI]		;039D  8A 64 52          BH = returned queue (remote number + 1)
+	TEST	AH,AH			;03A0  84 E4             0: off-line, nothing to translate
+	JE	DSPOK			;03A2  74 11
+	DEC	AH			;03A4  FE CC             remote queue number 0..15
+	MOV	BX,&QUEAST#		;03A6  BB 00 00          BX = QUEAST
+	MOV	DX,0x8D[SI]		;03A9  8B 94 8D 00       DX = server address
+	CALL	DEXLAT#			;03AD  E8 00 00          reverse translate to local queue letter
+	INC	AL			;03B0  FE C0             +1 again
+	MOV	0x52[SI],AL		;03B2  88 44 52          BH = local queue
+DSPOK:
+	MOV	AL,=1			;03B5  B0 01             handled
+	RET				;03B7  C3
+DSPERR:
+	MOV	BYTE 0x4F[SI],=0xFF	;03B8  C6 44 4F FF       return -1
+	MOV	AL,=1			;03BC  B0 01
+DSPRET:
+	RET				;03BE  C3
+
+;------------------------------------------------------------------------------
+;  QPRFCN - T-function 30 Queue a Print File: BH=queue letter, DX=FCB of the
+;  file, BL=user (bit 7 = delete after print).
+;  The queue is looked up in QUEAST (remote). The FCB's drive is looked up in
+;  DSKAST (DRVFCB). If the drive is LOCAL but the queue is remote, the file
+;  cannot be reached by the print server: the request is sent to the queue's
+;  server once per circuit of this processor (CKTAST loop), with our own
+;  network address of that circuit stored in the FCB word S2/RC (FCB+14/15,
+;  PUTADR) so that the server pulls the file from us; stops at the first
+;  success (0x4F[SI]=0). If the drive is remote too, the address of the
+;  drive's owner is put into the FCB word S2/RC and the request goes to the
+;  queue's server (generic exchange, AL=FF). EXIT AL=0 local, 1 handled, FF
+;  generic.
+;------------------------------------------------------------------------------
+QPRFCN:
+	MOV	AL,0x52[SI]		;03BF  8A 44 52          AL = BH = queue
+	MOV	BX,&QUEAST#		;03C2  BB 00 00          BX = queue assignment table
+	CALL	ASTLKP			;03C5  E8 60 01          queue lookup
+	JB	QPRERR			;03C8  72 5C             invalid queue
+	JE	QPRRET			;03CA  74 59             local queue: not ours
+	MOV	0x52[SI],CL		;03CC  88 4C 52          BH = remote queue number
+	MOV	DX,0x8D[SI]		;03CF  8B 94 8D 00       DX = server of the queue
+	CALL	DRVFCB			;03D3  E8 16 01          look up the FCB's drive in DSKAST
+	MOV	CX,0x8D[SI]		;03D6  8B 8C 8D 00       CX = server of the drive
+	MOV	0x8D[SI],DX		;03DA  89 94 8D 00       destination := server of the queue
+	JB	QPRERR			;03DE  72 46             invalid drive
+	JE	QPRLOC			;03E0  74 06             drive is local
+	CALL	PUTADR			;03E2  E8 48 00          drive remote: put its owner into FCB.S2/RC
+	MOV	AL,=0xFF		;03E5  B0 FF             generic exchange with the queue server
+	RET				;03E7  C3
+QPRLOC:
+	CALL	GETFD#			;03E8  E8 00 00          drive local, queue remote: GETFD
+	MOV	0x27[SI],AL		;03EB  88 44 27          0x27[SI] = FCB drive
+	MOV	AH,NMBCKT#		;03EE  8A 26 00 00       AH = number of circuits
+	MOV	BX,&CKTAST#		;03F2  BB 00 00          BX = CKTAST
+QPRLP:
+	PUSH	AX			;03F5  50                loop over circuits: save registers
+	PUSH	0x51[SI]		;03F6  FF 74 51
+	PUSH	0x55[SI]		;03F9  FF 74 55
+	MOV	CX,[BX]			;03FC  8B 0F             CX = our address word on this circuit
+	PUSH	BX			;03FE  53
+	CALL	PUTADR			;03FF  E8 2B 00          put it into FCB.S2/RC
+	MOV	BYTE 0x53[SI],=0x1E	;0402  C6 44 53 1E       function 0x1E = 30 (queue file)
+	CALL	XCHREQ			;0406  E8 4A FC          send
+	TEST	AL,AL			;0409  84 C0
+	POP	BX			;040B  5B
+	POP	0x55[SI]		;040C  8F 44 55
+	POP	0x51[SI]		;040F  8F 44 51
+	POP	AX			;0412  58
+	JNE	QPRERR			;0413  75 11
+	MOV	AL,0x4F[SI]		;0415  8A 44 4F          BH/BL result
+	TEST	AL,AL			;0418  84 C0
+	MOV	AL,=1			;041A  B0 01             AL=1
+	JE	QPRRET			;041C  74 07             success (return value 0): done
+	ADD	BX,=4			;041E  83 C3 04          next circuit
+	DEC	AH			;0421  FE CC
+	JNE	QPRLP			;0423  75 D0
+QPRRET:
+	RET				;0425  C3
+QPRERR:
+	MOV	BYTE 0x4F[SI],=0xFF	;0426  C6 44 4F FF       return -1
+	MOV	AL,=1			;042A  B0 01
+	RET				;042C  C3
+
+;------------------------------------------------------------------------------
+;  PUTADR - store CX (a network address) into the FCB word at S2/RC
+;  (FCB+14,15): GETS2A then ES:[BX]:=CX.
+;------------------------------------------------------------------------------
+PUTADR:
+	CALL	GETS2A#			;042D  E8 00 00          ES:BX = &FCB.S2
+	ES MOV	[BX],CX			;0430  26 89 0F          S2/RC := address
+	RET				;0433  C3
+
+;------------------------------------------------------------------------------
+;  LSTOUT - T-function 32 Network List Out: DH=printer; PTRAST lookup; remote
+;  -> DH := remote printer number, generic exchange (AL=FF); local -> AL=0.
+;  Invalid printer: 0x4F[SI]=FF handled.
+;------------------------------------------------------------------------------
+LSTOUT:
+	MOV	AL,0x56[SI]		;0434  8A 44 56          AL = DH = printer
+	MOV	BX,&PTRAST#		;0437  BB 00 00          BX = printer table
+	CALL	ASTLKP			;043A  E8 EB 00          lookup
+	JB	LSTERR			;043D  72 06             invalid printer
+	JE	LSTRET			;043F  74 0A             local printer
+	MOV	0x56[SI],CL		;0441  88 4C 56          DH = remote printer number
+	RET				;0444  C3
+LSTERR:
+	MOV	BYTE 0x4F[SI],=0xFF	;0445  C6 44 4F FF       return -1
+	MOV	AL,=1			;0449  B0 01
+LSTRET:
+	RET				;044B  C3
+
+;------------------------------------------------------------------------------
+;  BUFPRM - T-function 24 Get Buffer Parameters: if the local buffer manager
+;  BUFMGR is linked, local; else remote (default destination). Uses LCLTST
+;  via BUFFCN.
+;------------------------------------------------------------------------------
+BUFPRM:
+	CALL	BUFFCN			;044C  E8 78 00          BUFMGR present?
+	JNE	L0459			;044F  75 08             yes: local
+	CALL	XCHREQ			;0451  E8 FF FB          no: send to default destination
+	MOV	0x4F[SI],AL		;0454  88 44 4F          result
+	MOV	AL,=1			;0457  B0 01
+L0459:
+	RET				;0459  C3
+
+;------------------------------------------------------------------------------
+;  LODFCN - T-function 15 Load File: FCBCHK; remote -> NETLOD (stream the
+;  file over the network); AL=1 handled.
+;------------------------------------------------------------------------------
+LODFCN:
+	CALL	FCBCHK			;045A  E8 A5 00          remote drive?
+	JE	LODRET			;045D  74 05
+	CALL	NETLOD#			;045F  E8 00 00          stream file from server
+	MOV	AL,=1			;0462  B0 01
+LODRET:
+	RET				;0464  C3
+
+;------------------------------------------------------------------------------
+;  DRVSTA - T-function 21 Get/Set Drive Status: clears the saved BX (BL/BH
+;  result bytes) then as DRVDL (drive in DL).
+;------------------------------------------------------------------------------
+DRVSTA:
+	MOV	WORD 0x51[SI],=0	;0465  C7 44 51 00 00    clear BX (BL ready, BH read-only)
+	JMPS	DRVDL			;046A  EB 75
+
+;------------------------------------------------------------------------------
+;  RCNFCN - T-function 33 Remote Console I/O: local when this processor is
+;  itself a network server process (0x89 bit 1 set), else local if RCFCN
+;  (module CONREM) is linked, else sent to the default destination.
+;------------------------------------------------------------------------------
+RCNFCN:
+	XOR	AL,AL			;046C  30 C0             AL=0 local ...
+	TEST	BYTE 0x89[SI],=2	;046E  F6 84 89 00 02    ... when running for a network user
+	JNE	RCNRET			;0473  75 05
+	MOV	BX,&RCFCN#		;0475  BB 00 00          else remote unless CONREM provides RCFCN
+	JMPS	LCLTST			;0478  EB 50
+RCNRET:
+	RET				;047A  C3
+
+;------------------------------------------------------------------------------
+;  USRFCN2 - T-function 41 User-Defined Function: routing byte CH (0x54[SI]):
+;  0 = always local; 0x1d = per drive d (DSKAST), 0x2p = per printer p
+;  (PTRAST), 0x3q = per queue q (QUEAST); 0xFE = explicit network address in
+;  DX (CH is cleared); anything else (0xFF) = default destination (DEFDID).
+;  Exit AL=0 local, FF = send.
+;------------------------------------------------------------------------------
+USRFCN2:
+	MOV	AL,0x54[SI]		;047B  8A 44 54          CH = routing byte
+	CMP	AL,=0xFE		;047E  3C FE             0xFE: explicit address in DX
+	JE	USRDEF			;0480  74 23
+	ROR	AL,=1			;0482  D0 C8             high nibble to low (4 x ROR)
+	ROR	AL,=1			;0484  D0 C8
+	ROR	AL,=1			;0486  D0 C8
+	ROR	AL,=1			;0488  D0 C8
+	AND	AL,=0x0F		;048A  24 0F             nibble: 0 = local
+	JE	USRRET			;048C  74 33
+	MOV	BX,&DSKAST#		;048E  BB 00 00          1 = per drive
+	DEC	AL			;0491  FE C8
+	JE	USRTBL			;0493  74 1E
+	MOV	BX,&PTRAST#		;0495  BB 00 00          2 = per printer
+	DEC	AL			;0498  FE C8
+	JE	USRTBL			;049A  74 17
+	MOV	BX,&QUEAST#		;049C  BB 00 00          3 = per queue
+	DEC	AL			;049F  FE C8
+	JE	USRTBL			;04A1  74 10
+	JMPS	USRDEF0			;04A3  EB 07             else default destination
+USRDEF:
+	MOV	AX,0x55[SI]		;04A5  8B 44 55          DX = explicit network address
+	MOV	0x8D[SI],AX		;04A8  89 84 8D 00       destination
+USRDEF0:
+	MOV	BYTE 0x54[SI],=0	;04AC  C6 44 54 00       CH := 0 for the server
+	MOV	AL,=0xFF		;04B0  B0 FF             AL=FF: send
+	RET				;04B2  C3
+USRTBL:
+	MOV	AL,0x54[SI]		;04B3  8A 44 54          AL = routing byte (low nibble = index)
+	CALL	ASTLKP			;04B6  E8 6F 00          table lookup
+	JAE	USRRET			;04B9  73 06
+	MOV	BYTE 0x4F[SI],=0xFF	;04BB  C6 44 4F FF       invalid: -1
+	MOV	AL,=1			;04BF  B0 01
+USRRET:
+	RET				;04C1  C3
+
+;------------------------------------------------------------------------------
+;  CLKFCN - T-functions 9/10 Set/Get Date and Time: remote (default
+;  destination) when no RTC manager is linked (RTCSEC undefined).
+;------------------------------------------------------------------------------
+CLKFCN:
+	MOV	BX,&RTCSEC#		;04C2  BB 00 00          RTCSEC defined = local clock
+	JMPS	LCLTST			;04C5  EB 03
+
+;------------------------------------------------------------------------------
+;  BUFFCN - T-function 23 Set Buffer Parameters: remote when BUFMGR (buffer
+;  manager) is not linked.
+;------------------------------------------------------------------------------
+BUFFCN:
+	MOV	BX,&BUFMGR#		;04C7  BB 00 00          BUFMGR defined = local buffers
+
+;------------------------------------------------------------------------------
+;  LCLTST - helper: BX=&symbol; TSTUND; AL=0 (local) if the module is linked,
+;  AL=FF (send to default destination) if it is an undefined external.
+;------------------------------------------------------------------------------
+LCLTST:
+	CALL	TSTUND#			;04CA  E8 00 00          ZF=1 if undefined external
+	JNE	LTRET			;04CD  75 02
+	NOT	AL			;04CF  F6 D0             undefined: AL=FF (send)
+LTRET:
+	RET				;04D1  C3
+
+;------------------------------------------------------------------------------
+;  COMFCN - T-functions 34..40 (comm channel control): if bit 7 of DH
+;  (0x56[SI]) is set clear it and send the request to the default destination
+;  (AL=FF); else local (AL=0).
+;------------------------------------------------------------------------------
+COMFCN:
+	XOR	AL,AL			;04D2  30 C0             AL=0 local
+	TEST	BYTE 0x56[SI],=0x80	;04D4  F6 44 56 80       DH bit 7: use default destination
+	JE	COMRET			;04D8  74 06
+	AND	BYTE 0x56[SI],=0x7F	;04DA  80 64 56 7F       clear it
+	NOT	AL			;04DE  F6 D0             AL=FF: send
+COMRET:
+	RET				;04E0  C3
+
+;------------------------------------------------------------------------------
+;  DRVDL - T-functions 25/26 (and entered from DRVSTA): drive number in DL
+;  (0x55[SI]); DSKAST lookup (ASTLKP); if remote DL := remote drive number
+;  (DRVSET), AL=FF (send) else 0.
+;------------------------------------------------------------------------------
+DRVDL:
+	MOV	AL,0x55[SI]		;04E1  8A 44 55          AL = DL drive
+	MOV	BX,&DSKAST#		;04E4  BB 00 00          BX = disk table
+	CALL	ASTLKP			;04E7  E8 3E 00          lookup
+	JMPS	DRVSET			;04EA  EB 0E
+
+;------------------------------------------------------------------------------
+;  DRVFCB - drive of the FCB (GETFD) looked up in DSKAST without the
+;  invalid-drive error loop. EXIT as ASTLKP.
+;------------------------------------------------------------------------------
+DRVFCB:
+	CALL	GETFD#			;04EC  E8 00 00          FILCOM: AL = drive 0..15 of the caller's FCB (0 / '?' = current drive)
+	MOV	BX,&DSKAST#		;04EF  BB 00 00
+	JMPS	ASTLKP			;04F2  EB 34
+
+;------------------------------------------------------------------------------
+;  DRVDL2 - T-functions 11/19/20/42: drive in DL with invalid-drive error
+;  handling (DRVCHK), then as DRVSET.
+;------------------------------------------------------------------------------
+DRVDL2:
+	MOV	AL,0x55[SI]		;04F4  8A 44 55          AL = DL drive
+	CALL	DRVCHK			;04F7  E8 0B 00          with invalid-drive check
+DRVSET:
+	TEST	AL,AL			;04FA  84 C0             AL<>0: remote
+	JE	DRVRET			;04FC  74 03
+	MOV	0x55[SI],CL		;04FE  88 4C 55          DL := remote drive number
+DRVRET:
+	RET				;0501  C3
+
+;------------------------------------------------------------------------------
+;  FCBCHK - decide whether the FCB of the caller is on a remote drive. GETFD
+;  -> AL=drive, falls into DRVCHK. EXIT AL=0 local (ZF=1), AL=FF remote
+;  (ZF=0): destination 0x8D[SI] = owner's address, 0x27[SI] = remote drive
+;  number.
+;------------------------------------------------------------------------------
+FCBCHK:
+	CALL	GETFD#			;0502  E8 00 00          AL = FCB drive
+
+;------------------------------------------------------------------------------
+;  DRVCHK - AL=drive 0..15: 0x27[SI]:=AL; ASTLKP on DSKAST. If the drive is
+;  invalid (carry), report 'select error' ([SI]=2) with DSKERR in a loop
+;  until the user answers abort (-1) -> ERRXIT (retry otherwise). EXIT ZF=1
+;  local, ZF=0 remote (CL = remote drive).
+;------------------------------------------------------------------------------
+DRVCHK:
+	MOV	BX,&DSKAST#		;0505  BB 00 00          BX = disk assignment table
+	MOV	0x27[SI],AL		;0508  88 44 27          remember drive
+	CALL	ASTLKP			;050B  E8 1A 00          CF=1: invalid drive
+	JAE	CHKRET			;050E  73 17
+	MOV	BYTE [SI],=2		;0510  C6 04 02          error type 2 (select error)
+DRVERR:
+	MOV	AL,0x27[SI]		;0513  8A 44 27          AL = drive
+	MOV	DX,=-1			;0516  BA FF FF          DX = -1: local drive
+	CALL	DSKERR#			;0519  E8 00 00          error dialog: AL = answer
+	TEST	AL,AL			;051C  84 C0             0: retry
+	JE	DRVERR			;051E  74 F3
+	INC	AL			;0520  FE C0             -1: abort
+	JNE	DRVERR			;0522  75 EF
+	JMP	ERRXIT#			;0524  E9 00 00          abort the function
+CHKRET:
+	RET				;0527  C3
+
+;------------------------------------------------------------------------------
+;  ASTLKP - look up entry AL&0x0F of an assignment table
+;  (BX=&DSKAST/PTRAST/QUEAST, 3-byte entries).
+;  EXIT: CF=1 (and AL=0, ZF=1) invalid entry (byte 0xFF); CF=0, AL=0, ZF=1
+;  local; CF=0, AL=0xFF, ZF=0 remote: CL = number on the remote processor
+;  (byte & 0x7F), 0x27[SI]=CL, 0x8D[SI]=entry word (network address of the
+;  owner).
+;------------------------------------------------------------------------------
+ASTLKP:
+	AND	AL,=0x0F		;0528  24 0F             drive/printer/queue index 0..15
+	MOV	AH,=0			;052A  B4 00
+	ADD	BX,AX			;052C  01 C3             x3: 3-byte entries
+	ADD	BX,AX			;052E  01 C3
+	ADD	BX,AX			;0530  01 C3
+	MOV	AL,[BX]			;0532  8A 07             AL = flag byte
+	INC	AL			;0534  FE C0             FF = invalid
+	STC				;0536  F9                CF=1, ZF=1
+	JE	ALRET			;0537  74 1A
+	XOR	AL,AL			;0539  30 C0             AL=0 CF=0 ZF=1 : local
+	TEST	BYTE [BX],=0x80		;053B  F6 07 80          bit 7 = remote
+	JE	ALRET			;053E  74 13
+	MOV	CL,[BX]			;0540  8A 0F             CL = remote number
+	AND	CL,=0x7F		;0542  80 E1 7F
+	MOV	0x27[SI],CL		;0545  88 4C 27          0x27[SI] = remote drive
+	MOV	BX,1[BX]		;0548  8B 5F 01          BX = owner's network address
+	MOV	0x8D[SI],BX		;054B  89 9C 8D 00       destination of the message
+	MOV	AL,=0xFF		;054F  B0 FF             AL=FF, ZF=0, CF=0: remote
+	OR	AL,AL			;0551  08 C0
+ALRET:
+	RET				;0553  C3
+
+;------------------------------------------------------------------------------
+;  SETSRC - choose the source address for message DI.
+;  ENTRY: DI=message with MSGDID +5 (word: node, circuit). The destination
+;  circuit (6[DI]) is first mapped through FWDTBL (pairs foreign circuit ->
+;  domestic circuit, 0xFF ends) then searched in CKTAST (NMBCKT entries of 4
+;  bytes, circuit number = byte 1). MSGSID low (8[DI]) := that entry's byte 0
+;  (this processor's node number on that circuit), MSGSID high (9[DI]) :=
+;  circuit.
+;  EXIT: AL=0 found, AL=FF no circuit to the destination (CF clear).
+;------------------------------------------------------------------------------
+SETSRC:
+	MOV	AL,6[DI]		;0554  8A 45 06          destination circuit (MSGDID high)
+	MOV	9[DI],AL		;0557  88 45 09          scratch: 9[DI] (overwritten by SID later)
+	MOV	BX,&FWDTBL#		;055A  BB 00 00          BX = forwarding table (pairs)
+FWDLKP:
+	MOV	AL,[BX]			;055D  8A 07             foreign circuit
+	INC	BX			;055F  43
+	INC	AL			;0560  FE C0             FF = end
+	JE	CKTSCH			;0562  74 0F
+	DEC	AL			;0564  FE C8
+	CMP	AL,9[DI]		;0566  3A 45 09          matches destination circuit?
+	JE	FWDHIT			;0569  74 03
+	INC	BX			;056B  43                skip domestic byte
+	JMPS	FWDLKP			;056C  EB EF
+FWDHIT:
+	MOV	AL,[BX]			;056E  8A 07             domestic circuit number
+	MOV	9[DI],AL		;0570  88 45 09
+CKTSCH:
+	MOV	AH,NMBCKT#		;0573  8A 26 00 00       AH = number of circuits
+	MOV	BX,&CKTAST#+1		;0577  BB 01 00          BX = &CKTAST+1: circuit byte of entry 0
+CKTLP:
+	MOV	AL,[BX]			;057A  8A 07             circuit of this entry
+	CMP	AL,9[DI]		;057C  3A 45 09          the one we want?
+	JE	CKTHIT			;057F  74 0A
+	ADD	BX,=4			;0581  83 C3 04          next 4-byte entry
+	DEC	AH			;0584  FE CC
+	JNE	CKTLP			;0586  75 F2
+	MOV	AL,=0xFF		;0588  B0 FF             no circuit leads there
+	RET				;058A  C3
+CKTHIT:
+	DEC	BX			;058B  4B                back to byte 0
+	MOV	AL,[BX]			;058C  8A 07             our node number on that circuit
+	MOV	8[DI],AL		;058E  88 45 08          MSGSID low
+	XOR	AL,AL			;0591  30 C0             AL=0
+	RET				;0593  C3
+
+	END

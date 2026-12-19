@@ -1,0 +1,71 @@
+;##############################################################################
+;  MEMBER DSKTBLS   (source file DSKTBLS.O, module DSKTBL)
+;##############################################################################
+;==============================================================================
+;  MODULE DSKTBL - Disk assignment table, slave default (all drives remote)
+;------------------------------------------------------------------------------
+;  Variant of the DSKTBL module for a slave processor with no local disks:
+;  all 16 DSKAST entries (drives A-P) are remote drives on the master at
+;  network address 0. Entry n = (0x80+n, 0): drive letter n is drive n of the
+;  server whose network address is 0 (the master). This is the default given
+;  in the Implementor's Guide p2-11 for the standard slave configurations
+;  (DSKAST = 0x80,(0),0x81,(0) ... 0x8F,(0)). Layout: byte = 0x80|remote
+;  drive letter number (sign bit = remote), word = network address of the
+;  remote processor.
+;  Used with the slave-side network driver; requests for drive n are
+;  forwarded by NETREQ (DEXLAT maps replies back to the local drive).
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Data# 0x0030 bytes
+;
+;  PUBLIC SYMBOLS
+;    DSKAST   Data+0000  Disk assignment table for a slave: entry n (n=0..15,
+;                           drives A-P) = (0x80+n, network address 0 = the
+;                           master) [patch point, Impl. Guide p2-11]
+;==============================================================================
+	MODULE	"DSKTBL"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  DSKAST - 16 x 3 bytes: drive A = remote drive A on node 0 ... drive P =
+;  remote drive P on node 0. Byte 0x80|d, word 0 (network address of the
+;  master).
+;------------------------------------------------------------------------------
+DSKAST::
+	BYTE	0x80			;0000 drive A -> remote drive A on node 0
+	WORD	0			;0001
+	BYTE	0x81			;0003 drive B -> remote B
+	WORD	0			;0004
+	BYTE	0x82			;0006 drive C -> remote C
+	WORD	0			;0007
+	BYTE	0x83			;0009
+	WORD	0			;000A
+	BYTE	0x84			;000C
+	WORD	0			;000D
+	BYTE	0x85			;000F
+	WORD	0			;0010
+	BYTE	0x86			;0012
+	WORD	0			;0013
+	BYTE	0x87			;0015
+	WORD	0			;0016
+	BYTE	0x88			;0018
+	WORD	0			;0019
+	BYTE	0x89			;001B
+	WORD	0			;001C
+	BYTE	0x8A			;001E
+	WORD	0			;001F
+	BYTE	0x8B			;0021
+	WORD	0			;0022
+	BYTE	0x8C			;0024
+	WORD	0			;0025
+	BYTE	0x8D			;0027
+	WORD	0			;0028
+	BYTE	0x8E			;002A
+	WORD	0			;002B
+	BYTE	0x8F			;002D drive P -> remote P
+	WORD	0			;002E
+
+	END

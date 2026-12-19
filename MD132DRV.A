@@ -1,0 +1,705 @@
+;##############################################################################
+;  MEMBER MD132DRV   (source file MD132DRV.O, module MD1013)
+;##############################################################################
+;==============================================================================
+;  MODULE MD1013 - MD132DRV (module MD1013) - hard disk driver for an intelligent hard-disk controller (2 drives)
+;------------------------------------------------------------------------------
+;  Variant of MD131DRV for two drives: identical code except that two
+;  controller info blocks are kept (INFOBLK for unit 1 and INFOBL2 for unit
+;  2, the unit number being 1[SI] in the PDR; bit 1 of the unit number
+;  selects the second block and the second defect list DEFLS2 in SPARE and
+;  SELUNIT). Everything else (hardware interface, commands, retry logic, ISR)
+;  is as described in MD131DRV; see that module for the full description of
+;  the port protocol. Public entry DSKDR_ (the disk driver entry, called with
+;  SI -> physical disk request (PDR) packet, opcodes 0 read, 1 write, 2
+;  determine disk type/return DST, 3 drive ready; opcode 4 format is not
+;  supported: the driver just returns) and DSKIN_ (initialisation, called
+;  once at start-up). The disk-specification table (DST) is not stored in the
+;  driver: the controller keeps a 113-byte 'info block' on the disk (cylinder
+;  0, head 0, sector 0) which the driver reads on first use of a unit (see
+;  INFOBLK below); it contains the drive parameter byte, the DST and a defect
+;  list.
+;  Hardware interface (I/O ports; no documentation of the controller is
+;  available here, so the meanings below are inferred from the code): port
+;  0x10 = command/status port (write: command or address byte, read: status
+;  of the last command, reading also acknowledges); port 0x11 = data out
+;  (OUTS, host to controller sector buffer); port 0x12 = data in (INS/IN,
+;  controller buffer to host) and buffer control when written (0x80 before a
+;  block transfer, 0x01 before reading the info block, 0 at reset); port 0x13
+;  = handshake/status (bit 0 = controller busy, written 0 at reset). Commands
+;  (sent with SENDCMD: byte to port 0x10, then wait for the completion
+;  interrupt and take the status byte read by the ISR; status 0 = success):
+;  0x10+unit = select unit (unit 0 = deselect all hard disks), 0x20 =
+;  recalibrate/home (?), 0x21 = seek to the address given before it (?), 0x22
+;  = write the sector (buffer -> disk), 0x23 = read the sector (disk ->
+;  buffer). Before a sector command a 3-byte address is sent by SENDADR: byte
+;  0x41+sector, cylinder low byte, (head << 4) | cylinder high nibble.
+;  Completion interrupt: the ISR (MDISR) is installed with INTNIT (DL =
+;  interrupt line number MDVECT, BX = handler); on interrupt it reads the
+;  status byte from port 0x10 into STATUS, issues a specific EOI to the 80186
+;  interrupt controller (I/O 0xFF22 := 0x000D) and signals semaphore DONESEM.
+;  The driver is serialised by the semaphore MUTEX (count 1) taken at DSKDR_
+;  entry; SP is saved in SAVESP so that unrecoverable errors can abandon any
+;  nesting depth (FAIL).
+;  Address mapping: PDR TRACK is a head-track number (cylinder * heads +
+;  head): the driver divides it by the head count ((high nibble of the drive
+;  parameter byte) + 1) to get cylinder and head. PDR SECTOR (low byte) is
+;  the sector within the head-track; SECCNT sectors are transferred one at a
+;  time (sector size from DST byte SECSIZ at 20[SI]: 128 << SECSIZ bytes).
+;  Bad-sector sparing (inferred): the info block holds a list of 3-byte
+;  entries (sector+1, (head<<4)|cyl-high, cyl-low) terminated by a byte 0 or
+;  >= 0x81. When the requested physical address appears in the list the
+;  transfer is redirected to a spare sector: spares are numbered
+;  consecutively starting at an index derived from the low 3 bits of the
+;  drive parameter byte (rotate loop in SPARE) plus the position of the entry
+;  in the list; spare number n is located at cylinder 0, starting at head 1,
+;  sector n (wrapping to the next head after SECTRK sectors, DST byte 0x15).
+;  Error handling: every command is retried; RETRY counts 5 failures (ringing
+;  the console bell, CONOUT 7, on each); after 5 failures the controller is
+;  recalibrated (0x20), the request is set up again and a second round of 5
+;  tries follows (RESTRT starts at 2); after that FAIL abandons the request.
+;  On FAIL the AL result is 0 for every opcode except opcode 2, where it is
+;  0xFF (as coded; note this is the reverse of the manual's convention for
+;  read/write (AL=0 success, -1 error) and for opcode 2 (AL=0 = not ready):
+;  (?) check).
+;  Differences to MD131DRV: second info block (Data:0x8C, 113 bytes, with its
+;  own DST and defect list at Data:0x9C) and the dispatch table moved to
+;  Data:0xFD. The driver therefore serves units 1 and 2 (unit 3 would alias
+;  unit 2).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x02CF bytes, Data# 0x0105 bytes
+;
+;  PUBLIC SYMBOLS
+;    DSKIN_   Code+0000  Driver initialisation (called once): resets the
+;                           controller (OUT 0x13,0 / OUT 0x12,0 then a delay of
+;                           about 4*65536 loops), reads ports 0x13 and 0x10 to
+;                           clear pending state, installs the completion ISR
+;                           MDISR on interrupt line MDVECT via INTNIT (DL =
+;                           line, BX = handler). No parameters, returns with RET
+;    DSKDR_   Code+0023  Disk driver entry (impl guide p5-6): SI -> PDR
+;                           packet. Takes MUTEX, OUT 0x12,0x80, saves SP in
+;                           SAVESP, dispatches on OPCODE [SI] 0-3 through DSPTBL
+;                           (opcode >= 4 is ignored), then releases MUTEX
+;                           preserving AX and flags. Returns AL as described for
+;                           each opcode (0 read, 1 write: AL=0 ok; 2: AL=-1 and
+;                           DSTADR 0xE[SI] set, or AL=0 not ready; 3: AL=-1
+;                           ready, 0 not ready); unit numbers 1 and 2 (bit 1 of
+;                           1[SI] selects the second info block)
+;    MDVECT   Data+001A  Patch point: BYTE interrupt line number (0-7) used
+;                           for the controller completion interrupt, default 6;
+;                           passed to INTNIT in DL
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CONOUT#  Raw console output: char in CL
+;    DMS#     Display Message String: NUL-terminated text follows the
+;              CALL in-line
+;    GETSDS#  Set DS to the system data segment (needed by ISRs before
+;              touching system data)
+;    INTNIT#  NITCPS2: install ISR (BX) on 8259A request DL and unmask
+;              it
+;    SIGNAL#  Signal semaphore: BX=&semaphore; increments count, wakes
+;              longest waiter
+;    WAIT#    Wait on semaphore: BX=&semaphore; decrements count,
+;              blocks if count<0
+;==============================================================================
+	MODULE	"MD1013"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  MUTEX - semaphore guarding the driver: count word 1 (one request at a
+;  time), then the empty waiting-list head (two words pointing to themselves)
+;  - standard TurboDOS semaphore (WAIT#/SIGNAL#).
+;  DONESEM (Data:0x0006) - completion semaphore, count 0: SENDCMD waits on
+;  it, MDISR signals it; followed by its list head.
+;------------------------------------------------------------------------------
+MUTEX:
+	WORD	1			;0000
+D0002:
+	WORD	D0002,D0002		;0002
+DONESEM:
+	WORD	0			;0006
+D0008:
+	WORD	D0008,D0008		;0008
+
+;------------------------------------------------------------------------------
+;  Driver variables:
+;  SAVESP  word  SP at the time of dispatch (restored by FAIL to abandon a
+;  request).
+;  RETRYCT byte  commands left before recalibrate (initially 3, reloaded with
+;  5 by SENDADR).
+;  RESTRT  byte  recalibration rounds left (initially 1; set to 2 at the
+;  start of each read/write by SETUP).
+;  SECLFT  byte  sectors still to transfer.  CURSEC byte  current sector
+;  number within the head-track.
+;  DMAOFS word, DMASEG word  current DMA offset and segment (LES DI,[DMAOFS]
+;  loads both).
+;  STATUS  byte  status read from port 0x10 by the ISR (0 = command ok).
+;  CYLADR  word  (cylinder low byte, (head << 4) | cylinder high nibble) of
+;  the current head-track.
+;  DRVPRM  byte  drive parameter byte of the selected unit: bits 7-4 = number
+;  of heads - 1, bits 2-0 select the spare area start (see SPARE).
+;------------------------------------------------------------------------------
+SAVESP:
+	WORD	0			;000C
+RETRYCT:
+	BYTE	3			;000E
+RESTRT:
+	BYTE	1			;000F
+SECLFT:
+	BYTE	0			;0010
+CURSEC:
+	BYTE	0			;0011
+DMAOFS:
+	WORD	0			;0012
+DMASEG:
+	WORD	0			;0014
+STATUS:
+	BYTE	0			;0016
+CYLADR:
+	WORD	0			;0017
+DRVPRM:
+	BYTE	0			;0019
+
+;------------------------------------------------------------------------------
+;  MDVECT - interrupt line number for the controller (patch point), default
+;  6.
+;  INFOBLK (Data:0x001B) - controller 'info block' image, 0x71 = 113 bytes
+;  read from cylinder 0 / head 0 / sector 0 by LOADINF: +0 drive parameter
+;  byte (0xFF here = not loaded yet), +1..+0x0F = the disk specification
+;  table (DST, standard 11 bytes (impl p5-7) plus driver-specific bytes),
+;  +0x10 (DEFLST, 0x61 bytes) = defect list of 3-byte entries ending with a 0
+;  / >= 0x81 byte; the last byte is forced to 0xFF after loading. A byte
+;  checksum over all 113 bytes must be 0.
+;------------------------------------------------------------------------------
+MDVECT::
+	BYTE	6			;001A
+INFOBLK:
+	BYTE	0xFF			;001B
+	RES	0xF			;001C
+DEFLST:
+	RES	0x61			;002B
+
+;------------------------------------------------------------------------------
+;  INFOBL2 - second controller info block (113 bytes, same layout as INFOBLK:
+;  +0 parameter byte, 0xFF = not loaded; +1.. DST; DEFLS2 at +0x10 = defect
+;  list). Used for units with bit 1 set (unit 2).
+;------------------------------------------------------------------------------
+INFOBL2:
+	BYTE	0xFF			;008C
+	RES	0xF			;008D
+DEFLS2:
+	RES	0x61			;009C
+
+;------------------------------------------------------------------------------
+;  DSPTBL - dispatch table indexed by OPCODE*2: 0 RDOP, 1 WROP, 2 TYPEOP, 3
+;  SELUNIT.
+;------------------------------------------------------------------------------
+DSPTBL:
+	WORD	RDOP,WROP,TYPEOP,SELUNIT	;00FD
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  DSKIN_ - initialisation: reset controller, install the completion
+;  interrupt.
+;  ENTRY: none.  EXIT: all registers modified; interrupt line MDVECT enabled.
+;  CALLS: INTNIT (NITCPZ/NITCPS/FDBTDRV module: DL = line, BX = ISR).
+;------------------------------------------------------------------------------
+DSKIN_::
+	XOR	AL,AL			;0000  30 C0             controller reset: port 0x13 := 0
+	OUT	=0x13,AL		;0002  E6 13
+	NOP				;0004  90
+	NOP				;0005  90
+	OUT	=0x12,AL		;0006  E6 12             port 0x12 := 0
+	MOV	CX,=4			;0008  B9 04 00          delay 4 * 65536 loops
+L000B:
+	PUSH	CX			;000B  51
+	MOV	CX,=0			;000C  B9 00 00
+L000F:
+	LOOP	L000F			;000F  E2 FE
+	POP	CX			;0011  59
+	LOOP	L000B			;0012  E2 F7
+	IN	AL,=0x13		;0014  E4 13             read handshake port (clear)
+	IN	AL,=0x10		;0016  E4 10             read status port (clear pending)
+	MOV	BX,&MDISR		;0018  BB 9E 02          BX = completion ISR
+	MOV	DL,MDVECT		;001B  8A 16 1A 00       DL = interrupt line (patch point MDVECT)
+	CALL	INTNIT#			;001F  E8 00 00          unmask line, set vector
+	RET				;0022  C3
+
+;------------------------------------------------------------------------------
+;  DSKDR_ - disk driver entry (see public description).
+;  ENTRY: SI -> PDR (OPCODE 0[SI], unit 1[SI], TRACK 2[SI], SECTOR 4[SI],
+;  SECCNT 6[SI], BYTCNT 8[SI], DMAOFF 0xA[SI], DMABAS 0xC[SI], DSTADR
+;  0xE[SI], DST copy at 0x10[SI]).
+;  EXIT: AL result (flags preserved from the handler via PUSHF/POPF).
+;  CALLS: WAIT/SIGNAL on MUTEX, the opcode handler via DSPTBL.
+;------------------------------------------------------------------------------
+DSKDR_::
+	MOV	BX,&MUTEX		;0023  BB 00 00          BX = &MUTEX
+	CALL	WAIT#			;0026  E8 00 00          one request at a time
+	MOV	AL,=0x80		;0029  B0 80             buffer/control port := 0x80
+	OUT	=0x12,AL		;002B  E6 12
+	MOV	SAVESP,SP		;002D  89 26 0C 00       remember SP for FAIL
+	MOV	BL,[SI]			;0031  8A 1C             BL = OPCODE
+	CMP	BL,=4			;0033  80 FB 04          opcodes 0-3 only
+	JAE	L0040			;0036  73 08
+	MOV	BH,=0			;0038  B7 00
+	ADD	BX,BX			;003A  01 DB
+	CALLI	DSPTBL[BX]		;003C  FF 97 FD 00       call handler DSPTBL[opcode]
+L0040:
+	PUSH	AX			;0040  50                keep result and flags across SIGNAL
+	PUSHF				;0041  9C
+	MOV	BX,&MUTEX		;0042  BB 00 00          release MUTEX
+	CALL	SIGNAL#			;0045  E8 00 00          Signal semaphore: BX=&semaphore; increments count, wakes longest waiter
+	POPF				;0048  9D
+	POP	AX			;0049  58
+	RET				;004A  C3
+
+;------------------------------------------------------------------------------
+;  RDCMD - issue read-sector command 0x23 and wait for completion; on a
+;  non-zero status call RETRY and try again. EXIT: ZF=1 success.
+;------------------------------------------------------------------------------
+RDCMD:
+	MOV	AL,=0x23		;004B  B0 23             command 0x23 = read sector
+	CALL	SENDCMD			;004D  E8 3B 02          send and wait
+	JNE	L0053			;0050  75 01             status 0: done
+	RET				;0052  C3
+L0053:
+	CALL	RETRY			;0053  E8 4A 01          error: retry logic, then repeat
+	JMPS	RDCMD			;0056  EB F3
+
+;------------------------------------------------------------------------------
+;  RDOP - opcode 0: read SECCNT sectors. SETUP; then for each sector: SPARE
+;  (send address), RDCMD (controller reads the sector into its buffer), OUT
+;  0x12,0x80, INS CX = bytes per sector bytes from port 0x12 into ES:DI =
+;  DMAOFS/DMASEG, advance the DMA pointers, NXTSEC; loop while sectors
+;  remain. Returns AL = low byte of (128 << SECSIZ) arithmetic left in AL by
+;  SECBYTE, which is 0 for the usual sector sizes (so AL=0 = success) (as
+;  coded).
+;------------------------------------------------------------------------------
+RDOP:
+	CALL	SETUP			;0058  E8 5B 00          set up cylinder/head/sector/DMA
+RDLOOP:
+	CALL	SPARE			;005B  E8 C1 00          send address (with sparing)
+	CALL	RDCMD			;005E  E8 EA FF          read sector into controller buffer
+	MOV	AL,=0x80		;0061  B0 80             buffer control := 0x80
+	OUT	=0x12,AL		;0063  E6 12             (port 0x12 write)
+	CALL	SECBYTE			;0065  E8 AC 00          CX = bytes per sector
+	PUSH	DI			;0068  57
+	MOV	DX,=0x12		;0069  BA 12 00          DX = data-in port 0x12
+	LES	DI,DMAOFS		;006C  C4 3E 12 00       ES:DI = DMA address
+	CLD				;0070  FC
+	REP INS	BYTE			;0071  F3 6C             controller buffer -> memory
+	MOV	DMASEG,ES		;0073  8C 06 14 00       save advanced DMA segment
+	MOV	DMAOFS,DI		;0077  89 3E 12 00       save advanced DMA offset
+	POP	DI			;007B  5F
+	CALL	NXTSEC			;007C  E8 18 01          next sector
+	JNE	RDLOOP			;007F  75 DA             more sectors
+	RET				;0081  C3
+
+;------------------------------------------------------------------------------
+;  WROP - opcode 1: write SECCNT sectors. SETUP; for each sector: OUT
+;  0x12,0x80; OUTS CX bytes from ES:SI (DMAOFS/DMASEG) to port 0x11
+;  (controller buffer); SPARE (send address); WRCMD (command 0x22, retried
+;  via RETRY); NXTSEC; loop. AL = 0 on success.
+;------------------------------------------------------------------------------
+WROP:
+	CALL	SETUP			;0082  E8 31 00          set up request
+WRLOOP:
+	MOV	AL,=0x80		;0085  B0 80             buffer control := 0x80
+	OUT	=0x12,AL		;0087  E6 12
+	CALL	SECBYTE			;0089  E8 88 00          CX = bytes per sector
+	PUSH	SI			;008C  56
+	MOV	DX,=0x11		;008D  BA 11 00          DX = data-out port 0x11
+	LES	SI,DMAOFS		;0090  C4 36 12 00       ES:SI = DMA address
+	CLD				;0094  FC
+	REP ES OUTS	BYTE		;0095  26 F3 6E          memory -> controller buffer
+	MOV	DMASEG,ES		;0098  8C 06 14 00
+	MOV	DMAOFS,SI		;009C  89 36 12 00
+	POP	SI			;00A0  5E
+	CALL	SPARE			;00A1  E8 7B 00          send sector address
+WRCMD:
+	MOV	AL,=0x22		;00A4  B0 22             command 0x22 = write sector
+	CALL	SENDCMD			;00A6  E8 E2 01          send and wait
+	JE	WRNEXT			;00A9  74 05             status 0
+	CALL	RETRY			;00AB  E8 F2 00          error: retry logic
+	JMPS	WRCMD			;00AE  EB F4
+WRNEXT:
+	CALL	NXTSEC			;00B0  E8 E4 00          next sector
+	JNE	WRLOOP			;00B3  75 D0
+	RET				;00B5  C3
+
+;------------------------------------------------------------------------------
+;  SETUP - initialise a read/write request: RESTRT := 2. SETUP2 (Code:0x00BB)
+;  also serves as the re-start after recalibration: selects the unit
+;  (SELUNIT), copies SECTOR (low byte) -> CURSEC, SECCNT (low byte) ->
+;  SECLFT, DMAOFF/DMABAS -> DMAOFS/DMASEG; divides TRACK by the head count to
+;  get cylinder and head and packs them into CYLADR (low byte = cylinder low,
+;  high byte = head<<4 | cylinder bits 8-11).
+;  ENTRY: SI -> PDR.  EXIT: CYLADR, CURSEC, SECLFT, DMAOFS, DMASEG set.
+;------------------------------------------------------------------------------
+SETUP:
+	MOV	BYTE RESTRT,=2		;00B6  C6 06 0F 00 02    two rounds of retries
+SETUP2:
+	CALL	SELUNIT			;00BB  E8 1A 01          select unit, load info block
+	MOV	AL,4[SI]		;00BE  8A 44 04          starting sector (low byte)
+	MOV	CURSEC,AL		;00C1  A2 11 00
+	MOV	AL,6[SI]		;00C4  8A 44 06          sector count (low byte)
+	MOV	SECLFT,AL		;00C7  A2 10 00
+	MOV	BX,0xA[SI]		;00CA  8B 5C 0A          DMA offset
+	MOV	DMAOFS,BX		;00CD  89 1E 12 00
+	MOV	BX,0xC[SI]		;00D1  8B 5C 0C          DMA segment
+	MOV	DMASEG,BX		;00D4  89 1E 14 00
+	MOV	BX,2[SI]		;00D8  8B 5C 02          BX = TRACK (head-track number)
+	MOV	CX,BX			;00DB  89 D9
+	MOV	AL,DRVPRM		;00DD  A0 19 00          heads - 1 in the high nibble
+	AND	AL,=0xF0		;00E0  24 F0
+	ROR	AL,=4			;00E2  C0 C8 04          -> low nibble
+	INC	AL			;00E5  FE C0             AL = number of heads
+	MOV	DL,AL			;00E7  88 C2
+	MOV	DH,=0			;00E9  B6 00
+	MOV	BX,=0			;00EB  BB 00 00          BX = remainder (head)
+	MOV	AL,=0x10		;00EE  B0 10             16 bit long division CX / DX
+DIVLP:
+	SHL	CL,=1			;00F0  D0 E1             shift next dividend bit into BX
+	RCL	CH,=1			;00F2  D0 D5
+	ADC	BX,BX			;00F4  11 DB
+	SBB	BX,DX			;00F6  19 D3             trial subtract divisor
+	JAE	L00FE			;00F8  73 04
+	ADD	BX,DX			;00FA  01 D3
+	JMPS	L0100			;00FC  EB 02
+L00FE:
+	INC	CL			;00FE  FE C1             quotient bit = 1
+L0100:
+	DEC	AL			;0100  FE C8
+	JNE	DIVLP			;0102  75 EC
+	MOV	AL,BL			;0104  88 D8             AL = head
+	ROL	AL,=4			;0106  C0 C0 04          head into the high nibble
+	MOV	BX,CX			;0109  89 CB             BX = cylinder
+	OR	AL,BH			;010B  08 F8             add cylinder bits 8-11
+	MOV	BH,AL			;010D  88 C7
+	MOV	CYLADR,BX		;010F  89 1E 17 00       CYLADR = cyl low : head|cyl high
+	RET				;0113  C3
+
+;------------------------------------------------------------------------------
+;  SECBYTE - CX := 0x80 << SECSIZ (0x14[SI]) = bytes per sector; leaves the
+;  same value in AX (so AL is 0 unless SECSIZ=0).
+;------------------------------------------------------------------------------
+SECBYTE:
+	MOV	CL,0x14[SI]		;0114  8A 4C 14          SECSIZ code (DST copy)
+	MOV	AX,=0x80		;0117  B8 80 00          128 << SECSIZ
+	SHL	AX,CL			;011A  D3 E0
+	MOV	CX,AX			;011C  89 C1             CX = bytes per sector
+	RET				;011E  C3
+
+;------------------------------------------------------------------------------
+;  SPARE - send the address of the current sector to the controller,
+;  substituting a spare sector if the (sector, head, cylinder) is in the
+;  defect list DEFLST.
+;  Step 1: CH := spare start index from DRVPRM & 7 + 0x29 by rotating right
+;  through carry until a 1 bit falls out (values 20,10,21,5,22,11,23,1 for
+;  0..7; (?) meaning: first spare number).
+;  Step 2 (DEFLP): scan DEFLST (3-byte entries): entry byte-1 must equal
+;  CURSEC, entry bytes 1 and 2 must equal CYLADR high/low; a mismatch skips
+;  the entry and increments CH (spare number).  End of list (byte 0 or >=
+;  0x81) -> send the normal address.
+;  Step 3 (SPARLP, on a match): spare sector number CL = CH; address :=
+;  cylinder 0, head 1, sector CL, reduced by SECTRK (0x15[SI]) per head (the
+;  head field in DH is incremented by 0x10 for each SECTRK sectors).
+;  Step 4: SENDADR.
+;------------------------------------------------------------------------------
+SPARE:
+	MOV	AL,DRVPRM		;011F  A0 19 00          drive parameter byte
+	AND	AL,=7			;0122  24 07
+	ADD	AL,=0x29		;0124  04 29             spare start via rotate loop
+ROTLP:
+	RCR	AL,=1			;0126  D0 D8             rotate until a 1 falls out
+	JAE	ROTLP			;0128  73 FC
+	MOV	CH,AL			;012A  88 C5             CH = spare number counter
+	MOV	DX,&DEFLST		;012C  BA 2B 00          DX = defect list
+	MOV	AL,1[SI]		;012F  8A 44 01          unit number
+	AND	AL,=2			;0132  24 02             bit 1 = second drive
+	JE	L0139			;0134  74 03
+	MOV	DX,&DEFLS2		;0136  BA 9C 00          second defect list
+L0139:
+	MOV	BX,CYLADR		;0139  8B 1E 17 00       BX = CYLADR (cyl-lo, head|hi)
+	MOV	CL,CURSEC		;013D  8A 0E 11 00       CL = current sector
+	XCHG	DX,BX			;0141  87 D3             BX = list ptr, DX = address
+DEFLP:
+	MOV	AL,[BX]			;0143  8A 07             entry byte0 = sector + 1
+	DEC	AL			;0145  FE C8             end of list?
+	JS	SENDADR			;0147  78 35
+	CMP	AL,CL			;0149  38 C8             same sector?
+	JNE	L0177			;014B  75 2A
+	INC	BX			;014D  43
+	MOV	AL,DH			;014E  88 F0             compare head/cyl-high byte
+	CMP	AL,[BX]			;0150  3A 07
+	JNE	L0178			;0152  75 24
+	INC	BX			;0154  43
+	MOV	AL,DL			;0155  88 D0             compare cylinder low
+	CMP	AL,[BX]			;0157  3A 07
+	JNE	L0179			;0159  75 1E
+	MOV	DX,=0			;015B  BA 00 00          bad sector: spare in cylinder 0
+	MOV	DH,=0x10		;015E  B6 10             head 1
+	MOV	CL,CH			;0160  88 E9             CL = spare number
+SPARLP:
+	MOV	AL,0x15[SI]		;0162  8A 44 15          AL = SECTRK
+	DEC	AL			;0165  FE C8             SECTRK - 1 - spare
+	SUB	AL,CL			;0167  28 C8
+	JAE	SENDADR			;0169  73 13             fits on this head
+	NOT	AL			;016B  F6 D0             spare -= SECTRK
+	MOV	CL,AL			;016D  88 C1
+	MOV	AL,=0x10		;016F  B0 10             next head
+	ADD	AL,DH			;0171  00 F0
+	MOV	DH,AL			;0173  88 C6
+	JMPS	SPARLP			;0175  EB EB
+L0177:
+	INC	BX			;0177  43                skip to next 3-byte entry
+L0178:
+	INC	BX			;0178  43
+L0179:
+	INC	BX			;0179  43
+	INC	CH			;017A  FE C5             count the entries skipped
+	JMPS	DEFLP			;017C  EB C5
+
+;------------------------------------------------------------------------------
+;  SENDADR - send the 3 address bytes to the controller: 0x41 + CL (sector),
+;  BL (cylinder low), BH (head << 4 | cylinder high nibble). Reloads RETRYCT
+;  := 5.
+;  ENTRY: CL = sector, BX = (head<<4|cyl-high):cyl-low.  CALLS: OUTB.
+;------------------------------------------------------------------------------
+SENDADR:
+	XCHG	DX,BX			;017E  87 D3             BX = address, DX = list ptr
+	MOV	AL,=0x41		;0180  B0 41             address byte 0: 0x41 + sector
+	ADD	AL,CL			;0182  00 C8
+	CALL	OUTB			;0184  E8 31 01          send
+	MOV	AL,BL			;0187  88 D8             cylinder low
+	CALL	OUTB			;0189  E8 2C 01
+	MOV	AL,BH			;018C  88 F8             head<<4 | cylinder high
+	CALL	OUTB			;018E  E8 27 01
+	MOV	BYTE RETRYCT,=5		;0191  C6 06 0E 00 05    5 tries before recalibrate
+	RET				;0196  C3
+
+;------------------------------------------------------------------------------
+;  NXTSEC - next sector: CURSEC++, SECLFT--; returns ZF=1 when no sectors are
+;  left.
+;------------------------------------------------------------------------------
+NXTSEC:
+	INC	BYTE CURSEC		;0197  FE 06 11 00       next sector
+	DEC	BYTE SECLFT		;019B  FE 0E 10 00       one sector fewer
+	RET				;019F  C3
+
+;------------------------------------------------------------------------------
+;  RETRY - a controller command failed. If RETRYCT (5 tries) is not yet
+;  exhausted: ring the console bell (CONOUT 7) and return to the caller to
+;  re-issue the command. Otherwise count RESTRT down; when it reaches 0 ->
+;  FAIL; else send command 0x20 (recalibrate (?)), on error FAIL, re-run
+;  SETUP2 (restart the whole request) and ring the bell.
+;------------------------------------------------------------------------------
+RETRY:
+	DEC	BYTE RETRYCT		;01A0  FE 0E 0E 00       tries left?
+	JNE	BELL			;01A4  75 10             yes: beep and retry
+	DEC	BYTE RESTRT		;01A6  FE 0E 0F 00       recalibration rounds left?
+	JE	FAIL			;01AA  74 1D             none: give up
+	MOV	AL,=0x20		;01AC  B0 20             command 0x20 = recalibrate (?)
+	CALL	SENDCMD			;01AE  E8 DA 00
+	JNE	FAIL			;01B1  75 16             failed: give up
+	CALL	SETUP2			;01B3  E8 05 FF          restart request from the beginning
+BELL:
+	MOV	CL,=7			;01B6  B1 07             CL = BEL
+	JMP	CONOUT#			;01B8  E9 00 00          ring the bell and return
+
+;------------------------------------------------------------------------------
+;  TYPEOP - opcode 2: determine disk type. SELUNIT; if the unit is ready
+;  ((AL<>0): AL=-1) DSTADR 0xE[SI] := BX (= address of the DST inside
+;  INFOBLK, i.e. INFOBLK+1) else DSTADR := 0.
+;  EXIT: AL = -1 ready / 0 not ready (from SELUNIT).
+;------------------------------------------------------------------------------
+TYPEOP:
+	CALL	SELUNIT			;01BB  E8 1A 00          select unit, load info
+	OR	AL,AL			;01BE  08 C0             ready?
+	JNE	L01C5			;01C0  75 03
+	MOV	BX,=0			;01C2  BB 00 00          not ready: DSTADR = 0
+L01C5:
+	MOV	0xE[SI],BX		;01C5  89 5C 0E          DSTADR := address of DST
+	RET				;01C8  C3
+
+;------------------------------------------------------------------------------
+;  FAIL - unrecoverable error: SP := SAVESP (unwind to the dispatch level in
+;  DSKDR_), AL := 0xFF for opcode 2, otherwise AL := 0 (as coded, see module
+;  description), RET -> DSKDR_ epilogue (L0040).
+;------------------------------------------------------------------------------
+FAIL:
+	MOV	SP,SAVESP		;01C9  8B 26 0C 00       unwind to DSKDR_ level
+	CMP	BYTE [SI],=2		;01CD  80 3C 02          opcode 2?
+	JE	L01D5			;01D0  74 03
+	XOR	AL,AL			;01D2  30 C0             AL = 0
+	RET				;01D4  C3
+L01D5:
+	MOV	AL,=0xFF		;01D5  B0 FF             AL = -1
+	RET				;01D7  C3
+
+;------------------------------------------------------------------------------
+;  SELUNIT - opcode 3 handler and subroutine: select the unit in 1[SI] and
+;  make sure its info block is loaded.
+;  Unit 0 = print 'Hard Disk(S) De-Selected' (DMS) and send command 0x10
+;  (deselect). Otherwise send 0x10 | unit; if it fails AL=0 (not ready), RET.
+;  For a non-zero unit: if INFOBLK[0] is not 0xFF the block is already
+;  loaded: DRVPRM := INFOBLK[0]; AL := -1; BX := &INFOBLK+1 (DST); RET. If
+;  not loaded (LOADINF): command 0x20 (recalibrate), address 0x41,4,0
+;  (cylinder 4?) with command 0x21 (seek (?)), command 0x20, address
+;  (cylinder 0, head 0, sector 0), command 0x23 (read), then OUT 0x12,1 and
+;  read 0x71 bytes from port 0x12 into INFOBLK accumulating a checksum;
+;  forces the last byte to 0xFF; a non-zero checksum -> FAIL.
+;  EXIT: AL = -1 ready, 0 not ready (unit 0 -> 0); BX = DST address when
+;  ready; ZF/flags from OR AL,AL (not guaranteed).
+;------------------------------------------------------------------------------
+SELUNIT:
+	MOV	AL,1[SI]		;01D8  8A 44 01          unit number
+	OR	AL,AL			;01DB  08 C0
+	JNE	SELCMD			;01DD  75 1E
+	CALL	DMS#			;01DF  E8 00 00          inline message follows
+	BYTE	"Hard Disk(S) De-Selected\0"	;01E2 unit 0 = deselect hard disks
+	XOR	AL,AL			;01FB  30 C0
+SELCMD:
+	OR	AL,=0x10		;01FD  0C 10             command 0x10 + unit
+	CALL	SENDCMD			;01FF  E8 89 00          send and wait
+	JE	SELOK			;0202  74 03             ok
+	XOR	AL,AL			;0204  30 C0             unit not ready: AL = 0
+	RET				;0206  C3
+SELOK:
+	MOV	AL,1[SI]		;0207  8A 44 01          unit number
+	OR	AL,AL			;020A  08 C0
+	JNE	L020F			;020C  75 01
+	RET				;020E  C3
+L020F:
+	MOV	BX,&INFOBLK		;020F  BB 1B 00          BX = INFOBLK (first drive)
+	AND	AL,=2			;0212  24 02             bit 1: use second info block
+	JE	L0219			;0214  74 03
+	MOV	BX,&INFOBL2		;0216  BB 8C 00          BX = INFOBL2
+L0219:
+	MOV	AL,[BX]			;0219  8A 07             first byte = 0xFF: not loaded
+	INC	AL			;021B  FE C0
+	JE	LOADINF			;021D  74 0B
+	DEC	AL			;021F  FE C8
+SETPRM:
+	MOV	DRVPRM,AL		;0221  A2 19 00          current drive parameter byte
+	INC	BX			;0224  43                BX = DST
+	XOR	AL,AL			;0225  30 C0
+	DEC	AL			;0227  FE C8             AL = -1 ready
+	RET				;0229  C3
+LOADINF:
+	PUSH	BX			;022A  53                save INFOBLK pointer
+	MOV	AL,=0x20		;022B  B0 20             command 0x20 = recalibrate (?)
+	CALL	SENDCMD			;022D  E8 5B 00
+	JE	L0235			;0230  74 03
+	JMP	FAIL			;0232  E9 94 FF
+L0235:
+	MOV	DX,=4			;0235  BA 04 00          address: cylinder 4, head 0
+	MOV	CL,=0			;0238  B1 00             sector 0
+	CALL	SENDADR			;023A  E8 41 FF
+	MOV	AL,=0x21		;023D  B0 21             command 0x21 = seek (?)
+	CALL	SENDCMD			;023F  E8 49 00
+	JE	L0247			;0242  74 03
+	JMP	FAIL			;0244  E9 82 FF
+L0247:
+	MOV	AL,=0x20		;0247  B0 20             command 0x20 again
+	CALL	SENDCMD			;0249  E8 3F 00
+	JE	L0251			;024C  74 03
+	JMP	FAIL			;024E  E9 78 FF
+L0251:
+	MOV	DX,=0			;0251  BA 00 00          address 0/0/0
+	MOV	CL,=0			;0254  B1 00
+	MOV	BYTE RESTRT,=2		;0256  C6 06 0F 00 02    no second round while loading
+	CALL	SENDADR			;025B  E8 20 FF
+	CALL	RDCMD			;025E  E8 EA FD          command 0x23: read sector 0
+	POP	BX			;0261  5B
+	JE	L0267			;0262  74 03
+	JMP	FAIL			;0264  E9 62 FF
+L0267:
+	PUSH	BX			;0267  53                BX = INFOBLK
+	MOV	AL,=1			;0268  B0 01             buffer control := 1 (read from start)
+	OUT	=0x12,AL		;026A  E6 12
+	MOV	CX,=0x71		;026C  B9 71 00          0x71 bytes
+	MOV	DL,=0			;026F  B2 00             checksum
+L0271:
+	IN	AL,=0x12		;0271  E4 12             byte from controller buffer
+	MOV	[BX],AL			;0273  88 07             store in INFOBLK
+	ADD	DL,AL			;0275  00 C2             checksum += byte
+	INC	BX			;0277  43
+	LOOP	L0271			;0278  E2 F7
+	DEC	BX			;027A  4B                last byte := 0xFF (list terminator)
+	MOV	BYTE [BX],=0xFF		;027B  C6 07 FF
+	POP	BX			;027E  5B
+	OR	DL,DL			;027F  08 D2             checksum must be 0
+	JE	L0286			;0281  74 03
+	JMP	FAIL			;0283  E9 43 FF
+L0286:
+	MOV	AL,[BX]			;0286  8A 07             AL = parameter byte
+	JMP	SETPRM			;0288  E9 96 FF
+
+;------------------------------------------------------------------------------
+;  SENDCMD - send the command byte in AL to the controller and wait for its
+;  completion interrupt. Reads port 0x10 first (clear status), OUTB, WAIT on
+;  DONESEM; returns AL = STATUS, ZF=1 if the status is 0 (success).
+;  ENTRY: AL = command.  EXIT: AL = status, ZF=1 ok.  A busy timeout in OUTB
+;  goes straight to FAIL.
+;------------------------------------------------------------------------------
+SENDCMD:
+	PUSH	AX			;028B  50                read port 0x10 (clear status)
+	IN	AL,=0x10		;028C  E4 10
+	POP	AX			;028E  58
+	CALL	OUTB			;028F  E8 26 00          send command byte
+	MOV	BX,&DONESEM		;0292  BB 06 00          completion semaphore
+	CALL	WAIT#			;0295  E8 00 00          sleep until the interrupt
+	MOV	AL,STATUS		;0298  A0 16 00          status from the ISR
+	OR	AL,AL			;029B  08 C0             ZF=1 if status 0
+	RET				;029D  C3
+
+;------------------------------------------------------------------------------
+;  MDISR - completion interrupt service routine: PUSHA, PUSH DS, GETSDS,
+;  STATUS := IN 0x10; specific EOI to the 80186 on-chip interrupt controller
+;  (OUT 0xFF22, 0x000D: interrupt type 0x0D); SIGNAL DONESEM; POP DS, POPA,
+;  IRET.
+;------------------------------------------------------------------------------
+MDISR:
+	PUSHA				;029E  60                save all registers
+	PUSH	DS			;029F  1E
+	CALL	GETSDS#			;02A0  E8 00 00          DS := system data segment
+	IN	AL,=0x10		;02A3  E4 10             read status (acknowledge)
+	MOV	STATUS,AL		;02A5  A2 16 00          STATUS := status byte
+	MOV	AX,=0xD			;02A8  B8 0D 00          AX = interrupt type 0x0D
+	MOV	DX,=-0xDE		;02AB  BA 22 FF          DX = 0xFF22 (80186 EOI register)
+	OUT	DX,AX			;02AE  EF                specific EOI
+	MOV	BX,&DONESEM		;02AF  BB 06 00          wake SENDCMD
+	CALL	SIGNAL#			;02B2  E8 00 00          Signal semaphore: BX=&semaphore; increments count, wakes longest waiter
+	POP	DS			;02B5  1F
+	POPA				;02B6  61                restore registers
+	IRET				;02B7  CF
+
+;------------------------------------------------------------------------------
+;  OUTB - send byte AL to port 0x10 after waiting (up to 65536 polls) for bit
+;  0 of port 0x13 (busy) to clear; AL, CX preserved. A timeout jumps to FAIL
+;  (controller hung).
+;------------------------------------------------------------------------------
+OUTB:
+	PUSH	AX			;02B8  50                save AL and CX
+	PUSH	CX			;02B9  51
+	MOV	CX,=0			;02BA  B9 00 00          65536 polls
+OUTBWT:
+	IN	AL,=0x13		;02BD  E4 13             controller handshake port
+	AND	AL,=1			;02BF  24 01             bit 0 = busy
+	JE	L02CA			;02C1  74 07
+	LOOP	OUTBWT			;02C3  E2 F8             still busy
+	POP	CX			;02C5  59
+	POP	AX			;02C6  58
+	JMP	FAIL			;02C7  E9 FF FE          timeout: fail the request
+L02CA:
+	POP	CX			;02CA  59
+	POP	AX			;02CB  58
+	OUT	=0x10,AL		;02CC  E6 10             write byte to command port 0x10
+	RET				;02CE  C3
+
+	END

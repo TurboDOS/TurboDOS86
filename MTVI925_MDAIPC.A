@@ -1,0 +1,1116 @@
+;##############################################################################
+;  MEMBER MTVI925_MDAIPC   (source file MTVI925.O, module MDAIPC)
+;##############################################################################
+;==============================================================================
+;  MODULE MDAIPC - TeleVideo 925 terminal emulator on the IBM PC monochrome adapter (screen output side of the console)
+;------------------------------------------------------------------------------
+;  Monochrome-adapter variant of CDAIPC (module CTVI925_CDAIPC); read that
+;  module's notes for the architecture: SCREEN output entry, five 9-byte
+;  screen descriptors (SCRTAB; 0 = user line, 1-4 = screens/windows),
+;  pending-parameter handler chain, CTLTAB/CTLJMP control codes,
+;  ESCTAB/ESCJMP escape codes, protect mode, status line on line 25 with
+;  SLSAVE. Together with KBRIPC it forms the console driver for an IBM PC
+;  with an MDA (video RAM segment SCRSEG = 0xB000, CRTC ports 3B4/3B5, mode
+;  register 3B8). Names of the routines are kept identical to CDAIPC where
+;  the code is the same.
+;  Differences from CDAIPC: (1) No CGA snow handling: cells are stored with a
+;  plain STOSW, block moves use REP MOVSW/STOSW directly (no BEGBLK/ENDBLK
+;  blanking, no PUTCELL/GETCELL). (2) Attributes are monochrome: default 0x0F
+;  (bright white), normal video 7, reverse 0x70, underline 1, hidden 0, bit 3
+;  high intensity, bit 7 blink; blanks written by insert/delete/clear in some
+;  routines use the hard-coded 0x0F attribute (AX=0x0F20) and the status line
+;  is cleared with attribute 0x0F while its texts use attribute 0x70 (fixed;
+;  there is no DEFATT/SLNATT patch point). (3) The colour escapes ESC C n /
+;  ESC c n and the CURTYP bookkeeping are absent; ESC . n programs the cursor
+;  start/end lines (CURSHP) directly and ESC f does not hide the cursor. (4)
+;  Extra escapes: ESC _ (hidden), ESC l (underline), ESC m (normal), ESC `
+;  (NODIS: stop displaying characters; other control characters except ESC
+;  are ignored too, flag 0x80 in the descriptor) and ESC a (display on
+;  again); the status line shows ' NODIS ' for it. ESC q (blink off) also
+;  resets to normal video. (5) ESC O / ESC N write the mono mode register
+;  directly (0x21 off / 0x29 on). (6) The initial video mode set by BIOS is
+;  mode 2. (7) ESC P digit and ESC . digit are checked inline instead of with
+;  CHKDIG.
+;  SEQFL is at Data+2 here (it is Data+3 in the colour version).
+;  No manual covers this driver (the Implementor's Guide only specifies
+;  CONDR_, p5-3); descriptions are derived from the code.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0694 bytes, Data# 0x01D3 bytes
+;
+;  PUBLIC SYMBOLS
+;    SCREEN   Code+0000  Console output entry (called by KBRIPC CONDR_ for
+;                           DL=2 and DL=10): CL = character, SI/DI preserved,
+;                           returns AL=FF; serialised with SCRSEM
+;    SEQFL    Data+0002  Byte flag: FF while an escape sequence is
+;                           incomplete, else 0
+;    SCRSEG   Data+000F  Word: video RAM segment, 0xB000 for the monochrome
+;                           adapter (patch point)
+;    TABSIZ   Data+0011  Byte: tab stop width, default 8 (patch point)
+;    CURSOR   Data+0012  Byte: initial cursor type 0-4, default 2 (patch
+;                           point)
+;    SLFLAG   Data+0013  Byte: FF = display the status line at start (patch
+;                           point)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    KBDLOK#  KBRIPC: lock keyboard
+;    KBDULK#  KBRIPC: unlock keyboard
+;    SIGNAL#  Signal semaphore: BX=&semaphore; increments count, wakes
+;              longest waiter
+;    STOCIB#  KBRIPC: store char CL in the console input buffer (used
+;              for ESC ?/|/@ replies)
+;    WAIT#    Wait on semaphore: BX=&semaphore; decrements count,
+;              blocks if count<0
+;==============================================================================
+	MODULE	"MDAIPC"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+INITFL:
+	BYTE	0			;0000 INITFL: FF after first use
+KEYLCK:
+	BYTE	0			;0001 KEYLCK: FF while keyboard locked (ESC #)
+SEQFL::
+	BYTE	0			;0002
+CURSCR:
+	BYTE	1			;0003 CURSCR: current screen 0 = user line, 1-4
+SAVSCR:
+	BYTE	0			;0004 SAVSCR: screen to return to after a user-line message
+KERSI:
+	WORD	0			;0005  KERSI: kernel SI saved by SCREEN
+KERDI:
+	WORD	0			;0007  KERDI: kernel DI
+SCRSEM:
+	WORD	1			;0009  SCRSEM: mutex semaphore (count 1)
+D000B:
+	WORD	D000B,D000B		;000B
+SCRSEG::
+	WORD	0xB000			;000F  video RAM segment 0xB000 = monochrome adapter (patch point)
+TABSIZ::
+	BYTE	8			;0011 tab stop width 8 (patch point)
+CURSOR::
+	BYTE	2			;0012 initial cursor type 2 (patch point)
+SLFLAG::
+	BYTE	0xFF			;0013 FF: status line shown at start (patch point)
+
+;------------------------------------------------------------------------------
+;  SCRTAB - five 9-byte screen descriptors (+0 top row, +1 bottom row, +2
+;  attribute (0x0F), +3 row, +4 column, +5 temp, +6 pending handler, +8
+;  flags), see CDAIPC. Entry 0 = user line (row 24).
+;------------------------------------------------------------------------------
+SCRTAB:
+	BYTE	0x18,0x18,0x0F		;0014
+	WORD	0x18			;0017
+	BYTE	0			;0019
+	WORD	0			;001A
+	BYTE	0,0,0x17,0x0F		;001C
+	WORD	0			;0020
+	BYTE	0			;0022
+	WORD	0			;0023
+	BYTE	0,0,0x17,0x0F		;0025
+	WORD	0			;0029
+	BYTE	0			;002B
+	WORD	0			;002C
+	BYTE	0,0,0x17,0x0F		;002E
+	WORD	0			;0032
+	BYTE	0			;0034
+	WORD	0			;0035
+	BYTE	0,0,0x17,0x0F		;0037
+	WORD	0			;003B
+	BYTE	0			;003D
+	WORD	0			;003E
+	BYTE	0			;0040
+
+;------------------------------------------------------------------------------
+;  CTLTAB/CTLJMP - same control characters as CDAIPC (BEL BS HT LF VT FF CR
+;  SUB ESC RS).
+;------------------------------------------------------------------------------
+CTLTAB:
+	BYTE	7,8,9,0x0A,0x0B,0x0C,0x0D,0x1A	;0041
+	BYTE	0x1B,0x1E		;0049
+CTLJMP:
+	WORD	BEEP,DOBS,DOTAB,DOLF,DOUP,DOFF,DOCR,CLRWIN	;004B
+	WORD	DOESC,DOHOME		;005B
+
+;------------------------------------------------------------------------------
+;  ESCTAB/ESCJMP - 41 escape codes: = ESCEQ, * ESCRST, T CLREOL, Y CLREOS, E
+;  INSLIN, R DELLIN, Q INSCHR, W DELCHR, ) DIMON, ( DIMOFF, j REVON, k
+;  REVOFF, ^ BLNKON, _ HIDDEN, q BLNKOFF, l UNDERL, m NORMAL, & PROTON, '
+;  PROTOFF, + / ; CLRWIN, A ESCWIN, P ESCSCR, . ESCCUR, # KLOCK, " KUNLK, O
+;  VIDOFF, N VIDON, t CLREOLU, y CLREOSU, ` NODISP, a DISPON, U MONON, f
+;  ULINE, - ULSCRL, g SLOFF, h SLSHOW, ? REPCUR, | REPWIN, G ESCATT, @
+;  REPATT.
+;------------------------------------------------------------------------------
+ESCTAB:
+	BYTE	"=*TYERQW)(jk^_qlm&'+;AP.#\"ONty`aUf-gh?|G@"	;005F
+ESCJMP:
+	WORD	ESCEQ,ESCRST,CLREOL,CLREOS,INSLIN,DELLIN,INSCHR,DELCHR	;0088
+	WORD	DIMON,DIMOFF,REVON,REVOFF,BLNKON,HIDDEN,BLNKOFF,UNDERL	;0098
+	WORD	NORMAL,PROTON,PROTOFF,CLRWIN,CLRWIN,ESCWIN,ESCSCR,ESCCUR	;00A8
+	WORD	KLOCK,KUNLK,VIDOFF,VIDON,CLREOLU,CLREOSU,NODISP,DISPON	;00B8
+	WORD	MONON,ULINE,ULSCRL,SLOFF,SLSHOW,REPCUR,REPWIN,ESCATT	;00C8
+	WORD	REPATT			;00D8
+
+;------------------------------------------------------------------------------
+;  CURSHP - cursor types 0-4: (CRTC start,end) = (0x20 hidden), (0,0x0B),
+;  (0,0x0B), (0x0A,0x0B), (0x0A,0x0B).
+;------------------------------------------------------------------------------
+CURSHP:
+	WORD	0x20,0xB00,0xB00,0xB0A,0xB0A	;00DA
+
+;------------------------------------------------------------------------------
+;  SLON (+0xE4): FF while the status line is shown; SLPTR (+0xE5): far
+;  pointer offset 0xF00, SLSEG (+0xE7) segment; texts TXT* (+0xE9..); TXTNOD
+;  ' NODIS ' (+0x127); SLSAVE (+0x133, 0xA0 bytes) saves line 25.
+;------------------------------------------------------------------------------
+SLON:
+	BYTE	0			;00E4
+SLPTR:
+	WORD	0xF00			;00E5
+SLSEG:
+	WORD	0xB000			;00E7
+TXTSCR:
+	BYTE	" SCREEN=   "		;00E9
+TXTUL:
+	BYTE	0x55,0x4C		;00F4
+TXTROW:
+	BYTE	" ROW=   "		;00F6
+TXTCOL:
+	BYTE	" COLUMN=   "		;00FE
+TXTKEY:
+	BYTE	" KEYLOCK "		;0109
+TXTHI:
+	BYTE	" H.I. "		;0112
+TXTRV:
+	BYTE	" R.V. "		;0118
+TXTPRO:
+	BYTE	" PROTECT "		;011E
+TXTNOD:
+	BYTE	" NODIS "		;0127
+TXTVER:
+	BYTE	" V1B "			;012E
+SLSAVE:
+	RES	0xA0			;0133
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  SCREEN - console output entry (called by CONDR_ for DL=2 and DL=10).
+;  ENTRY: CL = character. EXIT: AL = FF, SI/DI preserved. Serialised by the
+;  semaphore SCRSEM (WAIT#/SIGNAL#); same structure as CDAIPC SCREEN.
+;------------------------------------------------------------------------------
+SCREEN::
+	PUSH	CX			;0000  51                lock the screen: only one process may update it
+	MOV	BX,&SCRSEM		;0001  BB 09 00          BX = &SCRSEM (mutex, initial count 1)
+	CALL	WAIT#			;0004  E8 00 00          wait for exclusive use
+	POP	CX			;0007  59
+	MOV	KERSI,SI		;0008  89 36 05 00       remember kernel's SI (process area)
+	MOV	KERDI,DI		;000C  89 3E 07 00       remember kernel's DI
+	CALL	SCRPUT			;0010  E8 13 00          process the character in CL
+	MOV	SI,KERSI		;0013  8B 36 05 00       restore kernel SI
+	MOV	DI,KERDI		;0017  8B 3E 07 00       restore kernel DI
+	PUSH	CX			;001B  51                keep char
+	MOV	BX,&SCRSEM		;001C  BB 09 00          BX = &SCRSEM
+	CALL	SIGNAL#			;001F  E8 00 00          release the screen
+	POP	CX			;0022  59
+	OR	AL,=0xFF		;0023  0C FF             AL = FF: character accepted (DL=10 protocol)
+	RET				;0025  C3
+
+;------------------------------------------------------------------------------
+;  SCRPUT - process one character (see CDAIPC). Differences: with NODIS
+;  (descriptor flag 0x80) set, every control char except ESC is ignored and
+;  printable chars are not displayed (but ESC sequences are still
+;  interpreted).
+;------------------------------------------------------------------------------
+SCRPUT:
+	CLD				;0026  FC                string operations count upward
+	CALL	SELSCRN			;0027  E8 C4 04          SI = &window state of current screen
+	TEST	BYTE INITFL,=0xFF	;002A  F6 06 00 00 FF    display initialised yet?
+	JNE	GOTCHR			;002F  75 0A             yes
+	PUSH	CX			;0031  51                first call: set video mode, clear screen
+	CALL	INITSCR			;0032  E8 07 05          INITSCR
+	POP	CX			;0035  59
+	OR	BYTE INITFL,=0xFF	;0036  80 0E 00 00 FF    INITFL = FF
+GOTCHR:
+	AND	CL,=0x7F		;003B  80 E1 7F          strip bit 7
+	JE	CTLRET			;003E  74 45             NUL: ignore
+	MOV	DX,3[SI]		;0040  8B 54 03          DX = cursor: DL = row, DH = column
+	MOV	AX,6[SI]		;0043  8B 44 06          AX = pending escape-sequence handler
+	MOV	WORD 6[SI],=0		;0046  C7 44 06 00 00    clear pending handler (it may set a new one)
+	OR	AX,AX			;004B  09 C0             handler pending?
+	JNE	PENDING			;004D  75 37             yes: it consumes this char as a parameter
+	TEST	BYTE 8[SI],=0x10	;004F  F6 44 08 10       monitor mode (ESC U) active?
+	JNE	MONMODE			;0053  75 35             yes: show control codes as characters
+	CMP	CL,=0x20		;0055  80 F9 20          printable?
+	JAE	L009C			;0058  73 42             yes: put on screen
+	CMP	CL,=0x1B		;005A  80 F9 1B          ESC sequences are always processed ...
+	JE	L0065			;005D  74 06
+	TEST	BYTE 8[SI],=0x80	;005F  F6 44 08 80       ... other control chars are ignored while NODIS (flag 0x80) is set
+	JNE	CTLRET			;0063  75 20
+L0065:
+	MOV	AX,DS			;0065  8C D8             control char: ES = DS
+	MOV	ES,AX			;0067  8E C0
+	MOV	DI,&CTLTAB		;0069  BF 41 00          DI = &CTLTAB (BEL BS HT LF VT FF CR SUB ESC RS)
+	MOV	AL,CL			;006C  88 C8             AL = char
+	MOV	CX,=0xA			;006E  B9 0A 00          10 control chars
+	REPNE SCAS	BYTE		;0071  F2 AE             look it up
+	JNE	CTLRET			;0073  75 10             not a control code we handle: ignore
+	MOV	BX,=9			;0075  BB 09 00          BX = 9
+	SUB	BX,CX			;0078  29 CB             BX = 9 - CX = index of the match
+	ADD	BX,BX			;007A  01 DB             index * 2 = word offset in CTLJMP
+	MOV	CL,AL			;007C  88 C1             CL = control char again
+	CALLI	CTLJMP[BX]		;007E  FF 97 4B 00       call the handler CTLJMP[index]
+	CALL	SETCUR			;0082  E8 29 00          then store cursor, update hardware cursor and status line
+CTLRET:
+	RET				;0085  C3
+PENDING:
+	CALLI	AX			;0086  FF D0             continue an ESC sequence with parameter in CL
+	JMPS	SETCUR			;0088  EB 24             then update cursor
+MONMODE:
+	CMP	CL,=0x1B		;008A  80 F9 1B          monitor mode: ESC?
+	JNE	MONESC			;008D  75 06             not ESC: possibly ESC X / ESC u ends monitor mode
+	OR	BYTE 8[SI],=0x20	;008F  80 4C 08 20       ESC seen in monitor mode: flag 0x20
+	JMPS	L009C			;0093  EB 07             show the ESC itself
+MONESC:
+	CALL	MONCHK			;0095  E8 C1 03          check for ESC X / ESC u (leave monitor mode)
+	AND	BYTE 8[SI],=0xDF	;0098  80 64 08 DF       clear flag 0x20
+L009C:
+	TEST	BYTE 8[SI],=0x80	;009C  F6 44 08 80       NODIS mode (ESC `): do not display, ignore char
+	JNE	L00DE			;00A0  75 3C
+	CALL	CALCADR			;00A2  E8 59 04          ES:DI = video cell of cursor
+	MOV	AH,2[SI]		;00A5  8A 64 02          AH = current attribute
+	MOV	AL,CL			;00A8  88 C8             AL = character
+	STOS	WORD			;00AA  AB                store the cell (no retrace wait on a mono adapter)
+	CALL	DOFF			;00AB  E8 84 00          advance cursor, wrap/scroll as needed
+
+;------------------------------------------------------------------------------
+;  SETCUR - store cursor, program CRTC regs 14/15 via port 3B4/3B5
+;  (monochrome adapter) except for the user line, update status row/column
+;  and SEQFL.
+;------------------------------------------------------------------------------
+SETCUR:
+	MOV	3[SI],DX		;00AE  89 54 03          save cursor position in window state
+	CMP	BYTE CURSCR,=0		;00B1  80 3E 03 00 00    user line (screen 0)?
+	JE	SLUPD			;00B6  74 20             yes: no hardware cursor
+	MOV	AL,=0x50		;00B8  B0 50             80 columns
+	MOV	CL,DL			;00BA  88 D1             CL = row
+	MUL	CL			;00BC  F6 E1             AX = row*80
+	MOV	CL,DH			;00BE  88 F1             CL = col
+	XOR	CH,CH			;00C0  30 ED             CX = col
+	ADD	AX,CX			;00C2  01 C8             AX = cell number
+	MOV	BX,AX			;00C4  89 C3             BX = cursor address
+	MOV	DX,=0x3B4		;00C6  BA B4 03          6845 CRTC index port 3B4 (monochrome adapter)
+	MOV	AL,=0x0E		;00C9  B0 0E             register 14: cursor address high
+	OUT	DX,AL			;00CB  EE                select
+	MOV	AL,BH			;00CC  88 F8             high byte
+	INC	DX			;00CE  42                data port
+	OUT	DX,AL			;00CF  EE                write
+	MOV	AL,=0x0F		;00D0  B0 0F             register 15: cursor address low
+	DEC	DX			;00D2  4A                index port
+	OUT	DX,AL			;00D3  EE                select
+	MOV	AL,BL			;00D4  88 D8             low byte
+	INC	DX			;00D6  42                data port
+	OUT	DX,AL			;00D7  EE                write
+SLUPD:
+	CALL	SLROWN			;00D8  E8 81 05          status line: show row
+	CALL	SLCOLN			;00DB  E8 8B 05          status line: show column
+L00DE:
+	TEST	WORD 6[SI],=-1		;00DE  F7 44 06 FF FF    escape sequence still pending?
+	MOV	AL,=0xFF		;00E3  B0 FF             SEQFL = FF if pending, else 0
+	JNE	L00E9			;00E5  75 02
+	XOR	AL,AL			;00E7  30 C0
+L00E9:
+	MOV	SEQFL,AL		;00E9  A2 02 00          publish sequence-pending flag
+	RET				;00EC  C3
+DOESC:
+	MOV	WORD 6[SI],&ESCSEQ	;00ED  C7 44 06 92 01    ESC: next char is the sequence code (handler ESCSEQ)
+	RET				;00F2  C3
+DOHOME:
+	MOV	DL,[SI]			;00F3  8A 14             RS (1Eh) = home: DL = first row of window
+	JMPS	COL0			;00F5  EB 0F
+DOCR:
+	CMP	BYTE CURSCR,=0		;00F7  80 3E 03 00 00    CR (0Dh)
+	JNE	COL0			;00FC  75 08             screens 1-4: just column 0
+	MOV	CL,SAVSCR		;00FE  8A 0E 04 00       CR on the user line: back to the screen saved by ESC f
+	CALL	SWSCR			;0102  E8 55 01          SWSCR switches screen and refreshes the status fields (no cursor shape restore here)
+	RET				;0105  C3
+COL0:
+	XOR	DH,DH			;0106  30 F6             column 0
+	JMPS	PRTADJ			;0108  EB 53             then skip protected cells
+DOBS:
+	DEC	DH			;010A  FE CE             BS: column--
+	CMP	DH,=0x50		;010C  80 FE 50          before column 0?
+	JB	UPCHK			;010F  72 10             no underflow: go check protect mode
+	MOV	DH,=0x4F		;0111  B6 4F             underflow: last column of the line above, continue as VT
+DOUP:
+	DEC	DL			;0113  FE CA             VT (0Bh) cursor up: row--
+	CMP	DL,[SI]			;0115  3A 14             above window top?
+	JB	L011E			;0117  72 05
+	CMP	DL,1[SI]		;0119  3A 54 01          beyond bottom?
+	JBE	UPCHK			;011C  76 03             inside window
+L011E:
+	MOV	DL,1[SI]		;011E  8A 54 01          wrap to window bottom
+UPCHK:
+	TEST	BYTE 8[SI],=2		;0121  F6 44 08 02       protect mode?
+	JE	L0131			;0125  74 0A             no
+	CALL	CALCADR			;0127  E8 D4 03          cell address
+	ES TEST	BYTE 1[DI],=8		;012A  26 F6 45 01 08    cell attribute: bit 3 = unprotected (high intensity)
+	JE	DOBS			;012F  74 D9             protected cell: keep moving back
+L0131:
+	RET				;0131  C3
+DOFF:
+	INC	DH			;0132  FE C6             FF (0Ch) cursor right (also used after each displayed char): column++
+	CMP	DH,=0x50		;0134  80 FE 50          past column 79?
+	JB	PRTADJ			;0137  72 24             no
+	XOR	DH,DH			;0139  30 F6             wrap to column 0
+	CMP	BYTE CURSCR,=0		;013B  80 3E 03 00 00    user line (screen 0)?
+	JNE	DOLF			;0140  75 0C             no: next row (LF logic)
+	TEST	BYTE 8[SI],=0x40	;0142  F6 44 08 40       user line scroll mode (ESC -)?
+	JE	L014B			;0146  74 03             no
+	CALL	DELCHR			;0148  E8 65 02          yes: delete first char of the line (shift left)
+L014B:
+	MOV	DH,=0x4F		;014B  B6 4F             stay at the last column
+	RET				;014D  C3
+DOLF:
+	INC	DL			;014E  FE C2             LF (0Ah) cursor down: row++
+	CMP	DL,1[SI]		;0150  3A 54 01          below window bottom?
+	JBE	PRTADJ			;0153  76 08             no
+	TEST	BYTE 8[SI],=2		;0155  F6 44 08 02       protect mode: wrap to window top instead of scrolling
+	JE	SCRLUP			;0159  74 13
+	MOV	DL,[SI]			;015B  8A 14             top row
+PRTADJ:
+	TEST	BYTE 8[SI],=2		;015D  F6 44 08 02       protect mode?
+	JE	L016D			;0161  74 0A             no
+	CALL	CALCADR			;0163  E8 98 03          cell address of cursor
+	ES TEST	BYTE 1[DI],=8		;0166  26 F6 45 01 08    cell attribute bit 3 (unprotected) set?
+	JE	DOFF			;016B  74 C5             protected: step on
+L016D:
+	RET				;016D  C3
+SCRLUP:
+	DEC	DL			;016E  FE CA             scroll window up: row = bottom
+	PUSH	DX			;0170  52                save
+	XOR	DH,DH			;0171  30 F6             column 0, row = window top
+	MOV	DL,[SI]			;0173  8A 14
+	CALL	DELLIN			;0175  E8 F0 01          delete top line (shifts window up, clears bottom)
+	POP	DX			;0178  5A                cursor stays at bottom row
+	RET				;0179  C3
+DOTAB:
+	MOV	AL,DH			;017A  88 F0             HT (09h): column to next tab stop
+	XOR	AH,AH			;017C  30 E4             AX = column
+	MOV	CL,TABSIZ		;017E  8A 0E 11 00       CL = TABSIZ
+	DIV	CL			;0182  F6 F1             AH = column mod tab size
+	MOV	AL,TABSIZ		;0184  A0 11 00          AL = tab size
+	SUB	AL,AH			;0187  28 E0             AL = distance to next stop
+	ADD	AL,DH			;0189  00 F0             new column
+	CMP	AL,=0x50		;018B  3C 50             stay if past column 79
+	JAE	L0191			;018D  73 02
+	MOV	DH,AL			;018F  88 C6             set column
+L0191:
+	RET				;0191  C3
+
+;------------------------------------------------------------------------------
+;  ESCSEQ - second char of an ESC sequence: search ESCTAB (41 entries) and
+;  jump through ESCJMP.
+;------------------------------------------------------------------------------
+ESCSEQ:
+	MOV	AX,DS			;0192  8C D8             second char of ESC sequence: ES = DS
+	MOV	ES,AX			;0194  8E C0
+	MOV	DI,&ESCTAB		;0196  BF 5F 00          DI = &ESCTAB
+	MOV	AL,CL			;0199  88 C8             AL = final char
+	MOV	CX,=0x29		;019B  B9 29 00
+	REPNE SCAS	BYTE		;019E  F2 AE             look up
+	JNE	L01AF			;01A0  75 0D             unknown: ignore
+	MOV	BX,=0x28		;01A2  BB 28 00
+	SUB	BX,CX			;01A5  29 CB
+	ADD	BX,BX			;01A7  01 DB             *2
+	MOV	CL,AL			;01A9  88 C1             CL = char
+	JMPI	ESCJMP[BX]		;01AB  FF A7 88 00       jump to ESCJMP[index]
+L01AF:
+	RET				;01AF  C3
+ESCEQ:
+	MOV	WORD 6[SI],&EQROW	;01B0  C7 44 06 B6 01    ESC = row col (cursor address); expect row next
+	RET				;01B5  C3
+EQROW:
+	MOV	CH,1[SI]		;01B6  8A 6C 01          ESC =: row parameter; CH = window height
+	SUB	CH,[SI]			;01B9  2A 2C
+	INC	CH			;01BB  FE C5
+	CALL	CHKROW			;01BD  E8 E6 00          CL-0x20, error if >= height
+	JB	L01CC			;01C0  72 0A
+	ADD	CL,[SI]			;01C2  02 0C             row + window top
+	MOV	5[SI],CL		;01C4  88 4C 05          remember in 5[SI]
+	MOV	WORD 6[SI],&EQCOL	;01C7  C7 44 06 CD 01    expect column next
+L01CC:
+	RET				;01CC  C3
+EQCOL:
+	MOV	CH,=0x50		;01CD  B5 50             column parameter: max 80
+	CALL	CHKROW			;01CF  E8 D4 00          CL-0x20, error if >= 80
+	JB	L01CC			;01D2  72 F8
+	MOV	DH,CL			;01D4  88 CE             DH = column
+	MOV	DL,5[SI]		;01D6  8A 54 05          DL = row
+	JMP	PRTADJ			;01D9  E9 81 FF          set cursor, skip protected cells
+ESCWIN:
+	MOV	WORD 6[SI],&WINTOP	;01DC  C7 44 06 E2 01    ESC A: define window (screen part): expect first row
+	RET				;01E1  C3
+WINTOP:
+	MOV	CH,=0x18		;01E2  B5 18             first row parameter (0..23)
+	CALL	CHKROW			;01E4  E8 BF 00          CL-0x20, error if > 24
+	JB	L01F1			;01E7  72 08
+	MOV	5[SI],CL		;01E9  88 4C 05          remember in 5[SI]
+	MOV	WORD 6[SI],&WINBOT	;01EC  C7 44 06 F2 01    expect last row
+L01F1:
+	RET				;01F1  C3
+WINBOT:
+	MOV	CH,=0x18		;01F2  B5 18             last row parameter
+	CALL	CHKROW			;01F4  E8 AF 00          range check
+	JB	L020A			;01F7  72 11
+	CMP	CL,5[SI]		;01F9  3A 4C 05          must be >= first row
+	JB	L020A			;01FC  72 0C
+	MOV	1[SI],CL		;01FE  88 4C 01          window bottom
+	MOV	AL,5[SI]		;0201  8A 44 05          window top
+	MOV	[SI],AL			;0204  88 04
+	XOR	DH,DH			;0206  30 F6             cursor to window home
+	MOV	DL,AL			;0208  88 C2
+L020A:
+	RET				;020A  C3
+ESCATT:
+	MOV	WORD 6[SI],&ATTPRM	;020B  C7 44 06 11 02    ESC G: next char = raw attribute byte
+	RET				;0210  C3
+ATTPRM:
+	MOV	2[SI],CL		;0211  88 4C 02          attribute parameter
+	RET				;0214  C3
+REPCUR:
+	MOV	AL,DL			;0215  88 D0             ESC ?: report cursor address; row relative to window
+	SUB	AL,[SI]			;0217  2A 04
+	ADD	AL,=0x20		;0219  04 20             +0x20
+	CALL	PUTKEY			;021B  E8 17 00          queue row char
+	MOV	AL,DH			;021E  88 F0             column
+	ADD	AL,=0x20		;0220  04 20             +0x20
+	JMPS	PUTKEY			;0222  EB 11             queue column char
+REPWIN:
+	MOV	AL,[SI]			;0224  8A 04             ESC |: report window rows (top and bottom)
+	ADD	AL,=0x20		;0226  04 20             top
+	CALL	PUTKEY			;0228  E8 0A 00          +0x20
+	MOV	AL,1[SI]		;022B  8A 44 01          bottom
+	ADD	AL,=0x20		;022E  04 20             +0x20
+	JMPS	PUTKEY			;0230  EB 03
+REPATT:
+	MOV	AL,2[SI]		;0232  8A 44 02          ESC @: report current attribute byte
+PUTKEY:
+	PUSH	DX			;0235  52                PUTKEY: put reply char in console input buffer
+	PUSH	SI			;0236  56
+	MOV	SI,KERSI		;0237  8B 36 05 00       kernel SI for STOCIB
+	MOV	CL,AL			;023B  88 C1             CL = char
+	CALL	STOCIB#			;023D  E8 00 00          STOCIB: append to the console input buffer
+	POP	SI			;0240  5E
+	POP	DX			;0241  5A
+	RET				;0242  C3
+ESCSCR:
+	MOV	WORD 6[SI],&SCRPRM	;0243  C7 44 06 49 02    ESC P: select screen n (0 = user line, 1-4): expect digit
+	RET				;0248  C3
+SCRPRM:
+	CMP	BYTE CURSCR,=0		;0249  80 3E 03 00 00    ESC P parameter: screen number digit
+	JE	L0276			;024E  74 26             ignore while on the user line
+	SUB	CL,=0x30		;0250  80 E9 30          CL = digit value
+	JB	L0276			;0253  72 21             below '0': ignore
+	CMP	CL,=5			;0255  80 F9 05          only 0..4 allowed
+	JAE	L0276			;0258  73 1C
+SWSCR:
+	MOV	CURSCR,CL		;025A  88 0E 03 00       CURSCR = screen number CL
+	CALL	SELSCRN			;025E  E8 8D 02          SI = its descriptor (initialised at first use)
+	CALL	SLSCRN			;0261  E8 E2 03          status line: screen id
+	CALL	SLKEY			;0264  E8 70 03          status line: KEYLOCK field
+	CALL	SLHI			;0267  E8 82 03          status line: H.I. field
+	CALL	SLRV			;026A  E8 93 03          status line: R.V. field
+	CALL	SLPROT			;026D  E8 A4 03          status line: PROTECT field
+	CALL	SLNDIS			;0270  E8 B5 03          status line: NODIS field
+	MOV	DX,3[SI]		;0273  8B 54 03          DX = that screen's cursor
+L0276:
+	RET				;0276  C3
+ESCCUR:
+	MOV	WORD 6[SI],&CURPRM	;0277  C7 44 06 7D 02    ESC . n: expect a digit (also on the user line here)
+	RET				;027C  C3
+
+;------------------------------------------------------------------------------
+;  CURPRM - ESC . n: digit '0'..'4' selects the cursor type; programs CRTC
+;  regs 10/11 (3B4/3B5) from CURSHP directly. Also used by INITSCR with
+;  CURSOR+0x30.
+;------------------------------------------------------------------------------
+CURPRM:
+	SUB	CL,=0x30		;027D  80 E9 30          cursor type parameter: CL = digit
+	JB	L02A5			;0280  72 23             not a digit: ignore
+	CMP	CL,=5			;0282  80 F9 05          only 0..4
+	JAE	L02A5			;0285  73 1E
+	MOV	BL,CL			;0287  88 CB             word index into CURSHP
+	XOR	BH,BH			;0289  30 FF
+	ADD	BX,BX			;028B  01 DB             word index
+	PUSH	DX			;028D  52
+	MOV	DX,=0x3B4		;028E  BA B4 03          6845 CRTC index port 3B4
+	MOV	AL,=0x0A		;0291  B0 0A             register 10: cursor start line
+	OUT	DX,AL			;0293  EE
+	MOV	AL,CURSHP[BX]		;0294  8A 87 DA 00       start line from CURSHP
+	INC	DX			;0298  42                data port
+	OUT	DX,AL			;0299  EE
+	MOV	AL,=0x0B		;029A  B0 0B             register 11: cursor end line
+	DEC	DX			;029C  4A                index
+	OUT	DX,AL			;029D  EE
+	MOV	AL,CURSHP+1[BX]		;029E  8A 87 DB 00       end line from CURSHP+1
+	INC	DX			;02A2  42                data port
+	OUT	DX,AL			;02A3  EE
+	POP	DX			;02A4  5A
+L02A5:
+	RET				;02A5  C3
+CHKROW:
+	SUB	CL,=0x20		;02A6  80 E9 20          ESC parameter check: CL = CL-0x20, CF=1 if CL >= CH (error)
+	JB	L02AE			;02A9  72 03
+	CMP	CL,CH			;02AB  38 E9
+	CMC				;02AD  F5
+L02AE:
+	RET				;02AE  C3
+ESCRST:
+	AND	BYTE 8[SI],=0xFD	;02AF  80 64 08 FD       ESC *: protect mode off, attribute reset, then clear window
+	MOV	BYTE 2[SI],=0x0F	;02B3  C6 44 02 0F       default attribute 0x0F (bright, normal video)
+	CALL	SLHI			;02B7  E8 32 03          status: high intensity
+	CALL	SLRV			;02BA  E8 43 03          status: reverse
+	CALL	SLPROT			;02BD  E8 54 03          status: protect
+CLRWIN:
+	XOR	DH,DH			;02C0  30 F6             ESC + / ESC ; / SUB: clear window from its top-left
+	MOV	DL,[SI]			;02C2  8A 14             DL = window top row
+	MOV	AL,=0x50		;02C4  B0 50             80 columns
+	MOV	CL,1[SI]		;02C6  8A 4C 01          rows in window
+	SUB	CL,[SI]			;02C9  2A 0C
+	INC	CL			;02CB  FE C1
+	MUL	CL			;02CD  F6 E1             cells = rows*80
+	MOV	CX,AX			;02CF  89 C1             CX = cell count
+	JMPS	CLRCEL			;02D1  EB 41             clear CX cells at DX
+CLREOSU:
+	TEST	BYTE 8[SI],=2		;02D3  F6 44 08 02       ESC y: clear to end of window, ignoring protection
+	JE	CLREOS			;02D7  74 0C             protect on?
+	AND	BYTE 8[SI],=0xFD	;02D9  80 64 08 FD       temporarily off
+	CALL	CLREOS			;02DD  E8 05 00          clear
+	OR	BYTE 8[SI],=2		;02E0  80 4C 08 02       protect back on
+	RET				;02E4  C3
+CLREOS:
+	MOV	CL,1[SI]		;02E5  8A 4C 01          ESC Y: clear from cursor to end of window (protected cells kept)
+	SUB	CL,DL			;02E8  28 D1             CL = rows below the cursor row
+	MOV	AL,=0x50		;02EA  B0 50             AL = 80 columns
+	MUL	CL			;02EC  F6 E1             AX = cells in those rows
+	MOV	CL,=0x50		;02EE  B1 50             add the rest of the cursor row: 80 - column
+	SUB	CL,DH			;02F0  28 F1             + (80 - col)
+	XOR	CH,CH			;02F2  30 ED
+	ADD	AX,CX			;02F4  01 C8             AX = total cells
+	MOV	CX,AX			;02F6  89 C1             CX = cell count
+	JMPS	CLRCEL			;02F8  EB 1A
+CLREOLU:
+	TEST	BYTE 8[SI],=2		;02FA  F6 44 08 02       ESC t: clear to end of line, ignoring protection
+	JE	CLREOL			;02FE  74 0C
+	AND	BYTE 8[SI],=0xFD	;0300  80 64 08 FD
+	CALL	CLREOL			;0304  E8 05 00
+	OR	BYTE 8[SI],=2		;0307  80 4C 08 02
+	RET				;030B  C3
+CLREOL:
+	MOV	CL,=0x50		;030C  B1 50             ESC T: clear to end of line (protected cells kept)
+	SUB	CL,DH			;030E  28 F1             CX = 80 - column
+	XOR	CH,CH			;0310  30 ED
+	JMPS	CLRCEL			;0312  EB 00
+CLRCEL:
+	CALL	CALCADR			;0314  E8 E7 01          CLRCEL: clear CX cells starting at cursor
+	TEST	BYTE 8[SI],=2		;0317  F6 44 08 02       protect mode?
+	JNE	L0325			;031B  75 08             yes: cell by cell
+	MOV	AH,2[SI]		;031D  8A 64 02          AH = attribute
+	MOV	AL,=0x20		;0320  B0 20
+	REP STOS	WORD		;0322  F3 AB
+	RET				;0324  C3
+L0325:
+	PUSH	SI			;0325  56                clear only unprotected cells: SI = ES:DI
+	MOV	SI,DI			;0326  89 FE
+	PUSH	DS			;0328  1E
+	MOV	AX,ES			;0329  8C C0
+	MOV	DS,AX			;032B  8E D8             DS:SI = video cells
+	MOV	BX,=0x820		;032D  BB 20 08
+L0330:
+	LODS	WORD			;0330  AD
+	TEST	BH,AH			;0331  84 FC             cell unprotected (bit 3 set)?
+	JE	L0337			;0333  74 02
+	MOV	AL,BL			;0335  88 D8
+L0337:
+	STOS	WORD			;0337  AB
+	LOOP	L0330			;0338  E2 F6
+	POP	DS			;033A  1F
+	POP	SI			;033B  5E
+	JMP	PRTADJ			;033C  E9 1E FE          cursor skips protected cells
+INSLIN:
+	XOR	DH,DH			;033F  30 F6             ESC E: insert line at cursor row (window below moves down); column := 0
+	MOV	CL,1[SI]		;0341  8A 4C 01          CL = bottom row of window
+	SUB	CL,DL			;0344  28 D1             CL = rows below the cursor row
+	JE	L0365			;0346  74 1D             no rows: skip the move
+	MOV	AL,=0x50		;0348  B0 50             AL = 80 columns
+	MUL	CL			;034A  F6 E1             AX = cells in those rows
+	MOV	CX,AX			;034C  89 C1             CX = words to move
+	PUSH	DX			;034E  52                save cursor
+	MOV	DH,=0x50		;034F  B6 50             DH = 80
+	DEC	DH			;0351  FE CE             DH = 79 (last column)
+	MOV	DL,1[SI]		;0353  8A 54 01          DL = bottom row of the window
+	CALL	CALCADR			;0356  E8 A5 01          ES:DI = last cell of the window
+	PUSH	SI			;0359  56                save kernel SI register
+	MOV	SI,DI			;035A  89 FE             SI = DI - one line (source of the move)
+	SUB	SI,=0xA0		;035C  81 EE A0 00
+	CALL	MOVBACK			;0360  E8 77 01          copy backwards CX words
+	POP	SI			;0363  5E
+	POP	DX			;0364  5A
+L0365:
+	JMP	CLREOLU			;0365  E9 92 FF          then clear the current line
+DELLIN:
+	PUSH	DX			;0368  52                ESC R: delete line at cursor row (window below moves up), cursor kept
+	XOR	DH,DH			;0369  30 F6             column 0
+	MOV	CL,1[SI]		;036B  8A 4C 01          CL = bottom row of window
+	SUB	CL,DL			;036E  28 D1             CL = rows below the cursor row
+	JE	L0386			;0370  74 14             no rows: skip the move
+	MOV	AL,=0x50		;0372  B0 50             AL = 80
+	MUL	CL			;0374  F6 E1             AX = cells in those rows
+	MOV	CX,AX			;0376  89 C1             CX = words to move
+	CALL	CALCADR			;0378  E8 83 01          ES:DI = start of the cursor row
+	PUSH	SI			;037B  56                save SI
+	MOV	SI,DI			;037C  89 FE             SI = DI + one line (source)
+	ADD	SI,=0xA0		;037E  81 C6 A0 00
+	CALL	MOVFWD			;0382  E8 60 01          copy forward CX words
+	POP	SI			;0385  5E
+L0386:
+	XOR	DH,DH			;0386  30 F6
+	MOV	DL,1[SI]		;0388  8A 54 01          DL = bottom row
+	CALL	CLREOLU			;038B  E8 6C FF          clear it
+	POP	DX			;038E  5A
+	RET				;038F  C3
+INSCHR:
+	PUSH	DX			;0390  52                ESC Q: insert char at cursor (rest of line moves right)
+	MOV	CX,=0x4F		;0391  B9 4F 00          CX = 79
+	SUB	CL,DH			;0394  28 F1             CX = chars right of the cursor
+	JE	L03A7			;0396  74 0F             none: skip the move
+	MOV	DH,=0x4F		;0398  B6 4F             DH = last column
+	CALL	CALCADR			;039A  E8 61 01          ES:DI = last cell of the line
+	PUSH	SI			;039D  56                save SI
+	MOV	SI,DI			;039E  89 FE             SI = DI - one cell (source)
+	SUB	SI,=2			;03A0  83 EE 02
+	CALL	MOVBACK			;03A3  E8 34 01          copy backwards CX words
+	POP	SI			;03A6  5E
+L03A7:
+	POP	DX			;03A7  5A
+	CALL	CALCADR			;03A8  E8 53 01          ES:DI = cell under the cursor
+	MOV	AX,=0xF20		;03AB  B8 20 0F          AX = blank, attribute 0x0F (hard-coded)
+	STOS	WORD			;03AE  AB
+	RET				;03AF  C3
+DELCHR:
+	PUSH	DX			;03B0  52                ESC W: delete char at cursor (rest of line moves left)
+	MOV	CX,=0x4F		;03B1  B9 4F 00          CX = 79
+	SUB	CL,DH			;03B4  28 F1             CX = chars right of the cursor
+	JE	L03C5			;03B6  74 0D             none: skip the move
+	CALL	CALCADR			;03B8  E8 43 01          ES:DI = cursor cell
+	PUSH	SI			;03BB  56                save SI
+	MOV	SI,DI			;03BC  89 FE             SI = DI + one cell (source)
+	ADD	SI,=2			;03BE  83 C6 02
+	CALL	MOVFWD			;03C1  E8 21 01          copy forward CX words
+	POP	SI			;03C4  5E
+L03C5:
+	MOV	DH,=0x4F		;03C5  B6 4F
+	CALL	CALCADR			;03C7  E8 34 01
+	MOV	AX,=0xF20		;03CA  B8 20 0F          blank with attribute 0x0F (hard-coded)
+	STOS	WORD			;03CD  AB
+	POP	DX			;03CE  5A
+	RET				;03CF  C3
+DIMON:
+	AND	BYTE 2[SI],=0xF7	;03D0  80 64 02 F7       ESC ): half intensity on (clear bit 3)
+	JMPS	L03DA			;03D4  EB 04
+DIMOFF:
+	OR	BYTE 2[SI],=8		;03D6  80 4C 02 08       ESC (: high intensity on (set bit 3)
+L03DA:
+	JMP	SLHI			;03DA  E9 0F 02          update status field
+
+;------------------------------------------------------------------------------
+;  REVON - ESC j: reverse video (attribute low bits = 0x70) via SETATT;
+;  REVOFF - ESC k: normal video (7); NORMAL - ESC m (attribute 7, no status
+;  update); HIDDEN - ESC _ (attribute 0); UNDERL - ESC l (attribute 1).
+;  SETATT merges AL into the attribute keeping bits 3 (intensity) and 7
+;  (blink).
+;------------------------------------------------------------------------------
+REVON:
+	MOV	AL,=0x70		;03DD  B0 70             ESC j: reverse video: AL = 0x70 (black on white)
+	CALL	SETATT			;03DF  E8 14 00          SETATT: merge into attribute (keeps intensity/blink bits)
+	JMPS	L03E7			;03E2  EB 03             update R.V. field
+REVOFF:
+	CALL	NORMAL			;03E4  E8 03 00          ESC k: normal video (attribute 7)
+L03E7:
+	JMP	SLRV			;03E7  E9 16 02
+NORMAL:
+	MOV	AL,=7			;03EA  B0 07             AL = 7: normal video
+	JMPS	SETATT			;03EC  EB 08
+HIDDEN:
+	XOR	AL,AL			;03EE  30 C0             ESC _: hidden (attribute 0: black on black)
+	JMPS	SETATT			;03F0  EB 04
+UNDERL:
+	MOV	AL,=1			;03F2  B0 01             ESC l: underline (attribute 1)
+	JMPS	SETATT			;03F4  EB 00
+SETATT:
+	AND	BYTE 2[SI],=0x88	;03F6  80 64 02 88       keep only high intensity (bit 3) and blink (bit 7)
+	OR	2[SI],AL		;03FA  08 44 02
+	RET				;03FD  C3
+BLNKON:
+	OR	BYTE 2[SI],=0x80	;03FE  80 4C 02 80       ESC ^: blink on
+	RET				;0402  C3
+BLNKOFF:
+	AND	BYTE 2[SI],=0x7F	;0403  80 64 02 7F       ESC q: blink off ...
+	JMPS	REVOFF			;0407  EB DB             ... and normal video (REVOFF)
+PROTON:
+	OR	BYTE 8[SI],=2		;0409  80 4C 08 02       ESC &: protect mode on
+	CALL	SLPROT			;040D  E8 04 02          status field
+	JMP	PRTADJ			;0410  E9 4A FD          skip over protected cells
+PROTOFF:
+	AND	BYTE 8[SI],=0xFD	;0413  80 64 08 FD       ESC ': protect mode off
+	JMP	SLPROT			;0417  E9 FA 01          status field
+KLOCK:
+	OR	BYTE KEYLCK,=0xFF	;041A  80 0E 01 00 FF    ESC #: lock keyboard (KEYLCK = FF, shown as KEYLOCK)
+	PUSH	SI			;041F  56                save window pointer SI
+	MOV	SI,KERSI		;0420  8B 36 05 00       kernel SI
+	CALL	KBDLOK#			;0424  E8 00 00          KBDLOK#
+	JMPS	KSTAT			;0427  EB 0D
+KUNLK:
+	AND	BYTE KEYLCK,=0		;0429  80 26 01 00 00    ESC ": unlock keyboard
+	PUSH	SI			;042E  56
+	MOV	SI,KERSI		;042F  8B 36 05 00
+	CALL	KBDULK#			;0433  E8 00 00          KBDULK#
+KSTAT:
+	POP	SI			;0436  5E                status field
+	JMP	SLKEY			;0437  E9 9D 01
+
+;------------------------------------------------------------------------------
+;  VIDOFF - ESC O: write 0x21 to the monochrome mode register 3B8 (display
+;  off). VIDON - ESC N: 0x29 (display on, high resolution, blink enabled).
+;  VIDSET does the OUT.
+;------------------------------------------------------------------------------
+VIDOFF:
+	MOV	AL,=0x21		;043A  B0 21             ESC O: MDA mode register value 0x21 = video off
+	JMPS	VIDSET			;043C  EB 02
+VIDON:
+	MOV	AL,=0x29		;043E  B0 29             ESC N: value 0x29 = video on, high resolution, blink
+VIDSET:
+	PUSH	DX			;0440  52                VIDSET: write AL to the MDA mode control port 3B8
+	MOV	DX,=0x3B8		;0441  BA B8 03          3B8: mono mode control port
+	OUT	DX,AL			;0444  EE                set
+	POP	DX			;0445  5A
+	RET				;0446  C3
+
+;------------------------------------------------------------------------------
+;  NODISP - ESC `: set flag 0x80 (stop displaying characters). DISPON - ESC
+;  a: clear it. Both refresh the NODIS status field (SLNDIS).
+;------------------------------------------------------------------------------
+NODISP:
+	OR	BYTE 8[SI],=0x80	;0447  80 4C 08 80       ESC `: NODIS: stop displaying characters (flag 0x80)
+	JMPS	L0451			;044B  EB 04
+DISPON:
+	AND	BYTE 8[SI],=0x7F	;044D  80 64 08 7F       ESC a: resume displaying (clear flag 0x80)
+L0451:
+	JMP	SLNDIS			;0451  E9 D4 01          refresh the NODIS field
+MONON:
+	OR	BYTE 8[SI],=0x10	;0454  80 4C 08 10       ESC U: monitor mode on (control chars displayed)
+	RET				;0458  C3
+MONCHK:
+	TEST	BYTE 8[SI],=0x20	;0459  F6 44 08 20       ESC just seen in monitor mode?
+	JE	L046D			;045D  74 0E
+	CMP	CL,=0x58		;045F  80 F9 58          'X' ?
+	JE	L0469			;0462  74 05
+	CMP	CL,=0x75		;0464  80 F9 75          'u' ?
+	JNE	L046D			;0467  75 04
+L0469:
+	AND	BYTE 8[SI],=0xEF	;0469  80 64 08 EF       leave monitor mode
+L046D:
+	RET				;046D  C3
+ULINE:
+	CMP	BYTE CURSCR,=0		;046E  80 3E 03 00 00    ESC f: write message on the 25th (user) line
+	JE	L048B			;0473  74 16             already on the user line
+	MOV	AL,CURSCR		;0475  A0 03 00          remember current screen ...
+	MOV	SAVSCR,AL		;0478  A2 04 00          ... for CR to return to
+	XOR	CL,CL			;047B  30 C9             CL = 0: screen 0 (user line)
+	CALL	SWSCR			;047D  E8 DA FD          switch to the user line
+	XOR	AL,AL			;0480  30 C0             column 0
+	MOV	DH,AL			;0482  88 C6
+	MOV	8[SI],AL		;0484  88 44 08          clear flags
+	MOV	BYTE 2[SI],=0x0F	;0487  C6 44 02 0F       default attribute 0x0F
+L048B:
+	RET				;048B  C3
+ULSCRL:
+	CMP	BYTE CURSCR,=0		;048C  80 3E 03 00 00    ESC -: user line scroll mode
+	JNE	L0499			;0491  75 06             only on the user line
+	OR	BYTE 8[SI],=0x40	;0493  80 4C 08 40       flag 0x40: long lines scroll left
+	MOV	DH,=0x4F		;0497  B6 4F             at last column
+L0499:
+	RET				;0499  C3
+SLOFF:
+	TEST	BYTE SLON,=0xFF		;049A  F6 06 E4 00 FF    ESC g: remove status line, restore the saved 25th line
+	JE	L04B4			;049F  74 13             status line shown?
+	AND	BYTE SLON,=0		;04A1  80 26 E4 00 00    SLON = 0
+	PUSH	SI			;04A6  56                save SI
+	MOV	SI,&SLSAVE		;04A7  BE 33 01          SI = &SLSAVE (saved line contents)
+	LES	DI,SLPTR		;04AA  C4 3E E5 00       ES:DI = line 25 in video RAM
+	MOV	CX,=0x50		;04AE  B9 50 00          80 cells
+	REP MOVS	WORD		;04B1  F3 A5             restore the saved 25th line (REP MOVSW, no snow handling)
+	POP	SI			;04B3  5E
+L04B4:
+	RET				;04B4  C3
+SLSHOW:
+	TEST	BYTE SLON,=0xFF		;04B5  F6 06 E4 00 FF    ESC h: show status line (saves the 25th line first)
+	JNE	L04D9			;04BA  75 1D             already shown
+	OR	BYTE SLON,=0xFF		;04BC  80 0E E4 00 FF    SLON = FF
+	PUSH	SI			;04C1  56
+	PUSH	DS			;04C2  1E
+	MOV	AX,DS			;04C3  8C D8             ES = DS
+	MOV	ES,AX			;04C5  8E C0
+	MOV	DI,&SLSAVE		;04C7  BF 33 01          DI = &SLSAVE
+	ES LDS	SI,SLPTR		;04CA  26 C5 36 E5 00    DS:SI = video line 25
+	MOV	CX,=0x50		;04CF  B9 50 00          80 cells
+	REP MOVS	WORD		;04D2  F3 A5             save the 25th line
+	POP	DS			;04D4  1F
+	POP	SI			;04D5  5E
+	CALL	DRAWSL			;04D6  E8 97 00          draw status line contents
+L04D9:
+	RET				;04D9  C3
+MOVBACK:
+	PUSH	DS			;04DA  1E
+	MOV	AX,ES			;04DB  8C C0             ES = DS (source and destination in video RAM)
+	MOV	DS,AX			;04DD  8E D8
+	STD				;04DF  FD                copy backwards
+	REP MOVS	WORD		;04E0  F3 A5             copy words backwards
+	CLD				;04E2  FC
+	POP	DS			;04E3  1F
+	RET				;04E4  C3
+MOVFWD:
+	PUSH	DS			;04E5  1E                forward block move
+	MOV	AX,ES			;04E6  8C C0
+	MOV	DS,AX			;04E8  8E D8
+	REP MOVS	WORD		;04EA  F3 A5             copy words forward
+	POP	DS			;04EC  1F
+	RET				;04ED  C3
+
+;------------------------------------------------------------------------------
+;  SELSCRN - SI = &SCRTAB + 9*CURSCR (the default attribute of an entry is
+;  fixed at 0x0F in the table, so no first-use initialisation).
+;------------------------------------------------------------------------------
+SELSCRN:
+	PUSH	CX			;04EE  51                SELSCRN: SI = &SCRTAB + 9 * current screen
+	MOV	SI,&SCRTAB		;04EF  BE 14 00
+	MOV	CL,CURSCR		;04F2  8A 0E 03 00       CL = screen number
+	MOV	AL,=9			;04F6  B0 09             9 bytes per entry
+	MUL	CL			;04F8  F6 E1
+	ADD	SI,AX			;04FA  01 C6             SI = entry
+	POP	CX			;04FC  59
+	RET				;04FD  C3
+
+;------------------------------------------------------------------------------
+;  CALCADR - ES:DI = video cell of (DL,DH); for the user line while the
+;  status line is shown, the cell is in SLSAVE (DS) instead.
+;------------------------------------------------------------------------------
+CALCADR:
+	CMP	BYTE CURSCR,=0		;04FE  80 3E 03 00 00    CALCADR: ES:DI = cell address of (DL=row, DH=col); user line while status line shown?
+	JNE	L050C			;0503  75 07
+	TEST	BYTE SLON,=0xFF		;0505  F6 06 E4 00 FF    yes: use the saved line buffer instead
+	JNE	CALCSL			;050A  75 17
+L050C:
+	PUSH	CX			;050C  51                normal cell address: save CX
+	MOV	AL,=0x50		;050D  B0 50             80 columns
+	MOV	CL,DL			;050F  88 D1             CL = row
+	MUL	CL			;0511  F6 E1             AX = row*80
+	MOV	CL,DH			;0513  88 F1             CL = col
+	XOR	CH,CH			;0515  30 ED
+	ADD	AX,CX			;0517  01 C8             AX = cell number
+	ADD	AX,AX			;0519  01 C0             *2 bytes per cell
+	MOV	DI,AX			;051B  89 C7             DI = offset
+	MOV	ES,SCRSEG		;051D  8E 06 0F 00       ES = video segment
+	POP	CX			;0521  59
+	RET				;0522  C3
+CALCSL:
+	MOV	AL,DH			;0523  88 F0             AL = column
+	ADD	AL,AL			;0525  00 C0             *2
+	XOR	AH,AH			;0527  30 E4
+	ADD	AX,&SLSAVE		;0529  05 33 01          + &SLSAVE
+	MOV	DI,AX			;052C  89 C7             DI
+	MOV	AX,DS			;052E  8C D8             ES = DS
+	MOV	ES,AX			;0530  8E C0
+	RET				;0532  C3
+BEEP:
+	XOR	BX,BX			;0533  31 DB             BEL: BIOS teletype beep
+	MOV	AL,CL			;0535  88 C8             AL = BEL
+	MOV	AH,=0x0E		;0537  B4 0E             INT 10h function 0Eh
+	INT	=0x10			;0539  CD 10             BIOS video
+	RET				;053B  C3
+
+;------------------------------------------------------------------------------
+;  INITSCR - first-use initialisation: BIOS set mode 2, remember video
+;  segment in SLSEG, blank all 2000 cells with 0x0F20, set cursor type
+;  CURSOR, position the cursor, show the status line if SLFLAG<>0.
+;------------------------------------------------------------------------------
+INITSCR:
+	MOV	AH,=0			;053C  B4 00             BIOS function: set video mode
+	MOV	AL,=2			;053E  B0 02             mode 2: 80x25 text
+	INT	=0x10			;0540  CD 10             BIOS video
+	MOV	ES,SCRSEG		;0542  8E 06 0F 00       ES = video RAM
+	MOV	SLSEG,ES		;0546  8C 06 E7 00       remember video segment in far pointer SLPTR
+	MOV	DI,=0			;054A  BF 00 00          from cell 0
+	MOV	CX,=0x7D0		;054D  B9 D0 07          80*25 cells
+	MOV	AX,=0xF20		;0550  B8 20 0F          blank, attribute 0x0F
+	REP STOS	WORD		;0553  F3 AB             clear all 25 lines
+	MOV	CL,CURSOR		;0555  8A 0E 12 00       CL = CURSOR patch value
+	ADD	CL,=0x30		;0559  80 C1 30          as digit
+	CALL	CURPRM			;055C  E8 1E FD          CURPRM: set cursor type and shape from CL
+	MOV	DX,3[SI]		;055F  8B 54 03          DX = cursor
+	CALL	SETCUR			;0562  E8 49 FB          position hardware cursor, update status
+	TEST	BYTE SLFLAG,=0xFF	;0565  F6 06 13 00 FF    status line enabled (SLFLAG)?
+	JE	L056F			;056A  74 03             no
+	CALL	SLSHOW			;056C  E8 46 FF          draw it (ESC h logic)
+L056F:
+	RET				;056F  C3
+
+;------------------------------------------------------------------------------
+;  DRAWSL - draw the status line (clear with 0x0F20, then texts ' SCREEN=', '
+;  ROW=', ' COLUMN=' and the flag fields incl. NODIS and ' V1B ').
+;------------------------------------------------------------------------------
+DRAWSL:
+	CALL	SLCHK			;0570  E8 18 01          DRAWSL: draw the status line (25th line)
+	LES	DI,SLPTR		;0573  C4 3E E5 00       ES:DI = status line in video RAM
+	MOV	CX,=0x50		;0577  B9 50 00          80 cells
+	MOV	AX,=0xF20		;057A  B8 20 0F          AX = blank, attribute 0x0F
+	REP STOS	WORD		;057D  F3 AB             clear the status line (attribute 0x0F, not 0x70)
+	MOV	BX,&TXTSCR		;057F  BB E9 00          " SCREEN=   "
+	MOV	CX,=0xB			;0582  B9 0B 00          11 chars
+	MOV	BP,=0			;0585  BD 00 00          offset 0
+	CALL	STLTXT			;0588  E8 3D 00          write text
+	CALL	SLSCRN			;058B  E8 B8 00          screen id
+	MOV	BX,&TXTROW		;058E  BB F6 00          " ROW=   "
+	MOV	CX,=8			;0591  B9 08 00          8 chars
+	MOV	BP,=0x18		;0594  BD 18 00          col 12
+	CALL	STLTXT			;0597  E8 2E 00          write text
+	CALL	SLROWN			;059A  E8 BF 00          row number
+	MOV	BX,&TXTCOL		;059D  BB FE 00          " COLUMN=   "
+	MOV	CX,=0xB			;05A0  B9 0B 00          11 chars
+	MOV	BP,=0x2A		;05A3  BD 2A 00          col 21
+	CALL	STLTXT			;05A6  E8 1F 00          write text
+	CALL	SLCOLN			;05A9  E8 BD 00          column number
+	CALL	SLKEY			;05AC  E8 28 00          KEYLOCK flag
+	CALL	SLHI			;05AF  E8 3A 00          H.I. flag
+	CALL	SLRV			;05B2  E8 4B 00          R.V. flag
+	CALL	SLPROT			;05B5  E8 5C 00          PROTECT flag
+	CALL	SLNDIS			;05B8  E8 6D 00
+	MOV	BX,&TXTVER		;05BB  BB 2E 01          " V1B "
+	MOV	CX,=5			;05BE  B9 05 00          5 chars
+	MOV	BP,=0x96		;05C1  BD 96 00          col 75
+	CALL	STLTXT			;05C4  E8 01 00          write text
+	RET				;05C7  C3
+
+;------------------------------------------------------------------------------
+;  STLTXT - write CX chars from BX at status line byte offset BP with
+;  attribute 0x70.
+;------------------------------------------------------------------------------
+STLTXT:
+	LES	DI,SLPTR		;05C8  C4 3E E5 00       ES:DI = status line
+	ADD	DI,BP			;05CC  01 EF             + field offset
+	MOV	AH,=0x70		;05CE  B4 70             label text attribute 0x70 (fixed)
+L05D0:
+	MOV	AL,[BX]			;05D0  8A 07             char
+	STOS	WORD			;05D2  AB                store cell
+	INC	BX			;05D3  43                next
+	LOOP	L05D0			;05D4  E2 FA
+	RET				;05D6  C3
+SLKEY:
+	CALL	SLCHK			;05D7  E8 B1 00          (returns to caller's caller if status line is off)
+	MOV	BX,&TXTKEY		;05DA  BB 09 01          " KEYLOCK "
+	MOV	CX,=9			;05DD  B9 09 00          9 chars
+	MOV	BP,=0x42		;05E0  BD 42 00          col 33
+	TEST	BYTE KEYLCK,=0xFF	;05E3  F6 06 01 00 FF    keyboard locked?
+	JNE	STLTXT			;05E8  75 DE             yes: show text
+	JMPS	SLCLR			;05EA  EB 4E
+SLHI:
+	CALL	SLCHK			;05EC  E8 9C 00          SLHI: H.I. field
+	MOV	BX,&TXTHI		;05EF  BB 12 01          " H.I. "
+	MOV	CX,=6			;05F2  B9 06 00          6 chars
+	MOV	BP,=0x56		;05F5  BD 56 00          col 43
+	TEST	BYTE 2[SI],=8		;05F8  F6 44 02 08       attribute bit 3 (high intensity)?
+	JE	STLTXT			;05FC  74 CA             set: show text
+	JMPS	SLCLR			;05FE  EB 3A
+SLRV:
+	CALL	SLCHK			;0600  E8 88 00          SLRV: R.V. field
+	MOV	BX,&TXTRV		;0603  BB 18 01          " R.V. "
+	MOV	CX,=6			;0606  B9 06 00          6 chars
+	MOV	BP,=0x64		;0609  BD 64 00          col 50
+	TEST	BYTE 2[SI],=0x70	;060C  F6 44 02 70       reverse video: any of bits 4-6 of the attribute set?
+	JNE	STLTXT			;0610  75 B6             show text
+	JMPS	SLCLR			;0612  EB 26
+SLPROT:
+	CALL	SLCHK			;0614  E8 74 00          SLPROT: PROTECT field
+	MOV	BX,&TXTPRO		;0617  BB 1E 01          " PROTECT "
+	MOV	CX,=9			;061A  B9 09 00          9 chars
+	MOV	BP,=0x72		;061D  BD 72 00          col 57
+	TEST	BYTE 8[SI],=2		;0620  F6 44 08 02       protect mode (flag 2)?
+	JNE	STLTXT			;0624  75 A2             show text
+	JMPS	SLCLR			;0626  EB 12
+SLNDIS:
+	CALL	SLCHK			;0628  E8 60 00          SLNDIS: NODIS field
+	MOV	BX,&TXTNOD		;062B  BB 27 01          text ' NODIS '
+	MOV	CX,=7			;062E  B9 07 00          7 chars
+	MOV	BP,=0x86		;0631  BD 86 00          col 67
+	TEST	BYTE 8[SI],=0x80	;0634  F6 44 08 80       NODIS active (flag 0x80)?
+	JNE	STLTXT			;0638  75 8E             yes: show text
+SLCLR:
+	LES	DI,SLPTR		;063A  C4 3E E5 00       SLCLR: blank CX cells of the status line at BP
+	ADD	DI,BP			;063E  01 EF             offset
+	MOV	AX,=0xF20		;0640  B8 20 0F          AX = blank, attribute 0x0F
+	REP STOS	WORD		;0643  F3 AB             fill
+	RET				;0645  C3
+
+;------------------------------------------------------------------------------
+;  SLSCRN/SLROWN/SLCOLN - screen id ('UL' for the user line), row+1, column+1
+;  on the status line; SL2DIG stores two ASCII digits leaving the attribute
+;  bytes untouched.
+;------------------------------------------------------------------------------
+SLSCRN:
+	CALL	SLCHK			;0646  E8 42 00          SLSCRN: show current screen id
+	MOV	AL,CURSCR		;0649  A0 03 00          screen number
+	MOV	BP,=0x10		;064C  BD 10 00          col 8
+	OR	AL,AL			;064F  08 C0             user line (0)?
+	JNE	SL2DIG			;0651  75 23             no: print it as number
+	MOV	BX,&TXTUL		;0653  BB F4 00          " UL"
+	MOV	CX,=2			;0656  B9 02 00          2 chars
+	JMP	STLTXT			;0659  E9 6C FF          write text
+SLROWN:
+	CALL	SLCHK			;065C  E8 2C 00          SLROWN: show cursor row (1-based)
+	MOV	AL,3[SI]		;065F  8A 44 03          row
+	INC	AL			;0662  FE C0             1-based
+	MOV	BP,=0x22		;0664  BD 22 00          col 17
+	JMPS	SL2DIG			;0667  EB 0D
+SLCOLN:
+	CALL	SLCHK			;0669  E8 1F 00          SLCOLN: show cursor column (1-based)
+	MOV	AL,4[SI]		;066C  8A 44 04          column
+	INC	AL			;066F  FE C0             1-based
+	MOV	BP,=0x3A		;0671  BD 3A 00          col 29
+	JMPS	SL2DIG			;0674  EB 00
+SL2DIG:
+	LES	DI,SLPTR		;0676  C4 3E E5 00       ES:DI = status line cell for the digits
+	ADD	DI,BP			;067A  01 EF             + offset
+	XOR	AH,AH			;067C  30 E4             AX = value
+	MOV	CL,=0x0A		;067E  B1 0A             divide by 10
+	DIV	CL			;0680  F6 F1             AL = tens, AH = units
+	ADD	AX,=0x3030		;0682  05 30 30          tens in AL, units in AH (ASCII)
+	STOS	BYTE			;0685  AA                store tens digit char (attribute byte left alone)
+	INC	DI			;0686  47                skip attribute byte
+	MOV	AL,AH			;0687  88 E0             units digit
+	STOS	BYTE			;0689  AA                store units digit char
+	RET				;068A  C3
+
+;------------------------------------------------------------------------------
+;  SLCHK - if the status line is off, drop the return address (caller
+;  returns).
+;------------------------------------------------------------------------------
+SLCHK:
+	TEST	BYTE SLON,=0xFF		;068B  F6 06 E4 00 FF    SLCHK: if the status line is off, return from the CALLER too
+	JNE	L0693			;0690  75 01             status line shown: continue
+	POP	AX			;0692  58                drop return address = return to caller's caller
+L0693:
+	RET				;0693  C3
+
+	END

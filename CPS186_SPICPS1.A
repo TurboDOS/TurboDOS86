@@ -1,0 +1,1085 @@
+;##############################################################################
+;  MEMBER CPS186_SPICPS1   (source file CPS186.O, module SPICPS1)
+;##############################################################################
+;==============================================================================
+;  MODULE SPICPS1 - Serial I/O driver for the CPS-186 slave board: two Z8530 SCC channels + Centronics parallel printer port
+;------------------------------------------------------------------------------
+;  One instance (letter A) of the template serial driver used by the
+;  SERIAL/COMDRV multiplexer (module SERIAL). It drives the two channels of a
+;  Zilog 8530 SCC (control ports 4/0, data ports 6/2 for channel 0/1) with
+;  receive interrupts, and the on-board parallel printer port, a Zilog Z8536
+;  CIO (ports 0x180..0x186) used for output only (PAROUT, called by the
+;  printer driver LSTPAR). The 80186 on-chip timers 0 and 1 (PCB at 0xFF00)
+;  generate the baud-rate clocks. Register meanings of the SCC (WR0..WR15)
+;  and CIO are those of the Zilog data sheets (inferred from the init
+;  sequences; the TurboDOS manuals do not describe this hardware).
+;  Interface: SERIN_ (init, returns AL=2 channels) is called by SPINIT;
+;  SERIO_ is entered through SERIAL/COMDRV with CH = channel (0 or 1), DL =
+;  function and CL = argument. Functions follow Impl. Guide p5-13 (comm
+;  driver) and p5-3/5-4 (console driver DL=0 look-ahead status and DL=10
+;  conditional output): DL=0 status (AL=FF + CL = next char if input is
+;  waiting; the character is not consumed), DL=1 input char (waits), DL=2
+;  output char (waits), DL=3 set baud rate/options from CL (T-function 37
+;  byte: bits 3-0 = baud code, bit 4 XON/XOFF, bit 5 receive interrupt
+;  disabled, bit 6 CTS protocol, bit 7 attention detection), DL=4 get that
+;  byte back, DL=5 set modem controls (T-function 39: CL bit 7 RTS, bit 6
+;  DTR), DL=6 get modem status (T-function 40: bit 7 CTS, bit 5 DCD), DL=10
+;  conditional output (console DL=10: send CL only if the transmitter is free
+;  and return AL=FF, else AL=0).
+;  Input is interrupt driven: SCC receive interrupts arrive on 80186 INT0
+;  (vector type 0xF0, address 0x3C0, ISR SCCISR) and each character is put
+;  into a per-channel ring buffer (default 16 bytes, patch points
+;  S0IBSZ/S1IBSZ, allocated at init with ALLOC#); readers wait on a
+;  semaphore. With mode bit 7 set each received character is passed through
+;  SLVRES# (RESCPS: four CTRL-\ in a row halt the slave) and if it equals the
+;  attention character ATNCHR# the whole type-ahead buffer is discarded first
+;  (attention handling, Impl. Guide patch point ATNCHR). Output is polled: if
+;  the SCC transmit buffer is free (and CTS is true when mode bit 6 is set)
+;  the character is written at once, otherwise a poll node is linked on the
+;  dispatcher poll list and the caller waits on a semaphore until the poll
+;  routine could send it.
+;  The routines SETCH0/SETCH1 inject a character into the receive buffer of
+;  channel 0/1 as if it had been received (used by the network/console glue;
+;  they only set a byte that a dispatcher poll routine then queues). S186S is
+;  a version/date stamp "052286" (22 May 1986, MMDDYY, inferred).
+;  STOPBA/STOPBB are the SCC write register 4 values used to initialise
+;  channels 0/1 (default 0x44 = x16 clock, 1 stop bit, no parity) and are
+;  patch points.
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x04CF bytes, Data# 0x00C3 bytes
+;
+;  PUBLIC SYMBOLS
+;    SERIN_   Code+0000  Initialise the SCC, the CIO printer port, the INT0
+;                           vector and the receive buffers. Returns AL=2 (two
+;                           channels). Called by SPINIT via SERINx. Destroys
+;                           AX,BX,CX,DX,DI.
+;    SETCH0   Code+0090  AL = character: queue it as received input of
+;                           channel 0 (done later by the poll routine RXPOL0).
+;                           Used by other modules to inject input.
+;    SETCH1   Code+0094  AL = character: queue it as received input of
+;                           channel 1 (poll routine RXPOL1).
+;    SERIO_   Code+0098  I/O entry of this driver, CH = channel (0/1), DL =
+;                           function 0-6 or 10, CL = argument. Returns AL as
+;                           defined for the comm/console driver. Entered through
+;                           SERIAL/COMDRV.
+;    PAROUT   Code+00B0  CL = character: output to the parallel printer port;
+;                           waits (poll node + semaphore) while the printer is
+;                           busy. Called by the parallel printer driver LSTPAR.
+;                           Preserves nothing.
+;    S186S    Data+0000  Version/date stamp "052286" of this module (6 ASCII
+;                           bytes).
+;    S0IBSZ   Data+0034  Patch point: size in bytes of the channel 0 receive
+;                           ring buffer (default 0x10 = 16).
+;    STOPBA   Data+003F  Patch point: SCC WR4 value for channel 0 (default
+;                           0x44: clock x16, 1 stop bit, no parity).
+;    S1IBSZ   Data+0052  Patch point: size in bytes of the channel 1 receive
+;                           ring buffer (default 0x10).
+;    STOPBB   Data+005D  Patch point: SCC WR4 value for channel 1 (default
+;                           0x44).
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    ATNCHR#  CONTBL patch point: attention character (default
+;              Ctrl-S); flushes the remote input queue
+;    GETSDS#  Set DS to the system data segment (needed by ISRs before
+;              touching system data)
+;    GEV143#  NITCPS1/2 data byte: 0xFF = TurboDOS 1.43 poll-node
+;              format, 0 = old format
+;    LNKPOL#  Link poll routine onto dispatcher poll list: DX=&poll
+;              node (UNLINK removes it)
+;    SIGNAL#  Signal semaphore: BX=&semaphore; increments count, wakes
+;              longest waiter
+;    SLVRES#  RESCPS: CL = received char; counts consecutive reset
+;              keys, halts the CPU after CNTRES of them
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;    WAIT#    Wait on semaphore: BX=&semaphore; decrements count,
+;              blocks if count<0
+;==============================================================================
+	MODULE	"SPICPS1"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  S186S - module version/date stamp "052286".
+;------------------------------------------------------------------------------
+S186S::
+	BYTE	"052286"		;0000
+
+;------------------------------------------------------------------------------
+;  SIODSP - SERIO_ function dispatch table, indexed by DL (0..6): input
+;  status, input char, output char, set baud/options, get baud/options, set
+;  modem controls, get modem status.
+;------------------------------------------------------------------------------
+SIODSP:
+	WORD	INSTAT,INCHR,OUTCHR,SETBAUD,GETBAUD,SETMDM,GETMDM	;0006  handlers for DL = 0..6
+
+;------------------------------------------------------------------------------
+;  BAUDTB - baud rate divisor table indexed by baud code (bits 3-0 of the
+;  DL=3 option byte, T-function 37). Word = value loaded into the 80186
+;  timer: the baud rate is 115200/divisor, giving codes 1..15 =
+;  75,110,134.5,150,300,600,1200,1800,2000,2400,3600,4800,7200,9600,19200
+;  baud. Code 0 (50 baud in the manual) is replaced here by divisor 3 = 38400
+;  baud.
+;------------------------------------------------------------------------------
+BAUDTB:
+	WORD	3,0x600,0x417,0x358,0x300,0x180,0xC0,0x60	;0014  code 0: 3 (38400 baud; manual: 50)
+	WORD	0x40,0x3A,0x30,0x20,0x18,0x10,0xC,6	;0024  codes 8-15: 1800 .. 19200 baud
+
+;------------------------------------------------------------------------------
+;  Channel 0 receive state: S0IBSZ (public) buffer size; RXBUF0 base of the
+;  ring buffer (ALLOC result); RXIN0 write pointer; RXOUT0 read pointer;
+;  RXCNT0 characters in buffer; INJCH0 character queued by SETCH0 (0 = none);
+;  STOPBA SCC WR4 value; RXSEM0 semaphore (count, list head fwd/back) on
+;  which readers wait; TXMUT0 mutex (count 1) serialising writers; TXSEM0
+;  semaphore on which a writer waits for the transmitter. Channel 1 follows
+;  at 0x52 with the same layout (RXBUF1 0x54, RXIN1 0x56, RXOUT1 0x58, RXCNT1
+;  0x5A, INJCH1 0x5C, STOPBB 0x5D, RXSEM1 0x5E, TXMUT1 0x64, TXSEM1 0x6A).
+;------------------------------------------------------------------------------
+S0IBSZ::
+	WORD	0x10			;0034
+RXBUF0:
+	WORD	0			;0036  ring buffer base (ALLOC)
+RXIN0:
+	WORD	0			;0038  write (input) pointer
+RXOUT0:
+	WORD	0			;003A  read pointer
+RXCNT0:
+	WORD	0			;003C  number of characters in buffer
+INJCH0:
+	BYTE	0			;003E SETCH0 injected char, 0 = none
+STOPBA::
+	BYTE	0x44			;003F
+RXSEM0:
+	WORD	0			;0040  reader semaphore: count
+D0042:
+	WORD	D0042,D0042		;0042  semaphore list head (fwd, back)
+TXMUT0:
+	WORD	1			;0046  writer mutex: count 1
+D0048:
+	WORD	D0048,D0048		;0048  mutex list head
+TXSEM0:
+	WORD	0			;004C  transmit-done semaphore: count
+D004E:
+	WORD	D004E,D004E		;004E  semaphore list head
+S1IBSZ::
+	WORD	0x10			;0052
+RXBUF1:
+	WORD	0			;0054  channel 1 ring buffer base
+RXIN1:
+	WORD	0			;0056  write pointer
+RXOUT1:
+	WORD	0			;0058  read pointer
+RXCNT1:
+	WORD	0			;005A  character count
+INJCH1:
+	BYTE	0			;005C SETCH1 injected char
+STOPBB::
+	BYTE	0x44			;005D
+RXSEM1:
+	WORD	0			;005E  reader semaphore: count
+D0060:
+	WORD	D0060,D0060		;0060  semaphore list head
+TXMUT1:
+	WORD	1			;0064  writer mutex: count 1
+D0066:
+	WORD	D0066,D0066		;0066  mutex list head
+TXSEM1:
+	WORD	0			;006A  transmit-done semaphore: count
+D006C:
+	WORD	D006C,D006C		;006C  semaphore list head
+
+;------------------------------------------------------------------------------
+;  Per-channel byte variables: RXWTR0 = number of readers waiting on RXSEM0
+;  (the ISR signals only when non-zero); TXCHR0 = character waiting for the
+;  transmitter (output slow path); MODE0 = option byte set by DL=3
+;  (T-function 37: bit 7 attention detection, bit 6 CTS protocol, bit 5
+;  receive interrupt disabled, bit 4 XON/XOFF, bits 3-0 baud code); WR5SH0 =
+;  shadow of SCC WR5 (default 0xEA: DTR, 8 bits, Tx enable, RTS).
+;  RXWTR1/TXCHR1/MODE1/WR5SH1 follow for channel 1.
+;------------------------------------------------------------------------------
+RXWTR0:
+	BYTE	0			;0070 readers waiting, channel 0
+TXCHR0:
+	BYTE	0			;0071 char pending for transmitter, channel 0
+MODE0:
+	BYTE	0			;0072 option byte (T-function 37), channel 0
+WR5SH0:
+	BYTE	0xEA			;0073 WR5 shadow ch.0: DTR,8 bits,TxEn,RTS
+RXWTR1:
+	BYTE	0			;0074 readers waiting, channel 1
+TXCHR1:
+	BYTE	0			;0075 char pending for transmitter, channel 1
+MODE1:
+	BYTE	0			;0076 option byte, channel 1
+WR5SH1:
+	BYTE	0xEA			;0077 WR5 shadow ch.1
+
+;------------------------------------------------------------------------------
+;  Parallel printer port state: PARMUT mutex semaphore (count 1) serialising
+;  PAROUT callers; PARSEM semaphore (count 0) signalled by the poll routine
+;  when the pending character was sent; PARCHR = character waiting for the
+;  printer.
+;------------------------------------------------------------------------------
+PARMUT:
+	WORD	1			;0078  printer mutex: count 1
+D007A:
+	WORD	D007A,D007A		;007A  mutex list head
+PARSEM:
+	WORD	0			;007E  printer done semaphore: count
+D0080:
+	WORD	D0080,D0080		;0080  semaphore list head
+PARCHR:
+	BYTE	0			;0084 character waiting for a busy printer
+
+;------------------------------------------------------------------------------
+;  SCCINI - initialisation table: 11 (register, value) pairs written
+;  byte-wise to the SCC control port of a channel (22 bytes) and, at 0x9B, 5
+;  (register,value) pairs for the Z8536 CIO (10 bytes). SCC: WR4=0x44 (value
+;  replaced by STOPBA/STOPBB at run time), WR2=0xF0 (interrupt vector base),
+;  WR3=0xC0 (Rx 8 bits, receiver off), WR5=0xE2 (DTR, Tx 8 bits, RTS), WR9=0,
+;  WR11=8 (transmit clock from TRxC pin), WR14=0, WR15=0, WR3=0xC1 (receiver
+;  on), WR5=0xEA (transmitter on), WR9=8 (master interrupt enable). CIO
+;  (written at 0x9B to the control port 0x186): reg 0x20 <- 0x91, reg 0x21 <-
+;  1, reg 0x2B <- 0xFF, reg 5 <- 8, reg 1 <- 0x94 (master configuration:
+;  ports A, B, C enabled): port A = printer data output, port B bit 0 =
+;  printer busy input (inferred).
+;------------------------------------------------------------------------------
+SCCINI:
+	BYTE	4			;0085
+WR4VAL:
+	BYTE	0x44,2,0xF0,3,0xC0,5,0xE2,9	;0086 WR4 value (patched with STOPBA/STOPBB)
+	BYTE	0,0x0B,8,0x0E,0,0x0F,0,3	;008E WR9,11,14,15 pairs, then WR3=C1,WR5=EA,WR9=8
+	BYTE	0xC1,5,0xEA,9,8		;0096 WR4 value (patched with STOPBA/STOPBB)
+CIOTAB:
+	BYTE	0x20,0x91,0x21,1,0x2B,0xFF,5,8	;009B CIO init pairs (register, value)
+	BYTE	1,0x94			;00A3 CIO init pairs (register, value)
+
+;------------------------------------------------------------------------------
+;  Poll nodes for the dispatcher poll list (LNKPOL#): each = 2 words linkage
+;  (filled by LNKPOL), 1 word address of the poll routine (offset 4). PARNOD
+;  -> PARPOL (printer), RXNOD0/RXNOD1 -> RXPOL0/RXPOL1 (injected characters),
+;  TXNOD0/TXNOD1 -> TXPOL0/TXPOL1 (waiting transmit character).
+;------------------------------------------------------------------------------
+PARNOD:
+	WORD	0,0,PARPOL		;00A5  printer poll node -> PARPOL
+RXNOD0:
+	WORD	0,0,RXPOL0		;00AB  channel 0 inject poll node -> RXPOL0
+RXNOD1:
+	WORD	0,0,RXPOL1		;00B1  channel 1 inject poll node -> RXPOL1
+TXNOD0:
+	WORD	0,0,TXPOL0		;00B7  channel 0 transmit poll node -> TXPOL0
+TXNOD1:
+	WORD	0,0,TXPOL1		;00BD  channel 1 transmit poll node -> TXPOL1
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  SERIN_ - driver initialisation (called by SPINIT).
+;  EXIT: AL=2 channels. SCC hardware reset and both channels programmed from
+;  SCCINI (with WR4 from STOPBA/STOPBB), CIO programmed from the table at
+;  Data+0x9B, 80186 INT0 control set, vector 0xF0 (0x3C0) = SCCISR, receive
+;  buffers of S0IBSZ/S1IBSZ bytes allocated, inject poll nodes linked.
+;  CALLS: ALLOC#, LNKPLN, SCC load subroutine at 0x86.
+;------------------------------------------------------------------------------
+SERIN_::
+	PUSH	SI			;0000  56                save SI (process area)
+	MOV	DX,=4			;0001  BA 04 00          SCC control port, channel 0
+	MOV	AL,=9			;0004  B0 09             WR0 pointer = register 9
+	OUT	DX,AL			;0006  EE
+	MOV	AL,=0xC0		;0007  B0 C0             WR9 = 0xC0: force hardware reset
+	OUT	DX,AL			;0009  EE
+	MOV	AL,STOPBA		;000A  A0 3F 00          AL = STOPBA (stop-bit option, channel 0)
+	MOV	WR4VAL,AL		;000D  A2 86 00          patch WR4 value inside SCCINI (Data+0x86)
+	CALL	SCCLOAD			;0010  E8 73 00          program channel 0 (subroutine at 0x86)
+	MOV	DX,=0			;0013  BA 00 00          SCC control port, channel 1
+	MOV	AL,STOPBB		;0016  A0 5D 00          AL = STOPBB (Data+0x5D)
+	MOV	WR4VAL,AL		;0019  A2 86 00          patch WR4 value inside SCCINI
+	CALL	SCCLOAD			;001C  E8 67 00          program channel 1
+	MOV	DX,=0x186		;001F  BA 86 01          Z8536 CIO control port
+	IN	AL,DX			;0022  EC                reset sequence: read, write 0 ...
+	XOR	AL,AL			;0023  30 C0
+	OUT	DX,AL			;0025  EE
+	IN	AL,DX			;0026  EC
+	XOR	AL,AL			;0027  30 C0
+	OUT	DX,AL			;0029  EE
+	INC	AL			;002A  FE C0             ... write 1 (reset), write 0 (release)
+	OUT	DX,AL			;002C  EE
+	DEC	AL			;002D  FE C8
+	OUT	DX,AL			;002F  EE
+	MOV	SI,&CIOTAB		;0030  BE 9B 00          SI = CIO init table (Data+0x9B)
+	MOV	CX,=0xA			;0033  B9 0A 00          10 bytes = 5 (register, value) pairs
+	CLD				;0036  FC
+	REP OUTS	BYTE		;0037  F3 6E             write them to the CIO control port
+	MOV	DX,=-0xC8		;0039  BA 38 FF          0xFF38: 80186 INT0 control register
+	MOV	AX,=0x26		;003C  B8 26 00          0x26 = unmask, priority 6, special-mode bit
+	OUT	DX,AX			;003F  EF
+	PUSH	DS			;0040  1E                segment 0 for the vector table
+	XOR	AX,AX			;0041  31 C0
+	MOV	DS,AX			;0043  8E D8
+	MOV	BX,=0x3C0		;0045  BB C0 03          vector 0xF0 (SCC, WR2=0xF0) at 0x3C0
+	MOV	WORD [BX],&SCCISR	;0048  C7 07 C2 02       offset = SCCISR
+	MOV	2[BX],CS		;004C  8C 4F 02          segment = CS
+	POP	DS			;004F  1F
+	MOV	BX,S0IBSZ		;0050  8B 1E 34 00       BX = channel 0 buffer size (S0IBSZ)
+	CALL	ALLOC#			;0054  E8 00 00          allocate channel 0 ring buffer
+	MOV	RXBUF0,BX		;0057  89 1E 36 00       RXBUF0 = base
+	MOV	RXIN0,BX		;005B  89 1E 38 00       RXIN0 = base (empty buffer)
+	MOV	RXOUT0,BX		;005F  89 1E 3A 00       RXOUT0 = base
+	MOV	BX,S1IBSZ		;0063  8B 1E 52 00       BX = channel 1 buffer size (S1IBSZ)
+	CALL	ALLOC#			;0067  E8 00 00          allocate channel 1 ring buffer
+	MOV	RXBUF1,BX		;006A  89 1E 54 00       RXBUF1, RXIN1, RXOUT1 = base
+	MOV	RXIN1,BX		;006E  89 1E 56 00
+	MOV	RXOUT1,BX		;0072  89 1E 58 00
+	MOV	DX,&RXNOD0		;0076  BA AB 00          link inject poll node ch.0
+	CALL	LNKPLN			;0079  E8 31 04
+	MOV	DX,&RXNOD1		;007C  BA B1 00          link inject poll node ch.1
+	CALL	LNKPLN			;007F  E8 2B 04
+	POP	SI			;0082  5E                restore SI
+	MOV	AL,=2			;0083  B0 02             AL = 2 channels provided
+	RET				;0085  C3
+
+;------------------------------------------------------------------------------
+;  SCCLOAD - load the SCC channel registers.
+;  ENTRY: DX = SCC control port of the channel (4 or 0). Writes the 22 bytes
+;  of SCCINI (11 register/value pairs) to the control port with REP OUTS.
+;------------------------------------------------------------------------------
+SCCLOAD:
+	MOV	SI,&SCCINI		;0086  BE 85 00          SI = SCCINI
+	MOV	CX,=0x16		;0089  B9 16 00          22 bytes
+	CLD				;008C  FC
+	REP OUTS	BYTE		;008D  F3 6E             send register/value pairs
+	RET				;008F  C3
+
+;------------------------------------------------------------------------------
+;  SETCH0 - queue AL as received character for channel 0.
+;  ENTRY: AL = character (0 = nothing). The poll routine RXPOL0 picks it up
+;  and stores it in the receive buffer (with attention/reset handling).
+;------------------------------------------------------------------------------
+SETCH0::
+	MOV	INJCH0,AL		;0090  A2 3E 00          INJCH0 = AL
+	RET				;0093  C3
+
+;------------------------------------------------------------------------------
+;  SETCH1 - queue AL as received character for channel 1 (see SETCH0).
+;------------------------------------------------------------------------------
+SETCH1::
+	MOV	INJCH1,AL		;0094  A2 5C 00          INJCH1 = AL
+	RET				;0097  C3
+
+;------------------------------------------------------------------------------
+;  SERIO_ - serial channel I/O entry.
+;  ENTRY: CH = channel (0/1), DL = function (0-6, 10), CL = argument.
+;  Functions: 0 input status (+ look-ahead char in CL), 1 input char, 2
+;  output char, 3 set baud/options, 4 get baud/options, 5 set modem controls,
+;  6 get modem status, 10 conditional output.
+;  EXIT: AL = result (see individual routines); other functions return
+;  unchanged.
+;------------------------------------------------------------------------------
+SERIO_::
+	CMP	DL,=0x0A		;0098  80 FA 0A          DL = 10: conditional output?
+	JNE	L00A0			;009B  75 03
+	JMP	CONDO			;009D  E9 14 01          yes: console DL=10 handler CONDO
+L00A0:
+	CMP	DL,=7			;00A0  80 FA 07          function 0..6 valid?
+	JAE	L00AF			;00A3  73 0A
+	MOV	DH,=0			;00A5  B6 00             DX = function code
+	MOV	BX,DX			;00A7  89 D3             BX = 2 * function
+	ADD	BX,BX			;00A9  01 DB
+	JMPI	SIODSP[BX]		;00AB  FF A7 06 00       jump through SIODSP table
+L00AF:
+	RET				;00AF  C3                unknown function: ignore
+
+;------------------------------------------------------------------------------
+;  PAROUT - output CL to the parallel printer port (Z8536 CIO port A; busy
+;  input = port B bit 0).
+;  ENTRY: CL = character.
+;  EXIT: character sent; waits on PARSEM while the printer is busy (poll
+;  routine PARPOL sends it later). Serialised by PARMUT.
+;  CALLED BY: LSTPAR (parallel list driver).
+;------------------------------------------------------------------------------
+PAROUT::
+	PUSH	CX			;00B0  51                save character
+	MOV	BX,&PARMUT		;00B1  BB 78 00          printer mutex
+	CALL	WAIT#			;00B4  E8 00 00          one writer at a time
+	POP	CX			;00B7  59                restore character
+	MOV	DX,=0x182		;00B8  BA 82 01          CIO port B data (printer status)
+	IN	AL,DX			;00BB  EC                read status
+	AND	AL,=1			;00BC  24 01             bit 0 = busy
+	MOV	AL,CL			;00BE  88 C8             AL = character (flags unchanged)
+	JNE	PARBSY			;00C0  75 06             busy: use the slow path
+	MOV	DX,=0x184		;00C2  BA 84 01          CIO port A data (printer data)
+	OUT	DX,AL			;00C5  EE                send character immediately
+	JMPS	PARDN			;00C6  EB 0F
+PARBSY:
+	MOV	PARCHR,AL		;00C8  A2 84 00          remember character for the poll routine
+	MOV	DX,&PARNOD		;00CB  BA A5 00          link printer poll node
+	CALL	LNKPLN			;00CE  E8 DC 03          (through LNKPLN)
+	MOV	BX,&PARSEM		;00D1  BB 7E 00          wait until PARPOL has sent it
+	CALL	WAIT#			;00D4  E8 00 00          wait on PARSEM
+PARDN:
+	MOV	BX,&PARMUT		;00D7  BB 78 00          release the printer mutex
+	JMP	SIGNAL#			;00DA  E9 00 00          SIGNAL PARMUT and return
+
+;------------------------------------------------------------------------------
+;  (4 zero bytes in front of PARPOL: the node linkage used with the pre-1.43
+;  poll-node format, see LNKPLN)
+;------------------------------------------------------------------------------
+	WORD	0,0			;00DD  old-style poll node linkage space
+
+;------------------------------------------------------------------------------
+;  PARPOL - dispatcher poll routine: send the waiting printer character once
+;  the printer is ready.
+;  ENTRY: called by the dispatcher poll loop (BX = node). EXIT: if the
+;  printer is idle: character written to CIO port A, node unlinked, PARSEM
+;  signalled.
+;------------------------------------------------------------------------------
+PARPOL:
+	MOV	DX,=0x182		;00E1  BA 82 01          CIO port B data
+	IN	AL,DX			;00E4  EC                printer status
+	AND	AL,=1			;00E5  24 01             bit 0 = busy
+	JNE	L00FC			;00E7  75 13             still busy: return
+	MOV	AL,PARCHR		;00E9  A0 84 00          AL = waiting character
+	MOV	DX,=0x184		;00EC  BA 84 01          CIO port A data
+	OUT	DX,AL			;00EF  EE                output it
+	MOV	BX,&PARNOD		;00F0  BB A5 00          BX = &PARNOD
+	CALL	ULKPLN			;00F3  E8 C9 03          unlink the poll node
+	MOV	BX,&PARSEM		;00F6  BB 7E 00          wake the waiting writer
+	JMP	SIGNAL#			;00F9  E9 00 00          SIGNAL PARSEM
+L00FC:
+	RET				;00FC  C3
+
+;------------------------------------------------------------------------------
+;  INSTAT - DL=0 input status with look-ahead.
+;  ENTRY: CH = channel. EXIT: AL=0xFF and CL = next character (not consumed)
+;  if input is waiting; AL=0 if none.
+;------------------------------------------------------------------------------
+INSTAT:
+	MOV	AX,RXCNT0		;00FD  A1 3C 00          channel 0: count of waiting chars
+	MOV	BX,RXOUT0		;0100  8B 1E 3A 00       channel 0: read pointer
+	TEST	CH,CH			;0104  84 ED             channel number
+	JE	L010F			;0106  74 07             0: use channel 0 values
+	MOV	AX,RXCNT1		;0108  A1 5A 00          channel 1: count
+	MOV	BX,RXOUT1		;010B  8B 1E 58 00       channel 1: read pointer
+L010F:
+	TEST	AX,AX			;010F  85 C0             any characters?
+	JE	L0117			;0111  74 04
+	MOV	CL,[BX]			;0113  8A 0F             look-ahead: CL = next character
+	MOV	AL,=0xFF		;0115  B0 FF             AL = -1: character available
+L0117:
+	RET				;0117  C3
+
+;------------------------------------------------------------------------------
+;  INCHR - DL=1 input character, waits if none.
+;  ENTRY: CH = channel. EXIT: AL = character removed from the ring buffer.
+;  Interrupts are disabled while the buffer is examined; if empty, RXWTR is
+;  incremented and the caller waits on RXSEM (signalled by the ISR via
+;  RXWAKE).
+;------------------------------------------------------------------------------
+INCHR:
+	TEST	CH,CH			;0118  84 ED             channel 1?
+	JNE	INRD1			;011A  75 38
+INRD0:
+	CLI				;011C  FA                protect buffer pointers
+	MOV	AX,RXCNT0		;011D  A1 3C 00          characters in buffer?
+	TEST	AX,AX			;0120  85 C0
+	JE	INWT0			;0122  74 24             none: wait
+	DEC	WORD RXCNT0		;0124  FF 0E 3C 00       one character less
+	MOV	BX,RXOUT0		;0128  8B 1E 3A 00       BX = read pointer
+	MOV	AL,[BX]			;012C  8A 07             AL = character
+	INC	BX			;012E  43                advance read pointer
+	MOV	DX,BX			;012F  89 DA
+	MOV	BX,S0IBSZ		;0131  8B 1E 34 00       BX = buffer size
+	DEC	BX			;0135  4B                size - 1
+	MOV	CX,RXBUF0		;0136  8B 0E 36 00       CX = buffer base
+	ADD	BX,CX			;013A  01 CB             BX = last address of the buffer
+	SUB	BX,DX			;013C  29 D3             past the end?
+	JAE	L0142			;013E  73 02             no
+	MOV	DX,CX			;0140  89 CA             wrap to buffer base
+L0142:
+	MOV	RXOUT0,DX		;0142  89 16 3A 00       store new read pointer
+	STI				;0146  FB                interrupts on
+	RET				;0147  C3
+INWT0:
+	INC	BYTE RXWTR0		;0148  FE 06 70 00       one more reader waiting
+	MOV	BX,&RXSEM0		;014C  BB 40 00          BX = &RXSEM0
+	CALL	WAIT#			;014F  E8 00 00          wait for the ISR to deliver a character
+	JMPS	INRD0			;0152  EB C8             try again
+INRD1:
+	CLI				;0154  FA                channel 1: same as channel 0 (INRD0)
+	MOV	AX,RXCNT1		;0155  A1 5A 00          count (channel 1)
+	TEST	AX,AX			;0158  85 C0
+	JE	INWT1			;015A  74 24             none: wait
+	DEC	WORD RXCNT1		;015C  FF 0E 5A 00
+	MOV	BX,RXOUT1		;0160  8B 1E 58 00       read pointer
+	MOV	AL,[BX]			;0164  8A 07             AL = character
+	INC	BX			;0166  43
+	MOV	DX,BX			;0167  89 DA
+	MOV	BX,S1IBSZ		;0169  8B 1E 52 00
+	DEC	BX			;016D  4B
+	MOV	CX,RXBUF1		;016E  8B 0E 54 00       buffer base
+	ADD	BX,CX			;0172  01 CB
+	SUB	BX,DX			;0174  29 D3
+	JAE	L017A			;0176  73 02
+	MOV	DX,CX			;0178  89 CA
+L017A:
+	MOV	RXOUT1,DX		;017A  89 16 58 00       store read pointer
+	STI				;017E  FB
+	RET				;017F  C3
+INWT1:
+	INC	BYTE RXWTR1		;0180  FE 06 74 00       readers waiting++
+	MOV	BX,&RXSEM1		;0184  BB 5E 00          BX = &RXSEM1
+	CALL	WAIT#			;0187  E8 00 00          wait
+	JMPS	INRD1			;018A  EB C8             retry
+	WORD	0,0			;018C
+
+;------------------------------------------------------------------------------
+;  RXPOL0 - poll routine: if SETCH0 queued a character, store it as input of
+;  channel 0 (via RXSTO0).
+;------------------------------------------------------------------------------
+RXPOL0:
+	MOV	AL,INJCH0		;0190  A0 3E 00          injected character?
+	OR	AL,AL			;0193  08 C0
+	JE	L019F			;0195  74 08             none
+	MOV	BYTE INJCH0,=0		;0197  C6 06 3E 00 00    consume it
+	CALL	RXSTO0			;019C  E8 54 01          treat as received character
+L019F:
+	RET				;019F  C3
+	WORD	0,0			;01A0
+
+;------------------------------------------------------------------------------
+;  RXPOL1 - poll routine for characters queued by SETCH1 (channel 1).
+;------------------------------------------------------------------------------
+RXPOL1:
+	MOV	AL,INJCH1		;01A4  A0 5C 00          injected character?
+	OR	AL,AL			;01A7  08 C0
+	JE	L01B3			;01A9  74 08
+	MOV	BYTE INJCH1,=0		;01AB  C6 06 5C 00 00    consume it
+	CALL	RXSTO1			;01B0  E8 BE 01          treat as received character
+L01B3:
+	RET				;01B3  C3
+
+;------------------------------------------------------------------------------
+;  CONDO - DL=10 conditional output (console/comm driver): output CL only if
+;  the transmitter can take it without waiting.
+;  ENTRY: CH = channel, CL = character. EXIT: AL=0xFF if the character was
+;  sent, AL=0 if not (caller then uses DL=2). Does not dispatch.
+;  Transmitter ready = SCC RR0 bit 2 (Tx buffer empty); with CTS protocol
+;  (MODE bit 6) RR0 bit 5 (CTS) must also be set. Data ports: channel 0 = 6,
+;  channel 1 = 2.
+;------------------------------------------------------------------------------
+CONDO:
+	TEST	CH,CH			;01B4  84 ED             channel 1?
+	JNE	CONDO1			;01B6  75 1D
+	MOV	DX,=4			;01B8  BA 04 00          SCC channel 0 control port
+	IN	AL,DX			;01BB  EC                read RR0
+	AND	AL,=4			;01BC  24 04             Tx buffer empty?
+	JE	L01D4			;01BE  74 14             no: AL=0, character not accepted
+	MOV	AL,MODE0		;01C0  A0 72 00          MODE0
+	AND	AL,=0x40		;01C3  24 40             CTS protocol enabled?
+	JE	L01CC			;01C5  74 05             no
+	IN	AL,DX			;01C7  EC                RR0 again
+	AND	AL,=0x20		;01C8  24 20             CTS?
+	JE	L01D4			;01CA  74 08             no CTS: not accepted
+L01CC:
+	MOV	AL,CL			;01CC  88 C8             AL = character
+	MOV	DX,=6			;01CE  BA 06 00          SCC channel 0 data port
+	OUT	DX,AL			;01D1  EE                transmit
+	MOV	AL,=0xFF		;01D2  B0 FF             AL = -1: accepted
+L01D4:
+	RET				;01D4  C3
+CONDO1:
+	MOV	DX,=0			;01D5  BA 00 00          channel 1: SCC control port 0
+	IN	AL,DX			;01D8  EC                RR0
+	AND	AL,=4			;01D9  24 04             Tx buffer empty?
+	JE	L01F1			;01DB  74 14             no
+	MOV	AL,MODE1		;01DD  A0 76 00          MODE1
+	AND	AL,=0x40		;01E0  24 40             CTS protocol?
+	JE	L01E9			;01E2  74 05
+	IN	AL,DX			;01E4  EC                RR0
+	AND	AL,=0x20		;01E5  24 20             CTS?
+	JE	L01F1			;01E7  74 08
+L01E9:
+	MOV	AL,CL			;01E9  88 C8             AL = character
+	MOV	DX,=2			;01EB  BA 02 00          SCC channel 1 data port
+	OUT	DX,AL			;01EE  EE                transmit
+	MOV	AL,=0xFF		;01EF  B0 FF             AL = -1
+L01F1:
+	RET				;01F1  C3
+
+;------------------------------------------------------------------------------
+;  OUTCHR - DL=2 output a character, waiting if necessary.
+;  ENTRY: CH = channel, CL = character. Writers are serialised by TXMUT; if
+;  the transmitter is ready (and CTS true under CTS protocol) the character
+;  is written directly; otherwise it is parked in TXCHR, the transmit poll
+;  node (TXPOL) is linked and the caller waits on TXSEM until the poll
+;  routine has sent it.
+;------------------------------------------------------------------------------
+OUTCHR:
+	TEST	CH,CH			;01F2  84 ED             channel 1?
+	JNE	OUTCH1			;01F4  75 3A
+	PUSH	CX			;01F6  51                save character
+	MOV	BX,&TXMUT0		;01F7  BB 46 00          BX = &TXMUT0
+	CALL	WAIT#			;01FA  E8 00 00          one writer at a time
+	POP	CX			;01FD  59                restore character
+	MOV	DX,=4			;01FE  BA 04 00          SCC channel 0 control port
+	IN	AL,DX			;0201  EC                RR0
+	AND	AL,=4			;0202  24 04             Tx buffer empty?
+	JE	OUTBS0			;0204  74 14             no: slow path
+	MOV	AL,MODE0		;0206  A0 72 00          MODE0
+	AND	AL,=0x40		;0209  24 40             CTS protocol?
+	JE	L0212			;020B  74 05             no
+	IN	AL,DX			;020D  EC                RR0
+	AND	AL,=0x20		;020E  24 20             CTS?
+	JE	OUTBS0			;0210  74 08             no CTS: slow path
+L0212:
+	MOV	AL,CL			;0212  88 C8             AL = character
+	MOV	DX,=6			;0214  BA 06 00          channel 0 data port
+	OUT	DX,AL			;0217  EE                transmit
+	JMPS	OUTEND0			;0218  EB 10             done
+OUTBS0:
+	MOV	TXCHR0,CL		;021A  88 0E 71 00       park the character
+	MOV	DX,&TXNOD0		;021E  BA B7 00          link transmit poll node ch.0
+	CALL	LNKPLN			;0221  E8 89 02
+	MOV	BX,&TXSEM0		;0224  BB 4C 00          BX = &TXSEM0
+	CALL	WAIT#			;0227  E8 00 00          wait until TXPOL0 has sent it
+OUTEND0:
+	MOV	BX,&TXMUT0		;022A  BB 46 00          release writer mutex
+	JMP	SIGNAL#			;022D  E9 00 00          SIGNAL TXMUT0
+OUTCH1:
+	PUSH	CX			;0230  51                channel 1: save character
+	MOV	BX,&TXMUT1		;0231  BB 64 00          BX = &TXMUT1
+	CALL	WAIT#			;0234  E8 00 00          one writer at a time
+	POP	CX			;0237  59                restore character
+	MOV	DX,=0			;0238  BA 00 00          SCC channel 1 control port
+	IN	AL,DX			;023B  EC                RR0
+	AND	AL,=4			;023C  24 04             Tx buffer empty?
+	JE	OUTBS1			;023E  74 14             no: slow path
+	MOV	AL,MODE1		;0240  A0 76 00          MODE1
+	AND	AL,=0x40		;0243  24 40             CTS protocol?
+	JE	L024C			;0245  74 05
+	IN	AL,DX			;0247  EC                RR0
+	AND	AL,=0x20		;0248  24 20             CTS?
+	JE	OUTBS1			;024A  74 08
+L024C:
+	MOV	AL,CL			;024C  88 C8             AL = character
+	MOV	DX,=2			;024E  BA 02 00          channel 1 data port
+	OUT	DX,AL			;0251  EE                transmit
+	JMPS	OUTEND1			;0252  EB 10
+OUTBS1:
+	MOV	TXCHR1,CL		;0254  88 0E 75 00       park the character
+	MOV	DX,&TXNOD1		;0258  BA BD 00          link transmit poll node ch.1
+	CALL	LNKPLN			;025B  E8 4F 02
+	MOV	BX,&TXSEM1		;025E  BB 6A 00          BX = &TXSEM1
+	CALL	WAIT#			;0261  E8 00 00          wait for TXPOL1
+OUTEND1:
+	MOV	BX,&TXMUT1		;0264  BB 64 00          release writer mutex
+	JMP	SIGNAL#			;0267  E9 00 00          SIGNAL TXMUT1
+	WORD	0,0			;026A
+
+;------------------------------------------------------------------------------
+;  TXPOL0 - poll routine: send the parked character of channel 0 when the
+;  transmitter becomes ready.
+;  On success writes TXCHR0 to the data port, unlinks TXNOD0 and signals
+;  TXSEM0 so that OUTCHR returns.
+;------------------------------------------------------------------------------
+TXPOL0:
+	MOV	DX,=4			;026E  BA 04 00          SCC channel 0 control port
+	IN	AL,DX			;0271  EC                RR0
+	AND	AL,=4			;0272  24 04             Tx buffer empty?
+	JE	L0295			;0274  74 1F             no: poll again later
+	MOV	AL,MODE0		;0276  A0 72 00          MODE0
+	AND	AL,=0x40		;0279  24 40             CTS protocol?
+	JE	L0282			;027B  74 05
+	IN	AL,DX			;027D  EC                RR0
+	AND	AL,=0x20		;027E  24 20             CTS?
+	JE	L0295			;0280  74 13
+L0282:
+	MOV	AL,TXCHR0		;0282  A0 71 00          AL = parked character
+	MOV	DX,=6			;0285  BA 06 00          channel 0 data port
+	OUT	DX,AL			;0288  EE                transmit
+	MOV	BX,&TXNOD0		;0289  BB B7 00          unlink the poll node
+	CALL	ULKPLN			;028C  E8 30 02
+	MOV	BX,&TXSEM0		;028F  BB 4C 00          SIGNAL TXSEM0: writer may go on
+	JMP	SIGNAL#			;0292  E9 00 00          Signal semaphore: BX=&semaphore; increments count, wakes longest waiter
+L0295:
+	RET				;0295  C3
+	WORD	0,0			;0296
+
+;------------------------------------------------------------------------------
+;  TXPOL1 - poll routine for the parked character of channel 1 (see TXPOL0).
+;------------------------------------------------------------------------------
+TXPOL1:
+	MOV	DX,=0			;029A  BA 00 00          SCC channel 1 control port
+	IN	AL,DX			;029D  EC                RR0
+	AND	AL,=4			;029E  24 04             Tx buffer empty?
+	JE	L02C1			;02A0  74 1F             no: later
+	MOV	AL,MODE1		;02A2  A0 76 00          MODE1
+	AND	AL,=0x40		;02A5  24 40             CTS protocol?
+	JE	L02AE			;02A7  74 05
+	IN	AL,DX			;02A9  EC                RR0
+	AND	AL,=0x20		;02AA  24 20             CTS?
+	JE	L02C1			;02AC  74 13
+L02AE:
+	MOV	AL,TXCHR1		;02AE  A0 75 00          AL = parked character
+	MOV	DX,=2			;02B1  BA 02 00          channel 1 data port
+	OUT	DX,AL			;02B4  EE                transmit
+	MOV	BX,&TXNOD1		;02B5  BB BD 00          unlink poll node
+	CALL	ULKPLN			;02B8  E8 04 02
+	MOV	BX,&TXSEM1		;02BB  BB 6A 00          SIGNAL TXSEM1
+	JMP	SIGNAL#			;02BE  E9 00 00          Signal semaphore: BX=&semaphore; increments count, wakes longest waiter
+L02C1:
+	RET				;02C1  C3
+
+;------------------------------------------------------------------------------
+;  SCCISR - SCC interrupt service routine (80186 INT0, vector type 0xF0,
+;  address 0x3C0).
+;  Saves AX,BX,CX,DX,DS, sets DS with GETSDS#, polls channel 1 (RXCHK1) then
+;  channel 0 (RXCHK0) for a received character, sends a specific EOI for INT0
+;  (0xC to 80186 register 0xFF22) and returns with IRET. Each RXCHKn calls
+;  RXSTOn, which stores the character and itself issues an EOI plus the SCC
+;  reset-highest-IUS command (WR0 = 0x38).
+;------------------------------------------------------------------------------
+SCCISR:
+	PUSH	AX			;02C2  50                save registers
+	PUSH	BX			;02C3  53
+	PUSH	CX			;02C4  51
+	PUSH	DX			;02C5  52
+	PUSH	DS			;02C6  1E
+	CALL	GETSDS#			;02C7  E8 00 00          DS = system data segment
+	CALL	RXCHK1			;02CA  E8 8E 00          check channel 1 receiver
+	CALL	RXCHK0			;02CD  E8 0D 00          check channel 0 receiver
+	MOV	DX,=-0xDE		;02D0  BA 22 FF          80186 EOI register 0xFF22
+	MOV	AX,=0xC			;02D3  B8 0C 00          0xC = specific EOI for INT0
+	OUT	DX,AX			;02D6  EF                send EOI
+	POP	DS			;02D7  1F                restore registers
+	POP	DX			;02D8  5A
+	POP	CX			;02D9  59
+	POP	BX			;02DA  5B
+	POP	AX			;02DB  58
+	IRET				;02DC  CF                return from interrupt
+
+;------------------------------------------------------------------------------
+;  RXCHK0 - channel 0 receive check called from SCCISR: if MODE0 bit 5
+;  (receive interrupt disabled) is clear and SCC RR0 (port 4) bit 0
+;  (character available) is set, read the data port 6 and continue in RXSTO0.
+;------------------------------------------------------------------------------
+RXCHK0:
+	TEST	BYTE MODE0,=0x20	;02DD  F6 06 72 00 20    receive interrupt disabled (bit 5)?
+	JNE	L02F2			;02E2  75 0E             yes: nothing to do
+	MOV	DX,=4			;02E4  BA 04 00          SCC channel 0 control port
+	IN	AL,DX			;02E7  EC                RR0
+	TEST	AL,=1			;02E8  A8 01             character available?
+	JE	L02F2			;02EA  74 06             no
+	MOV	DX,=6			;02EC  BA 06 00          SCC channel 0 data port
+	IN	AL,DX			;02EF  EC                read character
+	JMPS	RXSTO0			;02F0  EB 01             store it
+L02F2:
+	RET				;02F2  C3                return
+
+;------------------------------------------------------------------------------
+;  RXSTO0 - store received character AL into the channel 0 ring buffer.
+;  ENTRY: AL = character (from ISR or RXPOL0). With MODE0 bit 7 (attention
+;  detection): bit 7 is stripped, SLVRES# is called (reset key counter) and
+;  if the character equals ATNCHR# the buffer is flushed (read pointer :=
+;  write pointer, count := 0) before the character is stored. If the buffer
+;  is full the character is dropped. Wakes a waiting reader (RXWAKE). Ends
+;  with EOI to the 80186 and an SCC reset-highest-IUS command.
+;------------------------------------------------------------------------------
+RXSTO0:
+	MOV	CL,AL			;02F3  88 C1             CL = received character
+	TEST	BYTE MODE0,=0x80	;02F5  F6 06 72 00 80    attention detection enabled?
+	JE	RXPUT0			;02FA  74 19             no
+	AND	CL,=0x7F		;02FC  80 E1 7F          strip parity bit
+	CALL	SLVRES#			;02FF  E8 00 00          RESCPS: count reset keys
+	MOV	AL,ATNCHR#		;0302  A0 00 00          AL = attention character (CONTBL)
+	CMP	AL,CL			;0305  38 C8             received it?
+	JNE	RXPUT0			;0307  75 0C
+	MOV	AX,RXIN0		;0309  A1 38 00          yes: flush type-ahead buffer
+	MOV	RXOUT0,AX		;030C  A3 3A 00          read pointer := write pointer
+	MOV	WORD RXCNT0,=0		;030F  C7 06 3C 00 00 00 count := 0
+RXPUT0:
+	MOV	BX,S0IBSZ		;0315  8B 1E 34 00       BX = buffer size
+	MOV	DX,RXCNT0		;0319  8B 16 3C 00       DX = count
+	INC	DX			;031D  42                count + 1
+	SUB	BX,DX			;031E  29 D3             buffer full?
+	JB	RXDONE0			;0320  72 2B             yes: drop the character
+	MOV	RXCNT0,DX		;0322  89 16 3C 00       store new count
+	MOV	BX,RXIN0		;0326  8B 1E 38 00       BX = write pointer
+	MOV	[BX],CL			;032A  88 0F             store the character
+	INC	BX			;032C  43                advance write pointer
+	MOV	DX,BX			;032D  89 DA
+	MOV	BX,S0IBSZ		;032F  8B 1E 34 00       BX = buffer size
+	DEC	BX			;0333  4B                size - 1
+	MOV	CX,RXBUF0		;0334  8B 0E 36 00       CX = buffer base
+	ADD	BX,CX			;0338  01 CB             BX = last address of the buffer
+	SUB	BX,DX			;033A  29 D3             past the end?
+	JAE	L0340			;033C  73 02             no
+	MOV	DX,CX			;033E  89 CA             wrap to base
+L0340:
+	MOV	RXIN0,DX		;0340  89 16 38 00       store new write pointer
+	MOV	BX,&RXWTR0		;0344  BB 70 00          BX = &RXWTR0 (waiting reader count)
+	MOV	DX,&RXSEM0		;0347  BA 40 00          DX = &RXSEM0
+	CALL	RXWAKE			;034A  E8 8C 00          wake one waiting reader
+RXDONE0:
+	MOV	DX,=-0xDE		;034D  BA 22 FF          EOI register of the 80186
+	MOV	AX,=0xC			;0350  B8 0C 00          specific EOI INT0
+	OUT	DX,AX			;0353  EF                send EOI
+	MOV	DX,=4			;0354  BA 04 00          SCC channel 0 control port
+	MOV	AL,=0x38		;0357  B0 38             WR0 = 0x38: reset highest IUS
+	OUT	DX,AL			;0359  EE                write to SCC
+	RET				;035A  C3
+
+;------------------------------------------------------------------------------
+;  RXCHK1 - channel 1 receive check called from SCCISR: if MODE1 bit 5 clear
+;  and SCC RR0 (port 0) bit 0 set, read the data port 2 and continue in
+;  RXSTO1.
+;------------------------------------------------------------------------------
+RXCHK1:
+	TEST	BYTE MODE1,=0x20	;035B  F6 06 76 00 20    receive interrupt disabled (bit 5)?
+	JNE	L0370			;0360  75 0E             yes: nothing to do
+	MOV	DX,=0			;0362  BA 00 00          SCC channel 1 control port
+	IN	AL,DX			;0365  EC                RR0
+	TEST	AL,=1			;0366  A8 01             character available?
+	JE	L0370			;0368  74 06             no
+	MOV	DX,=2			;036A  BA 02 00          SCC channel 1 data port
+	IN	AL,DX			;036D  EC                read character
+	JMPS	RXSTO1			;036E  EB 01
+L0370:
+	RET				;0370  C3
+
+;------------------------------------------------------------------------------
+;  RXSTO1 - store received character AL into the channel 1 ring buffer (same
+;  as RXSTO0 with the channel 1 variables).
+;------------------------------------------------------------------------------
+RXSTO1:
+	MOV	CL,AL			;0371  88 C1             CL = received character
+	TEST	BYTE MODE1,=0x80	;0373  F6 06 76 00 80    attention detection (MODE1 bit 7)?
+	JE	RXPUT1			;0378  74 19
+	AND	CL,=0x7F		;037A  80 E1 7F          strip parity bit
+	CALL	SLVRES#			;037D  E8 00 00          RESCPS: count reset keys
+	MOV	AL,ATNCHR#		;0380  A0 00 00          AL = attention character
+	CMP	AL,CL			;0383  38 C8
+	JNE	RXPUT1			;0385  75 0C
+	MOV	AX,RXIN1		;0387  A1 56 00          attention: flush type-ahead buffer
+	MOV	RXOUT1,AX		;038A  A3 58 00
+	MOV	WORD RXCNT1,=0		;038D  C7 06 5A 00 00 00
+RXPUT1:
+	MOV	BX,S1IBSZ		;0393  8B 1E 52 00       BX = buffer size
+	MOV	DX,RXCNT1		;0397  8B 16 5A 00
+	INC	DX			;039B  42                count + 1; buffer full?
+	SUB	BX,DX			;039C  29 D3
+	JB	RXDONE1			;039E  72 2B
+	MOV	RXCNT1,DX		;03A0  89 16 5A 00       store count
+	MOV	BX,RXIN1		;03A4  8B 1E 56 00       BX = write pointer
+	MOV	[BX],CL			;03A8  88 0F             store the character
+	INC	BX			;03AA  43                advance and wrap write pointer
+	MOV	DX,BX			;03AB  89 DA
+	MOV	BX,S1IBSZ		;03AD  8B 1E 52 00
+	DEC	BX			;03B1  4B
+	MOV	CX,RXBUF1		;03B2  8B 0E 54 00
+	ADD	BX,CX			;03B6  01 CB
+	SUB	BX,DX			;03B8  29 D3
+	JAE	L03BE			;03BA  73 02
+	MOV	DX,CX			;03BC  89 CA
+L03BE:
+	MOV	RXIN1,DX		;03BE  89 16 56 00       store write pointer
+	MOV	BX,&RXWTR1		;03C2  BB 74 00          BX = &RXWTR1
+	MOV	DX,&RXSEM1		;03C5  BA 5E 00          DX = &RXSEM1
+	CALL	RXWAKE			;03C8  E8 0E 00          wake one waiting reader
+RXDONE1:
+	MOV	DX,=-0xDE		;03CB  BA 22 FF          80186 EOI register
+	MOV	AX,=0xC			;03CE  B8 0C 00          specific EOI INT0
+	OUT	DX,AX			;03D1  EF                send EOI
+	MOV	DX,=0			;03D2  BA 00 00          SCC channel 1 control port
+	MOV	AL,=0x38		;03D5  B0 38             WR0 = 0x38: reset highest IUS
+	OUT	DX,AL			;03D7  EE                write to SCC
+	RET				;03D8  C3
+
+;------------------------------------------------------------------------------
+;  RXWAKE - wake a reader waiting for input.
+;  ENTRY: BX = &waiting-reader count byte, DX = &reader semaphore. If the
+;  count is non-zero it is decremented and the semaphore signalled. Called
+;  from the ISR (after GETSDS#).
+;------------------------------------------------------------------------------
+RXWAKE:
+	MOV	AL,[BX]			;03D9  8A 07             readers waiting?
+	TEST	AL,AL			;03DB  84 C0
+	JE	L03E6			;03DD  74 07             none
+	DEC	BYTE [BX]		;03DF  FE 0F             one fewer
+	MOV	BX,DX			;03E1  89 D3             BX = &semaphore
+	JMP	SIGNAL#			;03E3  E9 00 00          SIGNAL
+L03E6:
+	RET				;03E6  C3
+
+;------------------------------------------------------------------------------
+;  SETBAUD - DL=3 set baud rate and options.
+;  ENTRY: CH = channel, CL = option byte (T-function 37: bits 3-0 baud code,
+;  bit 4 XON/XOFF, bit 5 receive interrupt disabled, bit 6 CTS protocol, bit
+;  7 attention detection).
+;  The byte is saved in MODE0/MODE1; the divisor from BAUDTB is loaded into
+;  80186 timer 0 (channel 0, PCB 0xFF52/54/56) or timer 1 (channel 1,
+;  0xFF5A/5C/5E): max count A = 2, max count B = divisor-2, mode 0xC007
+;  (enable, continuous, alternate), so the output period is divisor timer
+;  clocks (feeds the SCC baud clock). SCC WR1 is then set to 0x10 (interrupt
+;  on all receive characters) or 0 if bit 5 = 1.
+;------------------------------------------------------------------------------
+SETBAUD:
+	MOV	BX,&MODE0		;03E7  BB 72 00          BX = &MODE0
+	TEST	CH,CH			;03EA  84 ED             channel 1?
+	JE	L03F1			;03EC  74 03
+	MOV	BX,&MODE1		;03EE  BB 76 00          BX = &MODE1
+L03F1:
+	MOV	[BX],CL			;03F1  88 0F             save option byte
+	PUSH	CX			;03F3  51                save channel/option
+	AND	CL,=0x0F		;03F4  80 E1 0F          baud code
+	MOV	CH,=0			;03F7  B5 00             CX = 2 * code
+	ADD	CX,CX			;03F9  01 C9
+	MOV	BX,&BAUDTB		;03FB  BB 14 00          BX = &BAUDTB
+	ADD	BX,CX			;03FE  01 CB
+	MOV	AX,[BX]			;0400  8B 07             AX = divisor
+	POP	CX			;0402  59                restore CX
+	TEST	CH,CH			;0403  84 ED             channel 1?
+	JNE	SETBD1			;0405  75 2D
+	PUSH	AX			;0407  50                save divisor
+	MOV	AX,=2			;0408  B8 02 00          max count A = 2
+	MOV	DX,=-0xAE		;040B  BA 52 FF          0xFF52: timer 0 max count A
+	OUT	DX,AX			;040E  EF
+	POP	AX			;040F  58                restore divisor
+	SUB	AX,=2			;0410  2D 02 00          divisor - 2
+	MOV	DX,=-0xAC		;0413  BA 54 FF          0xFF54: timer 0 max count B
+	OUT	DX,AX			;0416  EF
+	MOV	DX,=-0xAA		;0417  BA 56 FF          0xFF56: timer 0 mode
+	MOV	AX,=0xC007		;041A  B8 07 C0          0xC007: enable, continuous, alternate counts
+	OUT	DX,AX			;041D  EF
+	MOV	DX,=4			;041E  BA 04 00          SCC channel 0 control port
+	PUSHF				;0421  9C                save flags
+	CLI				;0422  FA                no interrupt in between
+	MOV	AL,=1			;0423  B0 01             select WR1
+	OUT	DX,AL			;0425  EE
+	TEST	BYTE MODE0,=0x20	;0426  F6 06 72 00 20    MODE0 bit 5 = receive interrupt disabled?
+	MOV	AL,=0x10		;042B  B0 10             AL = 0x10: Rx interrupt on all characters
+	JE	L0431			;042D  74 02             bit 5 clear: keep 0x10
+	MOV	AL,=0			;042F  B0 00             AL = 0: no receive interrupts
+L0431:
+	OUT	DX,AL			;0431  EE                write WR1
+	POPF				;0432  9D                restore flags
+	RET				;0433  C3
+SETBD1:
+	PUSH	AX			;0434  50                channel 1: save divisor
+	MOV	AX,=2			;0435  B8 02 00          max count A = 2
+	MOV	DX,=-0xA6		;0438  BA 5A FF          0xFF5A: timer 1 max count A
+	OUT	DX,AX			;043B  EF
+	POP	AX			;043C  58                restore divisor
+	SUB	AX,=2			;043D  2D 02 00          divisor - 2
+	MOV	DX,=-0xA4		;0440  BA 5C FF          0xFF5C: timer 1 max count B
+	OUT	DX,AX			;0443  EF
+	MOV	DX,=-0xA2		;0444  BA 5E FF          0xFF5E: timer 1 mode
+	MOV	AX,=0xC007		;0447  B8 07 C0          0xC007
+	OUT	DX,AX			;044A  EF
+	MOV	DX,=0			;044B  BA 00 00          SCC channel 1 control port
+	PUSHF				;044E  9C                save flags
+	CLI				;044F  FA                no interrupt in between
+	MOV	AL,=1			;0450  B0 01             select WR1
+	OUT	DX,AL			;0452  EE
+	TEST	BYTE MODE1,=0x20	;0453  F6 06 76 00 20    MODE1 bit 5 = receive interrupt disabled?
+	MOV	AL,=0x10		;0458  B0 10             WR1 = 0x10 (Rx int on all chars)
+	JE	L045E			;045A  74 02             bit 5 clear: keep 0x10
+	MOV	AL,=0			;045C  B0 00             WR1 = 0
+L045E:
+	OUT	DX,AL			;045E  EE                write WR1
+	POPF				;045F  9D                restore flags
+	RET				;0460  C3
+
+;------------------------------------------------------------------------------
+;  GETBAUD - DL=4 return option byte of the channel.
+;  EXIT: AL = MODE0 / MODE1 (T-function 38 format).
+;------------------------------------------------------------------------------
+GETBAUD:
+	MOV	BX,&MODE0		;0461  BB 72 00          BX = &MODE0
+	TEST	CH,CH			;0464  84 ED             channel 1?
+	JE	L046B			;0466  74 03
+	MOV	BX,&MODE1		;0468  BB 76 00          BX = &MODE1
+L046B:
+	MOV	AL,[BX]			;046B  8A 07             AL = option byte
+	RET				;046D  C3
+
+;------------------------------------------------------------------------------
+;  SETMDM - DL=5 set modem controls (T-function 39).
+;  ENTRY: CH = channel, CL = control vector: bit 7 request-to-send, bit 6
+;  data-terminal-ready (other bits ignored here). Updates WR5 (shadow
+;  WR5SH0/1: default 0xEA): RTS = WR5 bit 1, DTR = bit 7.
+;------------------------------------------------------------------------------
+SETMDM:
+	MOV	DX,=4			;046E  BA 04 00          SCC channel 0 control port
+	MOV	BX,&WR5SH0		;0471  BB 73 00          BX = &WR5SH0
+	TEST	CH,CH			;0474  84 ED             channel 1?
+	JE	L047E			;0476  74 06
+	MOV	DX,=0			;0478  BA 00 00          SCC channel 1 control port
+	MOV	BX,&WR5SH1		;047B  BB 77 00          BX = &WR5SH1
+L047E:
+	MOV	AH,[BX]			;047E  8A 27             AH = WR5 shadow
+	AND	AH,=0x7D		;0480  80 E4 7D          clear DTR (0x80) and RTS (0x02)
+	TEST	CL,=0x80		;0483  F6 C1 80          RTS requested?
+	JE	L048B			;0486  74 03
+	OR	AH,=2			;0488  80 CC 02          WR5 bit 1 = RTS
+L048B:
+	TEST	CL,=0x40		;048B  F6 C1 40          DTR requested?
+	JE	L0493			;048E  74 03
+	OR	AH,=0x80		;0490  80 CC 80          WR5 bit 7 = DTR
+L0493:
+	MOV	[BX],AH			;0493  88 27             update shadow
+	MOV	AL,=5			;0495  B0 05             select WR5
+	OUT	DX,AL			;0497  EE                (pointer)
+	MOV	AL,AH			;0498  88 E0             new WR5 value
+	OUT	DX,AL			;049A  EE                write WR5
+	RET				;049B  C3
+
+;------------------------------------------------------------------------------
+;  GETMDM - DL=6 get modem status (T-function 40).
+;  EXIT: AL bit 7 = CTS (RR0 bit 5), bit 5 = DCD (RR0 bit 3); other bits 0.
+;------------------------------------------------------------------------------
+GETMDM:
+	MOV	DX,=4			;049C  BA 04 00          SCC channel 0 control port
+	TEST	CH,CH			;049F  84 ED             channel 1?
+	JE	L04A6			;04A1  74 03
+	MOV	DX,=0			;04A3  BA 00 00          SCC channel 1 control port
+L04A6:
+	IN	AL,DX			;04A6  EC                read RR0
+	ROL	AL,=2			;04A7  C0 C0 02          CTS (bit 5) -> bit 7, DCD (bit 3) -> bit 5
+	AND	AL,=0xA0		;04AA  24 A0             keep CTS and DCD
+	RET				;04AC  C3
+
+;------------------------------------------------------------------------------
+;  LNKPLN - link a poll node: DX = &node. If GEV143# = 0 (pre-1.43 poll
+;  format) DX is replaced by the routine address stored in the node minus 4,
+;  i.e. the 4 bytes in front of the poll routine act as the node; then JMP
+;  LNKPOL#.
+;------------------------------------------------------------------------------
+LNKPLN:
+	MOV	AL,GEV143#		;04AD  A0 00 00          kernel poll-node format flag
+	TEST	AL,AL			;04B0  84 C0
+	JNE	L04BC			;04B2  75 08             non-zero: DX = node as is
+	MOV	BX,DX			;04B4  89 D3             old format: BX = node
+	MOV	DX,4[BX]		;04B6  8B 57 04          routine address
+	SUB	DX,=4			;04B9  83 EA 04          node = 4 bytes before routine
+L04BC:
+	JMP	LNKPOL#			;04BC  E9 00 00          LNKPOL#: link on dispatcher poll list
+
+;------------------------------------------------------------------------------
+;  ULKPLN - unlink a poll node: BX = &node (same GEV143# adjustment as
+;  LNKPLN), then JMP UNLINK#.
+;------------------------------------------------------------------------------
+ULKPLN:
+	MOV	AL,GEV143#		;04BF  A0 00 00          kernel poll-node format flag
+	TEST	AL,AL			;04C2  84 C0
+	JNE	L04CC			;04C4  75 06             non-zero: BX = node as is
+	MOV	BX,4[BX]		;04C6  8B 5F 04          old format: routine address
+	SUB	BX,=4			;04C9  83 EB 04          node = 4 bytes before routine
+L04CC:
+	JMP	UNLINK#			;04CC  E9 00 00          UNLINK#: remove from poll list
+
+	END

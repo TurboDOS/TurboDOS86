@@ -1,0 +1,956 @@
+;##############################################################################
+;  MEMBER LANIMS   (source file LANIMS.O, module LANIMS)
+;##############################################################################
+;==============================================================================
+;  MODULE LANIMS - ARCNET circuit driver for the IMS board (CKTDR_ / CKTIN_); LANSTD is an identical alias
+;------------------------------------------------------------------------------
+;  Circuit driver (Implementor's Guide p5-9..5-12 'Network Driver': public
+;  entry CKTDR., CL=0 receive a message into the buffer at DX, CL=1 send the
+;  message at DX; AL=0 ok, AL=-1 with DX=network address of a crashed
+;  processor; message buffer: 2 linkage words, 11-byte header
+;  MSGLEN/MSGDID/MSGPID/MSGSID/MSGOID/MSGOPR/MSGLVL/MSGFCD, then body) for an
+;  ARCNET token-bus controller on a plug-in board. The hardware is an ARCNET
+;  controller of the COM9026 family (register set and command codes
+;  recognised from the code: status register at the I/O base, command
+;  register at base+1, 2 KB packet RAM in 512-byte pages; this identification
+;  is INFERRED - the manuals only describe the generic driver interface).
+;  'IMS' = the board of Intercontinental Micro Systems (see the loader banner
+;  in LANLODPG); the same source exists as LANIPC (IBM PC ARCNET card: no bus
+;  arbitration) and LANCPZ (CP-Z186 board with memory-window latch). LANSTD
+;  is aliased to this module (identical code).
+;  Hardware model (inferred): I/O base LANIO_ (0xB0): IN = status register:
+;  bit0 TA transmitter available (a transmission has finished), bit1 TMA
+;  message acknowledged by the destination, bit4 POR power-on reset, bit7 RI
+;  receiver inhibited (= a packet has been received into the receive page).
+;  OUT base+0 = interrupt mask (0 = polled operation, the driver never uses
+;  interrupts), OUT base+1 = command register: 0x01 disable transmitter, 0x02
+;  disable receiver, 0x03|page<<3 enable transmit from RAM page (0x0B, 0x13,
+;  0x1B = pages 1,2,3 = RAM offsets 0x200, 0x400, 0x600), 0x04 enable receive
+;  to page 0 (RAM offset 0), 0x05 define configuration, 0x1E clear flags
+;  (POR/RECON). IN base+8 resets the controller. The packet RAM is a memory
+;  window at segment LANSG_ (0xEF80): after a reset RAM[0] = 0xD1 (self-test
+;  OK) and RAM[1] = this node's ID (switch setting); the driver copies both
+;  to RAM[0x7FE..0x7FF] because page 0 is overwritten by the first received
+;  packet. ARCNET short packet in RAM: byte 0 source node ID, byte 1
+;  destination node ID (0 = broadcast), byte 2 offset = 256 - data length,
+;  data at [offset..255]; the whole TurboDOS message (MSGLEN .. end, without
+;  the 4-byte linkage) is the ARCNET data field.
+;  Addressing: a TurboDOS network address is a word: low byte = node number
+;  on the ARCNET (1..255), high byte = circuit number (D_CIRC). CKTIN_ finds
+;  the CKTAST entry whose driver word equals CKTDR_, takes its circuit number
+;  (byte 1) as the circuit of this driver and stores the node ID read from
+;  the board into byte 0 of the entry (so the node number is taken from the
+;  board's switches, not from the patch table).
+;  Receive (CL=0): enable the receiver (command 0x04) and poll the RI bit; if
+;  no packet is there link the poll routine RXPOLR and WAIT on RXSEM; RXPOLR
+;  runs from the dispatcher poll list, signals RXSEM when RI is set, and also
+;  detects 'request timeouts'. On a packet: the data (256-offset bytes) is
+;  copied into the caller's buffer (error if longer than the MSGLEN preset by
+;  the caller), the sender is taken from MSGSID. Messages from a node whose
+;  LNFLG_ bit 0x10 is set (node crashed/restarting) are discarded. A 12-byte
+;  message with body byte 5 or 0x15 is the OS-download handshake of a booting
+;  slave (see LANLODPG: first download request / abandon): it is reported to
+;  TurboDOS as 'node crashed' (AL=-1, DX=node address), after setting LNFLG_
+;  0x10 for body byte 5. A reply message clears the node's 'request
+;  outstanding' bit 0x40.
+;  Send (CL=1): destination from MSGDID (node = low byte, circuit = high
+;  byte). If the circuit differs from this driver's circuit the table LANFWT
+;  (module LANFWT; pairs circuit, gateway node) gives the node to use, else
+;  the send fails. A transmit buffer (one of three RAM pages, descriptors
+;  TXBUF0.., semaphore TXBSEM count 3) is filled, the transmit command
+;  issued, TXPOLR is linked and the sender WAITs on TXDSEM until TA is set or
+;  LANTC_ ticks passed (if LANTF_ <> 0). TA=1 and TMA=1 = delivered (AL=0);
+;  TA=0 (timeout: transmitter disabled again) or TMA=0 (no acknowledge) =
+;  destination crashed: AL=-1, DX = destination. Only one transmission at a
+;  time (TXSEM, count 1). A message of length 0 is the 'recovery complete'
+;  dummy message of the Implementor's Guide: when the node had been flagged
+;  restarting (bit 0x10) it is converted into a canned 12-byte download reply
+;  whose body is LNSST_[node] (default blank) and the node is put into
+;  download mode (bit 0x20: only 12-byte and 0x8B-byte (=11+128) download
+;  replies may be sent to it until the final 12-byte reply). Requests (reply
+;  bit clear) are stamped in LNFLG_ (0x40 | seconds mod 16); RXPOLR scans the
+;  nodes round-robin and reports a node as crashed when a request is older
+;  than LRQTC_ seconds.
+;  LNFLG_ bits (per node 0..255): 0x10 node restarting/crashed (incoming
+;  messages dropped), 0x20 download mode, 0x40 request outstanding (low
+;  nibble = timestamp = seconds mod 16 of the request). DMXSPH (optional
+;  external semaphore, IMS board) serialises access to the board
+;  registers/RAM with other users of the same bus window (all board accesses
+;  are bracketed by DMXLCK/DMXULK; if DMXSPH is not linked the brackets do
+;  nothing).
+;  Poll nodes: RXPOLL / TXPOLL are 3-word nodes in the 1.43 format (link fwd,
+;  link back, routine address at +4). GEV143 (NITIPC) = 0 would mean pre-1.43
+;  poll nodes (routine preceded by the 4-byte linkage inside the code, see
+;  the 'WORD 0,0' before RXPOLR and TXPOLR); LNKPLL/UNLPLL convert
+;  accordingly.
+;  Listing notes: direct-memory operands are printed as bare numbers (e.g.
+;  'MOV AL,0x7FE' = MOV AL,[0x7FE]); Data-segment variables of the driver
+;  appear as D-labels (e.g. D0006, LANIO_, LANRP_) and the comments give the
+;  variable names.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x045E bytes, Data# 0x024E bytes
+;
+;  PUBLIC SYMBOLS
+;    CKTIN_   Code+0000  Circuit initialisation (called from HDWNIT via
+;                           CKTINA/CKTINB at cold start, interrupts off):
+;                           reset/probe the ARCNET board, read node ID, program
+;                           the controller, register node and circuit in CKTAST,
+;                           sign-on text; no registers
+;    CKTDR_   Code+00AE  Circuit driver entry (CKTAST driver word):
+;                           DX=&message buffer (incl. 4-byte linkage), CL=0
+;                           receive / 1 send; AL=0 ok, AL=-1 + DX=crashed node
+;                           address (low=node, high=circuit)
+;    LANCK_   Code+00AE  Alias of CKTDR_ (same address)
+;    LANDT_   Data+0000  Driver build date string '070186' (1 Jul 1986?)
+;                           followed by 0xFF (turned into 0 by the first CKTIN_
+;                           call)
+;    LANSG_   Data+0007  Patch point: segment address of the board's shared
+;                           packet RAM (IMS default 0xEF80)
+;    LANIO_   Data+0009  Patch point: I/O base port of the ARCNET controller
+;                           (IMS default 0xB0)
+;    LANRP_   Data+000D  Patch point: 0xFF = force a hardware reset of the
+;                           controller at CKTIN_, 0 = only reset if no valid
+;                           power-on state is found (default 0)
+;    LANTF_   Data+000E  Patch point: transmit timeout enable, 0xFF = LANTC_
+;                           timeout active (default), 0 = wait for the
+;                           transmitter without limit
+;    LANTC_   Data+000F  Patch point (word): transmit timeout in system ticks
+;                           counted by TXPOLR (default 0x96 = 150)
+;    LRQTC_   Data+0011  Patch point: request timeout in 'seconds' (100
+;                           ticks): a request unanswered for this long marks the
+;                           node crashed; 0 = disabled (default)
+;    LNSST_   Data+0042  256-byte table indexed by node number: byte placed
+;                           in the body of the canned 12-byte download reply
+;                           sent to a restarting node (suffix character of the
+;                           OS download file / system disk id); default blank
+;                           (0x20)
+;    LNFLG_   Data+0142  256-byte table of per-node flags: 0x10
+;                           restarting/crashed, 0x20 download mode, 0x40 request
+;                           outstanding (+ time stamp in low nibble)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CKTAST#  NETTBL: circuit assignment table, 4 bytes per circuit:
+;              byte 0 node number on the circuit, byte 1 circuit
+;              number, word driver entry
+;    DMXSPH#  Optional external semaphore serialising access to the
+;              board bus window (undefined = not used)
+;    GEV143#  NITCPS1/2 data byte: 0xFF = TurboDOS 1.43 poll-node
+;              format, 0 = old format
+;    LANFWT#  LANFWT module: (destination circuit, gateway node)
+;              pairs, 0xFF terminated
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LNKPOL#  Link poll routine onto dispatcher poll list: DX=&poll
+;              node (UNLINK removes it)
+;    NMBCKT#  NETTBL byte: number of circuits
+;    PTMCKT#  SOMIPC: AL = circuit number, patch it into the sign-on
+;              message
+;    PTMNOD#  SOMIPC: AL = node number, patch it into the sign-on
+;              message
+;    SIGNAL#  Signal semaphore: BX=&semaphore; increments count, wakes
+;              longest waiter
+;    TICCNT#  System tick counter (DSPSGL), incremented every clock
+;              tick (50 Hz here); only the low byte is used for timing
+;              here
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;    UndCode# Default for unresolved code references: XOR AL,AL / RET
+;              (COMSUB)
+;    UndData# Default for unresolved data references: two zero words
+;              (COMSUB)
+;    WAIT#    Wait on semaphore: BX=&semaphore; decrements count,
+;              blocks if count<0
+;==============================================================================
+	MODULE	"LANIMS"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  LANDT_ ... LRQTC_ - driver patch area and state variables.
+;  +0 LANDT_ '070186',0xFF (build date); +7 LANSG_ word: segment of the board
+;  RAM; +9 LANIO_ word: I/O base; +0xB CIRCNO byte: circuit number of this
+;  driver (from CKTAST); +0xC NODEID byte: this node's ARCNET ID; +0xD
+;  LANRP_; +0xE LANTF_; +0xF LANTC_ word; +0x11 LRQTC_; +0x12 PRESENT: 0xFF
+;  if the board answered with the 0xD1 self-test byte.
+;------------------------------------------------------------------------------
+LANDT_::
+	BYTE	"070186"		;0000 build date; 0xFF end mark
+D0006:
+	BYTE	0xFF			;0006
+LANSG_::
+	WORD	0xEF80			;0007  segment of board RAM (patch point)
+LANIO_::
+	WORD	0xB0			;0009  I/O base port (patch point)
+CIRCNO:
+	BYTE	0			;000B circuit number of this driver
+NODEID:
+	BYTE	0			;000C this node's ARCNET ID
+LANRP_::
+	BYTE	0			;000D 1: force hardware reset at init
+LANTF_::
+	BYTE	0xFF			;000E 0xFF: transmit timeout enabled
+LANTC_::
+	WORD	0x96			;000F  transmit timeout, ticks
+LRQTC_::
+	BYTE	0			;0011 request timeout, seconds (0 = off)
+PRESENT:
+	BYTE	0			;0012 0xFF: board present (self-test 0xD1 seen)
+
+;------------------------------------------------------------------------------
+;  TXBUF0 - three transmit buffer descriptors of 4 bytes: BYTE busy (0 free /
+;  0xFF in use), BYTE transmit command (0x0B,0x13,0x1B = enable transmit from
+;  page 1,2,3), WORD offset of the page in the board RAM (0x200,0x400,0x600).
+;  Allocated by GETTXB under TXBSEM (count 3).
+;------------------------------------------------------------------------------
+TXBUF0:
+	BYTE	0,0x0B			;0013
+	WORD	0x200			;0015
+	BYTE	0,0x13			;0017
+	WORD	0x400			;0019
+	BYTE	0,0x1B			;001B
+	WORD	0x600			;001D
+
+;------------------------------------------------------------------------------
+;  Working variables: +0x1F RXBUF word = &MSGLEN of the buffer being received
+;  into; +0x21 RXMAX byte = maximum message length offered by TurboDOS
+;  (MSGLEN preset); +0x22 TXTIC = TICCNT at the last transmit-timeout tick;
+;  +0x23 LASTTIC = TICCNT at the last seconds-clock update; +0x24 TICSEC =
+;  ticks within the current second (0..99); +0x25 SECMOD = seconds counter
+;  mod 16 (request time stamp); +0x26 SCANND = node number of the next
+;  timeout scan step; +0x27 CRSHND = node whose request timed out (0 = none);
+;  +0x28 TXTMO word = remaining transmit timeout ticks.
+;------------------------------------------------------------------------------
+RXBUF:
+	WORD	0			;001F
+RXMAX:
+	BYTE	0			;0021
+TXTIC:
+	BYTE	0			;0022
+LASTTIC:
+	BYTE	0			;0023
+TICSEC:
+	BYTE	0			;0024
+SECMOD:
+	BYTE	0			;0025
+SCANND:
+	BYTE	0xFF			;0026
+CRSHND:
+	BYTE	0			;0027
+TXTMO:
+	WORD	0			;0028
+
+;------------------------------------------------------------------------------
+;  RXSEM - semaphore (count 0 + list head) signalled by RXPOLR when a packet
+;  is waiting or a request timed out; the receiving process waits on it.
+;  The following three semaphores have the same 3-word layout: TXSEM (0x30,
+;  count 1) = one transmission at a time; TXDSEM (0x36, count 0) = transmit
+;  done/timeout signalled by TXPOLR; TXBSEM (0x3C, count 3) = free transmit
+;  page descriptors.
+;------------------------------------------------------------------------------
+RXSEM:
+	WORD	0			;002A
+D002C:
+	WORD	D002C,D002C		;002C
+TXSEM:
+	WORD	1			;0030
+D0032:
+	WORD	D0032,D0032		;0032
+TXDSEM:
+	WORD	0			;0036
+D0038:
+	WORD	D0038,D0038		;0038
+TXBSEM:
+	WORD	3			;003C
+D003E:
+	WORD	D003E,D003E		;003E
+
+;------------------------------------------------------------------------------
+;  LNSST_ - per-node status byte table (256 bytes, default blanks).
+;------------------------------------------------------------------------------
+LNSST_::
+	BYTE	"                                                                                                                                                                                                                                                                "	;0042
+
+;------------------------------------------------------------------------------
+;  LNFLG_ - per-node flag table (256 bytes, see module header). The offset of
+;  this table is also stored at 0040:0004 by CKTIN_.
+;------------------------------------------------------------------------------
+LNFLG_::
+	BYTE	0,0,0,0,0,0,0,0		;0142
+	BYTE	0,0,0,0,0,0,0,0		;014A
+	BYTE	0,0,0,0,0,0,0,0		;0152
+	BYTE	0,0,0,0,0,0,0,0		;015A
+	BYTE	0,0,0,0,0,0,0,0		;0162
+	BYTE	0,0,0,0,0,0,0,0		;016A
+	BYTE	0,0,0,0,0,0,0,0		;0172
+	BYTE	0,0,0,0,0,0,0,0		;017A
+	BYTE	0,0,0,0,0,0,0,0		;0182
+	BYTE	0,0,0,0,0,0,0,0		;018A
+	BYTE	0,0,0,0,0,0,0,0		;0192
+	BYTE	0,0,0,0,0,0,0,0		;019A
+	BYTE	0,0,0,0,0,0,0,0		;01A2
+	BYTE	0,0,0,0,0,0,0,0		;01AA
+	BYTE	0,0,0,0,0,0,0,0		;01B2
+	BYTE	0,0,0,0,0,0,0,0		;01BA
+	BYTE	0,0,0,0,0,0,0,0		;01C2
+	BYTE	0,0,0,0,0,0,0,0		;01CA
+	BYTE	0,0,0,0,0,0,0,0		;01D2
+	BYTE	0,0,0,0,0,0,0,0		;01DA
+	BYTE	0,0,0,0,0,0,0,0		;01E2
+	BYTE	0,0,0,0,0,0,0,0		;01EA
+	BYTE	0,0,0,0,0,0,0,0		;01F2
+	BYTE	0,0,0,0,0,0,0,0		;01FA
+	BYTE	0,0,0,0,0,0,0,0		;0202
+	BYTE	0,0,0,0,0,0,0,0		;020A
+	BYTE	0,0,0,0,0,0,0,0		;0212
+	BYTE	0,0,0,0,0,0,0,0		;021A
+	BYTE	0,0,0,0,0,0,0,0		;0222
+	BYTE	0,0,0,0,0,0,0,0		;022A
+	BYTE	0,0,0,0,0,0,0,0		;0232
+	BYTE	0,0,0,0,0,0,0,0		;023A
+
+;------------------------------------------------------------------------------
+;  RXPOLL / TXPOLL - poll nodes (link fwd, link back, routine address):
+;  RXPOLL -> RXPOLR (offset 0x1A5), TXPOLL -> TXPOLR (offset 0x3C3).
+;------------------------------------------------------------------------------
+RXPOLL:
+	WORD	0,0,RXPOLR		;0242
+TXPOLL:
+	WORD	0,0,TXPOLR		;0248
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  CKTIN_ - ARCNET circuit initialisation.
+;  ENTRY: called once at cold start from HDWNIT (CKTINA/CKTINB), interrupts
+;  disabled; may not WAIT. EXIT: PRESENT/NODEID/CIRCNO set; registers
+;  destroyed.
+;  STEPS: (1) read the board state: if LANRP_ is set or the status shows no
+;  power-on-reset (POR bit clear) the board is reset (IN base+8) and a delay
+;  loop of 400 x 477 iterations lets it finish; RAM[0..1] (self-test byte
+;  0xD1, node ID) are cached at RAM[0x7FE..0x7FF]. (2) If RAM[0]=0xD1 the
+;  board is present: NODEID := RAM[1], PRESENT := 0xFF. (3) program the
+;  controller: interrupt mask 0, clear flags (0x1E), disable transmitter (1),
+;  disable receiver (2), define configuration (5). (4) If present: search
+;  CKTAST (NMBCKT entries of 4 bytes) for the entry whose driver word =
+;  CKTDR_; CIRCNO := its byte 1, its byte 0 := NODEID; PTMCKT/PTMNOD put
+;  circuit and node numbers into the sign-on text USRSOM (SOMIPC). (5) store
+;  &LNFLG_ at 0040:0004 (for external utilities, inferred).
+;------------------------------------------------------------------------------
+CKTIN_::
+	INC	BYTE D0006		;0000  FE 06 06 00       [Data+6] (0xFF end mark after LANDT_) := 0
+	MOV	DX,LANIO_		;0004  8B 16 09 00       DX = LANIO_ (I/O base) [Data+9]
+	TEST	BYTE LANRP_,=0xFF	;0008  F6 06 0D 00 FF    LANRP_ [Data+0xD]: forced reset requested?
+	JNE	FORCERST		;000D  75 13             yes: reset the controller (L0022)
+	IN	AL,DX			;000F  EC                read controller status register
+	TEST	AL,=0x10		;0010  A8 10             POR bit: controller was just reset
+	JNE	RDDIAG			;0012  75 1D             POR set: RAM[0..1] hold self-test and node ID
+	PUSH	DS			;0014  1E                POR clear: use the copy cached at RAM[0x7FE]
+	MOV	DS,LANSG_		;0015  8E 1E 07 00       DS = LANSG_ (board RAM segment) [Data+7]
+	MOV	AL,0x7FE		;0019  A0 FE 07          AL = RAM[0x7FE] (cached self-test byte)
+	MOV	AH,0x7FF		;001C  8A 26 FF 07       AH = RAM[0x7FF] (cached node ID)
+	JMPS	CHKDIAG			;0020  EB 22
+FORCERST:
+	ADD	DX,=8			;0022  83 C2 08          forced: read base+8 = reset the controller
+	IN	AL,DX			;0025  EC                (the read itself resets)
+	MOV	CX,=0x190		;0026  B9 90 01          delay loop: 400 x 477 iterations
+L0029:
+	MOV	AX,=0x1DD		;0029  B8 DD 01
+L002C:
+	DEC	AX			;002C  48
+	JNE	L002C			;002D  75 FD
+	LOOP	L0029			;002F  E2 F8
+RDDIAG:
+	PUSH	DS			;0031  1E                DS = LANSG_
+	MOV	DS,LANSG_		;0032  8E 1E 07 00
+	MOV	AL,0			;0036  A0 00 00          AL = RAM[0] self-test result (0xD1 = ok)
+	MOV	AH,1			;0039  8A 26 01 00       AH = RAM[1] node ID
+	MOV	0x7FE,AL		;003D  A2 FE 07          cache both at RAM[0x7FE]: ...
+	MOV	0x7FF,AH		;0040  88 26 FF 07       ... page 0 gets overwritten by packets
+CHKDIAG:
+	CMP	AL,=0xD1		;0044  3C D1             self-test byte = 0xD1?
+	MOV	AL,AH			;0046  88 E0             AL = node ID
+	POP	DS			;0048  1F                restore DS
+	JNE	PGMCTL			;0049  75 08             no: board absent/bad (PRESENT stays 0)
+	MOV	NODEID,AL		;004B  A2 0C 00          NODEID [Data+0xC] := node ID
+	MOV	BYTE PRESENT,=0xFF	;004E  C6 06 12 00 FF    PRESENT [Data+0x12] := 0xFF
+PGMCTL:
+	MOV	DX,LANIO_		;0053  8B 16 09 00       DX = LANIO_
+	XOR	AL,AL			;0057  30 C0             interrupt mask := 0 (polling only)
+	OUT	DX,AL			;0059  EE
+	ADD	DX,=1			;005A  83 C2 01          DX = base+1 = command register
+	MOV	AL,=0x1E		;005D  B0 1E             0x1E: clear POR/RECON flags
+	OUT	DX,AL			;005F  EE
+	MOV	AL,=1			;0060  B0 01             01: disable transmitter
+	OUT	DX,AL			;0062  EE
+	MOV	AL,=2			;0063  B0 02             02: disable receiver
+	OUT	DX,AL			;0065  EE
+	MOV	AL,=5			;0066  B0 05             05: define configuration
+	OUT	DX,AL			;0068  EE
+	TEST	BYTE PRESENT,=0xFF	;0069  F6 06 12 00 FF    board present?
+	JE	PUBLSH			;006E  74 31             no: skip registration
+	MOV	CL,NMBCKT#		;0070  8A 0E 00 00       CL = NMBCKT = number of circuits
+	XOR	CH,CH			;0074  30 ED
+	JCXZ	PUBLSH			;0076  E3 29             none: skip
+	MOV	BX,&CKTAST#		;0078  BB 00 00          BX = CKTAST
+	MOV	AX,&CKTDR_		;007B  B8 AE 00          AX = our own entry point CKTDR_
+L007E:
+	CMP	AX,2[BX]		;007E  3B 47 02          find our circuit in CKTAST
+	JE	L008A			;0081  74 07
+	ADD	BX,=4			;0083  83 C3 04
+	LOOP	L007E			;0086  E2 F6
+	JMPS	PUBLSH			;0088  EB 17
+L008A:
+	MOV	AL,1[BX]		;008A  8A 47 01          AL = circuit number (entry byte 1)
+	MOV	CIRCNO,AL		;008D  A2 0B 00          CIRCNO := circuit
+	MOV	AL,NODEID		;0090  A0 0C 00          AL = node ID
+	MOV	[BX],AL			;0093  88 07             CKTAST entry byte 0 := our node number
+	MOV	AL,CIRCNO		;0095  A0 0B 00          AL = circuit
+	CALL	PTMCKT#			;0098  E8 00 00          circuit number into the sign-on text
+	MOV	AL,NODEID		;009B  A0 0C 00          AL = node
+	CALL	PTMNOD#			;009E  E8 00 00          node number into the sign-on text
+PUBLSH:
+	MOV	AX,=0x40		;00A1  B8 40 00          ES = 0x0040 (BIOS data segment)
+	MOV	ES,AX			;00A4  8E C0
+	ES MOV	WORD 4,&LNFLG_		;00A6  26 C7 06 04 00 42 01 [0040:0004] := &LNFLG_ (publish flag table)
+	RET				;00AD  C3
+
+;------------------------------------------------------------------------------
+;  CKTDR_ / LANCK_ - circuit driver entry (see module header).
+;  ENTRY: DX=&message buffer (the 4-byte linkage is skipped: DX+4 = &MSGLEN),
+;  CL=0 receive, CL=1 send, any other CL returns at once. EXIT: AL=0 ok /
+;  AL=-1 with DX=network address of the failed node.
+;  NOTES: receive: RXLOOP; send: SEND. State kept in RXBUF/RXMAX and the poll
+;  nodes; the receive path blocks the calling circuit process (one per
+;  circuit created by NETMGR).
+;------------------------------------------------------------------------------
+CKTDR_::
+LANCK_::
+	ADD	DX,=4			;00AE  83 C2 04          DX = &MSGLEN (skip 4-byte linkage)
+	OR	CL,CL			;00B1  08 C9             CL = 0: receive
+	JE	RECV			;00B3  74 08
+	DEC	CL			;00B5  FE C9             CL = 1: send
+	JE	GOSEND			;00B7  74 01
+	RET				;00B9  C3                other codes: ignore
+GOSEND:
+	JMP	SEND			;00BA  E9 73 01          send
+RECV:
+	MOV	RXBUF,DX		;00BD  89 16 1F 00       RXBUF := &MSGLEN
+	MOV	BX,DX			;00C1  89 D3
+	MOV	AL,[BX]			;00C3  8A 07
+	MOV	RXMAX,AL		;00C5  A2 21 00          RXMAX := maximum length preset by TurboDOS
+RXLOOP:
+	TEST	BYTE PRESENT,=0xFF	;00C8  F6 06 12 00 FF    board present?
+	JE	RXWAIT			;00CD  74 12
+	CALL	ENARX			;00CF  E8 BC 00          enable receive to page 0
+	MOV	DX,LANIO_		;00D2  8B 16 09 00       DX = LANIO_
+	CALL	DMXLCK			;00D6  E8 4F 03          DMX: lock board
+	IN	AL,DX			;00D9  EC                read status
+	CALL	DMXULK			;00DA  E8 5F 03          DMX: unlock board
+	TEST	AL,=0x80		;00DD  A8 80             RI: packet already waiting?
+	JNE	RXGET			;00DF  75 20
+RXWAIT:
+	MOV	DX,&RXPOLL		;00E1  BA 42 02          no: link poll node RXPOLL ...
+	CALL	LNKPLL			;00E4  E8 1F 03
+	MOV	BX,&RXSEM		;00E7  BB 2A 00          BX = &RXSEM
+	CALL	WAIT#			;00EA  E8 00 00          ... and sleep until RXPOLR signals
+	MOV	DL,CRSHND		;00ED  8A 16 27 00       DL = node whose request timed out (CRSHND)
+	MOV	BYTE CRSHND,=0		;00F1  C6 06 27 00 00    CRSHND := 0
+	MOV	DH,CIRCNO		;00F6  8A 36 0B 00       DH = our circuit
+	TEST	DL,DL			;00FA  84 D2             any timed-out node reported by RXPOLR?
+	JE	RXGET			;00FC  74 03             no: a packet is waiting
+	JMP	RXFAIL			;00FE  E9 7C 00          yes: report DX (node, circuit) as crashed
+
+;------------------------------------------------------------------------------
+;  RXGET - a packet is in receive page 0: copy it into the message buffer and
+;  screen it.
+;  Copies 256-RAM[2] bytes from RAM[offset..] to RXBUF; if that exceeds RXMAX
+;  -> RXBIG (AL=-1, DX=sender). Then checks the sender (MSGSID): node flagged
+;  0x10 -> discard and receive again; 12-byte message with body 5 -> RXBOOT;
+;  with body 0x15 -> RXNAK; reply -> clears 0x40 of the node; else AL=0
+;  (delivered).
+;------------------------------------------------------------------------------
+RXGET:
+	CALL	DMXLCK			;0101  E8 24 03          DMX: lock board
+	MOV	ES,LANSG_		;0104  8E 06 07 00       ES = board RAM
+	MOV	BX,=0			;0108  BB 00 00          BX = page 0
+	ES MOV	AL,2[BX]		;010B  26 8A 47 02       AL = RAM[2] = 256 - length
+	XOR	AH,AH			;010F  30 E4
+	ADD	BX,AX			;0111  01 C3             BX = offset of the data in the page
+	MOV	DX,RXBUF		;0113  8B 16 1F 00       DX = RXBUF
+	MOV	BP,DS			;0117  8C DD             BP = DS (destination segment)
+	MOV	CX,=0x100		;0119  B9 00 01          CX = 0x100
+	SUB	CX,AX			;011C  29 C1             CX = packet length = 256 - offset
+	MOV	AX,ES			;011E  8C C0             AX = ES (source segment)
+	CMP	CL,RXMAX		;0120  3A 0E 21 00       longer than the caller allows (RXMAX)?
+	JA	RXBIG			;0124  77 5A             yes: RXBIG
+	CALL	LDIR#			;0126  E8 00 00          copy packet into the message buffer
+	CALL	DMXULK			;0129  E8 10 03          DMX: unlock
+	MOV	DX,RXBUF		;012C  8B 16 1F 00       DX = message buffer
+	MOV	BX,DX			;0130  89 D3
+	MOV	CX,4[BX]		;0132  8B 4F 04          CX = MSGSID (CL node, CH circuit)
+	CMP	CH,CIRCNO		;0135  3A 2E 0B 00       sender on our circuit?
+	JNE	RXOK			;0139  75 33             no (foreign circuit): deliver unchanged
+	XOR	CH,CH			;013B  30 ED             CH = 0
+	MOV	BX,CX			;013D  89 CB             BX = sender node
+	TEST	BYTE LNFLG_[BX],=0x10	;013F  F6 87 42 01 10    node flagged 0x10 (restarting)?
+	MOV	BX,DX			;0144  89 D3             BX = message
+	JE	RXCHK			;0146  74 08             no: examine message
+	MOV	AL,RXMAX		;0148  A0 21 00          yes: restore MSGLEN = maximum ...
+	MOV	[BX],AL			;014B  88 07
+	JMP	RXLOOP			;014D  E9 78 FF          ... and wait for the next packet
+RXCHK:
+	CMP	BYTE [BX],=0x0C		;0150  80 3F 0C          length 12 (download handshake)?
+	JNE	RXREPLY			;0153  75 0C
+	CMP	BYTE 0xB[BX],=5		;0155  80 7F 0B 05       body byte 5: slave boot request
+	JE	RXBOOT			;0159  74 16
+	CMP	BYTE 0xB[BX],=0x15	;015B  80 7F 0B 15       body byte 0x15: slave abandons
+	JE	RXNAK			;015F  74 19
+RXREPLY:
+	TEST	BYTE 0xA[BX],=0x80	;0161  F6 47 0A 80       reply (MSGFCD bit 7)?
+	JE	RXOK			;0165  74 07             no: request, nothing to do
+	MOV	BX,CX			;0167  89 CB             BX = sender node
+	AND	BYTE LNFLG_[BX],=0xBF	;0169  80 A7 42 01 BF    clear 'request outstanding' (0x40)
+RXOK:
+	XOR	AL,AL			;016E  30 C0             AL=0: message delivered
+	RET				;0170  C3
+RXBOOT:
+	MOV	BX,CX			;0171  89 CB             BX = sender node
+	OR	BYTE LNFLG_[BX],=0x10	;0173  80 8F 42 01 10    flag node 0x10: restarting
+	MOV	BX,DX			;0178  89 D3
+RXNAK:
+	MOV	DX,4[BX]		;017A  8B 57 04          DX = MSGSID of the sender
+RXFAIL:
+	OR	AL,=0xFF		;017D  0C FF             AL=-1: sender crashed/restarted
+	RET				;017F  C3
+RXBIG:
+	ES MOV	DL,4[BX]		;0180  26 8A 57 04       oversize packet: DL = SID byte of the packet
+	ES MOV	DH,5[BX]		;0184  26 8A 77 05       DH = (SID high / circuit)
+	CALL	DMXULK			;0188  E8 B1 02          DMX: unlock
+	OR	AL,=0xFF		;018B  0C FF             AL=-1: report that node
+	RET				;018D  C3
+
+;------------------------------------------------------------------------------
+;  ENARX - issue 'enable receive to page 0' (command 0x04) to the controller
+;  (DX preserved).
+;------------------------------------------------------------------------------
+ENARX:
+	PUSH	DX			;018E  52                keep DX
+	MOV	DX,LANIO_		;018F  8B 16 09 00       DX = LANIO_
+	ADD	DX,=1			;0193  83 C2 01          DX = base+1 command register
+	MOV	AL,=4			;0196  B0 04             04 = enable receive to page 0
+	CALL	DMXLCK			;0198  E8 8D 02          DMX: lock
+	OUT	DX,AL			;019B  EE                issue command
+	CALL	DMXULK			;019C  E8 9D 02          DMX: unlock
+	POP	DX			;019F  5A
+	RET				;01A0  C3
+	WORD	0,0			;01A1  (pre-1.43 poll node header)
+
+;------------------------------------------------------------------------------
+;  RXPOLR - receive poll routine, entered from the dispatcher poll list
+;  (RXPOLL, BX=&node).
+;  Updates the seconds clock (TICKTM). If the board is present and not locked
+;  by DMXSPH: RI set -> unlink itself and SIGNAL RXSEM (wakes CKTDR_).
+;  Otherwise TMOSCAN: advance SCANND to the next node (1..255, wrapping,
+;  skipping 0), if that node has LNFLG_ 0x40 (request outstanding, not 0x20
+;  download) and its age ((SECMOD - stamp) & 0xF) >= LRQTC_ (LRQTC_<>0) clear
+;  bit 0x40, CRSHND := node, unlink and signal RXSEM so that CKTDR_ reports
+;  the node crashed.
+;------------------------------------------------------------------------------
+RXPOLR:
+	CALL	TICKTM			;01A5  E8 62 00          update seconds clock
+	TEST	BYTE PRESENT,=0xFF	;01A8  F6 06 12 00 FF    board present?
+	JE	POLLRET			;01AD  74 1A             no: nothing to poll
+	MOV	DX,LANIO_		;01AF  8B 16 09 00       DX = LANIO_
+	CALL	DMXFREE			;01B3  E8 9A 02          board in use by DMX holder? -> skip poll
+	JNE	POLLRET			;01B6  75 11
+	IN	AL,DX			;01B8  EC                read status
+	TEST	AL,=0x80		;01B9  A8 80             RI: packet received?
+	JE	TMOSCAN			;01BB  74 0D             no: request timeout scan
+RXWAKE:
+	MOV	BX,&RXPOLL		;01BD  BB 42 02          BX = &RXPOLL
+	CALL	UNLPLL			;01C0  E8 55 02          unlink poll node
+	MOV	BX,&RXSEM		;01C3  BB 2A 00          BX = &RXSEM
+	JMP	SIGNAL#			;01C6  E9 00 00          wake the receiver
+POLLRET:
+	RET				;01C9  C3
+TMOSCAN:
+	INC	BYTE SCANND		;01CA  FE 06 26 00       next node (round robin) ...
+	JNE	TMOSET			;01CE  75 04
+	INC	BYTE SCANND		;01D0  FE 06 26 00       ... skipping node 0
+TMOSET:
+	MOV	BL,SCANND		;01D4  8A 1E 26 00       BX = node number
+	XOR	BH,BH			;01D8  30 FF
+	MOV	AL,LNFLG_[BX]		;01DA  8A 87 42 01       AL = LNFLG_[node]
+	TEST	AL,=0x20		;01DE  A8 20             download mode (0x20): ignore
+	JNE	TMORET			;01E0  75 27
+	TEST	AL,=0x40		;01E2  A8 40             request outstanding (0x40)?
+	JE	TMORET			;01E4  74 23
+	AND	AL,=0x0F		;01E6  24 0F             AL = time stamp of the request
+	MOV	AH,SECMOD		;01E8  8A 26 25 00       AH = current seconds mod 16
+	SUB	AH,AL			;01EC  28 C4             age in seconds
+	AND	AH,=0x0F		;01EE  80 E4 0F
+	CMP	BYTE LRQTC_,=0		;01F1  80 3E 11 00 00    LRQTC_ = 0: timeout disabled
+	JE	TMORET			;01F6  74 11
+	CMP	AH,LRQTC_		;01F8  3A 26 11 00       compare age with LRQTC_
+	JB	TMORET			;01FC  72 0B             younger: not timed out yet
+	AND	BYTE LNFLG_[BX],=0xBF	;01FE  80 A7 42 01 BF    timed out: clear 0x40 ...
+	MOV	CRSHND,BL		;0203  88 1E 27 00       CRSHND := node
+	JMPS	RXWAKE			;0207  EB B4             signal the receiver
+TMORET:
+	RET				;0209  C3
+
+;------------------------------------------------------------------------------
+;  TICKTM - seconds clock for the request timeout: if TICCNT (low byte)
+;  changed since LASTTIC: LASTTIC := TICCNT, TICSEC++; at 100 ticks TICSEC :=
+;  0 and SECMOD := (SECMOD+1) & 0xF (assumes 100 ticks per second, inferred
+;  from the constant).
+;------------------------------------------------------------------------------
+TICKTM:
+	MOV	AL,TICCNT#		;020A  A0 00 00          AL = TICCNT low byte
+	CMP	AL,LASTTIC		;020D  3A 06 23 00       changed since last call?
+	JE	TICKRET			;0211  74 1C
+	MOV	LASTTIC,AL		;0213  A2 23 00          LASTTIC := TICCNT
+	INC	BYTE TICSEC		;0216  FE 06 24 00       TICSEC++
+	CMP	BYTE TICSEC,=0x64	;021A  80 3E 24 00 64    one second (100 ticks)?
+	JB	TICKRET			;021F  72 0E
+	MOV	BYTE TICSEC,=0		;0221  C6 06 24 00 00    TICSEC := 0
+	INC	BYTE SECMOD		;0226  FE 06 25 00       SECMOD++ ...
+	AND	BYTE SECMOD,=0x0F	;022A  80 26 25 00 0F    ... mod 16
+TICKRET:
+	RET				;022F  C3
+
+;------------------------------------------------------------------------------
+;  SEND - transmit the message at DX (&MSGLEN) (CKTDR_ with CL=1). See module
+;  header.
+;  Routes via LANFWT when MSGDID's circuit differs; dummy (MSGLEN=0) message
+;  handling; download-mode filter; time-stamps requests; fills a transmit
+;  page (SID, DID, offset = 256-length, data), waits TXSEM, issues the
+;  transmit command, links TXPOLR, waits TXDSEM, evaluates TA/TMA; releases
+;  the buffer with TXREL.
+;  EXIT: AL=0 ok; AL=-1 and DX=destination (MSGDID) on failure (also clears
+;  the destination's 'request outstanding' flag).
+;------------------------------------------------------------------------------
+SEND:
+	MOV	BX,DX			;0230  89 D3             BX = &MSGLEN
+	TEST	BYTE PRESENT,=0xFF	;0232  F6 06 12 00 FF    board present?
+	JE	NOROUTE			;0237  74 1F             no: only a dummy message is accepted
+	MOV	CX,1[BX]		;0239  8B 4F 01          CX = MSGDID (CL node, CH circuit)
+	CMP	CH,CIRCNO		;023C  3A 2E 0B 00       destination on our circuit?
+	JE	SNDDIR			;0240  74 26             yes: send directly
+	MOV	BX,&LANFWT#		;0242  BB 00 00          BX = LANFWT (gateway table)
+	CALL	TSTUNDF			;0245  E8 AF 01          LANFWT linked?
+	JE	NOROUTE			;0248  74 0E             no: no gateway
+FWDSRCH:
+	CMP	BYTE [BX],=0xFF		;024A  80 3F FF          end of table (0xFF)?
+	JE	NOROUTE			;024D  74 09
+	CMP	CH,[BX]			;024F  3A 2F             destination circuit = table circuit?
+	JE	SNDGW			;0251  74 12
+	ADD	BX,=2			;0253  83 C3 02          next pair
+	JMPS	FWDSRCH			;0256  EB F2
+NOROUTE:
+	MOV	BX,DX			;0258  89 D3             no route: BX = &MSGLEN
+	TEST	BYTE [BX],=0xFF		;025A  F6 07 FF          MSGLEN = 0 (dummy message)?
+	JNE	JFAIL			;025D  75 03
+	XOR	AL,AL			;025F  30 C0             yes: nothing to send, AL=0
+	RET				;0261  C3
+JFAIL:
+	JMP	FAILDX			;0262  E9 12 01          otherwise fail
+SNDGW:
+	MOV	CL,1[BX]		;0265  8A 4F 01          CL = gateway node
+SNDDIR:
+	XOR	CH,CH			;0268  30 ED             CX = destination node
+	MOV	BX,&LNFLG_		;026A  BB 42 01          BX = &LNFLG_[node]
+	ADD	BX,CX			;026D  01 CB
+	XCHG	BX,DX			;026F  87 DA             BX=msg, DX=&flags
+	MOV	AL,[BX]			;0271  8A 07             AL = MSGLEN
+	TEST	AL,AL			;0273  84 C0             length 0: recovery-complete dummy message
+	XCHG	BX,DX			;0275  87 DA
+	JNE	SNDGATE			;0277  75 29             length <> 0: normal send
+	TEST	BYTE [BX],=0x10		;0279  F6 07 10          node flagged restarting (0x10)?
+	JNE	SNDDUMMY		;027C  75 03
+	XOR	AL,AL			;027E  30 C0             no: nothing to do for the dummy message
+	RET				;0280  C3
+SNDDUMMY:
+	AND	BYTE [BX],=0xEF		;0281  80 27 EF          clear 0x10 ...
+	OR	BYTE [BX],=0x20		;0284  80 0F 20          ... set 0x20: download mode
+	MOV	BX,&LNSST_		;0287  BB 42 00          BX = LNSST_
+	ADD	BX,CX			;028A  01 CB
+	MOV	AL,[BX]			;028C  8A 07             AL = status/suffix byte of that node
+	MOV	BX,DX			;028E  89 D3             BX = message
+	MOV	0xB[BX],AL		;0290  88 47 0B          body byte := LNSST_[node]
+	MOV	BYTE [BX],=0x0C		;0293  C6 07 0C          MSGLEN := 12 (canned download reply)
+	MOV	AL,NODEID		;0296  A0 0C 00          AL = NODEID
+	MOV	AH,CIRCNO		;0299  8A 26 0B 00       AH = CIRCNO
+	MOV	4[BX],AX		;029D  89 47 04          MSGSID := our address
+	JMPS	SNDSTMP			;02A0  EB 15             send it like a normal message
+SNDGATE:
+	TEST	BYTE [BX],=0x20		;02A2  F6 07 20          node in download mode (0x20)?
+	JE	SNDSTMP			;02A5  74 10
+	CMP	AL,=0x0C		;02A7  3C 0C             final 12-byte reply?
+	JNE	SNDLONG			;02A9  75 05
+	AND	BYTE [BX],=0xDF		;02AB  80 27 DF          yes: leave download mode
+	JMPS	SNDSTMP			;02AE  EB 07
+SNDLONG:
+	CMP	AL,=0x8B		;02B0  3C 8B             0x8B = 11 + 128: download data reply?
+	JE	SNDSTMP			;02B2  74 03             yes: allowed
+	JMP	FAILDX			;02B4  E9 C0 00          anything else is refused
+SNDSTMP:
+	XCHG	BX,DX			;02B7  87 DA
+	TEST	BYTE 0xA[BX],=0x80	;02B9  F6 47 0A 80       MSGFCD bit 7 set (reply)?
+	XCHG	BX,DX			;02BD  87 DA
+	JNE	SNDGO			;02BF  75 0B             reply: no time stamp
+	OR	BYTE [BX],=0x40		;02C1  80 0F 40          request: mark outstanding (0x40)
+	AND	BYTE [BX],=0xF0		;02C4  80 27 F0          clear the old time stamp (low nibble)
+	MOV	AL,SECMOD		;02C7  A0 25 00          AL = SECMOD
+	OR	[BX],AL			;02CA  08 07             store the new time stamp
+SNDGO:
+	CALL	GETTXB			;02CC  E8 CE 00          get a free transmit page descriptor
+	PUSH	DX			;02CF  52                save descriptor/message
+	PUSH	BX			;02D0  53
+	MOV	BX,2[BX]		;02D1  8B 5F 02          BX = offset of the page in board RAM
+	MOV	ES,LANSG_		;02D4  8E 06 07 00       ES = board RAM
+	CALL	DMXLCK			;02D8  E8 4D 01          DMX: lock
+	MOV	AL,NODEID		;02DB  A0 0C 00          AL = our node ID
+	ES MOV	[BX],AL			;02DE  26 88 07          RAM[0] = source node
+	ES MOV	1[BX],CL		;02E1  26 88 4F 01       RAM[1] = destination node
+	XCHG	BX,DX			;02E5  87 DA
+	MOV	CL,[BX]			;02E7  8A 0F             CL = MSGLEN
+	XCHG	BX,DX			;02E9  87 DA
+	XOR	CH,CH			;02EB  30 ED
+	MOV	AX,=0x100		;02ED  B8 00 01          AX = 256
+	SUB	AX,CX			;02F0  29 C8             AX = offset = 256 - length
+	ES MOV	2[BX],AL		;02F2  26 88 47 02       RAM[2] = offset
+	ADD	BX,AX			;02F6  01 C3             BX = start of data
+	XCHG	BX,DX			;02F8  87 DA
+	MOV	AX,DS			;02FA  8C D8             AX = DS (source segment)
+	MOV	BP,ES			;02FC  8C C5             BP = ES (dest segment)
+	CALL	LDIR#			;02FE  E8 00 00          copy the message into the packet
+	CALL	DMXULK			;0301  E8 38 01          DMX: unlock
+	MOV	BX,&TXSEM		;0304  BB 30 00          BX = &TXSEM
+	CALL	WAIT#			;0307  E8 00 00          one transmission at a time
+	POP	BX			;030A  5B                BX = descriptor
+	PUSH	BX			;030B  53
+	MOV	AL,1[BX]		;030C  8A 47 01          AL = transmit command for that page
+	MOV	DX,LANIO_		;030F  8B 16 09 00       DX = LANIO_
+	ADD	DX,=1			;0313  83 C2 01          DX = base+1
+	CALL	DMXLCK			;0316  E8 0F 01          DMX: lock
+	OUT	DX,AL			;0319  EE                start transmission
+	CALL	DMXULK			;031A  E8 1F 01          DMX: unlock
+	TEST	BYTE LANTF_,=0xFF	;031D  F6 06 0E 00 FF    timeout enabled (LANTF_)?
+	JE	TXLINK			;0322  74 0C
+	MOV	AX,LANTC_		;0324  A1 0F 00          AX = LANTC_
+	MOV	TXTMO,AX		;0327  A3 28 00          TXTMO := LANTC_ ticks
+	MOV	AL,TICCNT#		;032A  A0 00 00          AL = TICCNT
+	MOV	TXTIC,AL		;032D  A2 22 00          TXTIC := TICCNT
+TXLINK:
+	MOV	DX,&TXPOLL		;0330  BA 48 02          DX = &TXPOLL
+	CALL	LNKPLL			;0333  E8 D0 00          link the transmit poll routine
+	MOV	BX,&TXDSEM		;0336  BB 36 00          BX = &TXDSEM
+	CALL	WAIT#			;0339  E8 00 00          wait: transmit done or timeout
+	POP	BX			;033C  5B                BX = descriptor
+	MOV	DX,LANIO_		;033D  8B 16 09 00       DX = LANIO_
+	CALL	DMXLCK			;0341  E8 E4 00          DMX: lock
+	IN	AL,DX			;0344  EC                read status
+	CALL	DMXULK			;0345  E8 F4 00          DMX: unlock
+	POP	DX			;0348  5A                DX = message
+	TEST	AL,=1			;0349  A8 01             TA: transmitter available (finished)?
+	JE	TXABORT			;034B  74 0A             no: timed out
+	TEST	AL,=2			;034D  A8 02             TMA: acknowledged by the destination?
+	JE	TXFAIL			;034F  74 21             no acknowledge: destination failed
+	CALL	TXREL			;0351  E8 3A 00          release buffer, success
+	XOR	AL,AL			;0354  30 C0             AL=0
+	RET				;0356  C3
+TXABORT:
+	PUSH	DX			;0357  52                abort: command 1 = disable transmitter ...
+	MOV	DX,LANIO_		;0358  8B 16 09 00
+	ADD	DX,=1			;035C  83 C2 01          DX = base+1
+	MOV	AL,=1			;035F  B0 01             AL = 1
+	CALL	DMXLCK			;0361  E8 C4 00          DMX: lock
+	OUT	DX,AL			;0364  EE                disable transmitter
+	CALL	DMXULK			;0365  E8 D4 00
+	MOV	AL,=0x1E		;0368  B0 1E             AL = 0x1E clear flags
+	CALL	DMXLCK			;036A  E8 BB 00
+	OUT	DX,AL			;036D  EE                issue
+	CALL	DMXULK			;036E  E8 CB 00
+	POP	DX			;0371  5A
+TXFAIL:
+	PUSH	DX			;0372  52                keep message
+	CALL	TXREL			;0373  E8 18 00          release buffer
+	POP	DX			;0376  5A
+FAILDX:
+	MOV	BX,DX			;0377  89 D3             BX = message
+	MOV	DX,1[BX]		;0379  8B 57 01          DX = MSGDID of the failed message
+	CMP	DH,CIRCNO		;037C  3A 36 0B 00       destination circuit = ours?
+	JNE	FAILRET			;0380  75 09
+	MOV	BL,DL			;0382  88 D3             BL = node
+	XOR	BH,BH			;0384  30 FF
+	AND	BYTE LNFLG_[BX],=0xBF	;0386  80 A7 42 01 BF    clear 'request outstanding'
+FAILRET:
+	OR	AL,=0xFF		;038B  0C FF             AL=-1, DX = destination
+	RET				;038D  C3
+
+;------------------------------------------------------------------------------
+;  TXREL - release a transmit buffer: BX=descriptor: busy := 0, SIGNAL TXSEM
+;  (next transmission may start), SIGNAL TXBSEM (a page is free).
+;------------------------------------------------------------------------------
+TXREL:
+	MOV	BYTE [BX],=0		;038E  C6 07 00          descriptor busy := 0
+	MOV	BX,&TXSEM		;0391  BB 30 00          BX = &TXSEM
+	CALL	SIGNAL#			;0394  E8 00 00          signal: next transmission may start
+	MOV	BX,&TXBSEM		;0397  BB 3C 00          BX = &TXBSEM
+	JMP	SIGNAL#			;039A  E9 00 00          signal: a transmit page is free
+
+;------------------------------------------------------------------------------
+;  GETTXB - allocate a transmit page descriptor: WAIT on TXBSEM, then with
+;  interrupts off find the first descriptor with busy=0, set it to 0xFF. EXIT
+;  BX=&descriptor. CX,DX preserved.
+;------------------------------------------------------------------------------
+GETTXB:
+	PUSH	CX			;039D  51
+	PUSH	DX			;039E  52
+GTXLOOP:
+	MOV	BX,&TXBSEM		;039F  BB 3C 00          WAIT for a free transmit page
+	CALL	WAIT#			;03A2  E8 00 00          Wait on semaphore: BX=&semaphore; decrements count, blocks if count<0
+	CLI				;03A5  FA                interrupts off while scanning
+	MOV	BX,&TXBUF0		;03A6  BB 13 00          BX = TXBUF0 (first descriptor)
+	MOV	CX,=3			;03A9  B9 03 00          3 descriptors
+GTXTST:
+	TEST	BYTE [BX],=0xFF		;03AC  F6 07 FF          busy byte = 0?
+	JE	GTXFREE			;03AF  74 07
+	ADD	BX,=4			;03B1  83 C3 04          next descriptor
+	LOOP	GTXTST			;03B4  E2 F6
+	JMPS	GTXLOOP			;03B6  EB E7
+GTXFREE:
+	MOV	BYTE [BX],=0xFF		;03B8  C6 07 FF          mark in use
+	STI				;03BB  FB                interrupts on
+	POP	DX			;03BC  5A
+	POP	CX			;03BD  59
+	RET				;03BE  C3
+	WORD	0,0			;03BF
+
+;------------------------------------------------------------------------------
+;  TXPOLR - transmit poll routine (TXPOLL): if TA is set (transmit finished)
+;  or, with LANTF_<>0, TXTMO ticks (counted per TICCNT change) have elapsed
+;  -> unlink itself and SIGNAL TXDSEM.
+;------------------------------------------------------------------------------
+TXPOLR:
+	MOV	DX,LANIO_		;03C3  8B 16 09 00       DX = LANIO_
+	CALL	DMXFREE			;03C7  E8 86 00          board in use by DMX holder? -> try later
+	JNE	TXPRET			;03CA  75 1E
+	IN	AL,DX			;03CC  EC                read status
+	TEST	AL,=1			;03CD  A8 01             TA: transmission finished?
+	JNE	TXWAKE			;03CF  75 1A
+	TEST	BYTE LANTF_,=0xFF	;03D1  F6 06 0E 00 FF    LANTF_ timeout enabled?
+	JE	TXPRET			;03D6  74 12
+	MOV	AL,TICCNT#		;03D8  A0 00 00          AL = TICCNT
+	CMP	AL,TXTIC		;03DB  3A 06 22 00       tick changed?
+	JE	TXPRET			;03DF  74 09
+	MOV	TXTIC,AL		;03E1  A2 22 00          TXTIC := TICCNT
+	DEC	WORD TXTMO		;03E4  FF 0E 28 00       TXTMO-- (word)
+	JE	TXWAKE			;03E8  74 01             expired: wake the sender
+TXPRET:
+	RET				;03EA  C3
+TXWAKE:
+	MOV	BX,&TXPOLL		;03EB  BB 48 02          BX = &TXPOLL
+	CALL	UNLPLL			;03EE  E8 27 00          unlink the poll node
+	MOV	BX,&TXDSEM		;03F1  BB 36 00          BX = &TXDSEM
+	JMP	SIGNAL#			;03F4  E9 00 00          wake the sender
+
+;------------------------------------------------------------------------------
+;  TSTUNDF - ZF=1 if BX is 0 or equals &UndCode / &UndData, i.e. the external
+;  symbol was not resolved (same test as COMSUB TSTUND).
+;------------------------------------------------------------------------------
+TSTUNDF:
+	TEST	BX,BX			;03F7  85 DB             BX = 0 ?
+	JE	TSTRET			;03F9  74 0A
+	CMP	BX,&UndCode#		;03FB  81 FB 00 00       = UndCode?
+	JE	TSTRET			;03FF  74 04
+	CMP	BX,&UndData#		;0401  81 FB 00 00       = UndData?
+TSTRET:
+	RET				;0405  C3
+
+;------------------------------------------------------------------------------
+;  LNKPLL - link the poll node DX into the dispatcher poll list (LNKPOL); if
+;  GEV143=0 (pre-1.43 kernel) DX := routine address - 4 (node embedded in
+;  code before the routine).
+;------------------------------------------------------------------------------
+LNKPLL:
+	MOV	AL,GEV143#		;0406  A0 00 00          AL = GEV143
+	TEST	AL,AL			;0409  84 C0
+	JNE	LNKPL2			;040B  75 08             0: old-style node (code before routine)
+	MOV	BX,DX			;040D  89 D3             DX = routine address ...
+	MOV	DX,4[BX]		;040F  8B 57 04
+	SUB	DX,=4			;0412  83 EA 04          ... - 4 = node address
+LNKPL2:
+	JMP	LNKPOL#			;0415  E9 00 00          LNKPOL
+
+;------------------------------------------------------------------------------
+;  UNLPLL - UNLINK the poll node BX (same GEV143 conversion: BX := routine
+;  address - 4 for old kernels).
+;------------------------------------------------------------------------------
+UNLPLL:
+	MOV	AL,GEV143#		;0418  A0 00 00          AL = GEV143
+	TEST	AL,AL			;041B  84 C0
+	JNE	UNLPL2			;041D  75 06             0: old style
+	MOV	BX,4[BX]		;041F  8B 5F 04          BX = routine address ...
+	SUB	BX,=4			;0422  83 EB 04          ... - 4
+UNLPL2:
+	JMP	UNLINK#			;0425  E9 00 00          UNLINK
+
+;------------------------------------------------------------------------------
+;  DMXLCK - WAIT on DMXSPH (if linked) before touching the board; preserves
+;  AX,BX,CX,DX.
+;------------------------------------------------------------------------------
+DMXLCK:
+	PUSH	AX			;0428  50                save registers
+	PUSH	CX			;0429  51
+	PUSH	DX			;042A  52
+	PUSH	BX			;042B  53
+	MOV	BX,&DMXSPH#		;042C  BB 00 00          BX = DMXSPH
+	CALL	TSTUNDF			;042F  E8 C5 FF          linked?
+	JE	DMXLRET			;0432  74 03
+	CALL	WAIT#			;0434  E8 00 00          WAIT on it
+DMXLRET:
+	POP	BX			;0437  5B
+	POP	DX			;0438  5A
+	POP	CX			;0439  59
+	POP	AX			;043A  58
+	RET				;043B  C3
+
+;------------------------------------------------------------------------------
+;  DMXULK - SIGNAL DMXSPH (if linked) after the board access; preserves
+;  AX,BX,CX,DX.
+;------------------------------------------------------------------------------
+DMXULK:
+	PUSH	AX			;043C  50
+	PUSH	CX			;043D  51
+	PUSH	DX			;043E  52
+	PUSH	BX			;043F  53
+	MOV	BX,&DMXSPH#		;0440  BB 00 00          BX = DMXSPH
+	CALL	TSTUNDF			;0443  E8 B1 FF          linked?
+	JE	DMXURET			;0446  74 03
+	CALL	SIGNAL#			;0448  E8 00 00          SIGNAL it
+DMXURET:
+	POP	BX			;044B  5B
+	POP	DX			;044C  5A
+	POP	CX			;044D  59
+	POP	AX			;044E  58
+	RET				;044F  C3
+
+;------------------------------------------------------------------------------
+;  DMXFREE - returns ZF=1 if DMXSPH is not linked or its count is 1 (board
+;  not in use by someone else); BX preserved.
+;------------------------------------------------------------------------------
+DMXFREE:
+	PUSH	BX			;0450  53                keep BX
+	MOV	BX,&DMXSPH#		;0451  BB 00 00          BX = DMXSPH
+	CALL	TSTUNDF			;0454  E8 A0 FF          linked? (ZF=1 if not)
+	JE	DMXFRET			;0457  74 03
+	CMP	BYTE [BX],=1		;0459  80 3F 01          count = 1: free
+DMXFRET:
+	POP	BX			;045C  5B
+	RET				;045D  C3
+
+	END

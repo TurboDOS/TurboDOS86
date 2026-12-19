@@ -1,0 +1,242 @@
+;##############################################################################
+;  MEMBER DST58I   (source file DST58I.O, module DST58I)
+;##############################################################################
+;==============================================================================
+;  MODULE DST58I - Disk specification table chain (floppy formats) for the CP-Z186 floppy drivers - full set
+;------------------------------------------------------------------------------
+;  Linked list of disk specification tables (DSTs, Implementor's Guide p5-7:
+;  11 bytes BLKSIZ, NMBLKS, NMBDIR, SECSIZ, SECTRK, MTRKDSK, RESTRK)
+;  extended, as this driver family expects, with three more fields per entry:
+;  a pointer to a sector translation table, a type-code byte (TYPCOD) and a
+;  gap-length byte (GAPLEN). The floppy driver DSKCPZ1/DSKCPZB (opcode 2,
+;  routine SELOP) and the boot driver FDBTDRV (SELECT) compute a type code
+;  from what they read from the disk (sector length code of the first ID
+;  field | 8 if MFM | 4 if double sided (second side readable) | 0x10 and
+;  0x20 from the drive attribute byte DRVTBL (5.25-inch, 80 track) | 0x80 for
+;  9-sector PC-DOS media | 0x40 for the alternate format flag) and walk the
+;  chain from DSTBLS comparing it with the type byte of each entry (at DTCO =
+;  entry+0xF); the first match gives the DST: its address (entry+2) is
+;  returned to TurboDOS, which copies the 11 bytes.
+;  Entry layout (0x11 bytes): +0 WORD link to the next entry (0 = last), +2
+;  BYTE BLKSIZ (3=1K,4=2K,5=4K blocks), +3 WORD NMBLKS, +5 BYTE NMBDIR, +6
+;  BYTE SECSIZ (0=128 .. 3=1024), +7 WORD SECTRK (sectors per track counting
+;  both sides of a double-sided drive), +9 WORD MTRKDSK (tracks), +0xB WORD
+;  RESTRK (reserved system tracks), +0xD WORD XLTBL (translation table
+;  address or 0), +0xF BYTE TYPCOD, +0x10 BYTE GAPLEN. Public equates:
+;  XLTBL=0xB, TYPCOD=0xD, GAPLEN=0xE (offsets from the returned DST pointer)
+;  and DTCO=0xF (offset of the type code within an entry).
+;  This module has 13 entries (13 formats): 8-inch DS/SS MFM 1K (and
+;  alternate layouts), 5.25-inch 40/80-track DS/SS 1K, four IBM-PC style
+;  5.25-inch formats (8/9 sectors, SS/DS, 512 bytes, linear sector
+;  addressing) and the 8-inch single-density IBM 3740 (243K) format.
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Data# 0x00F7 bytes
+;
+;  PUBLIC SYMBOLS
+;    DSTBLS   Data+0000  Head of the DST chain (first entry, type code 0x0F:
+;                           8-inch DS MFM 1K); used by the floppy driver (and
+;                           the first element of FMTTBL in the boot driver)
+;                           [patch point / driver data]
+;==============================================================================
+	MODULE	"DST58I"
+XLTBL::	EQU	0xB
+DTCO::	EQU	0xF
+TYPCOD::	EQU	0xD
+GAPLEN::	EQU	0xE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  DSTBLS (T0F) - DST entry, type code 0x0F: 8-inch double-sided, MFM,
+;  1024-byte sectors, 16 sectors per cylinder (8 per side), 77 cylinders: 4K
+;  blocks x 308 = 1232 KB, 2 directory blocks.
+;  Entry layout (0x11 bytes): +0 link to next entry (0 = end of chain); +2
+;  DST proper: BLKSIZ (3=1K,4=2K,5=4K blocks), +3 NMBLKS (word), +5 NMBDIR,
+;  +6 SECSIZ (0=128,1=256,2=512,3=1024), +7 SECTRK (word, sectors per track
+;  counting both sides), +9 MTRKDSK (word, tracks), +0xB RESTRK (word,
+;  reserved tracks), +0xD XLTBL (word pointer to sector translation table or
+;  0), +0xF TYPCOD (type-code byte matched by SELOP), +0x10 GAPLEN (gap
+;  length for formatting, unused by the drivers). The pointer returned to
+;  TurboDOS (PDR 0xE[SI]) is entry+2; the equates XLTBL=0xB, TYPCOD=0xD,
+;  GAPLEN=0xE are offsets relative to that pointer and DTCO=0xF is the offset
+;  of the type code from the entry start.
+;------------------------------------------------------------------------------
+DSTBLS::
+	WORD	T4F			;0000  link to next entry
+	BYTE	5			;0002 BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0x134			;0003  NMBLKS: blocks on disk
+	BYTE	2,3			;0005 NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	0x10,0x4D,0,0		;0007  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x0F,0x35		;000F TYPCOD 0x0F, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T4F - DST entry, type code 0x4F: same media as 0x0F with the alternate
+;  format flag (type bit 6, requested by drive-byte bit 4 of the PDR): 2K
+;  blocks x 616 = 1232 KB, 4 directory blocks.
+;------------------------------------------------------------------------------
+T4F:
+	WORD	T3F			;0011  link to next entry
+	BYTE	4			;0013 BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0x268			;0014  NMBLKS: blocks on disk
+	BYTE	4,3			;0016 NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	0x10,0x4D,0,0		;0018  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x4F,0x35		;0020 TYPCOD 0x4F, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T3F - DST entry, type code 0x3F: 5.25-inch 80-track (96 tpi) double-sided,
+;  1024-byte sectors, 10 per cylinder (5 per side): 2K blocks x 400 = 800 KB,
+;  4 directory blocks.
+;------------------------------------------------------------------------------
+T3F:
+	WORD	T1F			;0022  link to next entry
+	BYTE	4			;0024 BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0x190			;0025  NMBLKS: blocks on disk
+	BYTE	4,3			;0027 NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	0xA,0x50,0,0		;0029  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x3F,0x35		;0031 TYPCOD 0x3F, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T1F - DST entry, type code 0x1F: 5.25-inch 40-track double-sided,
+;  1024-byte sectors, 10 per cylinder: 2K blocks x 200 = 400 KB, 2 directory
+;  blocks.
+;------------------------------------------------------------------------------
+T1F:
+	WORD	T0B			;0033  link to next entry
+	BYTE	4			;0035 BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0xC8			;0036  NMBLKS: blocks on disk
+	BYTE	2,3			;0038 NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	0xA,0x28,0,0		;003A  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x1F,0x35		;0042 TYPCOD 0x1F, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T0B - DST entry, type code 0x0B: 8-inch single-sided, MFM, 1024-byte
+;  sectors, 8 per track, 77 tracks: 2K blocks x 308 = 616 KB, 2 directory
+;  blocks.
+;------------------------------------------------------------------------------
+T0B:
+	WORD	T4B			;0044  link to next entry
+	BYTE	4			;0046 BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0x134			;0047  NMBLKS: blocks on disk
+	BYTE	2,3			;0049 NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	8,0x4D,0,0		;004B  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x0B,0x35		;0053 TYPCOD 0x0B, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T4B - DST entry, type code 0x4B: same media as 0x0B with the alternate
+;  format flag: 3 directory blocks.
+;------------------------------------------------------------------------------
+T4B:
+	WORD	T3B			;0055  link to next entry
+	BYTE	4			;0057 BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0x134			;0058  NMBLKS: blocks on disk
+	BYTE	3,3			;005A NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	8,0x4D,0,0		;005C  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x4B,0x35		;0064 TYPCOD 0x4B, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T3B - DST entry, type code 0x3B: 5.25-inch 80-track single-sided,
+;  1024-byte sectors, 5 per track: 2K blocks x 200 = 400 KB, 2 directory
+;  blocks.
+;------------------------------------------------------------------------------
+T3B:
+	WORD	T1B			;0066  link to next entry
+	BYTE	4			;0068 BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0xC8			;0069  NMBLKS: blocks on disk
+	BYTE	2,3			;006B NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	5,0x50,0,0		;006D  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x3B,0x35		;0075 TYPCOD 0x3B, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T1B - DST entry, type code 0x1B: 5.25-inch 40-track single-sided,
+;  1024-byte sectors, 5 per track: 1K blocks x 200 = 200 KB, 2 directory
+;  blocks.
+;------------------------------------------------------------------------------
+T1B:
+	WORD	T1E			;0077  link to next entry
+	BYTE	3			;0079 BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0xC8			;007A  NMBLKS: blocks on disk
+	BYTE	2,3			;007C NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	5,0x28,0,0		;007E  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x1B,0x35		;0086 TYPCOD 0x1B, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T1E - DST entry, type code 0x1E: 5.25-inch IBM-PC style 40-track
+;  double-sided, 8 x 512-byte sectors per track side (320 KB): 2K blocks x
+;  160, 2 directory blocks; SECTRK=1 and 640 'tracks' = the driver treats the
+;  track number as a linear sector number (DSKCPZ SETUP converts), 1 reserved
+;  'track' (boot sector).
+;------------------------------------------------------------------------------
+T1E:
+	WORD	T1A			;0088  link to next entry
+	BYTE	4			;008A BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0xA0			;008B  NMBLKS: blocks on disk
+	BYTE	2,2			;008D NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	1,0x280,1,0		;008F  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x1E,0x1B		;0097 TYPCOD 0x1E, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T1A - DST entry, type code 0x1A: same, single-sided 8 sectors (160 KB): 1K
+;  blocks x 160, 320 sectors, 1 reserved.
+;------------------------------------------------------------------------------
+T1A:
+	WORD	T9E			;0099  link to next entry
+	BYTE	3			;009B BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0xA0			;009C  NMBLKS: blocks on disk
+	BYTE	2,2			;009E NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	1,0x140,1,0		;00A0  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x1A,0x1B		;00A8 TYPCOD 0x1A, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T9E - DST entry, type code 0x9E: IBM-PC style double-sided 9 sectors (360
+;  KB): 2K blocks x 180, 720 sectors, 1 reserved (type bit 7 = 9 sectors).
+;------------------------------------------------------------------------------
+T9E:
+	WORD	T9A			;00AA  link to next entry
+	BYTE	4			;00AC BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0xB4			;00AD  NMBLKS: blocks on disk
+	BYTE	2,2			;00AF NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	1,0x2D0,1,0		;00B1  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x9E,0x1B		;00B9 TYPCOD 0x9E, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T9A - DST entry, type code 0x9A: IBM-PC style single-sided 9 sectors (180
+;  KB): 1K blocks x 180, 360 sectors, 1 reserved.
+;------------------------------------------------------------------------------
+T9A:
+	WORD	T00			;00BB  link to next entry
+	BYTE	3			;00BD BLKSIZ (3=1K,4=2K,5=4K)
+	WORD	0xB4			;00BE  NMBLKS: blocks on disk
+	BYTE	2,2			;00C0 NMBDIR, SECSIZ (0=128..3=1024)
+	WORD	1,0x168,1,0		;00C2  SECTRK, MTRKDSK, RESTRK, XLTBL
+	BYTE	0x9A,0x1B		;00CA TYPCOD 0x9A, GAPLEN
+
+;------------------------------------------------------------------------------
+;  T00 - DST entry, type code 0x00: 8-inch single-sided FM (single density),
+;  128-byte sectors, 26 per track, 77 tracks (IBM 3740 format, 243 KB): 1K
+;  blocks x 243, 2 directory blocks, 2 reserved system tracks, skew table
+;  XLT26 (sector skew 6).
+;  Last entry of the chain (link = 0).
+;------------------------------------------------------------------------------
+T00:
+	WORD	0			;00CC  link = 0: end of chain
+	BYTE	3			;00CE BLKSIZ 3 = 1K
+	WORD	0xF3			;00CF  NMBLKS = 243
+	BYTE	2,0			;00D1 NMBDIR 2, SECSIZ 0 = 128 bytes
+	WORD	0x1A,0x4D,2,XLT26	;00D3  26 sectors, 77 tracks, 2 reserved tracks, XLTBL = XLT26
+	BYTE	0,7			;00DB TYPCOD 0 (FM 128), GAPLEN 7
+
+;------------------------------------------------------------------------------
+;  XLT26 - sector translation table (skew 6) for 26 sectors of 128 bytes:
+;  logical sector n -> physical sector (0-based) XLT26[n]; the driver adds 1
+;  for the FDC's 1-based sector register. Order:
+;  0,6,12,18,24,4,10,16,22,2,8,14,20,1,7,13,19,25,5,11,17,23,3,9,15,21
+;  (standard CP/M 8-inch single-density skew).
+;------------------------------------------------------------------------------
+XLT26:
+	BYTE	0,6,0x0C,0x12,0x18,4,0x0A,0x10	;00DD XLT26: 26 physical sector numbers (skew 6)
+	BYTE	0x16,2,8,0x0E,0x14,1,7,0x0D	;00E5
+	BYTE	0x13,0x19,5,0x0B,0x11,0x17,3,9	;00ED
+	BYTE	0x0F,0x15		;00F5 XLT26: 26 physical sector numbers (skew 6)
+
+	END

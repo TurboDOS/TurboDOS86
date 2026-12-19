@@ -1,0 +1,62 @@
+;==============================================================================
+;  MODULE AUTLOG - Automatic log-on
+;------------------------------------------------------------------------------
+;  Automatic log-on routine, used when full log-on security is not desired.
+;  Byte AUTUSR (patch point) is the automatic user number; 0xFF requires a
+;  normal LOGON, sign bit set = privileged.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0014 bytes, Data# 0x0001 bytes
+;
+;  PUBLIC SYMBOLS
+;    AUTLOG   Code+0000  Automatic log-on: if AUTUSR<>0xFF, log on as user
+;                           AUTUSR via T-function 14 (tail-jumps to CINTRY);
+;                           else just returns. No args, destroys AX,CX,DX
+;    AUTUSR   Data+0000  Automatic log-on user number; 0xFF = require LOGON,
+;                           bit7 = privileged [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CINTRY#  LCLUSR local function entry: AL=0 T-function / AL<>0
+;              C-function, CL=function number, registers as for
+;              OTNTRY/OCNTRY
+;==============================================================================
+	MODULE	"AUTLOG"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  AUTUSR - automatic log-on user number [patch point, default 0xFF = no auto
+;  log-on, normal LOGON required].
+;  Bit 7 set = log on as privileged user.
+;------------------------------------------------------------------------------
+AUTUSR::
+	BYTE	0xFF			;0000
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  AUTLOG - automatic log-on at system start / warm start.
+;  ENTRY: none (SI/DS as in LCLUSR).  AUTUSR (Data+0) = user number or 0xFF.
+;  EXIT: if AUTUSR = 0xFF returns at once; otherwise tail-jumps to CINTRY
+;  with AL=0 (T-function), CL=14 (Log-On/Log-Off), DL=AUTUSR, DH=0xFF (= keep
+;  current drive (?)).  Result of T-function 14 returned in AL.
+;  CALLS: CINTRY (LCLUSR).  CALLED BY: LCLUSR L01D5 (common warm/cold init)
+;  once per warm start.
+;  NOTES: AUTUSR bit 7 set = privileged user (manual); no password is
+;  requested. INC/JE trick tests for 0xFF.
+;------------------------------------------------------------------------------
+AUTLOG::
+	MOV	DL,AUTUSR		;0000  8A 16 00 00       DL = AUTUSR
+	INC	DL			;0004  FE C2             test for 0xFF (becomes 0)
+	JE	AUTRET			;0006  74 0B             0xFF -> no auto log-on
+	DEC	DL			;0008  FE CA             restore user number
+	MOV	DH,=0xFF		;000A  B6 FF             DH = 0xFF: default drive (?)
+	MOV	CL,=0x0E		;000C  B1 0E             CL = T-function 14 Log-On/Log-Off
+	XOR	AL,AL			;000E  30 C0             AL = 0 -> T-function (not C)
+	JMP	CINTRY#			;0010  E9 00 00          tail call to local function dispatcher
+AUTRET:
+	RET				;0013  C3
+
+	END

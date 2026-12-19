@@ -1,0 +1,278 @@
+;##############################################################################
+;  MEMBER DSPSGL   (source file DSPSGL.O, module DSPSGL)
+;##############################################################################
+;==============================================================================
+;  MODULE DSPSGL - DSPSGL - null (single-process) dispatcher
+;------------------------------------------------------------------------------
+;  Alternative to DSPCHR for configurations that need only ONE process (impl
+;  guide p1-7: 'Null dispatcher used as alternative to DSPCHR when only one
+;  process is required (OSLOAD.CMD and single-user w/o spooling)'; standard
+;  packages STDLOADR and STDSINGL). It provides the same public interface as
+;  DSPCHR (CRPROC, WAIT, SIGNAL, DELAY, DLYTIC, LNKPOL, DISDSP, RESUME,
+;  ISRXIT, GETTOS, GETWSB, DPFCN) but with no process switching: there is
+;  exactly one process, so WAIT does not block in the scheduler sense; it
+;  busy-waits, calling the registered poll routines (DISDSP) with interrupts
+;  enabled until an interrupt service routine (or DLYTIC) has signalled the
+;  semaphore.
+;  Semaphores here are a single signed count byte (offset 0); the two words
+;  that follow are unused (the list head of DSPCHR's semaphore is not
+;  needed). WAIT decrements the byte and spins while it is negative; SIGNAL
+;  increments it (ISR-safe, no registers needed). DELAY(BX ticks) uses the
+;  private delay semaphore DELSEM with the tick counter DELCNT: DLYTIC
+;  (called from the clock ISR every tick) decrements DELCNT and signals
+;  DELSEM when it reaches 0. DELAY 0 is a 'courtesy dispatch' = one pass over
+;  the poll list.
+;  Poll list: node = word forward link, word back link, then the poll routine
+;  address at +4. LNKPOL links a node on the list at its head; DISDSP walks
+;  the list and calls each poll routine as CALLI 4[BX] with BX = node (the
+;  next-node pointer is saved on the stack, so a routine may unlink itself).
+;  In the loader/single-user systems the poll routines are used by the
+;  console, printer and disk drivers that wait in polling loops.
+;  CRPROC creates THE process: stores the entry point (DX), allocates a
+;  0x80-byte stack (PROCSP := its top) and a 0xDD-byte zeroed process area
+;  (WSBASE); a second call would overwrite the first. RESUME starts it: SP :=
+;  PROCSP, SI := WSBASE, JMP to the entry point; it is called once at cold
+;  start (OSLOAD START, SYSNIT) and never returns. ISRXIT is simply an IRET
+;  (no time slicing). Data (offsets): 0 TICCNT, 2 DELSEM (byte), 4 DELCNT, 6
+;  poll list head, 0xA PROCENT, 0xC PROCSP, 0xE WSBASE.
+;  LNKPOL loads BX with the address of the poll list head (&PLLHEAD,
+;  Data+0x06) and tail-jumps to LNKBEG.
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x009D bytes, Data# 0x0010 bytes
+;
+;  PUBLIC SYMBOLS
+;    LNKPOL   Code+0000  Link a poll node on the poll list: DX = &node (word
+;                           link, word link, word poll routine at +4);
+;                           tail-jumps to LNKBEG with BX = &poll list head
+;                           (Data+6)
+;    DPFCN    Code+0006  T-function 2 Delay Process: BX := user DX
+;                           (0x55[SI]); falls into DELAY
+;    DELAY    Code+0009  Delay: BX = ticks; 0 = courtesy dispatch (DISDSP:
+;                           run the poll routines once); else DELCNT := BX and
+;                           WAIT on the delay semaphore (spins calling the poll
+;                           routines until DLYTIC counts the ticks down). Needs
+;                           SI = process area
+;    WAIT     Code+0017  Wait on semaphore BX (count byte at [BX]): DEC; if
+;                           negative, STI and spin calling DISDSP until the
+;                           count is no longer negative. EXIT: AL = 0. In a
+;                           single-process system only ISRs can signal
+;    DLYTIC   Code+0028  Clock-tick hook (from the RTC ISR, DS = system
+;                           data): TICCNT++; if a DELAY is active (DELSEM <> 0)
+;                           DELCNT--, and at zero SIGNAL the delay semaphore
+;    SIGNAL   Code+0045  Signal semaphore BX: INC byte [BX]; AL = 0.
+;                           ISR-safe, no other register used
+;    CRPROC   Code+004A  Create process: DX = entry point, (BX = workspace,
+;                           unused here). Allocates stack (0x80 bytes) and
+;                           process area (0xDD bytes, zeroed). EXIT: AL = 0 (no
+;                           check of ALLOC), BX = process area
+;    RESUME   Code+006F  Start/resume the (only) process: SP := PROCSP, SI :=
+;                           WSBASE, JMP [PROCENT]. Never returns; used for
+;                           cold-start (OSLOAD, SYSNIT)
+;    ISRXIT   Code+007B  Interrupt exit: IRET (no time slicing in the null
+;                           dispatcher)
+;    DISDSP   Code+007C  Run the poll list once: calls every poll routine
+;                           (CALLI 4[node] with BX = node); registers BX, CX, DX
+;                           preserved. (In DSPCHR this name disables preemption;
+;                           here it is also the 'dispatch' routine used by
+;                           WAIT.)
+;    GETTOS   Code+0095  AX := PROCSP (top of the process stack, initial SP)
+;    GETWSB   Code+0099  AX := WSBASE (address of the process area = value of
+;                           SI while running)
+;    TICCNT   Data+0000  Free-running word tick counter, incremented by
+;                           DLYTIC (read by RTC/driver code)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    LNKBEG#  Link node at BEGINNING of list: BX=&list head, DX=&node
+;==============================================================================
+	MODULE	"DSPSGL"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  TICCNT - word tick counter (public). DELSEM (0x02): delay semaphore, count
+;  byte (0 idle, -1 while a DELAY is waiting). DELCNT (0x04): ticks left of
+;  the active DELAY. PLLHEAD (0x06): poll list head, two words pointing to
+;  themselves when empty. PROCENT (0x0A): entry address of the process.
+;  PROCSP (0x0C): initial SP (top of the 0x80-byte stack). WSBASE (0x0E):
+;  process area address (SI).
+;------------------------------------------------------------------------------
+TICCNT::
+	WORD	0			;0000
+DELSEM:
+	WORD	0			;0002
+DELCNT:
+	WORD	0			;0004
+PLLHEAD:
+	WORD	PLLHEAD,PLLHEAD		;0006
+PROCENT:
+	WORD	0			;000A
+PROCSP:
+	WORD	0			;000C
+WSBASE:
+	WORD	0			;000E
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  LNKPOL - link a poll node onto the poll list.
+;  ENTRY: DX = &node (+0 fwd, +2 back, +4 poll routine address; the routine
+;  is called with BX = &node).
+;  EXIT: as LNKBEG (STDMASTR COMSUB).  Counterpart: UNLINK removes the node.
+;------------------------------------------------------------------------------
+LNKPOL::
+	MOV	BX,&PLLHEAD		;0000  BB 06 00          BX = &PLLHEAD (poll list head)
+	JMP	LNKBEG#			;0003  E9 00 00          link DX at the front of the list
+
+;------------------------------------------------------------------------------
+;  DPFCN - T-function 2 (Delay Process) handler, user DX = ticks (0x55[SI]);
+;  falls into DELAY.
+;------------------------------------------------------------------------------
+DPFCN::
+	MOV	BX,0x55[SI]		;0006  8B 5C 55          BX = ticks requested by the user (DX)
+
+;------------------------------------------------------------------------------
+;  DELAY - process delay. ENTRY: BX = number of ticks, 0 = courtesy dispatch
+;  (DISDSP once, then return). Sets DELCNT, then WAITs on DELSEM. EXIT: AL =
+;  0.
+;------------------------------------------------------------------------------
+DELAY::
+	TEST	BX,BX			;0009  85 DB             0 ticks?
+	JNE	DELSET			;000B  75 03
+	JMP	DISDSP			;000D  E9 6C 00          courtesy dispatch: run polls once
+DELSET:
+	MOV	DELCNT,BX		;0010  89 1E 04 00       DELCNT := ticks
+	MOV	BX,&DELSEM		;0014  BB 02 00          BX = &DELSEM
+
+;------------------------------------------------------------------------------
+;  WAIT - ENTRY: BX = &semaphore (count byte). Decrements the count; if it
+;  goes negative: STI, then loops DISDSP (poll routines) until the count is
+;  >= 0 again (some ISR called SIGNAL). EXIT: AL = 0. Differs from DSPCHR
+;  WAIT in that no other process can run; the 'wait' is a polling loop.
+;------------------------------------------------------------------------------
+WAIT::
+	DEC	BYTE [BX]		;0017  FE 0F             semaphore count -= 1
+	JNS	WTDONE			;0019  79 0A             count >= 0: no wait
+	STI				;001B  FB                interrupts on while polling
+WTSPIN:
+	CALL	DISDSP			;001C  E8 5D 00          run the poll routines once
+	MOV	AL,[BX]			;001F  8A 07             re-read the count
+	OR	AL,AL			;0021  08 C0
+	JS	WTSPIN			;0023  78 F7             still negative: keep spinning
+WTDONE:
+	XOR	AL,AL			;0025  30 C0             AL = 0
+	RET				;0027  C3
+
+;------------------------------------------------------------------------------
+;  DLYTIC - clock tick: TICCNT++. If DELSEM is zero (no delay pending)
+;  return. Otherwise DELCNT-- and, at zero, fall into SIGNAL with BX =
+;  &DELSEM.
+;  ENTRY: DS = system data segment (the loader sets DS=CS).
+;------------------------------------------------------------------------------
+DLYTIC::
+	INC	WORD TICCNT		;0028  FF 06 00 00       count a tick
+	MOV	AL,DELSEM		;002C  A0 02 00          delay semaphore: <> 0 means a DELAY is active
+	TEST	AL,AL			;002F  84 C0
+	JNE	DLYACT			;0031  75 01
+	RET				;0033  C3
+DLYACT:
+	MOV	BX,DELCNT		;0034  8B 1E 04 00       ticks left
+	DEC	BX			;0038  4B                one tick less
+	MOV	DELCNT,BX		;0039  89 1E 04 00
+	TEST	BX,BX			;003D  85 DB
+	JE	DLYEND			;003F  74 01             expired?
+	RET				;0041  C3
+DLYEND:
+	MOV	BX,&DELSEM		;0042  BB 02 00          wake the DELAY: signal DELSEM
+
+;------------------------------------------------------------------------------
+;  SIGNAL - INC byte [BX]; AL := 0; RET. ENTRY: BX = &semaphore.
+;------------------------------------------------------------------------------
+SIGNAL::
+	INC	BYTE [BX]		;0045  FE 07             count += 1
+	XOR	AL,AL			;0047  30 C0             AL = 0
+	RET				;0049  C3
+
+;------------------------------------------------------------------------------
+;  CRPROC - create the single process. ENTRY: DX = entry point. Stores it in
+;  PROCENT; ALLOC 0x80 bytes -> PROCSP = BX + 0x80 (stack grows down from the
+;  top); ALLOC 0xDD bytes -> WSBASE, zero-filled (CX = 0xDD loop).
+;  EXIT: AL = 0 (inferred; ALLOC result not checked), BX = end of the area.
+;  NOTES: only one process exists; calling CRPROC again replaces it. Process
+;  area size 0xDD is smaller than DSPCHR's 0x15D (inferred: the
+;  single-process kernel uses fewer fields).
+;------------------------------------------------------------------------------
+CRPROC::
+	MOV	PROCENT,DX		;004A  89 16 0A 00       PROCENT := entry point
+	MOV	BX,=0x80		;004E  BB 80 00          stack size 0x80
+	PUSH	BX			;0051  53
+	CALL	ALLOC#			;0052  E8 00 00          allocate the stack
+	POP	DX			;0055  5A
+	ADD	BX,DX			;0056  01 D3             BX = top of stack
+	MOV	PROCSP,BX		;0058  89 1E 0C 00       PROCSP
+	MOV	BX,=0xDD		;005C  BB DD 00          process area size 0xDD
+	PUSH	BX			;005F  53
+	CALL	ALLOC#			;0060  E8 00 00          allocate
+	MOV	WSBASE,BX		;0063  89 1E 0E 00       WSBASE
+	POP	CX			;0067  59
+ZEROLP:
+	MOV	BYTE [BX],=0		;0068  C6 07 00          zero the process area
+	INC	BX			;006B  43
+	LOOP	ZEROLP			;006C  E2 FA
+	RET				;006E  C3
+
+;------------------------------------------------------------------------------
+;  RESUME - start the process: SP := PROCSP; SI := WSBASE; JMP [PROCENT].
+;  Interrupts must be enabled by the caller (STI before the JMP in OSLOAD).
+;------------------------------------------------------------------------------
+RESUME::
+	MOV	SP,PROCSP		;006F  8B 26 0C 00       SP := process stack top
+	MOV	SI,WSBASE		;0073  8B 36 0E 00       SI := process area
+	JMPI	PROCENT			;0077  FF 26 0A 00       jump to the process entry
+
+;------------------------------------------------------------------------------
+;  ISRXIT - interrupt service exit: IRET (ISRs of RTC and drivers jump here
+;  instead of IRET; no preemption).
+;------------------------------------------------------------------------------
+ISRXIT::
+	IRET				;007B  CF
+
+;------------------------------------------------------------------------------
+;  DISDSP - poll list walker: BX := first node; while BX <> &PLLHEAD: push
+;  next link, CALLI 4[BX] (poll routine, BX = node), pop BX. Saves/restores
+;  BX, CX, DX.
+;------------------------------------------------------------------------------
+DISDSP::
+	PUSH	BX			;007C  53
+	PUSH	CX			;007D  51
+	PUSH	DX			;007E  52
+	MOV	BX,PLLHEAD		;007F  8B 1E 06 00       BX = first poll node
+POLLLP:
+	CMP	BX,&PLLHEAD		;0083  81 FB 06 00       end of list (back at head)?
+	JE	POLLEND			;0087  74 08
+	PUSH	[BX]			;0089  FF 37             save link to next node
+	CALLI	4[BX]			;008B  FF 57 04          call poll routine (node+4), BX = node
+	POP	BX			;008E  5B                BX = next node
+	JMPS	POLLLP			;008F  EB F2
+POLLEND:
+	POP	DX			;0091  5A
+	POP	CX			;0092  59
+	POP	BX			;0093  5B
+	RET				;0094  C3
+
+;------------------------------------------------------------------------------
+;  GETTOS - AX := PROCSP.   GETWSB (0x99) - AX := WSBASE.
+;------------------------------------------------------------------------------
+GETTOS::
+	MOV	AX,PROCSP		;0095  A1 0C 00          AX = initial SP of the process
+	RET				;0098  C3
+GETWSB::
+	MOV	AX,WSBASE		;0099  A1 0E 00          AX = process area
+	RET				;009C  C3
+
+	END

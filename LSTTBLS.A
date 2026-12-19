@@ -1,0 +1,127 @@
+;##############################################################################
+;  MEMBER LSTTBLS   (source file LSTTBLS.O, module LSTTBL)
+;##############################################################################
+;==============================================================================
+;  MODULE LSTTBL - LSTTBLS - printer/queue assignment tables for a slave configuration (all remote)
+;------------------------------------------------------------------------------
+;  Slave version of LSTTBL (impl guide, PTRAST/QUEAST notes for STDSLAVE and
+;  STDSLAVX): every printer A-P and every queue A-P is a remote device on the
+;  master, so a slave processor owns no printer: PTRAST =
+;  0x80,(0),0x81,(0),...,0x8F,(0) and QUEAST likewise; the network address
+;  words are (0) in the distributed table and must be patched to the network
+;  address of the master (the impl guide says DEFDID likewise has to be set
+;  to the master's address in a slave). Local printer letter n goes to remote
+;  printer letter n on the master. DSPPAT (all 1) and EOPCHR (0) are as in
+;  the master table. Order of the data differs from LSTTBLM: PTRAST, QUEAST,
+;  DSPPAT, EOPCHR.
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Data# 0x0071 bytes
+;
+;  PUBLIC SYMBOLS
+;    PTRAST   Data+0000  Printer assignment table: 16 x 3 bytes, printer n =
+;                           remote printer n (0x80+n, address word (0), to be
+;                           patched with the master's address)
+;    QUEAST   Data+0030  Queue assignment table: 16 x 3 bytes, queue n =
+;                           remote queue n (0x80+n, address 0)
+;    DSPPAT   Data+0060  16 bytes, initial de-spool queue per printer (all 1)
+;    EOPCHR   Data+0070  End-of-print character (0 = none)
+;==============================================================================
+	MODULE	"LSTTBL"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  PTRAST - printer assignment table (slave): entry n (printer letter A+n) =
+;  0x80|n, word 0: remote printer n on the processor whose network address is
+;  patched into the word (the master). Patch point.
+;------------------------------------------------------------------------------
+PTRAST::
+	BYTE	0x80			;0000 printer A -> remote printer A
+	WORD	0			;0001
+	BYTE	0x81			;0003 printer B -> remote printer B
+	WORD	0			;0004
+	BYTE	0x82			;0006
+	WORD	0			;0007
+	BYTE	0x83			;0009
+	WORD	0			;000A
+	BYTE	0x84			;000C
+	WORD	0			;000D
+	BYTE	0x85			;000F
+	WORD	0			;0010
+	BYTE	0x86			;0012
+	WORD	0			;0013
+	BYTE	0x87			;0015
+	WORD	0			;0016
+	BYTE	0x88			;0018
+	WORD	0			;0019
+	BYTE	0x89			;001B
+	WORD	0			;001C
+	BYTE	0x8A			;001E
+	WORD	0			;001F
+	BYTE	0x8B			;0021
+	WORD	0			;0022
+	BYTE	0x8C			;0024
+	WORD	0			;0025
+	BYTE	0x8D			;0027
+	WORD	0			;0028
+	BYTE	0x8E			;002A
+	WORD	0			;002B
+	BYTE	0x8F			;002D printer P -> remote printer P
+	WORD	0			;002E
+
+;------------------------------------------------------------------------------
+;  QUEAST - queue assignment table (slave): entry n = 0x80|n, word 0: remote
+;  queue n on the master. Patch point.
+;------------------------------------------------------------------------------
+QUEAST::
+	BYTE	0x80			;0030 queue A -> remote queue A
+	WORD	0			;0031
+	BYTE	0x81			;0033 queue B -> remote queue B
+	WORD	0			;0034
+	BYTE	0x82			;0036
+	WORD	0			;0037
+	BYTE	0x83			;0039
+	WORD	0			;003A
+	BYTE	0x84			;003C
+	WORD	0			;003D
+	BYTE	0x85			;003F
+	WORD	0			;0040
+	BYTE	0x86			;0042
+	WORD	0			;0043
+	BYTE	0x87			;0045
+	WORD	0			;0046
+	BYTE	0x88			;0048
+	WORD	0			;0049
+	BYTE	0x89			;004B
+	WORD	0			;004C
+	BYTE	0x8A			;004E
+	WORD	0			;004F
+	BYTE	0x8B			;0051
+	WORD	0			;0052
+	BYTE	0x8C			;0054
+	WORD	0			;0055
+	BYTE	0x8D			;0057
+	WORD	0			;0058
+	BYTE	0x8E			;005A
+	WORD	0			;005B
+	BYTE	0x8F			;005D queue P -> remote queue P
+	WORD	0			;005E
+
+;------------------------------------------------------------------------------
+;  DSPPAT - 16 bytes, initial queue for the de-spooler per printer (default
+;  all 1). Patch point.
+;------------------------------------------------------------------------------
+DSPPAT::
+	BYTE	1,1,1,1,1,1,1,1		;0060 printers A-H: queue 1
+	BYTE	1,1,1,1,1,1,1,1		;0068 printers A-H: queue 1
+
+;------------------------------------------------------------------------------
+;  EOPCHR - end-of-print character, default 0 (none). Patch point.
+;------------------------------------------------------------------------------
+EOPCHR::
+	BYTE	0			;0070 no end-of-print character
+
+	END

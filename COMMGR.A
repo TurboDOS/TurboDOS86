@@ -1,0 +1,127 @@
+;==============================================================================
+;  MODULE COMMGR - Communications channel manager
+;------------------------------------------------------------------------------
+;  Thin layer for T-functions 34-40 (Get Comm Status, Input, Output, Set/Get
+;  Baud Rate, Set/Get Modem Controls). Every handler builds the driver
+;  registers from the saved caller frame (CL = caller DL =
+;  character/baud/modem value, CH = caller DH channel number with the remote
+;  bit 7 stripped) and calls the user-supplied comm driver COMDRV with DL =
+;  operation code 0..6 (0 status, 1 input, 2 output, 3 set baud, 4 get baud,
+;  5 set modem, 6 get modem status; Impl. Guide p5-13). Functions that return
+;  a value store AL into 0x4F[SI] (frame AX); output/set functions tail-jump
+;  to COMDRV.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0052 bytes
+;
+;  PUBLIC SYMBOLS
+;    CCSFCN   Code+0000  Handler for T-function 34 (Get Comm Status)
+;                           (dispatched by OSNTRY)
+;    CCIFCN   Code+000C  Handler for T-function 35 (Comm Channel Input)
+;                           (dispatched by OSNTRY)
+;    CCOFCN   Code+0018  Handler for T-function 36 (Comm Channel Output)
+;                           (dispatched by OSNTRY)
+;    SCBFCN   Code+0020  Handler for T-function 37 (Set Comm Baud Rate)
+;                           (dispatched by OSNTRY)
+;    RCBFCN   Code+0028  Handler for T-function 38 (Get Comm Baud Rate)
+;                           (dispatched by OSNTRY)
+;    SMCFCN   Code+0034  Handler for T-function 39 (Set Modem Controls)
+;                           (dispatched by OSNTRY)
+;    RMCFCN   Code+003C  Handler for T-function 40 (Get Modem Status)
+;                           (dispatched by OSNTRY)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    COMDRV#  User comm driver entry: CH=channel, DL=op (0 status,1
+;              in,2 out,3 set baud,4 get baud,5 set modem,6 modem
+;              status), CL=argument; AL=result (Impl. Guide p5-13)
+;==============================================================================
+	MODULE	"COMMGR"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  CCSFCN - T-function 34 Get Comm Status
+;  COMDRV DL=0; AL=-1 char available, 0 not; result stored in 0x4F[SI].
+;------------------------------------------------------------------------------
+CCSFCN::
+	CALL	COMARG			;0000  E8 45 00          CL/CH from caller frame
+	MOV	DL,=0			;0003  B2 00             DL = 0: status
+	CALL	COMDRV#			;0005  E8 00 00          call comm driver
+	MOV	0x4F[SI],AL		;0008  88 44 4F          return AL to caller
+	RET				;000B  C3
+
+;------------------------------------------------------------------------------
+;  CCIFCN - T-function 35 Comm Channel Input
+;  COMDRV DL=1 (waits for a char); AL stored in 0x4F[SI].
+;------------------------------------------------------------------------------
+CCIFCN::
+	CALL	COMARG			;000C  E8 39 00
+	MOV	DL,=1			;000F  B2 01             DL = 1: input
+	CALL	COMDRV#			;0011  E8 00 00          User comm driver entry: CH=channel, DL=op (0 status,1 in,2 out,3 set baud,4 get baud,5 set modem,6 modem status), CL=argument; AL=result (Impl. Guide p5-13)
+	MOV	0x4F[SI],AL		;0014  88 44 4F
+	RET				;0017  C3
+
+;------------------------------------------------------------------------------
+;  CCOFCN - T-function 36 Comm Channel Output
+;  COMDRV DL=2 with CL=character; tail jump, no result.
+;------------------------------------------------------------------------------
+CCOFCN::
+	CALL	COMARG			;0018  E8 2D 00
+	MOV	DL,=2			;001B  B2 02             DL = 2: output
+	JMP	COMDRV#			;001D  E9 00 00          User comm driver entry: CH=channel, DL=op (0 status,1 in,2 out,3 set baud,4 get baud,5 set modem,6 modem status), CL=argument; AL=result (Impl. Guide p5-13)
+
+;------------------------------------------------------------------------------
+;  SCBFCN - T-function 37 Set Comm Baud Rate
+;  COMDRV DL=3 with CL=baud code (bit 7 attn detect, bit 6 CTS protocol,
+;  ...); tail jump.
+;------------------------------------------------------------------------------
+SCBFCN::
+	CALL	COMARG			;0020  E8 25 00
+	MOV	DL,=3			;0023  B2 03             DL = 3: set baud
+	JMP	COMDRV#			;0025  E9 00 00          User comm driver entry: CH=channel, DL=op (0 status,1 in,2 out,3 set baud,4 get baud,5 set modem,6 modem status), CL=argument; AL=result (Impl. Guide p5-13)
+
+;------------------------------------------------------------------------------
+;  RCBFCN - T-function 38 Get Comm Baud Rate
+;  COMDRV DL=4; AL=baud code stored in 0x4F[SI].
+;------------------------------------------------------------------------------
+RCBFCN::
+	CALL	COMARG			;0028  E8 1D 00
+	MOV	DL,=4			;002B  B2 04             DL = 4: get baud
+	CALL	COMDRV#			;002D  E8 00 00          User comm driver entry: CH=channel, DL=op (0 status,1 in,2 out,3 set baud,4 get baud,5 set modem,6 modem status), CL=argument; AL=result (Impl. Guide p5-13)
+	MOV	0x4F[SI],AL		;0030  88 44 4F
+	RET				;0033  C3
+
+;------------------------------------------------------------------------------
+;  SMCFCN - T-function 39 Set Modem Controls
+;  COMDRV DL=5 with CL=control bit vector; tail jump.
+;------------------------------------------------------------------------------
+SMCFCN::
+	CALL	COMARG			;0034  E8 11 00
+	MOV	DL,=5			;0037  B2 05             DL = 5: set modem
+	JMP	COMDRV#			;0039  E9 00 00          User comm driver entry: CH=channel, DL=op (0 status,1 in,2 out,3 set baud,4 get baud,5 set modem,6 modem status), CL=argument; AL=result (Impl. Guide p5-13)
+
+;------------------------------------------------------------------------------
+;  RMCFCN - T-function 40 Get Modem Status
+;  COMDRV DL=6; AL=status vector stored in 0x4F[SI].
+;------------------------------------------------------------------------------
+RMCFCN::
+	CALL	COMARG			;003C  E8 09 00
+	MOV	DL,=6			;003F  B2 06             DL = 6: modem status
+	CALL	COMDRV#			;0041  E8 00 00          User comm driver entry: CH=channel, DL=op (0 status,1 in,2 out,3 set baud,4 get baud,5 set modem,6 modem status), CL=argument; AL=result (Impl. Guide p5-13)
+	MOV	0x4F[SI],AL		;0044  88 44 4F
+	RET				;0047  C3
+
+;------------------------------------------------------------------------------
+;  COMARG - load driver arguments from the caller frame
+;  CL = 0x55[SI] (caller DL), CH = 0x56[SI] & 0x7F (caller DH channel number,
+;  remote bit removed). Called first by every handler.
+;------------------------------------------------------------------------------
+COMARG:
+	MOV	CL,0x55[SI]		;0048  8A 4C 55          CL = caller DL (char/value)
+	MOV	CH,0x56[SI]		;004B  8A 6C 56          CH = caller DH (channel)
+	AND	CH,=0x7F		;004E  80 E5 7F          drop remote-channel bit
+	RET				;0051  C3
+
+	END

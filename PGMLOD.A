@@ -1,0 +1,493 @@
+;==============================================================================
+;  MODULE PGMLOD - Program loader (CP/M-86 .CMD files)
+;------------------------------------------------------------------------------
+;  Implements C-function 59 Program Load (PLFCN): loads a .CMD program file
+;  named by the caller's FCB into the TPA and returns the base page paragraph
+;  (BX = AX, 0xFFFF if unsuccessful). The file format is the CP/M-86
+;  command-file format: record 0 is a 128-byte header with up to eight 9-byte
+;  group descriptors (byte 0 = group type: 1 code, 2 data, 3 extra, 4 stack,
+;  5-8 auxiliary 1-4, 0 = end of table; +1 word G-length in paragraphs, +3
+;  word A-base (absolute load paragraph or 0), +5 word G-min, +7 word G-max);
+;  the group bodies follow in group order; the header may name (word at
+;  header offset 0x7D) the record number of a table of relocation (fixup)
+;  entries.
+;  Phase 1 (memory): groups are visited in ascending order of G-max (those
+;  with G-max 0 first); each gets memory through C-function 53 Alloc Max
+;  Memory (or 54 Alloc Abs Max Memory when an A-base is given) for min(G-max,
+;  available) paragraphs, which must be >= G-min (or G-length if G-min = 0);
+;  the result is recorded in the six-byte entry of the eight-entry base page
+;  group table BASPAG (+0 24-bit length-1 of the allocated region, +3 base
+;  paragraph, +5 form byte); the ownership level MOBYTE is raised with
+;  INCMOB. If there is no data group (8080 model) the data group is made to
+;  coincide with the code group. Phase 2 (load): the group bodies are read
+;  with C-function 20 and copied paragraph-wise to their segments; large
+;  blocks (>= 8 paragraphs) are read directly into the destination with the
+;  multi-sector count (0x8B[SI]) so that disk transfers are efficient. Phase
+;  3: the 48-byte BASPAG table is copied to the start of the data group (base
+;  page offset 0..0x2F). Phase 4 (only if CPMVER >= 0x31 and the header names
+;  a fixup table): every 4-byte fixup entry adds the base paragraph of one
+;  group to a word inside another group (see FIXLOOP). Finally the file is
+;  closed and the caller's DMA address restored. On failure all regions
+;  allocated so far are freed (FREEGRP) and DECMOB undoes the level.
+;  Working data: copy of the caller's FCB (PLFCB, 0x21 bytes + 3
+;  record-number bytes), a 128-byte record buffer PLBUF, the 128-byte header
+;  PLHDR, a 5-byte MCB (MCBBAS/MCBLEN/MCBEXT) for the allocation calls and
+;  BASPAG (public, 0x30 bytes). The caller's registers are in the process
+;  area: FCB at 0x5D:0x55[SI]; result stored in 0x4F[SI].
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x02CB bytes, Data# 0x015F bytes
+;
+;  PUBLIC SYMBOLS
+;    PLFCN    Code+0000  C-function 59 Program Load: DS:DX=FCB of the .CMD
+;                           file -> BX=base page paragraph (the data group base,
+;                           0x4F[SI]=AX) or 0xFFFF; CX=0. Dispatched by OSNTRY;
+;                           caller also AUTLOD/CMDINT via OCNTRY
+;    BASPAG   Data+012A  Base page group table being built (8 groups x 6
+;                           bytes: 24-bit length-1, 16-bit base paragraph, form
+;                           byte), later copied to offset 0 of the loaded
+;                           program's base page
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CPMVER#  Byte in NONFIL: CP/M-86 compatibility version number
+;              returned by C-function 12; relocation (fixup) records
+;              are only processed when >= 0x31
+;    DECMOB#  Decrement memory ownership level (MEMMGR)
+;    INCMOB#  Increment memory ownership level (MEMMGR)
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    XCNTRY#  Recursive kernel entry for C-functions (callable from
+;              inside kernel / USRFCN)
+;==============================================================================
+	MODULE	"PGMLOD"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+CURMAX:
+	WORD	0			;0000
+NXTMAX:
+	WORD	0			;0002
+LDPTR:
+	WORD	0			;0004
+
+;------------------------------------------------------------------------------
+;  PLFCB - copy of the caller's FCB (0x21 bytes) used for all reads of the
+;  program file; PLREC/PLREC2 (+0x21..+0x23) are the random record number
+;  fields (used by the fixup-table C33 read).
+;------------------------------------------------------------------------------
+PLFCB:
+	RES	0x21			;0006
+PLREC:
+	RES	2			;0027
+PLREC2:
+	RES	1			;0029
+
+;------------------------------------------------------------------------------
+;  PLBUF - 128-byte DMA buffer for the group-body records (and the fixup
+;  records) after the header.
+;------------------------------------------------------------------------------
+PLBUF:
+	RES	0x80			;002A
+
+;------------------------------------------------------------------------------
+;  PLHDR - 128-byte CMD file header record: eight 9-byte group descriptors,
+;  then (offset 0x7D) PLFIXR word = record number of the fixup table (0 =
+;  none).
+;------------------------------------------------------------------------------
+PLHDR:
+	RES	0x7D			;00AA
+PLFIXR:
+	RES	3			;0127
+
+;------------------------------------------------------------------------------
+;  BASPAG - public: 8 x 6-byte group table (entry = type-1: 3-byte length-1,
+;  word base paragraph, form byte), copied to the base page when loading is
+;  complete. Entry 0 = code (also used for the 8080 model), entry 1 = data;
+;  its base (BASPAG+9) is the base page paragraph returned.
+;------------------------------------------------------------------------------
+BASPAG::
+	RES	2			;012A
+D012C:
+	RES	1			;012C
+D012D:
+	RES	2			;012D
+D012F:
+	RES	1			;012F
+D0130:
+	RES	2			;0130
+D0132:
+	RES	1			;0132
+D0133:
+	RES	0x27			;0133
+MCBBAS:
+	RES	2			;015A
+MCBLEN:
+	RES	2			;015C
+MCBEXT:
+	RES	1			;015E
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  PLFCN - C-function 59 Program Load (see module header).
+;  ENTRY: DS:DX (saved 0x5D:0x55[SI]) = FCB of the .CMD file. EXIT: BX (via
+;  0x4F[SI]) = base page paragraph or 0xFFFF; CX (0x53[SI]) := 0.
+;  CALLS: LDIR (copy FCB), XCNTRY C20 Read Sequential, C53/C54/C57 memory,
+;  C33 Read Random (fixup table), C16 Close File, INCMOB/DECMOB.
+;  NOTES: does not change the caller's DMA address (saved on the stack,
+;  restored at PLCLOSE). Called by AUTLOD, CMDINT and OSNTRY.
+;------------------------------------------------------------------------------
+PLFCN::
+	MOV	WORD 0x53[SI],=0	;0000  C7 44 53 00 00    return CX := 0
+	MOV	AX,0x5D[SI]		;0005  8B 44 5D          AX:BX = caller's FCB
+	MOV	BX,0x55[SI]		;0008  8B 5C 55
+	MOV	BP,DS			;000B  8C DD             destination segment = DS
+	MOV	DX,&PLFCB		;000D  BA 06 00          DX = &PLFCB
+	MOV	CX,=0x21		;0010  B9 21 00          0x21 bytes of FCB
+	CALL	LDIR#			;0013  E8 00 00          copy FCB
+	PUSH	0x6A[SI]		;0016  FF 74 6A          save caller's DMA offset
+	MOV	WORD 0x6A[SI],&PLHDR	;0019  C7 44 6A AA 00    DMA := header buffer
+	PUSH	0x6C[SI]		;001E  FF 74 6C          save caller's DMA segment
+	MOV	0x6C[SI],DS		;0021  8C 5C 6C          in DS
+	CALL	RDSEQ			;0024  E8 7A 02          read header record (C20)
+	JE	PLINIT			;0027  74 03             ok?
+	JMP	PLFAIL			;0029  E9 8D 01          cannot read: fail
+PLINIT:
+	MOV	BX,&BASPAG		;002C  BB 2A 01          clear the base page group table
+	MOV	CX,=0x30		;002F  B9 30 00
+L0032:
+	MOV	BYTE [BX],=0		;0032  C6 07 00
+	INC	BX			;0035  43
+	LOOP	L0032			;0036  E2 FA
+	CALL	INCMOB#			;0038  E8 00 00          raise memory ownership level
+	MOV	WORD NXTMAX,=0		;003B  C7 06 02 00 00 00 NXTMAX := 0
+PLPASS:
+	MOV	AX,NXTMAX		;0041  A1 02 00          CURMAX := NXTMAX (G-max being allocated now)
+	MOV	CURMAX,AX		;0044  A3 00 00
+	MOV	WORD NXTMAX,=0		;0047  C7 06 02 00 00 00 NXTMAX := 0 again
+	MOV	BX,&PLHDR		;004D  BB AA 00          BX = first group descriptor
+PLSCAN:
+	MOV	AL,[BX]			;0050  8A 07             AL = group type
+	OR	AL,AL			;0052  08 C0             already allocated (bit 7)?
+	JNS	PLNOTD			;0054  79 03             no
+	JMP	PLSTEP			;0056  E9 93 00          yes: next descriptor
+PLNOTD:
+	JNE	PLSIZE			;0059  75 03             0 = end of descriptors
+	JMP	PLEND			;005B  E9 94 00          end: pass finished
+PLSIZE:
+	MOV	DX,7[BX]		;005E  8B 57 07          DX = G-max
+	CMP	DX,CURMAX		;0061  3B 16 00 00       is it the size we allocate now?
+	JE	PLEQUAL			;0065  74 13             yes
+	CMP	WORD NXTMAX,=0		;0067  83 3E 02 00 00    else: remember smallest larger G-max
+	JE	PLNEXT			;006C  74 06             first candidate
+	CMP	DX,NXTMAX		;006E  3B 16 02 00       smaller than earlier candidate?
+	JAE	PLSTEP			;0072  73 78             no
+PLNEXT:
+	MOV	NXTMAX,DX		;0074  89 16 02 00       NXTMAX := DX
+	JMPS	PLSTEP			;0078  EB 72             next descriptor
+PLEQUAL:
+	TEST	DX,DX			;007A  85 D2             G-max is 0: use G-min
+	JNE	PLALOC			;007C  75 0E
+	MOV	DX,5[BX]		;007E  8B 57 05          G-min
+	TEST	DX,DX			;0081  85 D2             0: use G-length
+	JNE	PLALOC			;0083  75 07
+	MOV	DX,1[BX]		;0085  8B 57 01          G-length
+	TEST	DX,DX			;0088  85 D2             0 = empty group
+	JE	PLMARK			;008A  74 5D             mark done
+PLALOC:
+	MOV	MCBLEN,DX		;008C  89 16 5C 01       MCB length := wanted paragraphs
+	MOV	AX,3[BX]		;0090  8B 47 03          AX = A-base
+	MOV	MCBBAS,AX		;0093  A3 5A 01          MCB base := A-base
+	MOV	DX,&MCBBAS		;0096  BA 5A 01          DX = &MCB
+	MOV	CL,=0x35		;0099  B1 35             C53 Alloc Max Memory
+	TEST	AX,AX			;009B  85 C0             absolute base given?
+	JE	L00A1			;009D  74 02
+	INC	CL			;009F  FE C1             C54 Alloc Abs Max Memory
+L00A1:
+	PUSH	BX			;00A1  53                save descriptor
+	CALL	XCNTRY#			;00A2  E8 00 00          allocate
+	POP	BX			;00A5  5B                restore descriptor
+	TEST	AL,AL			;00A6  84 C0             AL<>0: no memory
+	JE	PLGOT			;00A8  74 03             memory obtained
+	JMP	PLFREE			;00AA  E9 D7 00          allocation failed: free groups, fail
+PLGOT:
+	MOV	AX,MCBLEN		;00AD  A1 5C 01          AX = paragraphs obtained
+	MOV	DX,5[BX]		;00B0  8B 57 05          DX = G-min
+	TEST	DX,DX			;00B3  85 D2             0 ?
+	JNE	L00BA			;00B5  75 03
+	MOV	DX,1[BX]		;00B7  8B 57 01          then G-length
+L00BA:
+	CMP	AX,DX			;00BA  39 D0             enough memory?
+	JAE	PLFITS			;00BC  73 03
+	JMP	PLNOMEM			;00BE  E9 C0 00          no: free and fail
+PLFITS:
+	MOV	AL,[BX]			;00C1  8A 07             AL = group type
+	PUSH	BX			;00C3  53
+	CALL	GRPPTR			;00C4  E8 E5 01          BX = &BASPAG entry
+	MOV	AX,MCBBAS		;00C7  A1 5A 01          obtained base paragraph
+	MOV	3[BX],AX		;00CA  89 47 03          base word at +3
+	MOV	AX,MCBLEN		;00CD  A1 5C 01          AX = obtained paragraphs
+	MOV	DL,=0			;00D0  B2 00             DL:AX = paragraphs * 16
+	MOV	CX,=4			;00D2  B9 04 00
+L00D5:
+	SHL	AX,=1			;00D5  D1 E0             shift 4 bits
+	RCL	DL,=1			;00D7  D0 D2
+	LOOP	L00D5			;00D9  E2 FA
+	DEC	AX			;00DB  48                length - 1 (bytes)
+	CMP	AX,=-1			;00DC  3D FF FF          borrow from high byte?
+	JNE	L00E3			;00DF  75 02
+	DEC	DL			;00E1  FE CA
+L00E3:
+	MOV	[BX],AX			;00E3  89 07             length-1 low word
+	MOV	2[BX],DL		;00E5  88 57 02          length-1 high byte
+	POP	BX			;00E8  5B
+PLMARK:
+	OR	BYTE [BX],=0x80		;00E9  80 0F 80          mark descriptor allocated
+PLSTEP:
+	ADD	BX,=9			;00EC  83 C3 09          next descriptor (9 bytes)
+	JMP	PLSCAN			;00EF  E9 5E FF
+PLEND:
+	CMP	WORD NXTMAX,=0		;00F2  83 3E 02 00 00    end of table: another G-max pending?
+	JE	PLLOAD			;00F7  74 03
+	JMP	PLPASS			;00F9  E9 45 FF          yes: next size
+PLLOAD:
+	CALL	INCMOB#			;00FC  E8 00 00          all allocated: raise level again (?)
+	MOV	AX,D0133		;00FF  A1 33 01          data group base
+	TEST	AX,AX			;0102  85 C0             nonzero: separate data group exists
+	JNE	PLLDINI			;0104  75 19
+	MOV	BYTE D012F,=1		;0106  C6 06 2F 01 01    8080 model flag := 1
+	MOV	AX,BASPAG		;010B  A1 2A 01          code length low
+	MOV	DL,D012C		;010E  8A 16 2C 01       code length high
+	MOV	D0130,AX		;0112  A3 30 01          data group length := code group length
+	MOV	D0132,DL		;0115  88 16 32 01
+	MOV	AX,D012D		;0119  A1 2D 01          data base := code base
+	MOV	D0133,AX		;011C  A3 33 01
+PLLDINI:
+	MOV	WORD 0x6A[SI],&PLBUF	;011F  C7 44 6A 2A 00    DMA offset := record buffer
+	MOV	WORD LDPTR,&PLHDR	;0124  C7 06 04 00 AA 00 LDPTR := &PLHDR = end of PLBUF: buffer empty, forces first read
+	MOV	BX,&PLHDR		;012A  BB AA 00          BX = descriptors
+PLGRP:
+	MOV	AL,[BX]			;012D  8A 07             AL = type
+	TEST	AL,AL			;012F  84 C0             0 = end
+	JE	PLBASE			;0131  74 37
+	MOV	CX,1[BX]		;0133  8B 4F 01          CX = G-length (paragraphs)
+	JCXZ	PLGNEXT			;0136  E3 2D             empty group
+	PUSH	BX			;0138  53                save descriptor
+	CALL	GRPPTR			;0139  E8 70 01          BX = &BASPAG entry
+	MOV	BP,3[BX]		;013C  8B 6F 03          BP = destination paragraph
+PLPARA:
+	CMP	WORD LDPTR,&PLHDR	;013F  81 3E 04 00 AA 00 LDPTR at end of PLBUF (buffer exhausted)?
+	JNE	PLCOPY			;0145  75 03
+	CALL	RDGRP			;0147  E8 EA 00          read more
+PLCOPY:
+	JCXZ	PLGDONE			;014A  E3 18             nothing left to copy
+	MOV	AX,DS			;014C  8C D8             source segment DS
+	MOV	BX,LDPTR		;014E  8B 1E 04 00       source = LDPTR
+	MOV	DX,=0			;0152  BA 00 00          destination offset 0
+	PUSH	CX			;0155  51                save count
+	MOV	CX,=0x10		;0156  B9 10 00          one paragraph = 16 bytes
+	CALL	LDIR#			;0159  E8 00 00          copy
+	MOV	LDPTR,BX		;015C  89 1E 04 00       advance source pointer
+	INC	BP			;0160  45                next destination paragraph
+	POP	CX			;0161  59
+	LOOP	PLPARA			;0162  E2 DB             loop over paragraphs
+PLGDONE:
+	POP	BX			;0164  5B                restore descriptor
+PLGNEXT:
+	ADD	BX,=9			;0165  83 C3 09          next descriptor
+	JMPS	PLGRP			;0168  EB C3
+PLBASE:
+	MOV	AX,DS			;016A  8C D8             copy BASPAG (48 bytes) ...
+	MOV	BX,&BASPAG		;016C  BB 2A 01
+	MOV	BP,D0133		;016F  8B 2E 33 01       ... to start of data group base page
+	MOV	DX,=0			;0173  BA 00 00          offset 0
+	MOV	CX,=0x30		;0176  B9 30 00
+	CALL	LDIR#			;0179  E8 00 00          copy
+	MOV	AX,D0133		;017C  A1 33 01          AX = base page paragraph (result)
+	JMPS	PLRET			;017F  EB 3B
+PLNOMEM:
+	CALL	FREEMCB			;0181  E8 3A 01          free the region just obtained
+PLFREE:
+	MOV	BX,&BASPAG		;0184  BB 2A 01          free all groups allocated so far
+	MOV	CX,=8			;0187  B9 08 00
+PLFRLP:
+	MOV	AX,3[BX]		;018A  8B 47 03          base page entry: base paragraph
+	TEST	AX,AX			;018D  85 C0             none
+	JE	PLFRNX			;018F  74 20
+	PUSH	CX			;0191  51
+	MOV	MCBBAS,AX		;0192  A3 5A 01          MCB base
+	MOV	AX,[BX]			;0195  8B 07             length-1 low
+	MOV	DL,2[BX]		;0197  8A 57 02          length-1 high
+	INC	AX			;019A  40                +1
+	JNE	L019F			;019B  75 02
+	INC	DL			;019D  FE C2
+L019F:
+	MOV	CX,=4			;019F  B9 04 00          / 16 = paragraphs
+L01A2:
+	SHR	DL,=1			;01A2  D0 EA
+	RCR	AX,=1			;01A4  D1 D8
+	LOOP	L01A2			;01A6  E2 FA
+	MOV	MCBLEN,AX		;01A8  A3 5C 01          MCB length
+	PUSH	BX			;01AB  53
+	CALL	FREEMCB			;01AC  E8 0F 01          free it
+	POP	BX			;01AF  5B
+	POP	CX			;01B0  59
+PLFRNX:
+	ADD	BX,=6			;01B1  83 C3 06
+	LOOP	PLFRLP			;01B4  E2 D4
+	CALL	DECMOB#			;01B6  E8 00 00          undo ownership level
+PLFAIL:
+	MOV	AX,=-1			;01B9  B8 FF FF          result := -1
+PLRET:
+	MOV	0x4F[SI],AX		;01BC  89 44 4F          return value AX
+	CMP	AX,=-1			;01BF  3D FF FF
+	JE	PLCLOSE			;01C2  74 61             failed: no fixups
+	CMP	BYTE CPMVER#,=0x31	;01C4  80 3E 00 00 31    old CP/M version: no fixups
+	JB	PLCLOSE			;01C9  72 5A
+	MOV	AX,PLFIXR		;01CB  A1 27 01          header offset 0x7D: fixup record number
+	TEST	AX,AX			;01CE  85 C0             none
+	JE	PLCLOSE			;01D0  74 53
+	MOV	PLREC,AX		;01D2  A3 27 00          random record := that
+	MOV	BYTE PLREC2,=0		;01D5  C6 06 29 00 00    high byte 0
+	MOV	DX,&PLFCB		;01DA  BA 06 00          position at fixup records: C33 Read Random (record re-read by RDSEQ) (?)
+	MOV	CL,=0x21		;01DD  B1 21
+	CALL	XCNTRY#			;01DF  E8 00 00          C33
+	TEST	AL,AL			;01E2  84 C0             error
+	JNE	PLCLOSE			;01E4  75 3F
+FIXLOOP:
+	CALL	RDSEQ			;01E6  E8 B8 00          read next fixup record
+	JNE	PLCLOSE			;01E9  75 3A             end: done
+	MOV	CX,=0x20		;01EB  B9 20 00          32 entries per record
+	MOV	BX,&PLBUF		;01EE  BB 2A 00          first entry
+FIXENT:
+	MOV	AL,[BX]			;01F1  8A 07             byte 0: group nibbles (0 = end)
+	TEST	AL,AL			;01F3  84 C0
+	JE	PLCLOSE			;01F5  74 2E             end of table
+	PUSH	BX			;01F7  53                save entry pointer
+	PUSH	AX			;01F8  50                save nibbles
+	CALL	GRPPTR			;01F9  E8 B0 00          BX = group = low nibble
+	MOV	DX,3[BX]		;01FC  8B 57 03          DX = its base paragraph (value to add)
+	POP	AX			;01FF  58                AL := high nibble
+	SHR	AL,=1			;0200  D0 E8
+	SHR	AL,=1			;0202  D0 E8
+	SHR	AL,=1			;0204  D0 E8
+	SHR	AL,=1			;0206  D0 E8
+	CALL	GRPPTR			;0208  E8 A1 00          BX = group = high nibble (location)
+	MOV	AX,3[BX]		;020B  8B 47 03          AX = its base paragraph
+	POP	BX			;020E  5B                BX = entry
+	ADD	AX,1[BX]		;020F  03 47 01          + paragraph number within group
+	MOV	ES,AX			;0212  8E C0             ES = paragraph holding the word
+	PUSH	BX			;0214  53                keep entry
+	MOV	BL,3[BX]		;0215  8A 5F 03          BL = offset within paragraph
+	MOV	BH,=0			;0218  B7 00
+	ES ADD	[BX],DX			;021A  26 01 17          add the base: relocate the word
+	POP	BX			;021D  5B                entry
+	ADD	BX,=4			;021E  83 C3 04          next entry
+	LOOP	FIXENT			;0221  E2 CE
+	JMPS	FIXLOOP			;0223  EB C1             more entries
+PLCLOSE:
+	MOV	DX,&PLFCB		;0225  BA 06 00          close the program file (C16)
+	MOV	CL,=0x10		;0228  B1 10
+	CALL	XCNTRY#			;022A  E8 00 00          C16 Close File
+	POP	0x6C[SI]		;022D  8F 44 6C          restore DMA segment
+	POP	0x6A[SI]		;0230  8F 44 6A          restore DMA offset
+	RET				;0233  C3
+
+;------------------------------------------------------------------------------
+;  RDGRP - read the next block of a group body. ENTRY: CX = paragraphs still
+;  to load, BP = destination paragraph. If CX >= 8 whole records are read
+;  directly into BP:0 using the multi-sector count (0x8B[SI] = records-1,
+;  repeated in chunks of 128 records via RDSEQ, BP advancing 8 paragraphs per
+;  record); then one record is read into PLBUF (RDONE) and LDPTR := PLBUF.
+;  EXIT: CX = CX AND 7 paragraphs left to copy from PLBUF, BP = updated
+;  destination paragraph.
+;------------------------------------------------------------------------------
+RDGRP:
+	PUSH	CX			;0234  51                keep count
+	CMP	CX,=8			;0235  83 F9 08          less than a record?
+	JB	RDONE			;0238  72 56             yes: single record only
+	PUSH	0x6A[SI]		;023A  FF 74 6A          save DMA
+	PUSH	0x6C[SI]		;023D  FF 74 6C
+	MOV	AL,0x8B[SI]		;0240  8A 84 8B 00       save multi-sector count byte
+	PUSH	AX			;0244  50
+	MOV	WORD 0x6A[SI],=0	;0245  C7 44 6A 00 00    DMA offset 0
+	MOV	0x6C[SI],BP		;024A  89 6C 6C          DMA segment := destination
+	PUSH	CX			;024D  51                CX
+	AND	CX,=-8			;024E  81 E1 F8 FF       whole records only (multiples of 8 paragraphs)
+	ADD	BP,CX			;0252  01 CD             BP := end of the block
+	POP	AX			;0254  58                AX = paragraphs
+	PUSH	BP			;0255  55                keep new BP
+	MOV	CL,=3			;0256  B1 03             / 8 = records
+	SHR	AX,CL			;0258  D3 E8
+	DEC	AX			;025A  48                records - 1
+	PUSH	AX			;025B  50                keep
+	AND	AL,=0x7F		;025C  24 7F             multi-sector count low 7 bits
+	MOV	0x8B[SI],AL		;025E  88 84 8B 00       0x8B[SI] := count
+	POP	AX			;0262  58
+	MOV	CL,=7			;0263  B1 07             records - 1 again
+	SHR	AX,CL			;0265  D3 E8             / 128 = chunks - 1
+	INC	AX			;0267  40                chunks
+	MOV	CX,AX			;0268  89 C1
+RDBLK:
+	PUSH	CX			;026A  51                read a chunk
+	CALL	RDSEQ			;026B  E8 33 00          read sequential multi-sector
+	MOV	AL,0x8B[SI]		;026E  8A 84 8B 00       AL = records-1 of this chunk
+	MOV	BYTE 0x8B[SI],=0x7F	;0272  C6 84 8B 00 7F    later chunks: 128 records
+	MOV	AH,=0			;0277  B4 00             AH = 0
+	INC	AX			;0279  40                AX = records read
+	MOV	CL,=3			;027A  B1 03             x 8 paragraphs
+	SHL	AX,CL			;027C  D3 E0
+	ADD	0x6C[SI],AX		;027E  01 44 6C          advance DMA segment
+	POP	CX			;0281  59                next chunk
+	LOOP	RDBLK			;0282  E2 E6
+	POP	BP			;0284  5D                BP := end of block
+	POP	AX			;0285  58                restore multi-sector count
+	MOV	0x8B[SI],AL		;0286  88 84 8B 00       count byte
+	POP	0x6C[SI]		;028A  8F 44 6C          restore DMA segment
+	POP	0x6A[SI]		;028D  8F 44 6A          restore DMA offset
+RDONE:
+	PUSH	BP			;0290  55                read one record into PLBUF
+	CALL	RDSEQ			;0291  E8 0D 00          read record
+	MOV	WORD LDPTR,&PLBUF	;0294  C7 06 04 00 2A 00 LDPTR := PLBUF
+	POP	BP			;029A  5D                BP back
+	POP	CX			;029B  59
+	AND	CX,=7			;029C  81 E1 07 00       CX = 0-7 paragraphs left
+	RET				;02A0  C3
+
+;------------------------------------------------------------------------------
+;  RDSEQ - C-function 20 Read Sequential of the program file (DX=&PLFCB);
+;  EXIT ZF=1 (AL=0) ok.
+;------------------------------------------------------------------------------
+RDSEQ:
+	MOV	DX,&PLFCB		;02A1  BA 06 00          DX = FCB copy
+	MOV	CL,=0x14		;02A4  B1 14             C20 Read Sequential
+	CALL	XCNTRY#			;02A6  E8 00 00          read
+	TEST	AL,AL			;02A9  84 C0             AL=0 ok
+	RET				;02AB  C3
+
+;------------------------------------------------------------------------------
+;  GRPPTR - AL = group type 1-8 -> BX = &BASPAG[(type-1)&7] (six bytes per
+;  entry).
+;------------------------------------------------------------------------------
+GRPPTR:
+	DEC	AL			;02AC  FE C8             type - 1
+	AND	AL,=7			;02AE  24 07             0-7
+	MOV	AH,=0			;02B0  B4 00             index
+	ADD	AX,AX			;02B2  01 C0             x2
+	MOV	BX,&BASPAG		;02B4  BB 2A 01          BX = &BASPAG
+	ADD	BX,AX			;02B7  01 C3             + 6 * index
+	ADD	BX,AX			;02B9  01 C3
+	ADD	BX,AX			;02BB  01 C3
+	RET				;02BD  C3
+
+;------------------------------------------------------------------------------
+;  FREEMCB - free the region described by MCBBAS/MCBLEN with C-function 57
+;  (MCBEXT := 0). Tail-jumps XCNTRY.
+;------------------------------------------------------------------------------
+FREEMCB:
+	MOV	BYTE MCBEXT,=0		;02BE  C6 06 5E 01 00    MCB ext := 0
+	MOV	DX,&MCBBAS		;02C3  BA 5A 01          DX = &MCB
+	MOV	CL,=0x39		;02C6  B1 39             C57 Free Memory
+	JMP	XCNTRY#			;02C8  E9 00 00          C-function 57: Free Memory
+
+	END

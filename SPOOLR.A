@@ -1,0 +1,422 @@
+;==============================================================================
+;  MODULE SPOOLR - Print spooler / network list output
+;------------------------------------------------------------------------------
+;  Handles list output that is not sent straight to a local printer: (a)
+;  SPOOLED mode (0x88[SI] bit 0x40): characters are collected in a 128-byte
+;  buffer and written, one record at a time, to a spool file named
+;  -PRINTq.nnn (q = queue letter A-P, nnn = 3-digit serial) on the spool
+;  drive 0x82[SI] under the user number saved in USRSAV; at end of job the
+;  file is closed and queued on the print queue with T-function 30
+;  (delete-after-print bit set) for the de-spooler; (b) DIRECT mode to a
+;  REMOTE printer: characters are buffered and sent in blocks with T-function
+;  32 (Network List Out) (DL=count, DH=printer 0-15), end of job = DL=0xFF,
+;  flush = DL=0.
+;  Process-area fields used: 0x68 assignment (queue or printer, 1-16; 0 =
+;  none/discard), 0x6A/0x6C DMA address (saved and restored around file
+;  calls), 0x6E user number (temporarily replaced by 0x83), 0x82 spool drive,
+;  0x83 spool-file user number (copied from USRSAV when the file is created),
+;  0x84 pointer to a 0x24-byte FCB segment (0 if none), 0x86 pointer to the
+;  0x81-byte list buffer segment (byte 0 = free bytes left, initially 0x80,
+;  then up to 128 data bytes), 0x88 flags (0x80 job has output, 0x40 spool
+;  mode, 0x20 spool file / buffer active), 0x8B multi-sector count (cleared
+;  while writing), 0x7A..0x7E search state (saved around the name-search).
+;  Errors (no memory, cannot create file, write error): SPLERR asks 'Spooler
+;  error (Ignore, Abort)'. Abort = ERRXIT; Ignore = spooling is turned off
+;  and the output is discarded (0x88 bit 6 clear, 0x68=0). Public entries:
+;  SPLOUT (char in CL), SPLEOP (end of job) - both called from LSTMGR - and
+;  FLBFCN (T-function 31).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0261 bytes, Data# 0x000F bytes
+;
+;  PUBLIC SYMBOLS
+;    SPLOUT   Code+0000  List one character: CL=char (SI=process area). First
+;                           character of a job allocates the 0x81-byte buffer
+;                           (and, in spool mode, the FCB and creates the spool
+;                           file -PRINTq.nnn); then stores the char, and
+;                           writes/sends the buffer when 128 bytes are full.
+;                           Called from LSTMGR LSTOUT
+;    SPLEOP   Code+013A  End of print job: flush buffer, close and queue the
+;                           spool file (spool mode) or send the final network
+;                           list-out packet (DL=0xFF), then free buffer and FCB.
+;                           Called from LSTMGR EOPFCN
+;    FLBFCN   Code+0166  T-function 31 Flush List Buffer: in direct
+;                           (non-spool) mode with a buffer active, send buffered
+;                           characters to the remote printer (T-function 32)
+;                           followed by a flush packet (DL=0)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    DEALOC#  Deallocate memory segment: BX=&segment (from ALLOC);
+;              merges with free neighbours
+;    ERRXIT#  Abort current function (unwind to 0x61[SI])
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    SPLERR#  Spooler error dialogue: AL=1 Ignore / 0xFF Abort
+;              (SPLMSG)
+;    USRSAV#  LCLUSR saved default user
+;    XCNTRY#  Recursive kernel entry for C-functions (callable from
+;              inside kernel / USRFCN)
+;    XTNTRY#  Recursive kernel entry for T-functions (callable from
+;              inside kernel / USRFCN)
+;==============================================================================
+	MODULE	"SPOOLR"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  SPNAME0 - template of the spool file FCB name: 8-character name '-PRINT- '
+;  (the blank at index 7 is replaced by the queue letter 0x40+queue) and
+;  3-character extension; followed by 4 zero bytes (extent, s1, s2, rc).
+;  Copied (15 bytes) into FCB+1 of every new spool file.
+;------------------------------------------------------------------------------
+SPNAME0:
+	BYTE	"-PRINT- 00"		;0000
+
+;------------------------------------------------------------------------------
+;  SPSERIAL - last digit of the 3-digit decimal extension counter (digits at
+;  0x8..0xA). Incremented (with decimal carry, wrapping 999 -> 000) every
+;  time a spool file is created, so successive jobs get distinct names.
+;------------------------------------------------------------------------------
+SPSERIAL:
+	BYTE	0x30,0,0,0,0		;000A
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  SPLOUT - list one character (see publics). ENTRY: CL=char. Uses 0x88 bit
+;  0x20 = buffer already active.
+;  Start of a job (0x20 clear): ALLOC 0x81 bytes -> 0x86[SI] (count byte :=
+;  0x80); in spool mode ALLOC 0x24 -> 0x84[SI] FCB, user := USRSAV, build
+;  file name, C22 Make File; if the name exists (Search for First finds it)
+;  bump the serial counter and retry; any other failure -> SPERR. Then store
+;  the character; if 128 bytes are buffered, spool mode writes a record
+;  (WRTREC), direct mode sends it (NETFLSH). A write error closes the file,
+;  frees buffers and calls SPERR.
+;------------------------------------------------------------------------------
+SPLOUT::
+	TEST	BYTE 0x88[SI],=0x20	;0000  F6 84 88 00 20    already active (job started)?
+	JE	SPALLOC			;0005  74 03
+	JMP	SPSTORE			;0007  E9 E8 00          yes: just store the character
+SPALLOC:
+	PUSH	CX			;000A  51                first char of job: list buffer, 0x81 bytes
+	MOV	BX,=0x81		;000B  BB 81 00
+	CALL	ALLOC#			;000E  E8 00 00          ALLOC
+	POP	CX			;0011  59                restore CL (char)
+	TEST	AL,AL			;0012  84 C0
+	JE	SPBUF			;0014  74 03             AL<>0: no memory
+	JMP	SPERR			;0016  E9 0D 01
+SPBUF:
+	MOV	0x86[SI],BX		;0019  89 9C 86 00       0x86[SI] = list buffer
+	MOV	BYTE [BX],=0x80		;001D  C6 07 80          free-count := 0x80
+	TEST	BYTE 0x88[SI],=0x40	;0020  F6 84 88 00 40    spooled?
+	JNE	SPFCB			;0025  75 03             spooled: need an FCB and a spool file
+	JMP	SPACTIV			;0027  E9 C3 00          direct remote printing: no file
+SPFCB:
+	PUSH	CX			;002A  51                FCB for the spool file, 0x24 bytes
+	MOV	BX,=0x24		;002B  BB 24 00
+	CALL	ALLOC#			;002E  E8 00 00          Allocate memory segment: BX=size(bytes) -> BX=&segment (length word precedes it), AL=0 ok / <>0 no memory; segment not zeroed
+	POP	CX			;0031  59
+	TEST	AL,AL			;0032  84 C0             AL<>0: no memory
+	JE	SPFCB2			;0034  74 03
+	JMP	SPFREEB			;0036  E9 EA 00
+SPFCB2:
+	MOV	0x84[SI],BX		;0039  89 9C 84 00       0x84[SI] = FCB
+	MOV	AL,USRSAV#		;003D  A0 00 00          spool file user number := USRSAV
+	MOV	0x83[SI],AL		;0040  88 84 83 00       0x83[SI]
+SPNAME:
+	PUSH	CX			;0044  51                keep char
+SPNAM2:
+	MOV	BX,&SPSERIAL		;0045  BB 0A 00          BX = &last digit of serial
+	MOV	CX,=3			;0048  B9 03 00          3 decimal digits
+SPINCR:
+	INC	BYTE [BX]		;004B  FE 07             increment digit
+	CMP	BYTE [BX],=0x3A		;004D  80 3F 3A
+	JB	SPMAKE			;0050  72 08             no carry
+	MOV	BYTE [BX],=0x30		;0052  C6 07 30          wrap to '0' and carry
+	DEC	BX			;0055  4B
+	LOOP	SPINCR			;0056  E2 F3
+	JMPS	SPNAM2			;0058  EB EB             all digits wrapped: start over
+SPMAKE:
+	MOV	BX,0x84[SI]		;005A  8B 9C 84 00       BX = FCB
+	PUSH	BX			;005E  53                FCB drive := spool drive + 1
+	MOV	AL,0x82[SI]		;005F  8A 84 82 00
+	INC	AL			;0063  FE C0
+	MOV	[BX],AL			;0065  88 07             FCB byte 0
+	INC	BX			;0067  43
+	MOV	DX,BX			;0068  89 DA             DX = &FCB+1 (name)
+	MOV	BX,&SPNAME0		;006A  BB 00 00          template '-PRINT- 000'
+	MOV	CX,=0xF			;006D  B9 0F 00          15 bytes: name, ext, ex,s1,s2,rc
+	MOV	AX,DS			;0070  8C D8             same segment (DS)
+	MOV	BP,DS			;0072  8C DD
+	CALL	LDIR#			;0074  E8 00 00          copy template to FCB
+	POP	BX			;0077  5B
+	MOV	AL,0x68[SI]		;0078  8A 44 68          queue number
+	TEST	AL,AL			;007B  84 C0             0 = none
+	JE	SPMAK2			;007D  74 05
+	ADD	AL,=0x40		;007F  04 40             queue letter A-P
+	MOV	8[BX],AL		;0081  88 47 08          7th name char := queue letter
+SPMAK2:
+	MOV	BYTE 0x20[BX],=0	;0084  C6 47 20 00       current record := 0
+	MOV	CL,0x6E[SI]		;0088  8A 4C 6E          save caller's user number
+	PUSH	CX			;008B  51
+	MOV	AL,0x83[SI]		;008C  8A 84 83 00       user := spool file user 0x83
+	MOV	0x6E[SI],AL		;0090  88 44 6E
+	MOV	DX,BX			;0093  89 DA             DX = FCB
+	MOV	CL,=0x16		;0095  B1 16             C22 Make File
+	CALL	XCNTRY#			;0097  E8 00 00          C-function 22: Make File
+	POP	CX			;009A  59                restore user number
+	MOV	0x6E[SI],CL		;009B  88 4C 6E
+	POP	CX			;009E  59
+	TEST	AL,AL			;009F  84 C0             made ok?
+	JE	SPACTIV			;00A1  74 4A
+	PUSH	CX			;00A3  51                name exists or other error: search
+	PUSH	0x6A[SI]		;00A4  FF 74 6A          save DMA address
+	PUSH	0x6C[SI]		;00A7  FF 74 6C
+	MOV	AX,0x86[SI]		;00AA  8B 84 86 00       DMA := list buffer + 1 (scratch for search)
+	INC	AX			;00AE  40
+	MOV	0x6A[SI],AX		;00AF  89 44 6A
+	MOV	0x6C[SI],DS		;00B2  8C 5C 6C          segment := DS
+	PUSH	0x7A[SI]		;00B5  FF 74 7A          save search state words
+	PUSH	0x7C[SI]		;00B8  FF 74 7C
+	PUSH	0x7E[SI]		;00BB  FF 74 7E
+	MOV	CL,0x6E[SI]		;00BE  8A 4C 6E          save user number
+	PUSH	CX			;00C1  51
+	MOV	AL,0x83[SI]		;00C2  8A 84 83 00       user := spool file user
+	MOV	0x6E[SI],AL		;00C6  88 44 6E
+	MOV	DX,0x84[SI]		;00C9  8B 94 84 00       FCB
+	MOV	CL,=0x11		;00CD  B1 11             C17 Search for First
+	CALL	XCNTRY#			;00CF  E8 00 00          C-function 17: Search for First
+	POP	CX			;00D2  59                restore user number
+	MOV	0x6E[SI],CL		;00D3  88 4C 6E
+	POP	0x7E[SI]		;00D6  8F 44 7E          restore search state
+	POP	0x7C[SI]		;00D9  8F 44 7C
+	POP	0x7A[SI]		;00DC  8F 44 7A
+	POP	0x6C[SI]		;00DF  8F 44 6C          restore DMA
+	POP	0x6A[SI]		;00E2  8F 44 6A
+	POP	CX			;00E5  59
+	INC	AL			;00E6  FE C0             AL=0xFF: no such file, make failed for other reason
+	JE	SPFAIL			;00E8  74 36             name exists: bump serial and try again
+	JMP	SPNAME			;00EA  E9 57 FF          retry
+SPACTIV:
+	OR	BYTE 0x88[SI],=0x20	;00ED  80 8C 88 00 20    mark spool file / buffer active
+SPSTORE:
+	MOV	BX,0x86[SI]		;00F2  8B 9C 86 00       BX = buffer
+	MOV	AL,=0x81		;00F6  B0 81             index = 0x81 - free count
+	SUB	AL,[BX]			;00F8  2A 07
+	MOV	AH,=0			;00FA  B4 00
+	ADD	BX,AX			;00FC  01 C3             store char in buffer
+	MOV	[BX],CL			;00FE  88 0F
+	SUB	BX,AX			;0100  29 C3
+	DEC	BYTE [BX]		;0102  FE 0F             one less free byte
+	JNE	SPRET			;0104  75 33             buffer not yet full
+	TEST	BYTE 0x88[SI],=0x40	;0106  F6 84 88 00 40    spooled?
+	JE	NETFLSH			;010B  74 6F             no: ship it to the remote printer
+	CALL	WRTREC			;010D  E8 94 00          write record to spool file
+	TEST	AL,AL			;0110  84 C0             AL=0: ok
+	JE	SPRET			;0112  74 25
+	MOV	CL,=0			;0114  B1 00             CL=0: leave unqueued
+	CALL	CLOSEQ			;0116  E8 E1 00          close file
+	AND	BYTE 0x88[SI],=0xDF	;0119  80 A4 88 00 DF    spool buffer no longer active
+	JMPS	SPFAIL			;011E  EB 00
+SPFAIL:
+	CALL	FREEFCB			;0120  E8 1A 01          free FCB
+SPFREEB:
+	CALL	FREEBUF			;0123  E8 29 01          free list buffer
+SPERR:
+	CALL	SPLERR#			;0126  E8 00 00          error dialogue: Ignore/Abort
+	INC	AL			;0129  FE C0             AL=0xFF (Abort)?
+	JNE	SPIGNOR			;012B  75 03
+	JMP	ERRXIT#			;012D  E9 00 00          abort: error exit
+SPIGNOR:
+	AND	BYTE 0x88[SI],=0xBF	;0130  80 A4 88 00 BF    Ignore: spooling off
+	MOV	BYTE 0x68[SI],=0	;0135  C6 44 68 00       assignment := 0 (discard)
+SPRET:
+	RET				;0139  C3
+
+;------------------------------------------------------------------------------
+;  SPLEOP - end of print job (see publics). If no buffer is active only frees
+;  any leftover FCB/buffer. Direct mode: NETFLSH then NETSEND with DL=0xFF.
+;  Spool mode: WRTREC (pad last record with zeros), CLOSEQ with CL=0x68[SI]
+;  (queue). Always frees FCB and buffer.
+;------------------------------------------------------------------------------
+SPLEOP::
+	TEST	BYTE 0x88[SI],=0x20	;013A  F6 84 88 00 20    buffer active?
+	JE	SPEOPF			;013F  74 1F             no: just free
+	AND	BYTE 0x88[SI],=0xDF	;0141  80 A4 88 00 DF    clear active flag
+	TEST	BYTE 0x88[SI],=0x40	;0146  F6 84 88 00 40    spooled?
+	JNE	SPEOP2			;014B  75 0A
+	CALL	NETFLSH			;014D  E8 2C 00          direct: flush buffered chars
+	MOV	DL,=0xFF		;0150  B2 FF             DL=0xFF: end-of-print packet
+	CALL	NETSEND			;0152  E8 2D 00
+	JMPS	SPEOPF			;0155  EB 09
+SPEOP2:
+	CALL	WRTREC			;0157  E8 4A 00          flush last record
+	MOV	CL,0x68[SI]		;015A  8A 4C 68          queue number
+	CALL	CLOSEQ			;015D  E8 9A 00          close and queue file
+SPEOPF:
+	CALL	FREEFCB			;0160  E8 DA 00          free FCB
+	JMP	FREEBUF			;0163  E9 E9 00          free buffer
+
+;------------------------------------------------------------------------------
+;  FLBFCN - T-function 31 (see publics).
+;------------------------------------------------------------------------------
+FLBFCN::
+	TEST	BYTE 0x88[SI],=0x40	;0166  F6 84 88 00 40    T31: spooled mode or no buffer: nothing
+	JNE	FLBRET			;016B  75 0E
+	TEST	BYTE 0x88[SI],=0x20	;016D  F6 84 88 00 20    buffer active?
+	JE	FLBRET			;0172  74 07
+	CALL	NETFLSH			;0174  E8 05 00          flush chars
+	MOV	DL,=0			;0177  B2 00             DL=0: flush request
+	JMPS	NETSEND			;0179  EB 07
+FLBRET:
+	RET				;017B  C3
+
+;------------------------------------------------------------------------------
+;  NETFLSH - send buffered characters (if any) to the remote printer: calls
+;  BUFCNT; ZF=1 (nothing buffered) returns; else falls into NETSEND with
+;  DL=count.
+;------------------------------------------------------------------------------
+NETFLSH:
+	CALL	BUFCNT			;017C  E8 B0 00          count buffered characters
+	JNE	NETSEND			;017F  75 01
+	RET				;0181  C3
+
+;------------------------------------------------------------------------------
+;  NETSEND - T-function 32 Network List Out. ENTRY: DL=count of characters in
+;  the buffer (0x86[SI]+1...), 0xFF = end of print, 0 = flush; DH :=
+;  0x68[SI]-1 = remote printer 0-15. DMA is temporarily set to the buffer.
+;  Saves/restores 0x6A/0x6C.
+;------------------------------------------------------------------------------
+NETSEND:
+	PUSH	0x6A[SI]		;0182  FF 74 6A          save DMA address
+	PUSH	0x6C[SI]		;0185  FF 74 6C
+	MOV	AX,0x86[SI]		;0188  8B 84 86 00       DMA := buffer + 1
+	INC	AX			;018C  40
+	MOV	0x6A[SI],AX		;018D  89 44 6A
+	MOV	0x6C[SI],DS		;0190  8C 5C 6C          DMA segment := DS
+	MOV	DH,0x68[SI]		;0193  8A 74 68          printer number 0-15
+	DEC	DH			;0196  FE CE
+	MOV	CL,=0x20		;0198  B1 20             T32 Network List Out
+	CALL	XTNTRY#			;019A  E8 00 00          T-function 32: Network List Out
+	POP	0x6C[SI]		;019D  8F 44 6C
+	POP	0x6A[SI]		;01A0  8F 44 6A
+	RET				;01A3  C3
+
+;------------------------------------------------------------------------------
+;  WRTREC - write the buffered characters as one 128-byte record of the spool
+;  file: BUFCNT; return if empty; zero-fill the unused tail of the record;
+;  DMA := buffer, multi-sector count 0x8B := 0, user := 0x83, C21 Write
+;  Sequential on FCB 0x84[SI]. EXIT: AL=0 ok.
+;------------------------------------------------------------------------------
+WRTREC:
+	CALL	BUFCNT			;01A4  E8 88 00          count buffered characters
+	JE	WRTRET			;01A7  74 50             none
+	MOV	AL,=0x80		;01A9  B0 80             AL = 128 - chars buffered = unused bytes
+	SUB	AL,DL			;01AB  28 D0
+	JE	WRTRC2			;01AD  74 0E
+	MOV	AH,=0			;01AF  B4 00
+	MOV	CX,AX			;01B1  89 C1             CX = number of unused bytes
+	MOV	DH,=0			;01B3  B6 00
+	ADD	BX,DX			;01B5  01 D3             BX = first unused byte - 1
+L01B7:
+	INC	BX			;01B7  43                zero-fill the rest of the record
+	MOV	BYTE [BX],=0		;01B8  C6 07 00
+	LOOP	L01B7			;01BB  E2 FA
+WRTRC2:
+	PUSH	0x6A[SI]		;01BD  FF 74 6A          save DMA address
+	PUSH	0x6C[SI]		;01C0  FF 74 6C
+	MOV	AX,0x86[SI]		;01C3  8B 84 86 00       DMA := buffer + 1
+	INC	AX			;01C7  40
+	MOV	0x6A[SI],AX		;01C8  89 44 6A
+	MOV	0x6C[SI],DS		;01CB  8C 5C 6C
+	MOV	CL,0x6E[SI]		;01CE  8A 4C 6E          save user number and 0x8B
+	MOV	CH,0x8B[SI]		;01D1  8A AC 8B 00
+	PUSH	CX			;01D5  51
+	MOV	BYTE 0x8B[SI],=0	;01D6  C6 84 8B 00 00    no multi-sector
+	MOV	AL,0x83[SI]		;01DB  8A 84 83 00       user := spool file user
+	MOV	0x6E[SI],AL		;01DF  88 44 6E
+	MOV	DX,0x84[SI]		;01E2  8B 94 84 00       FCB
+	MOV	CL,=0x15		;01E6  B1 15             C21 Write Sequential
+	CALL	XCNTRY#			;01E8  E8 00 00          C-function 21: Write Sequential
+	POP	CX			;01EB  59                restore user/0x8B
+	MOV	0x6E[SI],CL		;01EC  88 4C 6E
+	MOV	0x8B[SI],CH		;01EF  88 AC 8B 00
+	POP	0x6C[SI]		;01F3  8F 44 6C          restore DMA
+	POP	0x6A[SI]		;01F6  8F 44 6A
+WRTRET:
+	RET				;01F9  C3
+
+;------------------------------------------------------------------------------
+;  CLOSEQ - close the spool file (C16) and, if CL-1 (queue number) is >= 0,
+;  queue it: T-function 30 with BH=queue 0-15, BL=0x83[SI]|0x80 (user number,
+;  delete after printing), DX=FCB. ENTRY: CL=queue 0-16 (0 = leave unqueued).
+;  EXIT: tail-jump result of T30 or AL<>0 on close error.
+;------------------------------------------------------------------------------
+CLOSEQ:
+	PUSH	CX			;01FA  51                save queue number
+	MOV	CL,0x6E[SI]		;01FB  8A 4C 6E          save user number
+	PUSH	CX			;01FE  51
+	MOV	AL,0x83[SI]		;01FF  8A 84 83 00       user := spool file user
+	MOV	0x6E[SI],AL		;0203  88 44 6E
+	MOV	DX,0x84[SI]		;0206  8B 94 84 00       FCB
+	MOV	CL,=0x10		;020A  B1 10             C16 Close File
+	CALL	XCNTRY#			;020C  E8 00 00          C-function 16: Close File
+	POP	CX			;020F  59                restore user number
+	MOV	0x6E[SI],CL		;0210  88 4C 6E
+	POP	CX			;0213  59
+	TEST	AL,AL			;0214  84 C0             close error?
+	JNE	CLQRET			;0216  75 16
+	DEC	CL			;0218  FE C9             queue 0 means unqueued
+	JS	CLQRET			;021A  78 12
+	MOV	BH,CL			;021C  88 CF             BH = queue 0-15
+	MOV	BL,0x83[SI]		;021E  8A 9C 83 00       BL = user, bit 7: delete after print
+	OR	BL,=0x80		;0222  80 CB 80
+	MOV	DX,0x84[SI]		;0225  8B 94 84 00       FCB
+	MOV	CL,=0x1E		;0229  B1 1E             T30 Queue a Print File
+	JMP	XTNTRY#			;022B  E9 00 00          T-function 30: Queue a Print File
+CLQRET:
+	RET				;022E  C3
+
+;------------------------------------------------------------------------------
+;  BUFCNT - BX=0x86[SI] buffer; DL := number of characters stored (0x80 -
+;  free count); if any, reset the free count to 0x80. ZF=1 if the buffer was
+;  empty.
+;------------------------------------------------------------------------------
+BUFCNT:
+	MOV	BX,0x86[SI]		;022F  8B 9C 86 00       BX = list buffer
+	MOV	DL,=0x80		;0233  B2 80             DL = free count complement
+	SUB	DL,[BX]			;0235  2A 17             DL = chars buffered
+	JE	BCNTRET			;0237  74 03             empty: ZF=1
+	MOV	BYTE [BX],=0x80		;0239  C6 07 80          reset free count
+BCNTRET:
+	RET				;023C  C3
+
+;------------------------------------------------------------------------------
+;  FREEFCB - DEALOC the FCB segment 0x84[SI] and clear the pointer (if any).
+;------------------------------------------------------------------------------
+FREEFCB:
+	MOV	BX,0x84[SI]		;023D  8B 9C 84 00       FCB segment
+	TEST	BX,BX			;0241  85 DB             none?
+	JE	FFCBRET			;0243  74 09
+	CALL	DEALOC#			;0245  E8 00 00          free it
+	MOV	WORD 0x84[SI],=0	;0248  C7 84 84 00 00 00 clear pointer
+FFCBRET:
+	RET				;024E  C3
+
+;------------------------------------------------------------------------------
+;  FREEBUF - DEALOC the list buffer 0x86[SI] and clear the pointer (if any).
+;------------------------------------------------------------------------------
+FREEBUF:
+	MOV	BX,0x86[SI]		;024F  8B 9C 86 00       list buffer
+	TEST	BX,BX			;0253  85 DB             none?
+	JE	FBUFRET			;0255  74 09
+	CALL	DEALOC#			;0257  E8 00 00          free it
+	MOV	WORD 0x86[SI],=0	;025A  C7 84 86 00 00 00 clear pointer
+FBUFRET:
+	RET				;0260  C3
+
+	END

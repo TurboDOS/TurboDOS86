@@ -1,0 +1,255 @@
+;##############################################################################
+;  MEMBER USRSUP   (source file USRSUP.O, module USRSUP)
+;##############################################################################
+;==============================================================================
+;  MODULE USRSUP - USRSUP - user-defined function (T-function 41) dispatcher and module registry
+;------------------------------------------------------------------------------
+;  Implements the implementor-supplied entry USRFCN for T-function 41
+;  (User-Defined Function; impl guide p4-14, pgmr T-function 41) in a modular
+;  way: up to eight optional user modules A..H can be linked, each providing
+;  an init routine USRINx and a function handler USRFCx (the externals
+;  USRINA..USRINH / USRFCA..USRFCH; modules that are not linked resolve to
+;  the default UndCode stub, which returns AL = 0). The kernel (NONFIL
+;  EXTFCN) calls USRFCN with BX = user BX, DX = user DX, ES:CX -> the
+;  128-byte record at the caller's DMA address, and returns AX/BX/CX/DX (and
+;  the record) to the caller.
+;  Registration (USRNIT, called at system initialisation): for each module x:
+;  CALL USRINx; the init routine returns AL = number of user functions it
+;  provides (0 = module absent: skipped) and BX = address of an 8-byte (blank
+;  padded) module name (both (inferred) from the code that consumes them).
+;  The next free slot of the registry table at Data+1 is filled with: byte 0
+;  = first function number assigned to the module (numbers are allocated
+;  consecutively starting at 1; Data+0 holds the next number), bytes 1-8 =
+;  module name copied with LDIR, word 9-10 = address of USRFCx. Entries are
+;  11 bytes; 8 entries; the byte after the table (Data+0x59) is 0, so the
+;  list is always terminated by a zero first-number byte.
+;  USRFCN: BL = function number. BL = 0: look up a module by name: the 8-byte
+;  name at ES:CX (the caller's record) is compared with each registered name;
+;  returns AL = module's first function number, or AL = 0 if not found. BL <>
+;  0: if BL is greater than the highest assigned function number -> AL = 0
+;  (invalid); otherwise the module whose range contains BL is found, BL is
+;  replaced by the function number relative to the module's first number (0 =
+;  its first function) and control is passed (JMP) to the module handler
+;  USRFCx with BX/CX/DX/ES as received, so the handler returns to the kernel.
+;  User module handlers are inside the kernel, so C/T-functions must be
+;  called through XCNTRY/XTNTRY (impl guide p4-14).
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x00D5 bytes, Data# 0x005A bytes
+;
+;  PUBLIC SYMBOLS
+;    USRNIT   Code+0000  Initialise the user function registry: for each of
+;                           the 8 slots A-H calls USRINx (AL = number of
+;                           functions, BX -> 8-byte name; AL=0 = absent) and
+;                           enters it in the table with handler USRFCx (CX). No
+;                           parameters; called at system initialisation
+;    USRFCN   Code+007C  T-function 41 handler: BL = function number (0 =
+;                           look up module by the 8-byte name at ES:CX -> AL =
+;                           first function number or 0; 1.. = dispatch to the
+;                           owning module's USRFCx with BL := relative function
+;                           number). AL = 0 if the function number is out of
+;                           range. ES:CX = record, DX = user DX
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    USRFCA#  Optional user module A function handler, entered by
+;              USRFCN with BL = relative function number (same for
+;              USRFCB..USRFCH)
+;    USRFCB# 
+;    USRFCC# 
+;    USRFCD# 
+;    USRFCE# 
+;    USRFCF# 
+;    USRFCG# 
+;    USRFCH# 
+;    USRINA#  Optional user module A init: returns AL = number of
+;              functions (0 = not linked, UndCode default), BX ->
+;              8-byte module name (same for USRINB..USRINH)
+;    USRINB# 
+;    USRINC# 
+;    USRIND# 
+;    USRINE# 
+;    USRINF# 
+;    USRING# 
+;    USRINH# 
+;==============================================================================
+	MODULE	"USRSUP"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  NXTFCN - byte: next free user function number, initial 1 (0 is the
+;  name-lookup function).
+;  MODTAB (Data+1) - registry of 8 modules, 11 bytes each: +0 first function
+;  number of the module (0 = free/end), +1..+8 module name (blank padded), +9
+;  word address of the module's function handler USRFCx. Initially all
+;  entries are empty (0 + 8 blanks + 0 word). Data+0x59 = 0 terminates the
+;  table.
+;------------------------------------------------------------------------------
+NXTFCN:
+	BYTE	1			;0000
+MODTAB:
+	BYTE	"\0        "		;0001
+	WORD	0			;000A
+	BYTE	"\0        "		;000C
+	WORD	0			;0015
+	BYTE	"\0        "		;0017
+	WORD	0			;0020
+	BYTE	"\0        "		;0022
+	WORD	0			;002B
+	BYTE	"\0        "		;002D
+	WORD	0			;0036
+	BYTE	"\0        "		;0038
+	WORD	0			;0041
+	BYTE	"\0        "		;0043
+	WORD	0			;004C
+	BYTE	"\0        "		;004E
+	WORD	0			;0057
+	BYTE	0			;0059
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  USRNIT - register user modules A to H.
+;  For each x: CALL USRINx (returns AL = number of functions, BX -> name), CX
+;  := &USRFCx, CALL REGMOD.
+;  ENTRY: none.  EXIT: registry filled.
+;------------------------------------------------------------------------------
+USRNIT::
+	CALL	USRINA#			;0000  E8 00 00          module A: init returns AL = #functions, BX -> name
+	MOV	CX,&USRFCA#		;0003  B9 00 00          CX = module A function handler
+	CALL	REGMOD			;0006  E8 40 00          register in MODTAB
+	CALL	USRINB#			;0009  E8 00 00          module B
+	MOV	CX,&USRFCB#		;000C  B9 00 00
+	CALL	REGMOD			;000F  E8 37 00
+	CALL	USRINC#			;0012  E8 00 00          module C
+	MOV	CX,&USRFCC#		;0015  B9 00 00
+	CALL	REGMOD			;0018  E8 2E 00
+	CALL	USRIND#			;001B  E8 00 00          module D
+	MOV	CX,&USRFCD#		;001E  B9 00 00
+	CALL	REGMOD			;0021  E8 25 00
+	CALL	USRINE#			;0024  E8 00 00          module E
+	MOV	CX,&USRFCE#		;0027  B9 00 00
+	CALL	REGMOD			;002A  E8 1C 00
+	CALL	USRINF#			;002D  E8 00 00          module F
+	MOV	CX,&USRFCF#		;0030  B9 00 00
+	CALL	REGMOD			;0033  E8 13 00
+	CALL	USRING#			;0036  E8 00 00          module G
+	MOV	CX,&USRFCG#		;0039  B9 00 00
+	CALL	REGMOD			;003C  E8 0A 00
+	CALL	USRINH#			;003F  E8 00 00          module H
+	MOV	CX,&USRFCH#		;0042  B9 00 00
+	CALL	REGMOD			;0045  E8 01 00
+	RET				;0048  C3
+
+;------------------------------------------------------------------------------
+;  REGMOD - add one module to MODTAB.
+;  ENTRY: AL = number of functions (0 = nothing to register), BX -> 8-byte
+;  name, CX = handler address.
+;  LOGIC: find the first free 11-byte slot (first byte 0); slot+0 := NXTFCN;
+;  NXTFCN := NXTFCN + AL; copy 8 name bytes to slot+1 (LDIR); store CX at
+;  slot+9.
+;------------------------------------------------------------------------------
+REGMOD:
+	TEST	AL,AL			;0049  84 C0             module absent (AL = 0)?
+	JE	REGRET			;004B  74 2E
+	PUSH	CX			;004D  51                save handler address
+	MOV	DX,BX			;004E  89 DA             DX = name pointer
+	MOV	BX,&MODTAB		;0050  BB 01 00          BX = MODTAB
+FNDSLOT:
+	CMP	BYTE [BX],=0		;0053  80 3F 00          free slot (first byte 0)?
+	JE	REGSLOT			;0056  74 05
+	ADD	BX,=0xB			;0058  83 C3 0B          next 11-byte slot
+	JMPS	FNDSLOT			;005B  EB F6
+REGSLOT:
+	PUSH	AX			;005D  50                keep function count
+	MOV	AL,NXTFCN		;005E  A0 00 00          slot+0 := first function number
+	MOV	[BX],AL			;0061  88 07
+	POP	AX			;0063  58
+	ADD	AL,[BX]			;0064  02 07             new next free number = old + count
+	MOV	NXTFCN,AL		;0066  A2 00 00
+	INC	BX			;0069  43                BX -> slot+1 (name)
+	MOV	CX,=8			;006A  B9 08 00          8 name bytes
+	XCHG	BX,DX			;006D  87 DA             BX = source (name), DX = destination
+	MOV	AX,DS			;006F  8C D8
+	MOV	BP,DS			;0071  8C DD
+	CALL	LDIR#			;0073  E8 00 00          LDIR: copy the name into the slot
+	MOV	BX,DX			;0076  89 D3             BX = slot+9
+	POP	CX			;0078  59                restore handler address
+	MOV	[BX],CX			;0079  89 0F             slot+9 := handler
+REGRET:
+	RET				;007B  C3
+
+;------------------------------------------------------------------------------
+;  USRFCN - T-function 41 dispatcher (see module description).
+;  ENTRY: BL = function number, ES:CX -> 128-byte record, DX = user DX, BH =
+;  user BH.
+;  EXIT: BL=0: AL = first function number of the named module or 0. BL<>0:
+;  handler of the owning module is entered via JMPI BP with BL = relative
+;  function number (the handler's RET returns to the kernel); AL = 0 if BL is
+;  above the highest registered number.
+;------------------------------------------------------------------------------
+USRFCN::
+	TEST	BL,BL			;007C  84 DB             function 0 = look up module by name?
+	JE	BYNAME			;007E  74 2A
+	MOV	AL,NXTFCN		;0080  A0 00 00          highest assigned function number
+	DEC	AL			;0083  FE C8
+	CMP	AL,BL			;0085  38 D8             requested function above it?
+	MOV	AL,=0			;0087  B0 00             AL = 0 (invalid)
+	JB	FCNRET			;0089  72 42             yes: return AL = 0
+	MOV	AL,BL			;008B  88 D8             AL = requested function number
+	PUSH	BX			;008D  53                save user BX
+	MOV	BX,&MODTAB		;008E  BB 01 00          BX = MODTAB
+FNDMOD:
+	CMP	BYTE [BX],=0		;0091  80 3F 00          end of table?
+	JE	GOMOD			;0094  74 09
+	CMP	AL,[BX]			;0096  3A 07             function < first number of this slot?
+	JB	GOMOD			;0098  72 05
+	ADD	BX,=0xB			;009A  83 C3 0B          no: next slot
+	JMPS	FNDMOD			;009D  EB F2
+GOMOD:
+	MOV	BP,-2[BX]		;009F  8B 6F FE          BP = handler of the previous slot (slot+9)
+	SUB	AL,-0xB[BX]		;00A2  2A 47 F5          AL = function - first number = relative number
+	POP	BX			;00A5  5B                restore user BX
+	MOV	BL,AL			;00A6  88 C3             BL := relative function number
+	JMPI	BP			;00A8  FF E5             enter the module handler
+
+;------------------------------------------------------------------------------
+;  BYNAME - BL = 0 case: search MODTAB for a slot whose name (8 bytes) equals
+;  the 8 bytes at ES:CX; AL = slot's first function number if found, 0 at the
+;  end of the table.
+;------------------------------------------------------------------------------
+BYNAME:
+	MOV	BX,&MODTAB		;00AA  BB 01 00          BX = MODTAB
+NAMELP:
+	MOV	AL,[BX]			;00AD  8A 07             AL = first function number of slot
+	TEST	AL,AL			;00AF  84 C0
+	JE	FCNRET			;00B1  74 1A             end of table: not found, AL = 0
+	PUSH	CX			;00B3  51                save record pointer
+	PUSH	BX			;00B4  53                save slot pointer
+	INC	BX			;00B5  43                BX -> slot name
+	MOV	DL,=8			;00B6  B2 08             8 characters
+CMPNAM:
+	XCHG	BX,CX			;00B8  87 D9             AL = record byte ES:[CX]
+	ES MOV	AL,[BX]			;00BA  26 8A 07
+	XCHG	BX,CX			;00BD  87 D9
+	CMP	AL,[BX]			;00BF  3A 07             compare with name byte
+	JNE	NAMNXT			;00C1  75 0B             mismatch: next slot
+	INC	CX			;00C3  41
+	INC	BX			;00C4  43
+	DEC	DL			;00C5  FE CA
+	JNE	CMPNAM			;00C7  75 EF
+	POP	BX			;00C9  5B                found
+	POP	CX			;00CA  59
+	MOV	AL,[BX]			;00CB  8A 07             AL = first function number
+FCNRET:
+	RET				;00CD  C3
+NAMNXT:
+	POP	BX			;00CE  5B                next slot
+	POP	CX			;00CF  59
+	ADD	BX,=0xB			;00D0  83 C3 0B          slot += 11
+	JMPS	NAMELP			;00D3  EB D8
+
+	END

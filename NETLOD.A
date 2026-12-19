@@ -1,0 +1,287 @@
+;##############################################################################
+;  MEMBER NETLOD   (source file NETLOD.O, module NETLOD)
+;##############################################################################
+;==============================================================================
+;  MODULE NETLOD - Network file transfer: load file, read and write with multi-sector count
+;------------------------------------------------------------------------------
+;  Optional module (impl p1-10: 'NETLOD - network masters that load programs
+;  over the network'). Three public routines called from the function table
+;  of NETREQ when the drive of the FCB belongs to a remote processor: NETLOD
+;  = T-function 15 (Load File), NETRDF = C-functions 20 (Read Sequential) /
+;  33 (Read Random) and NETWRF = C-functions 21 (Write Sequential) / 34
+;  (Write Random) / 40 (Write Random Zero Fill). They send ONE request
+;  message and then receive/ send SEVERAL 128-byte records using the
+;  continuation bit of the message format code (MSGFCD bit 2 = 'continuation
+;  message follows', impl p5-10), so that a multi-sector transfer (C-function
+;  44 Set Multi-Sector Count; 0x8B[SI] holds the count minus 1) or a program
+;  load costs only one network round trip.
+;  All three use the request/reply helpers of NETREQ: ALOCMB (get buffer),
+;  PRCREQ (build the request from the caller's saved registers/FCB), SNDREQ,
+;  GETREP/GETNMB (wait for first/next reply message), PRCREP (copy results
+;  and record data back to the caller's registers, FCB and DMA area) and
+;  DMBCOM (free the reply buffer). The DMA offset 0x6A[SI] is advanced by
+;  0x80 for each record received (reply with MSGFCD bit 6 'reply includes
+;  record data'). On any network failure the return code 0x4F[SI] (AL) is set
+;  to 0xFF.
+;  Register usage: SI = process area; DI = current message buffer; caller's
+;  DMA address 0x6C:0x6A[SI].
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x0144 bytes
+;
+;  PUBLIC SYMBOLS
+;    NETLOD   Code+0000  T-function 15 Load File over the network (called
+;                           from NETREQ): send request, then receive record
+;                           messages while MSGFCD bit 2 set, advancing the DMA
+;                           offset by 0x80 per record; AL=FF in 0x4F[SI] on
+;                           failure
+;    NETRDF   Code+004F  C-function 20/33 Read (sequential/random) from a
+;                           remote file: CH:=multi-sector count 0x8B[SI] then
+;                           one request, then receive records until the reply
+;                           has no continuation; DMA offset saved/restored;
+;                           0x4F[SI]=FF on failure
+;    NETWRF   Code+00AB  C-function 21/34/40 Write to a remote file: sends
+;                           count (0x8B[SI]+1) request messages with
+;                           continuation bit set on all but the last, advancing
+;                           the DMA offset and the FCB record numbers per
+;                           record; then waits for the single reply; C-function
+;                           34 preserves the random record number
+;                           (SAVRRN/RESRRN)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALOCMB#  NETMGR: allocate a 0xBC-byte message buffer -> BX
+;    DMBCOM#  NETREQ: free message buffer DI
+;    GETCRA#  FILCOM: ES:BX = &FCB.CR (FCB+32)
+;    GETFXA#  FILCOM: ES:BX = &FCB.EX (FCB+12)
+;    GETNMB#  NETREQ: BX=&mailbox; receive next message of that
+;              conversation (RRRMSG) -> AL=0, BX=&msg, DX=&mailbox
+;    GETREP#  NETREQ: BX=our addr, DX=remote addr; wait for a reply
+;              (RCVREP); handles 11/20-byte special replies
+;    INCRRN#  FILCOM: increment the 24-bit random record number of the
+;              caller's FCB
+;    PRCREP#  NETREQ: copy reply into caller's registers/FCB/record
+;    PRCREQ#  NETREQ: build request from saved registers
+;    RESRRN#  FILCOM: restore the random record number saved by SAVRRN
+;    SAVRRN#  FILCOM: save FCB random record number R0-R2 on the
+;              stack; RESRRN restores it
+;    SNDREQ#  NETMGR: DX=&buffer: send as request (clears reply bit);
+;              AL=0 ok
+;==============================================================================
+	MODULE	"NETLOD"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  NETLOD - T-function 15 (Load File) for a file on a remote drive.
+;  ENTRY: SI=process area with the saved caller registers (DX = FCB, DMA
+;  address 0x6C:0x6A); drive already translated and destination 0x8D[SI] set
+;  by NETREQ.
+;  EXIT: records stored at the caller's DMA address, offset advanced; AL=0xFF
+;  in 0x4F[SI] on a network failure. Returns CF unchanged (the NETREQ handler
+;  sets AL=1 = 'handled' after the call).
+;  CALLS: ALOCMB, PRCREQ, SNDREQ, GETREP, PRCREP, GETNMB, DMBCOM (all
+;  NETREQ/NETMGR). Each reply with MSGFCD bit 6 (0x40, includes record)
+;  advances 0x6A[SI] by 0x80; bit 2 (continuation) makes it fetch the next
+;  message with GETNMB (mailbox DX).
+;------------------------------------------------------------------------------
+NETLOD::
+	CALL	ALOCMB#			;0000  E8 00 00          message buffer, BX=&buf
+	PUSH	DI			;0003  57                DI = request buffer
+	MOV	DI,BX			;0004  89 DF
+	CALL	PRCREQ#			;0006  E8 00 00          build request from the saved registers/FCB
+	TEST	AL,AL			;0009  84 C0             AL<>0: no route to destination
+	JNE	LODERR1			;000B  75 39
+	MOV	DX,DI			;000D  89 FA             DX = request buffer
+	POP	DI			;000F  5F                restore caller's DI
+	PUSH	BX			;0010  53                BX = our source addr
+	PUSH	CX			;0011  51                CX = destination addr
+	CALL	SNDREQ#			;0012  E8 00 00          send the request
+	POP	DX			;0015  5A                DX = destination (key3)
+	POP	BX			;0016  5B                BX = our address (key1)
+	TEST	AL,AL			;0017  84 C0
+	JNE	LODFAIL			;0019  75 2F
+	CALL	GETREP#			;001B  E8 00 00          wait for the first reply
+LODNXT:
+	TEST	AL,AL			;001E  84 C0
+	JNE	LODFAIL			;0020  75 28
+	PUSH	DI			;0022  57                DI = reply buffer
+	MOV	DI,BX			;0023  89 DF             BX = &reply
+	PUSH	DX			;0025  52                DX = remote address kept for GETNMB
+	CALL	PRCREP#			;0026  E8 00 00          copy results/FCB/record to caller
+	TEST	BYTE 0xE[DI],=0x40	;0029  F6 45 0E 40       reply includes a record (FCD bit 6)?
+	JE	LODCHK			;002D  74 05
+	ADD	WORD 0x6A[SI],=0x80	;002F  81 44 6A 80 00    yes: next record goes 128 bytes further
+LODCHK:
+	TEST	BYTE 0xE[DI],=4		;0034  F6 45 0E 04       continuation bit?
+	PUSHF				;0038  9C                keep ZF across DMBCOM
+	CALL	DMBCOM#			;0039  E8 00 00          free the reply buffer (DI)
+	POPF				;003C  9D
+	POP	BX			;003D  5B
+	POP	DI			;003E  5F
+	JE	LODEND			;003F  74 0D             no continuation: done
+	CALL	GETNMB#			;0041  E8 00 00          wait for next message of the mailbox
+	JMPS	LODNXT			;0044  EB D8
+LODERR1:
+	CALL	DMBCOM#			;0046  E8 00 00          free buffer
+	POP	DI			;0049  5F
+LODFAIL:
+	MOV	BYTE 0x4F[SI],=0xFF	;004A  C6 44 4F FF       network failure: AL=FF is returned
+LODEND:
+	RET				;004E  C3
+
+;------------------------------------------------------------------------------
+;  NETRDF - read remote file: C-function 20/33 with multi-sector count.
+;  ENTRY: as NETLOD; 0x8B[SI]=multi-sector count-1; the DMA offset 0x6A[SI]
+;  is saved on the stack and restored at the end (the caller's DMA address is
+;  not changed by a read).
+;  NOTES: CH of the request (0x54[SI]) := 0x8B[SI] so the server knows how
+;  many records to stream back. The receive loop is the same as in NETLOD.
+;------------------------------------------------------------------------------
+NETRDF::
+	PUSH	0x6A[SI]		;004F  FF 74 6A          save DMA offset of the caller
+	CALL	ALOCMB#			;0052  E8 00 00          request buffer
+	PUSH	DI			;0055  57
+	MOV	DI,BX			;0056  89 DF
+	MOV	AL,0x8B[SI]		;0058  8A 84 8B 00       AL = multi-sector count - 1
+	MOV	0x54[SI],AL		;005C  88 44 54          CH of the request = number of records to read
+	CALL	PRCREQ#			;005F  E8 00 00          build request
+	TEST	AL,AL			;0062  84 C0
+	JNE	RDERR1			;0064  75 39
+	MOV	DX,DI			;0066  89 FA
+	POP	DI			;0068  5F
+	PUSH	BX			;0069  53
+	PUSH	CX			;006A  51
+	CALL	SNDREQ#			;006B  E8 00 00          send it
+	POP	DX			;006E  5A
+	POP	BX			;006F  5B
+	TEST	AL,AL			;0070  84 C0
+	JNE	RDFAIL			;0072  75 2F
+	CALL	GETREP#			;0074  E8 00 00          first reply
+RDNXT:
+	TEST	AL,AL			;0077  84 C0
+	JNE	RDFAIL			;0079  75 28
+	PUSH	DI			;007B  57
+	MOV	DI,BX			;007C  89 DF
+	PUSH	DX			;007E  52
+	CALL	PRCREP#			;007F  E8 00 00          process reply (registers, FCB, record)
+	TEST	BYTE 0xE[DI],=0x40	;0082  F6 45 0E 40       record included?
+	JE	RDCHK			;0086  74 05
+	ADD	WORD 0x6A[SI],=0x80	;0088  81 44 6A 80 00    advance DMA offset by one record
+RDCHK:
+	TEST	BYTE 0xE[DI],=4		;008D  F6 45 0E 04       more messages follow?
+	PUSHF				;0091  9C
+	CALL	DMBCOM#			;0092  E8 00 00          free reply buffer
+	POPF				;0095  9D
+	POP	BX			;0096  5B
+	POP	DI			;0097  5F
+	JE	RDEND			;0098  74 0D
+	CALL	GETNMB#			;009A  E8 00 00          next message of the mailbox
+	JMPS	RDNXT			;009D  EB D8
+RDERR1:
+	CALL	DMBCOM#			;009F  E8 00 00          NETREQ: free message buffer DI
+	POP	DI			;00A2  5F
+RDFAIL:
+	MOV	BYTE 0x4F[SI],=0xFF	;00A3  C6 44 4F FF
+RDEND:
+	POP	0x6A[SI]		;00A7  8F 44 6A          restore the caller's DMA offset
+	RET				;00AA  C3
+
+;------------------------------------------------------------------------------
+;  NETWRF - write remote file: C-function 21 / 34 / 40.
+;  ENTRY: as NETLOD. CX := 0x8B[SI]+1 = number of 128-byte records to send.
+;  For C-function 34 (0x53[SI]=0x22, Write Random) the FCB random record
+;  number is saved with SAVRRN and restored with RESRRN at the end (CP/M
+;  semantics: random write does not move the record pointer).
+;  NOTES: each loop iteration builds a full request (PRCREQ copies the next
+;  128-byte record from the DMA address), sets MSGFCD bit 2 (continuation)
+;  except for the last record, sends it (SNDREQ) and advances: DMA offset
+;  +0x80; random record number (INCRRN) for C34, else the FCB current record
+;  CR (GETCRA, mod 128) with carry into EX (GETFXA, mod 32) and S2 (EX+2).
+;  After the last send a single reply is awaited (GETREP) and processed with
+;  PRCREP.
+;  EXIT: 0x4F[SI]=FF/AL on failure.
+;------------------------------------------------------------------------------
+NETWRF::
+	PUSH	0x6A[SI]		;00AB  FF 74 6A          save DMA offset of the caller
+	CMP	BYTE 0x53[SI],=0x22	;00AE  80 7C 53 22       C-function 34 (Write Random)?
+	JNE	WRSTRT			;00B2  75 03
+	CALL	SAVRRN#			;00B4  E8 00 00          yes: save random record number R0-R2
+WRSTRT:
+	CALL	ALOCMB#			;00B7  E8 00 00          message buffer
+	PUSH	DI			;00BA  57
+	MOV	DI,BX			;00BB  89 DF
+	MOV	CL,0x8B[SI]		;00BD  8A 8C 8B 00       CL = multi-sector count - 1
+	MOV	CH,=0			;00C1  B5 00
+	INC	CX			;00C3  41                CX = number of records to send
+WRLOOP:
+	PUSH	CX			;00C4  51                loop: one request message per record
+	CALL	PRCREQ#			;00C5  E8 00 00          build request incl. record from DMA
+	TEST	AL,AL			;00C8  84 C0
+	JNE	WRERR1			;00CA  75 63
+	OR	BYTE 0xE[DI],=4		;00CC  80 4D 0E 04       continuation follows ...
+	POP	DX			;00D0  5A                ... unless this is the last record
+	PUSH	DX			;00D1  52
+	DEC	DX			;00D2  4A
+	JNE	WRSEND			;00D3  75 04
+	AND	BYTE 0xE[DI],=0xFB	;00D5  80 65 0E FB
+WRSEND:
+	MOV	DX,DI			;00D9  89 FA             DX = message
+	PUSH	BX			;00DB  53
+	PUSH	CX			;00DC  51
+	CALL	SNDREQ#			;00DD  E8 00 00          send it
+	POP	DX			;00E0  5A
+	POP	BX			;00E1  5B
+	POP	CX			;00E2  59
+	TEST	AL,AL			;00E3  84 C0
+	JNE	WRSERR			;00E5  75 43
+	PUSH	CX			;00E7  51
+	PUSH	DX			;00E8  52
+	PUSH	BX			;00E9  53
+	ADD	WORD 0x6A[SI],=0x80	;00EA  81 44 6A 80 00    next record in the caller's DMA area
+	CMP	BYTE 0x53[SI],=0x22	;00EF  80 7C 53 22       C34 ?
+	JE	WRINCR			;00F3  74 1F
+	CALL	GETCRA#			;00F5  E8 00 00          C21/C40: ES:BX = &FCB.CR
+	ES INC	BYTE [BX]		;00F8  26 FE 07          CR := CR+1 ...
+	ES AND	BYTE [BX],=0x7F		;00FB  26 80 27 7F       ... mod 128
+	JNE	WRNEXT			;00FF  75 16             no wrap: done
+	CALL	GETFXA#			;0101  E8 00 00          wrap: ES:BX = &FCB.EX
+	ES INC	BYTE [BX]		;0104  26 FE 07          EX := EX+1 mod 32
+	ES AND	BYTE [BX],=0x1F		;0107  26 80 27 1F
+	JNE	WRNEXT			;010B  75 0A             carry into S2 (EX+2)
+	INC	BX			;010D  43
+	INC	BX			;010E  43
+	ES INC	BYTE [BX]		;010F  26 FE 07
+	JMPS	WRNEXT			;0112  EB 03
+WRINCR:
+	CALL	INCRRN#			;0114  E8 00 00          C34: increment 24-bit random record number
+WRNEXT:
+	POP	BX			;0117  5B
+	POP	DX			;0118  5A
+	POP	CX			;0119  59
+	LOOP	WRLOOP			;011A  E2 A8             next record
+	CALL	GETREP#			;011C  E8 00 00          all sent: wait for the single reply
+	TEST	AL,AL			;011F  84 C0
+	JNE	WRSERR			;0121  75 07
+	MOV	DI,BX			;0123  89 DF
+	CALL	PRCREP#			;0125  E8 00 00          copy results back to the caller
+	JMPS	WRFREE			;0128  EB 09
+WRSERR:
+	MOV	0x4F[SI],AL		;012A  88 44 4F          failure code into return value
+	JMPS	WREXIT			;012D  EB 07
+WRERR1:
+	MOV	0x4F[SI],AL		;012F  88 44 4F
+	POP	CX			;0132  59
+WRFREE:
+	CALL	DMBCOM#			;0133  E8 00 00          free the reply buffer
+WREXIT:
+	POP	DI			;0136  5F
+	CMP	BYTE 0x53[SI],=0x22	;0137  80 7C 53 22
+	JNE	WRDONE			;013B  75 03
+	CALL	RESRRN#			;013D  E8 00 00          C34: restore the random record number
+WRDONE:
+	POP	0x6A[SI]		;0140  8F 44 6A
+	RET				;0143  C3
+
+	END

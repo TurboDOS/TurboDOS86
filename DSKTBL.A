@@ -1,0 +1,77 @@
+;==============================================================================
+;  MODULE DSKTBL - Disk assignment table
+;------------------------------------------------------------------------------
+;  Defines drives A-P as local, remote or invalid (DSKAST, 16 three-byte
+;  entries). Default: A and B local on driver DSKDRA, others invalid.
+;  Entry layout (3 bytes, indexed by drive letter A=0..P=15): byte 0 = driver
+;  index / flag: 0..n = local drive (the word is the entry address of the
+;  disk driver, e.g. DSKDRA), 0x80|d = remote drive (the word is the network
+;  address of the serving processor, d = drive number on the server), 0xFF =
+;  invalid drive (word 0). Entries 0 and 1 below carry byte values 0 and 1
+;  followed by the driver address DSKDRA (same driver, units 0 and 1 (?)).
+;  Users: DSKMGR (select the driver of a local drive), FILCOM DSKERR and
+;  DSPOOL/FLUSHR/NETSVC (DEXLAT reverse translation from a remote drive and
+;  network address back to the local drive letter).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Data# 0x0030 bytes
+;
+;  PUBLIC SYMBOLS
+;    DSKAST   Data+0000  Disk assignment table: 16 three-byte entries (drives
+;                           A-P): local = driver byte + DSKDRx entry; remote =
+;                           0x80|drive + network address; invalid = 0xFF,0
+;                           [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    DSKDRA#  Disk driver entry for local drives A/B (not in this
+;              package; supplied by the implementor, impl guide p83-90)
+;==============================================================================
+	MODULE	"DSKTBL"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  DSKAST - disk assignment table (patch point, impl guide p29/p44).
+;  16 entries x 3 bytes: BYTE kind/unit, WORD driver entry or network
+;  address.
+;  Default: A = (0,DSKDRA), B = (1,DSKDRA), C..P = (0xFF,0) invalid.
+;  Network master with remote drives would use e.g. 0x80,(netaddr) per entry
+;  (impl guide p29).
+;------------------------------------------------------------------------------
+DSKAST::
+	BYTE	0			;0000 drive A: local, unit 0
+	WORD	DSKDRA#			;0001  disk driver DSKDRA entry address
+	BYTE	1			;0003 drive B: local, unit 1
+	WORD	DSKDRA#			;0004  disk driver DSKDRA entry address
+	BYTE	0xFF			;0006 drive C: invalid (0xFF)
+	WORD	0			;0007
+	BYTE	0xFF			;0009 drive D: invalid
+	WORD	0			;000A
+	BYTE	0xFF			;000C
+	WORD	0			;000D
+	BYTE	0xFF			;000F
+	WORD	0			;0010
+	BYTE	0xFF			;0012
+	WORD	0			;0013
+	BYTE	0xFF			;0015
+	WORD	0			;0016
+	BYTE	0xFF			;0018
+	WORD	0			;0019
+	BYTE	0xFF			;001B
+	WORD	0			;001C
+	BYTE	0xFF			;001E
+	WORD	0			;001F
+	BYTE	0xFF			;0021
+	WORD	0			;0022
+	BYTE	0xFF			;0024
+	WORD	0			;0025
+	BYTE	0xFF			;0027
+	WORD	0			;0028
+	BYTE	0xFF			;002A
+	WORD	0			;002B
+	BYTE	0xFF			;002D
+	WORD	0			;002E  drive P: invalid, word 0
+
+	END

@@ -1,0 +1,46 @@
+;##############################################################################
+;  MEMBER CMDHDR   (source file CMDHDR.O, module CMDHDR)
+;##############################################################################
+;==============================================================================
+;  MODULE CMDHDR - .CMD command-file header record (128 bytes)
+;------------------------------------------------------------------------------
+;  Data-only module (placed in the Code segment) that TLINK links in front of
+;  a program to produce a TurboDOS 8086 transient command file (.CMD). It is
+;  exactly one 128-byte header record as described in the Programmer's Guide
+;  (Command Files): from one to eight 9-byte group descriptors, followed by
+;  zero fill.
+;  Only a single group descriptor is defined here: G-Type=1 (Code group),
+;  G-Size = CSLEN, G-Abs = LODAD, G-Min = CSLEN, G-Max = CSLEN. CSLEN and
+;  LODAD are not defined in this package; they are symbols supplied at link
+;  time (CSLEN = code size in paragraphs, LODAD = absolute load paragraph;
+;  (inferred from the descriptor field meanings)). The remaining 0x75 bytes
+;  are zero (second descriptor G-Type=0 terminates the list; rest zero fill).
+;  Size check: 9-byte descriptor + 2 bytes (word 0 = start of next, empty
+;  descriptor) + RES 0x75 = 0x80 bytes.
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x0080 bytes
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CSLEN#   Link-time value: length of the code group in paragraphs
+;              (used for G-Size, G-Min, G-Max) (inferred)
+;    LODAD#   Link-time value: absolute load paragraph address of the
+;              code group (G-Abs) (inferred)
+;==============================================================================
+	MODULE	"CMDHDR"
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  CMDHDR group descriptor GD1 (9 bytes): G-Type (byte) = 1 = Code group;
+;  then G-Size, G-Abs, G-Min, G-Max (words).
+;  NOTES: G-Size = paragraphs of loadable image to read from the file, G-Abs
+;  = absolute base paragraph, G-Min/G-Max = min/max paragraphs to allocate.
+;  Fields that are zero are ignored by the loader (Programmer's Guide,
+;  Command Files).
+;------------------------------------------------------------------------------
+	BYTE	1			;0000 G-Type = 1: code group
+	WORD	CSLEN#,LODAD#,CSLEN#,CSLEN#,0	;0001  G-Size,G-Abs,G-Min,G-Max (CSLEN,LODAD,CSLEN,CSLEN); then GD2 type=0 + pad
+	RES	0x75			;000B  zero fill to 128 bytes (0x75 bytes)
+
+	END

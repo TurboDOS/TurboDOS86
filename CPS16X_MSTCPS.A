@@ -1,0 +1,29 @@
+;##############################################################################
+;  MEMBER CPS16X_MSTCPS   (source file CPS16X.O, module MSTCPS)
+;##############################################################################
+;==============================================================================
+;  MODULE MSTCPS - Memory table for a CPS slave board (256K)
+;------------------------------------------------------------------------------
+;  MEMTBL (Implementor's Guide p5-2): one contiguous RAM region starting at
+;  paragraph 0x50 (physical 0x500; the first 0x500 bytes hold the 8086/80186
+;  interrupt vectors, 0x30-0x37 is also used as the master/slave mailbox by
+;  SCDCPS) with length 0x3FB0 paragraphs, i.e. the region ends at paragraph
+;  0x4000 = 256K of RAM. The 256K matches the slave boards described in the
+;  manual's complex-network example.
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Data# 0x0005 bytes
+;
+;  PUBLIC SYMBOLS
+;    MEMTBL   Data+0000  Memory spec table: BYTE 1 region; WORD base = 0x50
+;                           paragraphs, WORD length = 0x3FB0 paragraphs (ends at
+;                           256K).
+;==============================================================================
+	MODULE	"MSTCPS"
+
+	LOC	Data#
+MEMTBL::
+	BYTE	1			;0000 number of memory regions
+	WORD	0x50,0x3FB0		;0001  base 0x50 paragraphs, length 0x3FB0 paragraphs
+
+	END

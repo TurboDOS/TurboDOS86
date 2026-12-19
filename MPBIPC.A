@@ -1,0 +1,194 @@
+;##############################################################################
+;  MEMBER MPBIPC   (source file MPBIPC.O, module MPBIPC)
+;##############################################################################
+;==============================================================================
+;  MODULE MPBIPC - boot-sector disk interface for the IBM PC (BIOS INT 13h floppy)
+;------------------------------------------------------------------------------
+;  Low-level driver used by the boot sector OSBOOT: four public entry points
+;  INIT, SELECT, READ and XFER, all implemented with the PC BIOS disk
+;  services (INT 13h). OSBOOT loads OSLOAD.CMD from the floppy into memory at
+;  segment 0xA00 and then transfers to it. The EQUs CODE (0x7C0) and DATA
+;  (0x7B7) are the segment values OSBOOT uses: code runs at 07C0:0 (where the
+;  BIOS loads the boot sector, physical 0x7C00), data/stack segment 07B7
+;  (physical 0x7B70, so the 0x80-byte stack ends at 0x7BF0 just below the
+;  code). MPBIPC keeps two private bytes at DS:0x80 (BIOS drive number) and
+;  DS:0x81 (retry counter), just above OSBOOT's own DS:0..0x7F working area.
+;  SELECT picks one of two 11-byte DST tables located in this module's code
+;  (DS-relative table copies are made by OSBOOT with CS LODSB): table L0080
+;  describes a double-sided 8-sectors-per-track 40-cylinder floppy (320K =
+;  640 sectors of 512 bytes), table L008B a single-sided one (160K = 320
+;  sectors); in both a 'track' is one sector (SECTRK=1) so the generic OSBOOT
+;  arithmetic gives plain linear sector numbers, DST byte 0 (4 or 3) doubles
+;  as log2 of the number of sectors per cylinder (16 or 8) that READ uses to
+;  split a linear sector number into cylinder / head / sector.
+;  Uncertain: SELECT's probe reads DS:0 (the DST byte 0 copy) before OSBOOT
+;  has copied any table there, so on the first call it uses whatever is in
+;  memory at 07B7:0000 (probably 0); the intended probe is probably 'does the
+;  disk have a second side', see the routine header.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0096 bytes
+;
+;  PUBLIC SYMBOLS
+;    INIT     Code+0000  Reset the BIOS disk system (INT 13h AH=0, enables
+;                           interrupts) and return AX = 0x0A00, the segment
+;                           where the loader image is to be read (called by
+;                           OSBOOT)
+;    SELECT   Code+0009  Select/identify boot drive: AL = drive number (0..3
+;                           allowed; >=4 returns AL=0 = no such drive). Returns
+;                           AL=FF and SI = &11-byte DST (in CS) for the media
+;                           found; stores drive in DS:0x80
+;    READ     Code+0027  Read one 512-byte sector: CX = linear sector number,
+;                           ES:BX = buffer, drive from DS:0x80, geometry from
+;                           DS:0 (DST byte 0). Returns AL=0 ok / FF error after
+;                           4 tries
+;    XFER     Code+0071  Transfer control to the loaded OSLOAD.CMD: DS=0A08,
+;                           zero the command-tail length byte DS:0x80, far jump
+;                           to 0A08:0100 (8080-model entry, Programmer's Guide
+;                           Execution Models)
+;==============================================================================
+	MODULE	"MPBIPC"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+CODE::	EQU	0x7C0
+DATA::	EQU	0x7B7
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  INIT - initialise the boot disk interface.
+;  ENTRY: called once by OSBOOT.
+;  EXIT: AX = 0x0A00 (segment of the load buffer / the loader image; OSBOOT
+;  keeps it at DS:0xB and uses it as ES for reads); interrupts enabled.
+;  CALLS: BIOS INT 13h AH=0 (reset disk system).
+;------------------------------------------------------------------------------
+INIT::
+	STI				;0000  FB                allow interrupts for BIOS
+	MOV	AH,=0			;0001  B4 00             AH = 0: reset disk system
+	INT	=0x13			;0003  CD 13             BIOS disk services
+	MOV	AX,=0xA00		;0005  B8 00 0A          AX = load segment 0x0A00
+	RET				;0008  C3
+
+;------------------------------------------------------------------------------
+;  SELECT - choose boot drive and floppy format.
+;  ENTRY: AL = BIOS drive number tried by OSBOOT (loops 0..15 forever).
+;  EXIT: AL=0 if drive >= 4 (not tried). Otherwise AL=FF and SI = address of
+;  a DST table (in the code segment): DST2S if the BIOS verify (INT 13h AH=4)
+;  of linear sector 8 succeeds, DST1S if it fails. DS:0x80 = drive.
+;  NOTES: linear sector 8 in the 16-sectors-per-cylinder geometry is head 1,
+;  cylinder 0, sector 1, i.e. the intended probe tests whether the disk has a
+;  second side - this only works if DS:0 already holds 4 (see module note; on
+;  the very first call DS:0 is uninitialised, probably 0, which makes the
+;  probe cylinder 8 head 0 instead) (?).
+;------------------------------------------------------------------------------
+SELECT::
+	MOV	0x80,AL			;0009  A2 80 00          remember drive (DS:0x80)
+	CMP	AL,=4			;000C  3C 04             drive 0..3 only
+	MOV	AL,=0			;000E  B0 00             AL = 0 default result: no drive
+	JAE	SELRET			;0010  73 14             drive >= 4: fail
+	MOV	CX,=8			;0012  B9 08 00          CX = linear sector 8 (probe)
+	MOV	AH,=4			;0015  B4 04             AH = 4: BIOS verify sectors
+	CALL	BIOSIO			;0017  E8 0F 00          AL = 0 ok / FF failed
+	MOV	SI,&DST1S		;001A  BE 8B 00          SI = single-sided DST
+	TEST	AL,AL			;001D  84 C0             verify failed (AL<>0)?
+	JNE	SELRET			;001F  75 05             yes: keep single-sided DST (AL=FF = usable)
+	MOV	SI,&DST2S		;0021  BE 80 00          verify ok: SI = double-sided DST
+	NOT	AL			;0024  F6 D0             AL = FF: drive usable
+SELRET:
+	RET				;0026  C3
+
+;------------------------------------------------------------------------------
+;  READ - read one sector via INT 13h AH=2 (entry), also the common code
+;  BIOSIO (AH = BIOS function, called with AH=4 by SELECT for verify).
+;  ENTRY: CX = linear sector number (OSBOOT divides its sector number by
+;  SECTRK=1 and adds 9 before calling, so the first loader sector is linear
+;  sector 9 + n (?)), ES:BX = buffer.
+;  EXIT: AL=0 success / FF failure after 4 attempts (the disk system is reset
+;  once after the last failure).
+;  ALGORITHM: bits = DST byte 0 (DS:0). cylinder = CX >> bits (low byte, CH),
+;  sector-in-cylinder = CX & ((1<<bits)-1); if >= 8 use head 1 and subtract
+;  8; BIOS sector = +1. AL=1 sector, DL = drive from DS:0x80.
+;------------------------------------------------------------------------------
+READ::
+	MOV	AH,=2			;0027  B4 02             AH = 2: BIOS read sectors
+BIOSIO:
+	PUSH	CX			;0029  51                save linear sector
+	MOV	DX,CX			;002A  89 CA             DX = linear sector
+	MOV	AL,0			;002C  A0 00 00          AL = DST byte 0 = log2(sectors per cylinder)
+	MOV	CL,AL			;002F  88 C1             CL = shift
+	SHR	DX,CL			;0031  D3 EA             DX = cylinder
+	NEG	AL			;0033  F6 D8             AL = -bits
+	ADD	AL,=8			;0035  04 08             AL = 8-bits
+	MOV	CL,AL			;0037  88 C1             CL = 8-bits
+	MOV	AL,=0xFF		;0039  B0 FF             AL = FF
+	SHR	AL,CL			;003B  D2 E8             AL = mask of low 'bits' bits
+	POP	CX			;003D  59                CX = linear sector
+	MOV	CH,DL			;003E  88 D5             CH = cylinder
+	AND	CL,AL			;0040  20 C1             CL = sector within cylinder
+	MOV	DH,=0			;0042  B6 00             DH = head 0
+	CMP	CL,=8			;0044  80 F9 08          sector >= 8?
+	JB	CHKRES			;0047  72 05
+	SUB	CL,=8			;0049  80 E9 08          yes: sector -= 8
+	INC	DH			;004C  FE C6             head 1
+CHKRES:
+	INC	CL			;004E  FE C1             BIOS sectors are 1-based
+	MOV	DL,0x80			;0050  8A 16 80 00       DL = BIOS drive number
+	MOV	AL,=1			;0054  B0 01             AL = 1 sector
+	MOV	BYTE 0x81,=4		;0056  C6 06 81 00 04    4 retries
+TRYIO:
+	PUSH	AX			;005B  50                save function
+	INT	=0x13			;005C  CD 13             BIOS disk I/O (ES:BX = buffer)
+	POP	AX			;005E  58                restore function
+	JAE	IOOK			;005F  73 0D             CF clear = ok
+	DEC	BYTE 0x81		;0061  FE 0E 81 00       retry count--
+	JNE	TRYIO			;0065  75 F4             retry
+	MOV	AH,=0			;0067  B4 00             reset disk system
+	INT	=0x13			;0069  CD 13             after 4 failures
+	MOV	AL,=0xFF		;006B  B0 FF             AL = FF: error
+	RET				;006D  C3
+IOOK:
+	XOR	AL,AL			;006E  30 C0             AL = 0: success
+	RET				;0070  C3
+
+;------------------------------------------------------------------------------
+;  XFER - hand over to the loaded operating system loader.
+;  ENTRY: jumped to by OSBOOT (JMP XFER#) after the whole OSLOAD.CMD image is
+;  in memory at 0A00:0 (the 128-byte .CMD header occupies 0A00:0000-007F, so
+;  code group = 0A08:0).
+;  EXIT: does not return. DS = 0A08 (base page), byte DS:0x80 (command tail
+;  length) = 0, JMPF 0A08:0100 (entry of the 8080 model program after the
+;  256-byte base page).
+;------------------------------------------------------------------------------
+XFER::
+	MOV	AX,=0xA08		;0071  B8 08 0A          AX = loader segment 0xA08
+	MOV	DS,AX			;0074  8E D8             DS = base page
+	MOV	BYTE 0x80,=0		;0076  C6 06 80 00 00    command tail length = 0
+	JMPF	0x100,0xA08		;007B  EA 00 01 08 0A    run OSLOAD at 0A08:0100
+
+;------------------------------------------------------------------------------
+;  DST2S - 11-byte disk specification table (Impl. Guide p5-7) for a
+;  double-sided 40-cylinder 8-sector floppy.
+;  FIELDS: BLKSIZ=4 (2K blocks; also log2 of sectors per cylinder = 16) |
+;  NMBLKS=0xA0 (160 blocks = 320K) | NMBDIR=2 | SECSIZ=2 (512 bytes) |
+;  SECTRK=1 (a 'track' is one sector) | MTRKDSK=0x280 (640) | RESTRK=1.
+;------------------------------------------------------------------------------
+DST2S:
+	BYTE	4			;0080
+	WORD	0xA0			;0081
+	BYTE	2,2			;0083
+	WORD	1,0x280,1		;0085
+
+;------------------------------------------------------------------------------
+;  DST1S - same for a single-sided floppy.
+;  FIELDS: BLKSIZ=3 (1K blocks; 8 sectors per cylinder) | NMBLKS=0xA0 |
+;  NMBDIR=2 | SECSIZ=2 | SECTRK=1 | MTRKDSK=0x140 (320) | RESTRK=1.
+;  NOTES: 160 blocks of 1K = 160K (the double-sided table has 160 blocks of
+;  2K = 320K).
+;------------------------------------------------------------------------------
+DST1S:
+	BYTE	3			;008B
+	WORD	0xA0			;008C
+	BYTE	2,2			;008E
+	WORD	1,0x140,1		;0090
+
+	END

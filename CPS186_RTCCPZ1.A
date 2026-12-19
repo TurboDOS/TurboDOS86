@@ -1,0 +1,106 @@
+;##############################################################################
+;  MEMBER CPS186_RTCCPZ1   (source file CPS186.O, module RTCCPZ1)
+;##############################################################################
+;==============================================================================
+;  MODULE RTCCPZ1 - Real-time clock driver for the CPS-186 slave board (80186 timer 2)
+;------------------------------------------------------------------------------
+;  RTCNIT (called by HDWNIT, see NITCPS1) sets up the 80186 on-chip timer 2
+;  as a periodic 50 Hz tick source: timer 2 interrupt (type 0x13, vector at
+;  0x4C) is pointed at CLKISR, timer 2 max-count register = 0x9C40 (40000
+;  counts, at a 2 MHz timer clock = 20 ms) and mode = 0xE001 (enable,
+;  continuous, interrupt). The on-chip peripheral registers are addressed at
+;  0xFF00+offset (INT: 0xFF32 timer interrupt control, 0xFF62/0xFF66 timer 2
+;  max count A/mode) (80186 PCB layout, inferred).
+;  CLKISR (per tick): increments a divide-by-50 counter and calls RTCSEC#
+;  (RTCMGR; Impl. Guide p5-14 clock driver requirement: call once per
+;  second), DLYTIC# (dispatcher tick hook), DSKTIC# (disk driver tick hook),
+;  sends a specific EOI for the timer interrupt (0xFF22 <- 8) and leaves
+;  through ISRXIT# so the dispatcher can time-slice. The clock-rate
+;  arithmetic assumes a 50 Hz tick; with the 7.3728 MHz serial clock base
+;  used by SPICPS1 the real rate would be about 46 Hz (inferred, not
+;  verified).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x0054 bytes, Data# 0x0001 bytes
+;
+;  PUBLIC SYMBOLS
+;    RTCNIT   Code+0000  Initialise the 80186 timer 2 as 50 Hz clock and
+;                           install CLKISR at vector 0x13. Called from HDWNIT.
+;                           Preserves SI; destroys AX,DX.
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    DLYTIC#  DSPCHR/DSPSGL: clock tick hook (TICCNT++)
+;    DSKTIC#  Disk driver clock-tick hook (called each tick; DSKCPZ1B)
+;    GETSDS#  Set DS to the system data segment (needed by ISRs before
+;              touching system data)
+;    ISRXIT#  Dispatcher entry for interrupt-service exit
+;              (time-slicing)
+;    RTCSEC#  RTCMGR: advance the clock by one second
+;==============================================================================
+	MODULE	"RTCCPZ1"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  SECDIV - tick divider: counts clock interrupts 0..0x32; when it reaches 50
+;  (one second) RTCSEC# is called and it is reset to 0.
+;------------------------------------------------------------------------------
+SECDIV:
+	BYTE	0			;0000
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  RTCNIT - clock driver initialisation.
+;  EXIT: vector 0x13 (address 0x4C:0x4E) = CLKISR, timer 2 running, its
+;  interrupt unmasked. Interrupts must still be disabled by the caller
+;  (HDWNIT rule).
+;------------------------------------------------------------------------------
+RTCNIT::
+	PUSH	SI			;0000  56
+	PUSH	DS			;0001  1E
+	XOR	AX,AX			;0002  31 C0
+	MOV	DS,AX			;0004  8E D8
+	MOV	SI,=0x4C		;0006  BE 4C 00          SI = 0x4C: vector 0x13 (80186 timer 2 interrupt)
+	MOV	WORD [SI],&CLKISR	;0009  C7 04 2A 00       vector offset = CLKISR
+	ADD	SI,=2			;000D  83 C6 02
+	MOV	[SI],CS			;0010  8C 0C             vector segment = CS
+	POP	DS			;0012  1F
+	MOV	DX,=-0x9E		;0013  BA 62 FF          0xFF62: timer 2 max count A
+	MOV	AX,=0x9C40		;0016  B8 40 9C          0x9C40 = 40000 counts
+	OUT	DX,AX			;0019  EF
+	MOV	DX,=-0x9A		;001A  BA 66 FF          0xFF66: timer 2 mode/control
+	MOV	AX,=0xE001		;001D  B8 01 E0          0xE001: enable, inhibit, interrupt, continuous
+	OUT	DX,AX			;0020  EF
+	MOV	DX,=-0xCE		;0021  BA 32 FF          0xFF32: timer interrupt control
+	MOV	AX,=0			;0024  B8 00 00          0 = unmask, priority 0
+	OUT	DX,AX			;0027  EF
+	POP	SI			;0028  5E
+	RET				;0029  C3
+
+;------------------------------------------------------------------------------
+;  CLKISR - 50 Hz timer interrupt service routine.
+;  Saves all registers, DS = system data (GETSDS#); counts SECDIV; every 50th
+;  tick calls RTCSEC#; every tick calls DLYTIC# and DSKTIC#; EOI to the
+;  80186; leaves via ISRXIT# (time slicing).
+;------------------------------------------------------------------------------
+CLKISR:
+	PUSHA				;002A  60                save all registers
+	PUSH	DS			;002B  1E
+	CALL	GETSDS#			;002C  E8 00 00          DS = system data segment
+	INC	BYTE SECDIV		;002F  FE 06 00 00       tick divider++
+	CMP	BYTE SECDIV,=0x32	;0033  80 3E 00 00 32    50 ticks = 1 second?
+	JB	CLKTIC			;0038  72 08             no
+	MOV	BYTE SECDIV,=0		;003A  C6 06 00 00 00    reset divider
+	CALL	RTCSEC#			;003F  E8 00 00          RTCMGR: advance seconds
+CLKTIC:
+	CALL	DLYTIC#			;0042  E8 00 00          dispatcher tick (TICCNT, delay list)
+	CALL	DSKTIC#			;0045  E8 00 00          disk driver tick (motor-off timers etc.)
+	MOV	DX,=-0xDE		;0048  BA 22 FF          0xFF22: 80186 EOI register
+	MOV	AX,=8			;004B  B8 08 00          specific EOI, type 8 = timer
+	OUT	DX,AX			;004E  EF
+	POP	DS			;004F  1F
+	POPA				;0050  61
+	JMP	ISRXIT#			;0051  E9 00 00          exit through the dispatcher (preemption)
+
+	END

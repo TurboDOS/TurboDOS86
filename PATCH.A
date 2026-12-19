@@ -1,0 +1,36 @@
+;##############################################################################
+;  MEMBER PATCH   (source file PATCH.O, module PATCH)
+;##############################################################################
+;==============================================================================
+;  MODULE PATCH - 128-byte supplementary patch area
+;------------------------------------------------------------------------------
+;  Implementor's Guide, Module Hierarchy: "PATCH: 128 bytes of zeroes, may be
+;  included to provide patch area" and the optional-module table: "Wherever a
+;  supplementary patch area is required". The module holds nothing but a RES
+;  0x80 in the Code segment; TLINK's symbolic patch facility (parameter file
+;  .PAR) or a patch utility can overwrite it with extra code that is reached
+;  from patch jumps elsewhere in the system.
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x0080 bytes
+;
+;  PUBLIC SYMBOLS
+;    PATCH    Code+0000  Start of a 0x80-byte zero-filled code patch area (no
+;                           code is executed here by default)
+;==============================================================================
+	MODULE	"PATCH"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  PATCH - supplementary patch area, 128 bytes of zeroes (Impl. Guide p1-7 /
+;  p1-10).
+;  NOTES: the area is never entered unless a patch redirects execution to it.
+;  Since zero bytes decode as ADD [BX+SI],AL it must not be run as-is.
+;------------------------------------------------------------------------------
+PATCH::
+	RES	0x80			;0000  RES 0x80: patch space
+
+	END

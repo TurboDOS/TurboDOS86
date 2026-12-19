@@ -1,0 +1,148 @@
+;##############################################################################
+;  MEMBER LSTTBLM   (source file LSTTBLM.O, module LSTTBL)
+;##############################################################################
+;==============================================================================
+;  MODULE LSTTBL - LSTTBLM - printer/queue assignment tables for a master (non-slave) configuration
+;------------------------------------------------------------------------------
+;  Data-only module with the same public symbols as LSTTBL of STDMASTR (see
+;  ../w/notes/LSTTBL.json), used with the master/single-user packages: EOPCHR
+;  (end-of-print character), DSPPAT (de-spool printer pattern: initial queue
+;  per printer), PTRAST (printer assignment table, 16 three-byte entries) and
+;  QUEAST (queue assignment table, 16 three-byte entries). All are patch
+;  points (impl guide p2-12..p2-18, normally set from OSMASTER.PAR).
+;  Defaults (impl guide PTRAST/QUEAST for non-slave configurations): printer
+;  A is local on printer channel 0 with driver LSTDRA (the implementor's
+;  LSTDR_ driver, e.g. LSTPAR or LSTSER, whose public LSTDR_ must be aliased
+;  to LSTDRA), printers B-P are invalid (0xFF,0,0); queue A is local (0,0,0:
+;  DSPNIT stores a message-node pointer in bytes 1-2) and queues B-P are
+;  invalid. DSPPAT: every printer serves queue 1. EOPCHR = 0 (no end-of-print
+;  character).
+;  Entry formats: local printer = channel byte (< 0x80, passed to the driver
+;  in CH) + word driver entry; remote printer = 0x80 | printer letter on the
+;  remote processor + word network address; invalid = 0xFF + word 0. Local
+;  queue = 0,0,0; remote queue = 0x80 | queue letter + network address;
+;  invalid = 0xFF + 0. Compare LSTTBLS for the slave version (all remote).
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Data# 0x0071 bytes
+;
+;  PUBLIC SYMBOLS
+;    EOPCHR   Data+0000  End-of-print character (patch point, default 0 =
+;                           none)
+;    DSPPAT   Data+0001  16 bytes, initial queue number (1-16, 0 = off line)
+;                           of de-spooler printers A-P (patch point), default
+;                           all 1
+;    PTRAST   Data+0011  Printer assignment table: 16 x 3 bytes (patch
+;                           point): printer A local channel 0 + LSTDRA, B-P
+;                           invalid
+;    QUEAST   Data+0041  Queue assignment table: 16 x 3 bytes (patch point):
+;                           queue A local, B-P invalid
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    LSTDRA#  Entry point of the local printer driver for printer A
+;              (the implementor's driver: LSTPAR/LSTSER LSTDR_; impl
+;              guide p5-5: CH = channel, DL = 2 print CL / 7
+;              end-of-print)
+;==============================================================================
+	MODULE	"LSTTBL"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  EOPCHR - end-of-print character, default 0 (disabled). LSTMGR treats this
+;  character in the list output stream as an end-of-print-job request.
+;------------------------------------------------------------------------------
+EOPCHR::
+	BYTE	0			;0000 no end-of-print character
+
+;------------------------------------------------------------------------------
+;  DSPPAT - 16 bytes, one per printer A-P: initial queue number (1-16) served
+;  by the de-spooler for that printer, 0 = off line. Default: all printers
+;  serve queue 1 (A). T-function 29 changes it at run time.
+;------------------------------------------------------------------------------
+DSPPAT::
+	BYTE	1,1,1,1,1,1,1,1		;0001 printers A-H serve queue 1
+	BYTE	1,1,1,1,1,1,1,1		;0009 printers A-H serve queue 1
+
+;------------------------------------------------------------------------------
+;  PTRAST - printer assignment table, 16 three-byte entries for printers A-P
+;  (byte 0 = channel (local) / 0x80|remote printer letter, bytes 1-2 = driver
+;  entry or network address). Default: A = local channel 0, driver LSTDRA;
+;  B..P = 0xFF,0,0 (invalid). Users: LSTMGR (XFRLD, LSTOUT), DSPOOL, NETSVC.
+;------------------------------------------------------------------------------
+PTRAST::
+	BYTE	0			;0011 printer A: local, channel 0
+	WORD	LSTDRA#			;0012  printer A driver = LSTDRA (implementor driver)
+	BYTE	0xFF			;0014 printer B invalid
+	WORD	0			;0015
+	BYTE	0xFF			;0017
+	WORD	0			;0018
+	BYTE	0xFF			;001A
+	WORD	0			;001B
+	BYTE	0xFF			;001D
+	WORD	0			;001E
+	BYTE	0xFF			;0020
+	WORD	0			;0021
+	BYTE	0xFF			;0023
+	WORD	0			;0024
+	BYTE	0xFF			;0026
+	WORD	0			;0027
+	BYTE	0xFF			;0029
+	WORD	0			;002A
+	BYTE	0xFF			;002C
+	WORD	0			;002D
+	BYTE	0xFF			;002F
+	WORD	0			;0030
+	BYTE	0xFF			;0032
+	WORD	0			;0033
+	BYTE	0xFF			;0035
+	WORD	0			;0036
+	BYTE	0xFF			;0038
+	WORD	0			;0039
+	BYTE	0xFF			;003B
+	WORD	0			;003C
+	BYTE	0xFF			;003E
+	WORD	0			;003F
+
+;------------------------------------------------------------------------------
+;  QUEAST - queue assignment table, 16 three-byte entries for queues A-P.
+;  Default: A = local (0,0,0), B..P invalid (0xFF,0,0). Users: DSPOOL
+;  (QPFFCN, DSPNIT), NETSVC.
+;------------------------------------------------------------------------------
+QUEAST::
+	BYTE	0			;0041 queue A: local
+	WORD	0			;0042  queue A: filled with queue node pointer by DSPNIT
+	BYTE	0xFF			;0044 queue B invalid
+	WORD	0			;0045
+	BYTE	0xFF			;0047
+	WORD	0			;0048
+	BYTE	0xFF			;004A
+	WORD	0			;004B
+	BYTE	0xFF			;004D
+	WORD	0			;004E
+	BYTE	0xFF			;0050
+	WORD	0			;0051
+	BYTE	0xFF			;0053
+	WORD	0			;0054
+	BYTE	0xFF			;0056
+	WORD	0			;0057
+	BYTE	0xFF			;0059
+	WORD	0			;005A
+	BYTE	0xFF			;005C
+	WORD	0			;005D
+	BYTE	0xFF			;005F
+	WORD	0			;0060
+	BYTE	0xFF			;0062
+	WORD	0			;0063
+	BYTE	0xFF			;0065
+	WORD	0			;0066
+	BYTE	0xFF			;0068
+	WORD	0			;0069
+	BYTE	0xFF			;006B
+	WORD	0			;006C
+	BYTE	0xFF			;006E
+	WORD	0			;006F
+
+	END

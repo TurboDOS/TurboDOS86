@@ -1,0 +1,2283 @@
+;==============================================================================
+;  MODULE FILSUP - File support routines (directory, extent, ALV and record I/O layer)
+;------------------------------------------------------------------------------
+;  Low level file-system services used by FILMGR, FILLOK and FFOMGR.
+;  Everything works on the FCB of the current C/T-function (caller DX = FCB
+;  offset in 0x55[SI], caller DS = FCB segment in 0x5D[SI]; accessed as ES:BX
+;  via GETFXA/GETS1A/GETS2A/GETRCA/GETCRA in FILCOM) and on the drive in
+;  0x27[SI].
+;  DIRECTORY: 32-byte entries (user, name 8, type 3, EX, S1, S2, RC, 16-byte
+;  block map; 4 entries per 128-byte record), format per Programmer's Guide
+;  p2-8: a directory entry has the same layout as the first 32 bytes of an
+;  FCB. Entry 0x6F[SI] (word, -1 = none) is the current entry; 0x71 = entries
+;  still to scan; 0x73 = first free entry seen (-1 none). SRHNIT builds the
+;  search pattern at 0x9C[SI] (user byte + FCB bytes 1..15); the entry found
+;  is copied to the work area 0xBD[SI] by GETDEA/GETDEN and written back by
+;  WRITDE. FNDDE/FNDNDE/FNDDEC search linearly, or by hash (name+type+user
+;  summed, modulo the number of file entries) on 'hashed' disks. Wild cards
+;  ('?') force a linear scan.
+;  DISK LABEL / ALLOCATION MAP (impl. detail, inferred from code, cf.
+;  Programmer's Guide p2-2): directory entry 0 holds the volume label (first
+;  byte 0xE5, RC = 0xFF, EX bit 7 = hashed-directory flag), followed by ALV
+;  entries (first byte 0xE5, RC = 0xFE) that hold the allocation bit-map, 30
+;  bytes per entry (bytes 1-14 and 16-31). Ordinary files start after these
+;  reserved entries (FILERNG). A CP/M disk without label gets one created by
+;  CHKALV (entries displaced to free slots by FREEDE). DLSTBL[16] caches the
+;  label state per drive (0 = no label/unknown, 1 = linear, 0xFF = hashed).
+;  ALLOCATION: block numbers are 1 byte (disks of <=256 blocks) or 2 bytes
+;  (GETMMB tells which) in the 16-byte map of the FCB. WRRECC allocates a new
+;  block by scanning the ALV (starting near the previous block, wrapping
+;  once), sets its bit (SETBIT) and records it in a small 8-entry table
+;  NBLKTAB of 'newly allocated blocks' so that the first sequential writes
+;  into a virgin block need no pre-read (flag 0x2F bit 7 for BUFMGR). RESBIT
+;  frees a block.
+;  DISK PARAMETERS used here (copied by DSKMGR into the process area, =
+;  T-function 19 results): 0x10 byte (bits 0-2 block shift BSH: 3=1K ...
+;  7=16K blocks; bit 6 = force EXM 0; bit 7 = fixed disk), 0x11 word = total
+;  number of blocks, 0x13 byte = number of directory blocks.
+;  GETABS/GETBLM/GETEXM/GETMMB derive shift, block mask, extent mask and
+;  1-vs-2-byte block numbers from them.
+;  BUFMGR REQUEST PACKET in the process area (shared with BUFMGR/DSKMGR):
+;  0x26 request code (0 read record to DMA, 1 write record from DMA, 2 read -
+;  returns buffer address in 0x2B/0x2D without copying, 3 write - buffer
+;  already modified, no copy), 0x27 drive, 0x28..0x2A 24-bit record (128
+;  byte) address, 0x2B word/0x2D word = DMA or buffer offset/segment, 0x2F
+;  flags (bit 6 = address relative to directory area, bit 7 = block just
+;  allocated: no pre-read), 0x30 record-in-sector.
+;  All routines are non-recursive register-interface subroutines; they assume
+;  DS = system data segment, SI = process area, ES:BX = FCB where noted.
+;  LOKFIL/FREFIL (FILLOK) bracket the sections that must not be interleaved
+;  with another process.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0B82 bytes, Data# 0x0038 bytes
+;
+;  PUBLIC SYMBOLS
+;    MAKEXT   Code+0000  Make (create) a directory extent for the FCB. EXIT
+;                           AL=0 ok, AL=FF failed (RO drive/FCB, special file,
+;                           no free entry). Called by FILMGR, FFOMGR, FILLOK.
+;    OPNEXT   Code+00A8  Open extent: find the directory entry for the FCB
+;                           name/EX/S2 (or synthesise map for $.DIR/$.DSK) and
+;                           fill FCB map, RC. EXIT AL=0 ok, AL=FF not found.
+;                           (Called by FILMGR, FILLOK, FFOMGR.)
+;    OPNCOM   Code+015F  Compare extent: BX=&dir entry EX (DS) vs FCB EX; FCB
+;                           RC := dir RC (equal), 0x80 (dir extent higher);
+;                           AL=FF if dir extent lower. EXIT AL=0 ok.
+;    UPDCOM   Code+0188  Copy directory entry (BX=&entry) to FCB: name/type,
+;                           S2 and 16-byte map; clears S1 bit 7. EXIT BX=&entry
+;                           RC, DX=&FCB RC.
+;    CLSEXT   Code+01C4  Close extent: if FCB dirty (S1 bit 7) write FCB map
+;                           and RC back to its directory entry. EXIT AL=0 ok,
+;                           AL=FF error (RO file/drive, entry vanished).
+;    OCECOM   Code+0239  Open/close common: SRHNIT (build search pattern)
+;                           then, for a global file (S1 bit 5), force user 0 in
+;                           the pattern.
+;    SRHNIT   Code+024B  Build the 16-byte directory search pattern at
+;                           0x9C[SI]: user (0x6E[SI]) + FCB bytes 1..15.
+;                           Tail-jumps to LDIR.
+;    FNDDDE   Code+0266  Find next free (0xE5) directory entry starting at
+;                           the saved hint 0x73[SI]. EXIT AL=0 found / AL=FF
+;                           none.
+;    FNDDE    Code+028B  Find directory entry matching the pattern at
+;                           0x9C[SI], from the start (hashed if allowed). EXIT
+;                           AL=0 found (0x6F[SI]=entry no., entry in 0xBD[SI]) /
+;                           AL=FF not found.
+;    FNDNDE   Code+0296  Find NEXT matching directory entry (hash probe on
+;                           hashed disks, otherwise continue linear scan). EXIT
+;                           as FNDDE.
+;    FNDDEC   Code+030B  Linear search continuation: scan entries from
+;                           0x6F[SI]+1 for the pattern in 0x9C[SI]. EXIT AL=0
+;                           match (0x6F=entry) / AL=FF end of directory.
+;    CHKHDS   Code+040C  Decide the search method. EXIT ZF=1 linear scan
+;                           (linear directory or wild cards or '?' user), ZF=0
+;                           hashed look-up. Also sets/clears flag 0x88[SI] bit 3
+;                           (all-0xE5 entry ends the scan).
+;    GETDEA   Code+0443  Read directory entry 0x6F[SI] via BUFMGR (may
+;                           dispatch) and copy it to the work area 0xBD[SI].
+;                           EXIT BX=&0xBD[SI]; CX,DX preserved.
+;    GETDEN   Code+044D  Same as GETDEA but through BUFMGN (no dispatch
+;                           check).
+;    WRITDE   Code+047A  Copy work entry 0xBD[SI] back into the directory
+;                           buffer and mark the buffer dirty (BUFMGR request 3).
+;                           Tail-jumps to BUFMGR.
+;    RDREC    Code+04A6  Read the current record of the FCB into the DMA
+;                           area. EXIT AL=0 ok, AL=1 end of file / unallocated.
+;    RDRECC   Code+04BA  Check/locate only: validate that the current record
+;                           (CR < RC and block allocated) can be read. EXIT AL=0
+;                           ok, AL=1 EOF.
+;    WRREC    Code+04DD  Write the current record from the DMA area
+;                           (allocating a block if needed), update RC and dirty
+;                           flags. EXIT AL=0 ok, AL=2 disk full / RO / error.
+;    WRRECC   Code+058F  Prepare current record for writing: checks RO,
+;                           allocates a disk block if the map slot is empty and
+;                           registers it in NBLKTAB. EXIT AL=0 ok, AL=2 failed.
+;    CLROTE   Code+0671  Remove all entries of drive CL from the new-block
+;                           table NBLKTAB (used when a drive is reset).
+;    FLOADC   Code+06B8  Load packet record address 0x28..0x2A from the FCB
+;                           (block of CR via GETBLK) and clear 0x2F bit 6.
+;    GETBLK   Code+06EA  Fetch the block number allocated to the FCB's
+;                           current record. EXIT DX=block, CX=map index, ZF=1 if
+;                           the slot is empty (AL=DH|DL).
+;    SELFCB   Code+072C  Select drive named in FCB (0x27[SI]) and translate
+;                           FCB attributes f5/f6 into 0x8A[SI] bits 0/1; then
+;                           validate/select drive (as SELDSK).
+;    SELDSK   Code+074C  Select drive = caller DL (0x55[SI]) as the current
+;                           request drive; retries via DSKERR if the drive is
+;                           locked; tail-jumps to SELDRV.
+;    RESBIT   Code+078C  Free block DX in the allocation vector (clear its
+;                           bit). BX,CX,DX preserved.
+;    GETABA   Code+07B1  Locate the ALV byte for block DX: reads the ALV
+;                           directory entry and returns BX=&byte in the 0xBD[SI]
+;                           work copy, AL/CL=bit position info (byte rotated so
+;                           that the block bit is bit 0, CL=rotations).
+;    CKSPFN   Code+0834  Check for special file only when privileged
+;                           (0x89[SI] bit 7); else AL=FF,ZF=0. See CKSPFI.
+;    CKSPFI   Code+0840  Is the FCB name '$.DIR' or '$.DSK'? EXIT AL=2,ZF=1
+;                           $.DIR; AL=1,ZF=1 $.DSK; AL=FF,ZF=0 neither.
+;    CHKALV   Code+088C  Make sure the drive has a label and allocation map:
+;                           if none (GETDLS=0) and the drive is writable, create
+;                           the label entry and then rebuild the ALV (falls into
+;                           ALVNIT). Called by FILMGR, WRRECC.
+;    ALVNIT   Code+08C8  Build the allocation vector: write fresh ALV entries
+;                           into the directory, mark directory blocks and all
+;                           blocks referenced by existing files as used. EXIT
+;                           AL=0 ok, AL=FF/CF=1 no room.
+;    GETDLS   Code+09DE  Get directory label status of the current drive from
+;                           DLSTBL (reading directory entry 0 if still 0). EXIT
+;                           AL=0 no label, 1 linear, FF hashed.
+;    GETLSA   Code+0A22  BX = &DLSTBL[physical drive of 0x27[SI]] (via
+;                           GETXDR).
+;    CKDRO    Code+0A32  Check drive read-only: tests drive 0x27[SI] against
+;                           ROVECT (FILMGR). EXIT CF=1,AL=FF read-only;
+;                           CF=0,AL=0 writable.
+;    CKFRO    Code+0A46  Check FCB read-only attribute t1 at ES:(BX+9). EXIT
+;                           ZF=1,AL=0 writable; ZF=0,AL=FF read-only.
+;    GETNAB   Code+0A54  Advance to the next ALV data byte (skipping entry
+;                           header/RC bytes and crossing into the next ALV
+;                           entry). Used while scanning for a free block.
+;    GETAVL   Code+0A89  CX = number of ALV bytes = ((total blocks-1) >> 3) +
+;                           1.
+;    ZERODN   Code+0A97  Set current directory entry number 0x6F[SI] := 0.
+;    ADVDNO   Code+0AA0  Advance 0x6F[SI] to next dir entry; CF=1 while still
+;                           inside the directory (BX=0x6F-total entries;
+;                           DX=total).
+;    SAVEDM   Code+0AD8  Save the 16-byte block map of entry BX into
+;                           0x9C+0x10[SI] (survives later buffer fetches). EXIT
+;                           BX=&saved map, CX=16.
+;    GETABN   Code+0AF7  Fetch next block number from the map at BX (1 or 2
+;                           bytes). EXIT DX=block, AL=DH|DL (0 = unused), BX
+;                           advanced, CX decremented for 2 byte numbers.
+;    OSMCOM   Code+0B0A  Open/Search/Make common FCB set-up: SELFCB, mask EX
+;                           to 5 bits (unless '?'), clear S1 and S2.
+;    GETEXM   Code+0B29  AL = extent mask EXM derived from block size (0 if
+;                           flag 0x10[SI] bit 6 set; halved for 2-byte block
+;                           numbers).
+;    GETBLM   Code+0B48  AL = block mask BLM = (1<<BSH)-1 (records per block
+;                           - 1).
+;    GETMMB   Code+0B57  Block-number size test: ZF=0 if blocks are 2 bytes
+;                           (>256 blocks), ZF=1 if 1 byte (AL = high byte of
+;                           total blocks, adjusted).
+;    DLSTBL   Data+0000  Directory label state per physical drive (16 bytes):
+;                           0 = no label found / not yet read, 1 = TurboDOS
+;                           linear directory with label, 0xFF = hashed
+;                           directory. Also referenced from BUFMGR.
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    BUFMGN#  BUFMGR entry without the dispatch check (no DSPIFR);
+;              executes request 0x26[SI]
+;    BUFMGR#  Disk buffer manager request (0x26[SI] code, 0x28..
+;              address)
+;    CALCBV#  AL=drive -> BX=1<<AL
+;    CKDRVL#  Check whether drive AL is locked by another process
+;              (T-function 25); AL=0 ok
+;    CKFCBW#  FILLOK: write permission check for this FCB; AL=0 ok
+;    CPYFCB#  FILLOK: scan other opens of the same file: copy their
+;              current extent info. EXIT AL=FF conflict, 0 none, 1
+;              copied
+;    CQMCOM#  FILMGR: scan 11 bytes at ES:BX for '?'. EXIT ZF=1 if a
+;              wild card was found
+;    DSKERR#  Disk error reporter/retry handler (FILCOM): AL=drive/op,
+;              DX=error; AL=0 retry, FF abort
+;    ERRXIT#  Abort current function (unwind to 0x61[SI])
+;    FREFIL#  FILLOK: leave file-system critical section
+;    GETABS#  FILCOM: AL = 0x10[SI] & 7 (block shift BSH)
+;    GETCRA#  FILCOM: ES:BX = &FCB.CR
+;    GETF5A#  FILCOM: ZF=0 if f5 attribute set
+;    GETFD#   AL = drive 0-15 from caller FCB (FILCOM; 0 or '?' ->
+;              current drive 0x69[SI])
+;    GETFXA#  FILCOM: ES:BX = &FCB.EX
+;    GETRCA#  FILCOM: ES:BX = &FCB.RC
+;    GETS1A#  FILCOM: ES:BX = &FCB.S1
+;    GETS2A#  FILCOM: ES:BX=&FCB.S2
+;    GETXDR#  Translate drive AL (logical) to local drive index
+;              (DSKAST)
+;    LDDR#    COMSUB: block move backwards, AX:BX src, BP:DX dst, CX
+;              count
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LOKFIL#  FILLOK: enter file-system critical section
+;    ROVECT#  FILMGR data word: bit vector of read-only drives
+;    SELDRV#  Select drive AL: fetch/refresh its DST into PDR
+;              0x10..0x1A[SI]
+;    UPDAFP#  FILLOK: refresh other opens' FCB copies
+;==============================================================================
+	MODULE	"FILSUP"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  DLSTBL - directory label state, one byte per physical drive (index from
+;  GETXDR).
+;  VALUES: 0 = no label seen / state unknown; 1 = label present, linear
+;  directory; 0xFF = label present, hashed directory (EX bit 7 of the label
+;  entry).
+;  WRITTEN BY: GETDLS (first lookup), cleared by ALVNIT. READ BY: BUFMGR
+;  (public), CHKHDS, CHKALV.
+;------------------------------------------------------------------------------
+DLSTBL::
+	RES	0x10			;0000  DLSTBL: 16 label-state bytes (per physical drive)
+
+;------------------------------------------------------------------------------
+;  HASHACC - word accumulator for the directory hash (FNDNDE/HASHCH): acc =
+;  (acc + (char & 0x1F)) * 2 over the 12 pattern bytes.
+;------------------------------------------------------------------------------
+HASHACC:
+	WORD	0			;0010  HASHACC: running hash word
+
+;------------------------------------------------------------------------------
+;  NBLKTAB - table of the 8 most recently allocated ('virgin') blocks, 4
+;  bytes each: physical drive index, then the 24-bit record address (high,
+;  mid, low) of the NEXT record expected in that block.
+;  Entry 0 (newest) at +0x12 ... entry 7 at 0x2E; unused entries have drive =
+;  0xFF. New entries are inserted at the front with an LDDR shift (oldest
+;  drops out). WRREC increments the low byte as sequential writes arrive and
+;  deletes the entry when the block is full or a non-sequential write hits
+;  the same block.
+;  PURPOSE: lets a first write into a fresh block skip the pre-read (flag
+;  0x2F bit 7 for BUFMGR).
+;------------------------------------------------------------------------------
+NBLKTAB:
+	BYTE	0xFF			;0012 NBLKTAB entry 0: drive (0xFF = unused)
+D0013:
+	RES	3			;0013  entry 0 record address hi/mid/lo
+	BYTE	0xFF			;0016 entry 1 drive
+	RES	3			;0017
+	BYTE	0xFF			;001A
+	RES	3			;001B
+	BYTE	0xFF			;001E
+	RES	3			;001F
+	BYTE	0xFF			;0022
+	RES	3			;0023
+	BYTE	0xFF			;0026
+	RES	3			;0027
+	BYTE	0xFF			;002A
+	RES	2			;002B
+D002D:
+	RES	1			;002D
+NBLKEND:
+	BYTE	0xFF			;002E entry 7 (oldest)
+	RES	2			;002F
+D0031:
+	RES	1			;0031
+
+;------------------------------------------------------------------------------
+;  SPCNAME - 6-byte ASCII 'DIR' 'DSK': the file types that go with the
+;  special file name '$' ($.DIR, $.DSK), compared by CKSPFI.
+;------------------------------------------------------------------------------
+SPCNAME:
+	BYTE	"DIRDSK"		;0032 'DIR','DSK' type names for $.DIR / $.DSK
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  MAKEXT - create a new directory extent (C-function 22 Make File and extent
+;  switching).
+;  ENTRY: ES:caller FCB (0x55/0x5D[SI]), drive 0x27[SI]. If 0x6F[SI] = -1 a
+;  free directory entry is searched (FNDDDE) and a fresh entry (user,
+;  name/type, EX&0x1F, S1=0, S2, RC=0, map=0) is built and written; otherwise
+;  (entry already positioned by a failed OPNEXT of a higher extent inside the
+;  same entry) only EX of that entry is raised and RC cleared.
+;  EXIT: AL=0 ok, AL=FF failure (RO drive, RO file, special file '$.xxx', no
+;  free entry). FCB is refreshed from the new entry via UPDCOM.
+;  NOTES: runs under LOKFIL/FREFIL. A global-file FCB (S1 bit 5) is stored
+;  under user 0.
+;  CALLED BY: FILMGR, FFOMGR.
+;------------------------------------------------------------------------------
+MAKEXT::
+	CALL	CKDRO			;0000  E8 2F 0A          RO drive?
+	JB	MKRET			;0003  72 76             yes -> fail (CF, AL=FF)
+	MOV	BX,0x55[SI]		;0005  8B 5C 55          BX=caller FCB offset, ES=caller seg
+	MOV	ES,0x5D[SI]		;0008  8E 44 5D
+	CALL	CKFRO			;000B  E8 38 0A          RO file?
+	JNE	MKRET			;000E  75 6B             RO -> fail
+	CALL	CKSPFI			;0010  E8 2D 08          special '$.xxx' name?
+	MOV	AL,=0xFF		;0013  B0 FF             AL=FF (failure code)
+	JE	MKRET			;0015  74 64             special -> refuse
+	CALL	LOKFIL#			;0017  E8 00 00          serialise on this file (FILLOK)
+	CMP	WORD 0x6F[SI],=-1	;001A  83 7C 6F FF       directory position already set?
+	JNE	MKNXTX			;001E  75 5C
+	CALL	FNDDDE			;0020  E8 43 02          no: look for a free entry
+	TEST	AL,AL			;0023  84 C0             none free -> AL=FF
+	JNE	MKEXIT			;0025  75 7B
+	CALL	GETS1A#			;0027  E8 00 00          DX=&S1 (global flag)
+	MOV	DX,BX			;002A  89 DA             keep it in DX
+	PUSH	ES			;002C  06
+	CALL	GETDEN			;002D  E8 1D 04          BX=&dir work entry
+	POP	ES			;0030  07
+	XCHG	BX,DX			;0031  87 DA             BX=&entry, DX=&S1
+	MOV	AL,0x6E[SI]		;0033  8A 44 6E          AL=current user
+	ES TEST	BYTE [BX],=0x20		;0036  26 F6 07 20       global file (S1 bit 5)?
+	JE	L003E			;003A  74 02             no
+	XOR	AL,AL			;003C  30 C0             yes: store under user 0
+L003E:
+	XCHG	BX,DX			;003E  87 DA
+	MOV	[BX],AL			;0040  88 07             entry+0 = user
+	INC	BX			;0042  43
+	MOV	DX,BX			;0043  89 DA             DX=&entry+1
+	MOV	BX,0x55[SI]		;0045  8B 5C 55          BX=FCB+1
+	INC	BX			;0048  43
+	MOV	CX,=0xB			;0049  B9 0B 00          11 bytes name+type
+	MOV	AX,0x5D[SI]		;004C  8B 44 5D          AX:BX source FCB
+	MOV	BP,DS			;004F  8C DD             BP:DX dest = work entry
+	CALL	LDIR#			;0051  E8 00 00          copy name/type
+	ES MOV	AL,[BX]			;0054  26 8A 07          AL = FCB EX
+	INC	BX			;0057  43
+	AND	AL,=0x1F		;0058  24 1F             extent number 0..31
+	XCHG	BX,DX			;005A  87 DA
+	MOV	[BX],AL			;005C  88 07             entry.EX
+	INC	BX			;005E  43
+	XOR	AL,AL			;005F  30 C0             S1 := 0
+	MOV	[BX],AL			;0061  88 07             entry.S1
+	INC	BX			;0063  43
+	INC	DX			;0064  42                point to S2 in FCB
+	XCHG	BX,DX			;0065  87 DA
+	ES MOV	AL,[BX]			;0067  26 8A 07          AL = FCB S2
+	XCHG	BX,DX			;006A  87 DA
+	MOV	[BX],AL			;006C  88 07             entry.S2
+	INC	BX			;006E  43
+	XOR	AL,AL			;006F  30 C0             RC := 0 and
+	MOV	CX,=0x11		;0071  B9 11 00          map := 0 (1+16 bytes)
+L0074:
+	MOV	[BX],AL			;0074  88 07
+	INC	BX			;0076  43
+	LOOP	L0074			;0077  E2 FB
+	JMPS	L0093			;0079  EB 18             -> write entry
+MKRET:
+	RET				;007B  C3
+MKNXTX:
+	CALL	GETFXA#			;007C  E8 00 00          EX of FCB -> AL
+	ES MOV	AL,[BX]			;007F  26 8A 07
+	PUSH	AX			;0082  50                keep
+	CALL	GETDEN			;0083  E8 C7 03          fetch dir entry (BX=work copy)
+	POP	AX			;0086  58
+	CMP	AL,0xC[BX]		;0087  3A 47 0C          FCB.EX < entry.EX: nothing to do
+	JB	MKOK			;008A  72 14
+	MOV	0xC[BX],AL		;008C  88 47 0C          raise entry.EX to FCB.EX
+	MOV	BYTE 0xF[BX],=0		;008F  C6 47 0F 00       RC := 0
+L0093:
+	CALL	WRITDE			;0093  E8 E4 03          write entry back
+	CALL	UPDDE			;0096  E8 EC 00          refresh FCB from entry (UPDCOM)
+	MOV	AL,[BX]			;0099  8A 07             AL = entry RC
+	MOV	BX,DX			;009B  89 D3             BX = &FCB RC
+	ES MOV	[BX],AL			;009D  26 88 07          FCB.RC := entry RC
+MKOK:
+	XOR	AL,AL			;00A0  30 C0             AL=0 ok
+MKEXIT:
+	PUSH	AX			;00A2  50                preserve result
+	CALL	FREFIL#			;00A3  E8 00 00          release lock
+	POP	AX			;00A6  58
+	RET				;00A7  C3
+
+;------------------------------------------------------------------------------
+;  OPNEXT - open the extent of the FCB (core of C-function 15 Open and of
+;  extent switching in Read/Write Sequential).
+;  ENTRY: FCB at caller DX. EXIT: AL=0 ok (FCB map, RC filled), AL=FF extent
+;  not found/conflict.
+;  METHOD: special names ($.DIR/$.DSK, CKSPFN) get a synthetic map of
+;  consecutive block numbers (OPNSPEC). Otherwise CPYFCB (FILLOK) first
+;  copies the extent from another opener of the same file if one exists, else
+;  the directory is searched (FNDDE) and OPNCOM/UPDDE transfer map and RC
+;  into the FCB.
+;  CALLED BY: FILMGR, FILLOK, FFOMGR.
+;------------------------------------------------------------------------------
+OPNEXT::
+	CALL	CKSPFN			;00A8  E8 89 07          special file name?
+	JE	OPNSPEC			;00AB  74 34             yes -> synthetic map
+	CALL	CPYFCB#			;00AD  E8 00 00          other openers of the same file?
+	INC	AL			;00B0  FE C0             AL=FF (conflict) -> fail
+	JE	L00E0			;00B2  74 2C
+	MOV	CL,AL			;00B4  88 C1             CL = result+1
+	PUSH	CX			;00B6  51
+	CALL	LOKFIL#			;00B7  E8 00 00          serialise
+	CALL	OCECOM			;00BA  E8 7C 01          build search pattern
+	CALL	FNDDE			;00BD  E8 CB 01          find directory entry
+	POP	CX			;00C0  59                restore CL
+	TEST	AL,AL			;00C1  84 C0             found?
+	JNE	L00DB			;00C3  75 16             no -> AL=FF exit
+	CALL	GETDEN			;00C5  E8 85 03          BX=&work entry
+	ADD	BX,=0xC			;00C8  83 C3 0C          BX=&entry.EX
+	CALL	OPNCOM			;00CB  E8 91 00          compare extents, fill RC
+	TEST	AL,AL			;00CE  84 C0             extent not in entry?
+	JNE	L00DB			;00D0  75 09
+	DEC	CL			;00D2  FE C9             CL=1 means CPYFCB found no other copy
+	JNE	L00DB			;00D4  75 05             other copy used already
+	CALL	UPDDE			;00D6  E8 AC 00          copy map etc. from directory entry
+	XOR	AL,AL			;00D9  30 C0             AL=0 ok
+L00DB:
+	PUSH	AX			;00DB  50                keep AL
+	CALL	FREFIL#			;00DC  E8 00 00          unlock
+	POP	AX			;00DF  58
+L00E0:
+	RET				;00E0  C3
+OPNSPEC:
+	MOV	AH,AL			;00E1  88 C4             AH = 2 ($.DIR) / 1 ($.DSK)
+	CALL	GETFXA#			;00E3  E8 00 00          BX=&FCB.EX
+	CALL	GETEXM			;00E6  E8 40 0A          AL=EXM
+	NOT	AL			;00E9  F6 D0             ~EXM
+	AND	AL,=0x1F		;00EB  24 1F             clear low EXM bits
+	ES AND	AL,[BX]			;00ED  26 22 07          AL = EX with EXM bits cleared
+	MOV	CH,AL			;00F0  88 C5             CH = extent group number
+	CALL	GETS2A#			;00F2  E8 00 00          BX=&S2
+	ES MOV	BL,[BX]			;00F5  26 8A 1F          BL = S2
+	MOV	BH,=0			;00F8  B7 00
+	ADD	BX,BX			;00FA  01 DB             S2 * 32
+	ADD	BX,BX			;00FC  01 DB
+	ADD	BX,BX			;00FE  01 DB
+	ADD	BX,BX			;0100  01 DB
+	ADD	BX,BX			;0102  01 DB
+	OR	BL,CH			;0104  08 EB             OR extent group
+	CALL	GETABS#			;0106  E8 00 00          AL = BSH
+	NEG	AL			;0109  F6 D8             7 - BSH
+	ADD	AL,=7			;010B  04 07             =0 if 16K blocks
+	JE	OSPSTRT			;010D  74 06
+L010F:
+	ADD	BX,BX			;010F  01 DB             BX = first block number of this extent
+	DEC	AL			;0111  FE C8
+	JNE	L010F			;0113  75 FA
+OSPSTRT:
+	PUSH	BX			;0115  53                save it in the stack
+	CALL	GETS1A#			;0116  E8 00 00          BX = &S1
+	ES AND	BYTE [BX],=0x7F		;0119  26 80 27 7F       clear dirty bit 7
+	INC	BX			;011D  43
+	INC	BX			;011E  43
+	ES MOV	BYTE [BX],=0x80		;011F  26 C6 07 80       RC := 0x80 (full extent)
+	INC	BX			;0123  43
+	PUSH	BX			;0124  53
+	MOV	CX,=0x10		;0125  B9 10 00          clear the 16 map bytes
+L0128:
+	ES MOV	BYTE [BX],=0		;0128  26 C6 07 00
+	INC	BX			;012C  43
+	LOOP	L0128			;012D  E2 F9
+	POP	BX			;012F  5B                BX=&map
+	MOV	CX,=0x10		;0130  B9 10 00          16 slots
+	POP	DX			;0133  5A                DX = first block no.
+OSPLOOP:
+	PUSH	BX			;0134  53
+	MOV	AL,AH			;0135  88 E0             AH=1 -> $.DSK limit total blocks
+	DEC	AL			;0137  FE C8
+	JE	L0142			;0139  74 07             yes
+	MOV	BL,0x13[SI]		;013B  8A 5C 13          else limit = directory blocks
+	MOV	BH,=0			;013E  B7 00
+	JMPS	L0145			;0140  EB 03
+L0142:
+	MOV	BX,0x11[SI]		;0142  8B 5C 11          BX = total blocks
+L0145:
+	DEC	BX			;0145  4B                limit-1
+	CMP	BX,DX			;0146  39 D3             block no. beyond limit?
+	POP	BX			;0148  5B
+	JB	OSPDONE			;0149  72 11             yes: stop filling
+	ES MOV	[BX],DL			;014B  26 88 17          store block number low
+	INC	BX			;014E  43
+	CALL	GETMMB			;014F  E8 05 0A          2-byte numbers?
+	JE	L0159			;0152  74 05
+	ES MOV	[BX],DH			;0154  26 88 37          store high byte
+	INC	BX			;0157  43
+	DEC	CX			;0158  49
+L0159:
+	INC	DX			;0159  42                next block
+	LOOP	OSPLOOP			;015A  E2 D8
+OSPDONE:
+	XOR	AL,AL			;015C  30 C0             AL=0 ok
+	RET				;015E  C3
+
+;------------------------------------------------------------------------------
+;  OPNCOM - compare directory extent with the FCB extent number and set the
+;  FCB record count.
+;  ENTRY: BX = &EX byte of a directory-format entry (DS). FCB at 0x55[SI].
+;  EXIT: AL=0, FCB RC set (dir EX == FCB EX: copy RC; dir EX > FCB EX:
+;  RC=0x80 full extent); AL=FF if dir EX < FCB EX.
+;------------------------------------------------------------------------------
+OPNCOM::
+	PUSH	BX			;015F  53                BX=&dir EX
+	MOV	AL,[BX]			;0160  8A 07             AL = dir EX
+	CALL	GETFXA#			;0162  E8 00 00          ES:BX = &FCB.EX
+	POP	DX			;0165  5A                DX=&dir EX
+	ES CMP	AL,[BX]			;0166  26 3A 07          dir EX vs FCB EX
+	MOV	AL,=0xFF		;0169  B0 FF             AL=FF for dir EX lower
+	JB	L0184			;016B  72 17             lower: no match
+	PUSHF				;016D  9C                remember compare result
+	ADD	BX,=3			;016E  83 C3 03          BX=&FCB.RC
+	MOV	AL,=0x80		;0171  B0 80             RC := 128 if dir EX higher
+	POPF				;0173  9D
+	JNE	L017F			;0174  75 09             higher -> store 0x80
+	ADD	DX,=3			;0176  83 C2 03          equal: dir RC is at +3
+	XCHG	BX,DX			;0179  87 DA
+	MOV	AL,[BX]			;017B  8A 07             AL = dir RC
+	XCHG	BX,DX			;017D  87 DA
+L017F:
+	ES MOV	[BX],AL			;017F  26 88 07          store FCB.RC
+	XOR	AL,AL			;0182  30 C0             AL=0 ok
+L0184:
+	RET				;0184  C3
+
+;------------------------------------------------------------------------------
+;  UPDDE - fetch current directory entry (GETDEN) and fall into UPDCOM.
+;------------------------------------------------------------------------------
+UPDDE:
+	CALL	GETDEN			;0185  E8 C5 02
+
+;------------------------------------------------------------------------------
+;  UPDCOM - copy a directory entry into the caller's FCB.
+;  ENTRY: BX = &32-byte entry (DS).  EXIT: FCB bytes 1-11 (name/type), 14
+;  (S2) and 16-31 (map) overwritten, S1 bit 7 cleared; BX=&entry RC (byte
+;  15), DX=&FCB RC. EX, S1 low bits and RC are NOT copied (caller copies RC).
+;------------------------------------------------------------------------------
+UPDCOM::
+	MOV	DX,0x55[SI]		;0188  8B 54 55          DX=&FCB name
+	INC	DX			;018B  42                skip user/drive byte
+	INC	BX			;018C  43                BX=&entry+1
+	MOV	CX,=0xB			;018D  B9 0B 00          11 bytes
+	MOV	AX,DS			;0190  8C D8             AX:BX source = DS
+	MOV	BP,0x5D[SI]		;0192  8B 6C 5D          BP:DX destination = FCB segment
+	CALL	LDIR#			;0195  E8 00 00          copy name/type
+	INC	DX			;0198  42
+	INC	BX			;0199  43
+	XCHG	BX,DX			;019A  87 DA
+	MOV	ES,0x5D[SI]		;019C  8E 44 5D
+	ES AND	BYTE [BX],=0x7F		;019F  26 80 27 7F       S1 bit 7 := 0 (not dirty)
+	INC	BX			;01A3  43
+	INC	DX			;01A4  42
+	XCHG	BX,DX			;01A5  87 DA
+	MOV	AL,[BX]			;01A7  8A 07             entry S2 -> FCB S2
+	XCHG	BX,DX			;01A9  87 DA
+	ES MOV	[BX],AL			;01AB  26 88 07
+	INC	BX			;01AE  43
+	INC	DX			;01AF  42
+	XCHG	BX,DX			;01B0  87 DA
+	PUSH	DX			;01B2  52                save &RC pointers
+	PUSH	BX			;01B3  53
+	INC	DX			;01B4  42
+	INC	BX			;01B5  43
+	MOV	CX,=0x10		;01B6  B9 10 00          16 map bytes
+	MOV	AX,DS			;01B9  8C D8
+	MOV	BP,0x5D[SI]		;01BB  8B 6C 5D
+	CALL	LDIR#			;01BE  E8 00 00          copy block map
+	POP	BX			;01C1  5B                BX=&entry RC
+	POP	DX			;01C2  5A                DX=&FCB RC
+	RET				;01C3  C3
+
+;------------------------------------------------------------------------------
+;  CLSEXT - write the FCB's extent back to the directory (close, and each
+;  extent switch).
+;  ENTRY: FCB at caller DX. Does nothing (AL=0) unless FCB dirty bit S1 bit 7
+;  is set.
+;  EXIT: AL=0 ok; AL=FF if drive/file is read-only or the directory entry
+;  cannot be found.
+;  METHOD: FNDDE locates the entry (same name/EX/S2), the 16-byte block map
+;  is copied FCB -> entry, RC copied if FCB EX >= entry EX, then WRITDE.
+;  Special files only clear the dirty bit.
+;------------------------------------------------------------------------------
+CLSEXT::
+	CALL	GETS1A#			;01C4  E8 00 00          ES:BX=&S1
+	XOR	AL,AL			;01C7  30 C0             AL=0 default
+	ES TEST	BYTE [BX],=0x80		;01C9  26 F6 07 80       dirty?
+	JE	CLSRET			;01CD  74 69             no -> nothing to do
+	CALL	LOKFIL#			;01CF  E8 00 00          lock
+	CALL	CKSPFN			;01D2  E8 5F 06          special file?
+	JE	CLSCLN			;01D5  74 53             yes: just clear dirty bit
+	MOV	BX,0x55[SI]		;01D7  8B 5C 55          BX=FCB
+	MOV	ES,0x5D[SI]		;01DA  8E 44 5D
+	CALL	CKFRO			;01DD  E8 66 08          file read-only?
+	JNE	CLSEXIT			;01E0  75 51             yes -> error
+	CALL	OCECOM			;01E2  E8 54 00          build pattern
+	CALL	FNDDE			;01E5  E8 A3 00          locate entry
+	TEST	AL,AL			;01E8  84 C0             found?
+	JNE	CLSEXIT			;01EA  75 47
+	CALL	CKDRO			;01EC  E8 43 08          drive read-only?
+	JB	CLSEXIT			;01EF  72 42
+	CALL	GETDEN			;01F1  E8 59 02          BX=&entry copy
+	PUSH	BX			;01F4  53                keep
+	MOV	AX,DS			;01F5  8C D8             ES=DS
+	MOV	ES,AX			;01F7  8E C0
+	CALL	CKFRO			;01F9  E8 4A 08          dir entry read-only?
+	POP	BX			;01FC  5B                restore BX
+	JNE	CLSEXIT			;01FD  75 34
+	PUSH	BX			;01FF  53                entry pointer
+	MOV	CX,=0x10		;0200  B9 10 00          16 bytes
+	ADD	BX,CX			;0203  01 CB             BX=&entry map
+	MOV	DX,BX			;0205  89 DA             DX = destination
+	MOV	BX,0x55[SI]		;0207  8B 5C 55          BX=FCB
+	ADD	BX,CX			;020A  01 CB             BX=&FCB map
+	MOV	AX,0x5D[SI]		;020C  8B 44 5D          source segment = FCB seg
+	MOV	BP,DS			;020F  8C DD             BP:DX = DS:entry
+	CALL	LDIR#			;0211  E8 00 00          copy map FCB -> entry
+	CALL	GETFXA#			;0214  E8 00 00          ES:BX=&EX
+	ES MOV	AL,[BX]			;0217  26 8A 07          AL=FCB EX
+	ES MOV	AH,3[BX]		;021A  26 8A 67 03       AH=FCB RC
+	POP	BX			;021E  5B                BX=&entry
+	CMP	AL,0xC[BX]		;021F  3A 47 0C          FCB EX < entry EX?
+	JB	CLSWRT			;0222  72 03             yes: keep entry RC
+	MOV	0xF[BX],AH		;0224  88 67 0F          entry RC := FCB RC
+CLSWRT:
+	CALL	WRITDE			;0227  E8 50 02          write directory entry
+CLSCLN:
+	CALL	GETS1A#			;022A  E8 00 00          clear dirty flag
+	ES AND	BYTE [BX],=0x7F		;022D  26 80 27 7F       S1 bit 7 := 0
+	XOR	AL,AL			;0231  30 C0             AL=0 ok
+CLSEXIT:
+	PUSH	AX			;0233  50                keep AL
+	CALL	FREFIL#			;0234  E8 00 00          unlock
+	POP	AX			;0237  58
+CLSRET:
+	RET				;0238  C3
+
+;------------------------------------------------------------------------------
+;  OCECOM - open/close common set-up: SRHNIT, and for global (user 0) files
+;  (S1 bit 5) zero the user byte of the search pattern.
+;------------------------------------------------------------------------------
+OCECOM::
+	CALL	SRHNIT			;0239  E8 0F 00          build pattern
+	CALL	GETS1A#			;023C  E8 00 00          ES:BX=&S1
+	ES TEST	BYTE [BX],=0x20		;023F  26 F6 07 20       global file?
+	JE	OCERET			;0243  74 05
+	MOV	BYTE 0x9C[SI],=0	;0245  C6 84 9C 00 00    yes: pattern user := 0
+OCERET:
+	RET				;024A  C3
+
+;------------------------------------------------------------------------------
+;  SRHNIT - initialise the 16-byte directory search pattern at 0x9C[SI].
+;  Byte 0 = current user 0x6E[SI]; bytes 1..15 = FCB bytes 1..15 (name, type,
+;  EX, S1, S2, RC). Tail-calls LDIR.
+;------------------------------------------------------------------------------
+SRHNIT::
+	LEA	BX,0x9C[SI]		;024B  8D 9C 9C 00       BX=&pattern
+	MOV	AL,0x6E[SI]		;024F  8A 44 6E          AL=current user
+	MOV	[BX],AL			;0252  88 07             pattern[0] = user
+	INC	BX			;0254  43
+	MOV	DX,BX			;0255  89 DA             DX = &pattern+1
+	MOV	BX,0x55[SI]		;0257  8B 5C 55          BX=&FCB
+	INC	BX			;025A  43                skip FCB byte 0
+	MOV	CX,=0xF			;025B  B9 0F 00          15 bytes
+	MOV	AX,0x5D[SI]		;025E  8B 44 5D          AX:BX source = FCB seg
+	MOV	BP,DS			;0261  8C DD             BP:DX dest = DS
+	JMP	LDIR#			;0263  E9 00 00          copy and return
+
+;------------------------------------------------------------------------------
+;  FNDDDE - find a free directory entry.
+;  Uses the hint 0x73[SI] (first free slot noticed by the last scan; -1 =
+;  none -> AL=FF). Positions 0x6F[SI] just before it, temporarily sets
+;  pattern user byte 0x9C to 0xE5 (= match free entries) and runs FNDDEC.
+;  EXIT: AL=0 found (entry in 0xBD[SI]) / FF none. Pattern byte restored.
+;------------------------------------------------------------------------------
+FNDDDE::
+	MOV	BX,0x73[SI]		;0266  8B 5C 73          BX = free-entry hint
+	MOV	AL,BH			;0269  88 F8             -1?
+	AND	AL,BL			;026B  20 D8
+	CMP	AL,=0xFF		;026D  3C FF
+	JE	FDDRET			;026F  74 19             no hint -> AL=FF
+	DEC	BX			;0271  4B                start just before it
+	MOV	0x6F[SI],BX		;0272  89 5C 6F          0x6F := hint-1
+	MOV	CL,0x9C[SI]		;0275  8A 8C 9C 00       save pattern user byte
+	PUSH	CX			;0279  51
+	MOV	BYTE 0x9C[SI],=0xE5	;027A  C6 84 9C 00 E5    pattern user := 0xE5 (match free)
+	CALL	SETREM			;027F  E8 54 01          SETREM: entries left
+	CALL	FNDDEC			;0282  E8 86 00          search
+	POP	CX			;0285  59
+	MOV	0x9C[SI],CL		;0286  88 8C 9C 00       restore pattern user
+FDDRET:
+	RET				;028A  C3
+
+;------------------------------------------------------------------------------
+;  FNDDE - directory look-up, first match.
+;  Resets the scan (INITPOS, 0x73 := -1, SETREM) and falls into FNDNDE.
+;  EXIT: AL=0 match: 0x6F[SI]=entry number, 0xBD[SI]=entry copy; AL=FF none
+;  (0x6F := -1).
+;------------------------------------------------------------------------------
+FNDDE::
+	CALL	INITPOS			;028B  E8 DA 08          INITPOS
+	MOV	WORD 0x73[SI],=-1	;028E  C7 44 73 FF FF    no free entry seen yet
+	CALL	SETREM			;0293  E8 40 01          SETREM
+
+;------------------------------------------------------------------------------
+;  FNDNDE - directory look-up, next match.
+;  Linear/wildcard disks: continue with FNDDEC. Hashed disks: hash the 12
+;  bytes user+name+type (plus EX with the extent mask removed) with HASHCH,
+;  reduce modulo the number of file entries and start the linear probe there
+;  (entries wrap around at the end of the file area).
+;------------------------------------------------------------------------------
+FNDNDE::
+	CALL	CHKHDS			;0296  E8 73 01          linear or hashed?
+	JE	FNDDEC			;0299  74 70             linear -> FNDDEC
+	CALL	FILERNG			;029B  E8 0E 08          BX=first file entry, DX=count
+	PUSH	BX			;029E  53                save first
+	PUSH	DX			;029F  52                save count
+	DEC	DX			;02A0  4A                count-1
+	MOV	BX,DX			;02A1  89 D3
+	MOV	DX,=-1			;02A3  BA FF FF          DX=mask accumulator
+HSHMASK:
+	ADD	BX,BX			;02A6  01 DB             find top bit of count-1
+	JB	HSHCALC			;02A8  72 04
+	SHR	DX,=1			;02AA  D1 EA             mask = 2^k-1 (probe range)
+	JMPS	HSHMASK			;02AC  EB F8
+HSHCALC:
+	PUSH	DX			;02AE  52                save mask
+	MOV	WORD HASHACC,=0		;02AF  C7 06 10 00 00 00 hash accumulator := 0
+	LEA	DX,0x9C[SI]		;02B5  8D 94 9C 00       DX=&pattern (user)
+	MOV	BX,=0xB			;02B9  BB 0B 00          BX=&pattern+11 (last type byte)
+	ADD	BX,DX			;02BC  01 D3
+	XOR	AL,AL			;02BE  30 C0             AL = running sum
+	MOV	CX,=6			;02C0  B9 06 00          6 rounds, 2 bytes each
+HSHLOOP:
+	PUSH	CX			;02C3  51
+	MOV	CH,=0			;02C4  B5 00
+	CALL	HASHCH			;02C6  E8 28 01          hash byte at DX (from the front)
+	DEC	BX			;02C9  4B
+	XCHG	BX,DX			;02CA  87 DA
+	CALL	HASHCH			;02CC  E8 22 01          hash byte at BX (from the back)
+	INC	BX			;02CF  43
+	XCHG	BX,DX			;02D0  87 DA
+	POP	CX			;02D2  59
+	LOOP	HSHLOOP			;02D3  E2 EE
+	MOV	CL,AL			;02D5  88 C1             CL = byte sum
+	CALL	GETEXM			;02D7  E8 4F 08          include extent
+	NOT	AL			;02DA  F6 D0
+	AND	AL,0xA8[SI]		;02DC  22 84 A8 00       pattern EX & ~EXM
+	AND	AL,=0x1F		;02E0  24 1F             low 5 bits
+	ADD	AL,CL			;02E2  00 C8             sum + extent
+	ADC	AL,=0			;02E4  14 00             end-around carry
+	MOV	DL,AL			;02E6  88 C2             DX = sign extended
+	MOV	DH,=0			;02E8  B6 00
+	TEST	DL,=0x80		;02EA  F6 C2 80
+	JE	L02F1			;02ED  74 02
+	DEC	DH			;02EF  FE CE
+L02F1:
+	MOV	BX,HASHACC		;02F1  8B 1E 10 00       BX = accumulator
+	ADD	BX,DX			;02F5  01 D3             + sum byte
+	POP	DX			;02F7  5A
+	AND	BX,DX			;02F8  21 D3             AND probe mask
+	POP	DX			;02FA  5A                DX=count of file entries
+	SUB	BX,DX			;02FB  29 D3             reduce modulo count
+	JAE	HSHMOD			;02FD  73 02
+	ADD	BX,DX			;02FF  01 D3
+HSHMOD:
+	POP	DX			;0301  5A                DX = first file entry
+	ADD	BX,DX			;0302  01 D3             + first
+	DEC	BX			;0304  4B                -1: ADVDNO will increment
+	MOV	0x6F[SI],BX		;0305  89 5C 6F          start position of the probe
+	CALL	SETREM			;0308  E8 CB 00          SETREM
+
+;------------------------------------------------------------------------------
+;  FNDDEC - linear scan step/loop.
+;  Decrements the remaining-entry count 0x71[SI], advances 0x6F[SI] (ADVDNO;
+;  wraps to the first file entry on hashed disks), fetches the entry and
+;  compares 15 bytes against the pattern (user, 8+3 name/type, EX under
+;  extent mask, S1 ignored, S2). '?' bytes in the pattern match anything;
+;  high bits (attributes) are ignored.
+;  Free entries (0xE5) are skipped unless the pattern asks for 0xE5; the
+;  first free slot is remembered in 0x73[SI]. Reserved entries (label/ALV:
+;  0xE5 with RC >= 0xE6) are always skipped.
+;  If flag 0x88[SI] bit 3 is set an entry of 0xE5 bytes ends the search
+;  (never-used area). EXIT: AL=0 match, AL=FF no more entries (0x6F := -1).
+;------------------------------------------------------------------------------
+FNDDEC::
+	MOV	DX,0x71[SI]		;030B  8B 54 71          entries left
+	TEST	DX,DX			;030E  85 D2
+	JNE	FDCNEXT			;0310  75 03
+	JMP	FDCEND			;0312  E9 A0 00          none -> end
+FDCNEXT:
+	DEC	DX			;0315  4A                one fewer
+	MOV	0x71[SI],DX		;0316  89 54 71
+	CALL	ADVDNO			;0319  E8 84 07          next entry number
+	JB	FDCSCAN			;031C  72 0E             still in directory
+	CALL	CHKHDS			;031E  E8 EB 00          hashed? (ZF=0)
+	JNE	L0326			;0321  75 03             hashed disk: wrap to first file entry
+	JMP	FDCEND			;0323  E9 8F 00          linear: end of directory
+L0326:
+	CALL	FILERNG			;0326  E8 83 07
+	MOV	0x6F[SI],BX		;0329  89 5C 6F          0x6F := first file entry (BX from FILERNG)
+FDCSCAN:
+	LEA	DX,0x9C[SI]		;032C  8D 94 9C 00       DX=&pattern
+	CALL	GETDEA			;0330  E8 10 01          BX=&entry copy
+	MOV	AL,[BX]			;0333  8A 07             AL = entry byte 0 (user)
+	CMP	AL,=0xE5		;0335  3C E5
+	JE	FDCFREE			;0337  74 4C             free entry: special handling
+	MOV	CX,=0xF			;0339  B9 0F 00          compare 15 bytes (CL counts down)
+FDCCMP:
+	CMP	CL,=3			;033C  80 F9 03          EX byte (index 12)?
+	JE	CMPEXT			;033F  74 25
+	CMP	CL,=2			;0341  80 F9 02          S1 (13): skip
+	JE	CMPNEXT			;0344  74 38
+	CMP	CL,=1			;0346  80 F9 01          S2 (14)?
+	JE	CMPSEG1			;0349  74 0F
+	CALL	PATBYTE			;034B  E8 7B 00          AL=pattern byte&7F, AH=copy
+	JE	CMPNEXT			;034E  74 2E             '?' = wild card, skip
+	MOV	AL,[BX]			;0350  8A 07             entry byte
+	AND	AL,=0x7F		;0352  24 7F             drop attribute bit
+	CMP	AL,AH			;0354  38 E0             equals pattern?
+	JE	CMPNEXT			;0356  74 26             yes: next byte
+	JMPS	FDCNOMT			;0358  EB 64             no: next entry
+CMPSEG1:
+	XCHG	BX,DX			;035A  87 DA             S2: compare pattern and entry exactly
+	MOV	AL,[BX]			;035C  8A 07
+	XCHG	BX,DX			;035E  87 DA
+	CMP	AL,[BX]			;0360  3A 07
+	JE	CMPNEXT			;0362  74 1A             equal
+	JMPS	FDCNOMT			;0364  EB 58             differ
+CMPEXT:
+	CALL	PATBYTE			;0366  E8 60 00          EX: pattern EX '?' ...
+	JE	FDCMATCH		;0369  74 17             ... matches everything
+	CALL	GETEXM			;036B  E8 BB 07          AL = EXM
+	NOT	AL			;036E  F6 D0             ~EXM
+	PUSH	CX			;0370  51                keep CX,AX
+	PUSH	AX			;0371  50
+	AND	AL,AH			;0372  20 E0             AL = pattern EX & ~EXM
+	MOV	CL,AL			;0374  88 C1             CL = that
+	POP	AX			;0376  58
+	AND	AL,[BX]			;0377  22 07             entry EX & ~EXM
+	CMP	AL,CL			;0379  38 C8             same extent group?
+	POP	CX			;037B  59
+	JNE	FDCNOMT			;037C  75 40             no: next entry
+CMPNEXT:
+	INC	DX			;037E  42                next byte pair
+	INC	BX			;037F  43
+	LOOP	FDCCMP			;0380  E2 BA             loop 15 bytes
+FDCMATCH:
+	XOR	AL,AL			;0382  30 C0             all matched: AL=0
+	RET				;0384  C3
+FDCFREE:
+	MOV	AL,0xF[BX]		;0385  8A 47 0F          RC of free entry
+	CMP	AL,=0xE6		;0388  3C E6             0xE6 or more = label/ALV entry
+	JAE	FDCNOMT			;038A  73 32             skip it
+	MOV	AL,0x9C[SI]		;038C  8A 84 9C 00       pattern user
+	SUB	AL,=0xE5		;0390  2C E5             =0xE5? (searching for free)
+	JE	L03D5			;0392  74 41             yes: return AL=0
+	MOV	AX,0x73[SI]		;0394  8B 44 73          remember first free slot
+	CMP	AX,=-1			;0397  3D FF FF
+	JNE	FDCSKIP			;039A  75 06
+	MOV	AX,0x6F[SI]		;039C  8B 44 6F
+	MOV	0x73[SI],AX		;039F  89 44 73
+FDCSKIP:
+	TEST	BYTE 0x88[SI],=8	;03A2  F6 84 88 00 08    never-used area ends scan?
+	JE	FDCNOMT			;03A7  74 15             no
+	MOV	CX,=0xF			;03A9  B9 0F 00          15 bytes after user byte
+CHKALE5:
+	INC	BX			;03AC  43
+	MOV	AL,[BX]			;03AD  8A 07
+	CMP	AL,=0xE5		;03AF  3C E5             all 0xE5?
+	JNE	FDCNOMT			;03B1  75 0B             no -> keep scanning
+	LOOP	CHKALE5			;03B3  E2 F7             yes: end of directory
+FDCEND:
+	MOV	AL,=0xFF		;03B5  B0 FF             not found:
+	MOV	0x6F[SI],AL		;03B7  88 44 6F          0x6F := -1
+	MOV	0x70[SI],AL		;03BA  88 44 70
+	RET				;03BD  C3
+FDCNOMT:
+	MOV	AL,0x9C[SI]		;03BE  8A 84 9C 00       pattern user byte
+	SUB	AL,=0x3F		;03C2  2C 3F
+	JE	L03D5			;03C4  74 0F             '?' (any user): accept
+	JMP	FNDDEC			;03C6  E9 42 FF          else next entry
+PATBYTE:
+	XCHG	BX,DX			;03C9  87 DA             AL = pattern byte & 7F
+	MOV	AL,[BX]			;03CB  8A 07
+	XCHG	BX,DX			;03CD  87 DA
+	AND	AL,=0x7F		;03CF  24 7F
+	MOV	AH,AL			;03D1  88 C4
+	CMP	AL,=0x3F		;03D3  3C 3F             '?' ?
+L03D5:
+	RET				;03D5  C3
+
+;------------------------------------------------------------------------------
+;  SETREM - set the number of entries left to scan (0x71[SI]) = file-entry
+;  count (FILERNG, labelled disks) or whole directory (DIRTOT).
+;------------------------------------------------------------------------------
+SETREM:
+	CALL	GETDLS			;03D6  E8 05 06          label state
+	PUSH	AX			;03D9  50
+	CALL	DIRTOT			;03DA  E8 E8 06          DX = total entries
+	POP	AX			;03DD  58
+	TEST	AL,AL			;03DE  84 C0             labelled disk?
+	JE	L03ED			;03E0  74 0B
+	MOV	AL,0x9C[SI]		;03E2  8A 84 9C 00       pattern user
+	CMP	AL,=0x3F		;03E6  3C 3F             '?' = whole directory
+	JE	L03ED			;03E8  74 03
+	CALL	FILERNG			;03EA  E8 BF 06          DX = file entry count
+L03ED:
+	MOV	0x71[SI],DX		;03ED  89 54 71          entries left to scan
+	RET				;03F0  C3
+
+;------------------------------------------------------------------------------
+;  HASHCH - hash one pattern byte: CL = byte&0x1F; AL = AL+CL+carry; HASHACC
+;  = (HASHACC+CL)*2. BX = pointer to byte.
+;------------------------------------------------------------------------------
+HASHCH:
+	PUSH	AX			;03F1  50
+	MOV	AL,[BX]			;03F2  8A 07
+	AND	AL,=0x1F		;03F4  24 1F             low 5 bits of byte
+	MOV	CL,AL			;03F6  88 C1
+	POP	AX			;03F8  58
+	ADD	AL,CL			;03F9  00 C8             sum with carry wrap
+	ADC	AL,=0			;03FB  14 00
+	PUSH	BX			;03FD  53
+	MOV	BX,HASHACC		;03FE  8B 1E 10 00       hash word
+	ADD	BX,CX			;0402  01 CB             + byte
+	ADD	BX,BX			;0404  01 DB             *2
+	MOV	HASHACC,BX		;0406  89 1E 10 00       store
+	POP	BX			;040A  5B
+	RET				;040B  C3
+
+;------------------------------------------------------------------------------
+;  CHKHDS - choose linear or hashed look-up.
+;  Sets 0x88[SI] bit 3 first. EXIT ZF=1: linear (label state 0 or 1, or wild
+;  card in name/type via CQMCOM, or user byte '?'; bit 3 cleared in the
+;  wild-card/'?' case on hashed disks); ZF=0: hashed (bit 3 set).
+;------------------------------------------------------------------------------
+CHKHDS::
+	OR	BYTE 0x88[SI],=8	;040C  80 8C 88 00 08    assume 'stop at all-0xE5' scan
+	CALL	GETDLS			;0411  E8 CA 05          AL = label state
+	DEC	AL			;0414  FE C8             1 = linear
+	JE	CHDRET			;0416  74 2A
+	INC	AL			;0418  FE C0             restore AL
+	JE	CHDRET			;041A  74 26             0 = no label, linear
+	AND	BYTE 0x88[SI],=0xF7	;041C  80 A4 88 00 F7    hashed disk: clear flag again
+	LEA	BX,0x9C[SI]		;0421  8D 9C 9C 00       BX=&pattern
+	MOV	AL,[BX]			;0425  8A 07             user '?'
+	CMP	AL,=0x3F		;0427  3C 3F
+	JE	CHDRET			;0429  74 17             yes: linear scan
+	INC	BX			;042B  43                BX=&name
+	MOV	AX,DS			;042C  8C D8             ES=DS
+	MOV	ES,AX			;042E  8E C0
+	CALL	CQMCOM#			;0430  E8 00 00          any '?' in name/type?
+	JE	CHDRET			;0433  74 0D             yes: linear scan
+	MOV	AL,[BX]			;0435  8A 07
+	AND	AL,=0x7F		;0437  24 7F
+	CMP	AL,=0x3F		;0439  3C 3F
+	JE	CHDRET			;043B  74 05
+	OR	BYTE 0x88[SI],=8	;043D  80 8C 88 00 08    plain name on hashed disk: ZF=0
+CHDRET:
+	RET				;0442  C3
+
+;------------------------------------------------------------------------------
+;  GETDEA - read the current directory entry (0x6F[SI]) into the work area
+;  0xBD[SI].
+;  Request: BUFMGR code 2 (return buffer address), record = entry/4, flag
+;  0x2F bit 6 (directory-relative). The 32-byte entry (entry&3)*32 in the
+;  buffer is copied to 0xBD[SI]. EXIT BX=&0xBD[SI]; CX,DX preserved.
+;------------------------------------------------------------------------------
+GETDEA::
+	PUSH	CX			;0443  51
+	PUSH	DX			;0444  52
+	CALL	DIRREQ			;0445  E8 18 00          set up directory read
+	CALL	BUFMGR#			;0448  E8 00 00          fetch record
+	JMPS	GDXFER			;044B  EB 08
+
+;------------------------------------------------------------------------------
+;  GETDEN - as GETDEA but BUFMGN (no 'dispatch if required') variant.
+;------------------------------------------------------------------------------
+GETDEN::
+	PUSH	CX			;044D  51
+	PUSH	DX			;044E  52
+	CALL	DIRREQ			;044F  E8 0E 00
+	CALL	BUFMGN#			;0452  E8 00 00          fetch record (no dispatch)
+GDXFER:
+	CALL	DIRADDR			;0455  E8 32 00          BX=slot, DX=work, CX=32
+	PUSH	DX			;0458  52                keep DX (work)
+	CALL	LDIR#			;0459  E8 00 00          copy entry to work area
+	POP	BX			;045C  5B                BX = work entry
+	POP	DX			;045D  5A
+	POP	CX			;045E  59
+	RET				;045F  C3
+
+;------------------------------------------------------------------------------
+;  DIRREQ - set up BUFMGR packet for a directory read: 0x2F bit 6 set/bit 7
+;  clear, 0x26=2, record = 0x6F[SI]>>2 into 0x28..0x2A; falls into SETREQ.
+;------------------------------------------------------------------------------
+DIRREQ:
+	OR	BYTE 0x2F[SI],=0x40	;0460  80 4C 2F 40       directory-relative address
+	AND	BYTE 0x2F[SI],=0x7F	;0464  80 64 2F 7F
+	MOV	BYTE 0x26[SI],=2	;0468  C6 44 26 02       request 2: return buffer address
+	MOV	BX,0x6F[SI]		;046C  8B 5C 6F          entry number
+	SHR	BX,=1			;046F  D1 EB             /4: 4 entries per record
+	SHR	BX,=1			;0471  D1 EB
+	MOV	DX,BX			;0473  89 DA             record number lo/hi
+	XOR	AL,AL			;0475  30 C0             record hi byte 0
+	JMP	SETREQ			;0477  E9 45 02          store address, return
+
+;------------------------------------------------------------------------------
+;  WRITDE - write back the directory entry work copy.
+;  Copies 0xBD[SI] (32 bytes) to its slot in the directory buffer (0x2B/0x2D
+;  + 32*(0x6F&3), left by the last GETDEx) then BUFMGR request 3 (mark
+;  dirty). Tail-jumps to BUFMGR.
+;------------------------------------------------------------------------------
+WRITDE::
+	CALL	DIRADDR			;047A  E8 0D 00          compute slot / work addresses
+	XCHG	BX,DX			;047D  87 DA             BX = work copy, DX = buffer slot
+	XCHG	AX,BP			;047F  95                AX = DS, BP = buffer segment
+	CALL	LDIR#			;0480  E8 00 00          copy work entry into buffer
+	MOV	BYTE 0x26[SI],=3	;0483  C6 44 26 03       request 3: write, no copy
+	JMP	BUFMGR#			;0487  E9 00 00          mark buffer dirty
+
+;------------------------------------------------------------------------------
+;  DIRADDR - registers for copying a directory entry: BX = buffer slot
+;  (0x2B[SI] + 32*(0x6F&3)), DX=&0xBD[SI], AX=0x2D[SI] (buffer segment),
+;  BP=DS, CX=32.
+;------------------------------------------------------------------------------
+DIRADDR:
+	MOV	BL,0x6F[SI]		;048A  8A 5C 6F          entry mod 4
+	AND	BL,=3			;048D  80 E3 03
+	MOV	BH,=0			;0490  B7 00
+	MOV	CL,=5			;0492  B1 05             x32
+	SHL	BX,CL			;0494  D3 E3
+	ADD	BX,0x2B[SI]		;0496  03 5C 2B          + buffer offset
+	LEA	DX,0xBD[SI]		;0499  8D 94 BD 00       DX = work area
+	MOV	AX,0x2D[SI]		;049D  8B 44 2D          buffer segment
+	MOV	BP,DS			;04A0  8C DD             BP = DS
+	MOV	CX,=0x20		;04A2  B9 20 00          32 bytes
+	RET				;04A5  C3
+
+;------------------------------------------------------------------------------
+;  RDREC - read current record (C-functions 20/33 core).
+;  EXIT AL=0: record transferred to the DMA address (0x6A/0x6C[SI]); AL=1:
+;  EOF or unallocated block. Uses RDRECC then BUFMGR request 0 with
+;  L06A8/FLOADC setting packet DMA and record address.
+;------------------------------------------------------------------------------
+RDREC::
+	CALL	RDRECC			;04A6  E8 11 00          validate record (CR<RC, block allocated)
+	TEST	AL,AL			;04A9  84 C0
+	JNE	RDRET			;04AB  75 0C             AL<>0 -> EOF
+	CALL	SETDMA			;04AD  E8 F8 01          packet DMA + record address
+	MOV	BYTE 0x26[SI],=0	;04B0  C6 44 26 00       request 0: read record to DMA
+	CALL	BUFMGR#			;04B4  E8 00 00          transfer through the buffer manager
+	XOR	AL,AL			;04B7  30 C0             AL=0 ok
+RDRET:
+	RET				;04B9  C3
+
+;------------------------------------------------------------------------------
+;  RDRECC - can the current record be read? Checks CR < RC and that GETBLK
+;  finds an allocated block (block 0 is legal only for the first block of a
+;  special file). EXIT AL=0 ok (DX=block), AL=1 EOF.
+;------------------------------------------------------------------------------
+RDRECC::
+	CALL	GETCRA#			;04BA  E8 00 00          ES:BX=&CR
+	ES MOV	AL,[BX]			;04BD  26 8A 07          AL=current record
+	CALL	GETRCA#			;04C0  E8 00 00          ES:BX=&RC
+	ES CMP	AL,[BX]			;04C3  26 3A 07          CR >= RC?
+	JAE	RDEOF			;04C6  73 0A             yes: end of file
+	CALL	GETBLK			;04C8  E8 1F 02          DX=block of current record
+	JNE	RDOK			;04CB  75 0D             allocated -> ok
+	CALL	CKSPFN			;04CD  E8 64 03          special file?
+	JE	RDSPEC			;04D0  74 03             yes
+RDEOF:
+	MOV	AL,=1			;04D2  B0 01             AL=1 EOF code
+	RET				;04D4  C3
+RDSPEC:
+	CALL	SPCBLK0			;04D5  E8 40 03          block 0 legal only as first special block
+	JNE	RDEOF			;04D8  75 F8             no -> EOF
+RDOK:
+	XOR	AL,AL			;04DA  30 C0             AL=0 ok
+	RET				;04DC  C3
+
+;------------------------------------------------------------------------------
+;  WRREC - write the current record from the DMA address.
+;  WRRECC ensures block allocation (and RO checks); then the new-block table
+;  NBLKTAB is searched for the target record address: a hit means a
+;  first/sequential write into a just-allocated block (flag 0x2F bit 7: no
+;  pre-read; entry advanced or removed). BUFMGR request 1 writes it. S1 bit 6
+;  is set (file modified). If CR >= RC then RC := CR+1 (file grew); and
+;  UPDAFP refreshes other FCB copies when a block was allocated (0x89 bit 3)
+;  or RC grew; S1 bit 7 (dirty) set when UPDAFP succeeds.
+;  EXIT: AL=0 ok, AL=2 disk full / RO / error.
+;------------------------------------------------------------------------------
+WRREC::
+	CALL	WRRECC			;04DD  E8 AF 00          prepare block (allocate if needed)
+	TEST	AL,AL			;04E0  84 C0
+	JE	WRFIND			;04E2  74 01
+	RET				;04E4  C3
+WRFIND:
+	CALL	SETDMA			;04E5  E8 C0 01          packet DMA + record address
+	MOV	DX,&NBLKTAB		;04E8  BA 12 00          DX=&NBLKTAB entry 0 drive byte
+	MOV	CX,=8			;04EB  B9 08 00          8 entries
+NBTLOOP:
+	MOV	AL,0x27[SI]		;04EE  8A 44 27          AL = request drive
+	CALL	GETXDR#			;04F1  E8 00 00          -> physical drive index
+	MOV	AH,AL			;04F4  88 C4             AH = it
+	MOV	BX,DX			;04F6  89 D3             BX=&entry
+	MOV	AL,[BX]			;04F8  8A 07             AL=entry drive
+	MOV	DX,BX			;04FA  89 DA
+	CMP	AL,AH			;04FC  38 E0             same drive?
+	JNE	NBTNEXT			;04FE  75 4F             no: next entry
+	PUSH	DX			;0500  52                save entry pointer
+	LEA	BX,0x2B[SI]		;0501  8D 5C 2B          BX=&packet record address+3
+	MOV	AH,=3			;0504  B4 03             3 address bytes (hi,mid,lo)
+NBTCMP:
+	INC	DX			;0506  42                entry byte offset +1..
+	DEC	BX			;0507  4B
+	XCHG	BX,DX			;0508  87 DA
+	MOV	AL,[BX]			;050A  8A 07             packet byte (from top)
+	XCHG	BX,DX			;050C  87 DA
+	CMP	AL,[BX]			;050E  3A 07             compare with entry byte
+	JNE	NBTMISS			;0510  75 1F             differs
+	DEC	AH			;0512  FE CC
+	JNE	NBTCMP			;0514  75 F0             all three equal?
+	OR	BYTE 0x2F[SI],=0x80	;0516  80 4C 2F 80       hit: block still virgin, no pre-read
+	POP	BX			;051A  5B                BX=&entry
+	ADD	BX,=3			;051B  83 C3 03          BX=&entry lo address
+	INC	BYTE [BX]		;051E  FE 07             next expected record := +1
+	CALL	GETBLM			;0520  E8 25 06          AL = BLM
+	AND	AL,[BX]			;0523  22 07             lo & BLM
+	JNE	WRDATA			;0525  75 2D             nonzero: block not yet full, keep entry
+	SUB	BX,=3			;0527  83 EB 03          block full: remove entry
+	XCHG	BX,DX			;052A  87 DA
+NBTDEL:
+	CALL	NBTREM			;052C  E8 5E 01          delete entry
+	JMPS	WRDATA			;052F  EB 23
+NBTMISS:
+	DEC	AH			;0531  FE CC             mismatch: was it the low byte?
+	JNE	NBTPOP			;0533  75 17             no -> next entry
+	PUSH	CX			;0535  51
+	CALL	GETBLM			;0536  E8 0F 06          AL = ~BLM
+	NOT	AL			;0539  F6 D0
+	MOV	CL,AL			;053B  88 C1             packet lo & ~BLM
+	AND	AL,[BX]			;053D  22 07
+	MOV	CH,AL			;053F  88 C5
+	XCHG	BX,DX			;0541  87 DA
+	MOV	AL,[BX]			;0543  8A 07             entry lo
+	XCHG	BX,DX			;0545  87 DA
+	AND	AL,CL			;0547  20 C8             & ~BLM
+	CMP	AL,CH			;0549  38 E8             same block as entry?
+	POP	CX			;054B  59
+NBTPOP:
+	POP	DX			;054C  5A                restore entry pointer
+	JE	NBTDEL			;054D  74 DD             yes: block written non-sequentially, drop entry
+NBTNEXT:
+	ADD	DX,=4			;054F  83 C2 04          next entry
+	LOOP	NBTLOOP			;0552  E2 9A
+WRDATA:
+	MOV	BYTE 0x26[SI],=1	;0554  C6 44 26 01       request 1: write record from DMA
+	CALL	BUFMGR#			;0558  E8 00 00          write through the buffer manager
+	CALL	GETS1A#			;055B  E8 00 00          ES:BX=&S1
+	ES OR	BYTE [BX],=0x40		;055E  26 80 0F 40       S1 bit 6 := 1 (file written)
+	CALL	GETCRA#			;0562  E8 00 00          AL = CR
+	ES MOV	AL,[BX]			;0565  26 8A 07
+	CALL	GETRCA#			;0568  E8 00 00          CR < RC?
+	ES CMP	AL,[BX]			;056B  26 3A 07
+	JB	WRNEWBK			;056E  72 07
+	INC	AL			;0570  FE C0             no: file grows: RC := CR+1
+	ES MOV	[BX],AL			;0572  26 88 07
+	JMPS	WRUPDFP			;0575  EB 07
+WRNEWBK:
+	TEST	BYTE 0x89[SI],=8	;0577  F6 84 89 00 08    new block allocated this call?
+	JE	WRRET			;057C  74 0E             no
+WRUPDFP:
+	CALL	UPDAFP#			;057E  E8 00 00          update other FCB copies
+	TEST	AL,AL			;0581  84 C0             error -> not dirty
+	JNE	WRRET			;0583  75 07
+	CALL	GETS1A#			;0585  E8 00 00          ES:BX=&S1
+	ES OR	BYTE [BX],=0x80		;0588  26 80 0F 80       S1 bit 7 := 1 (dirty)
+WRRET:
+	XOR	AL,AL			;058C  30 C0             AL=0 ok
+	RET				;058E  C3
+
+;------------------------------------------------------------------------------
+;  WRRECC - prepare current record for writing.
+;  Checks FCB RO (CKFRO), drive RO (CKDRO), write permission (CKFCBW,
+;  FILLOK). If the current record's block exists nothing more is done.
+;  Otherwise (not for special files) a free block is allocated: CHKALV,
+;  search the ALV for a clear bit starting at the block following the
+;  previous map entry (goodness heuristic: allocate near previous block),
+;  wrapping once to the start; the block number is stored in the FCB map (1
+;  or 2 bytes), its ALV bit set (SETBIT) and an entry recorded in NBLKTAB
+;  (flag 0x89 bit 3 := 1).
+;  EXIT AL=0 ok, AL=2 disk full / RO.
+;------------------------------------------------------------------------------
+WRRECC::
+	MOV	BX,0x55[SI]		;058F  8B 5C 55          BX=FCB
+	MOV	ES,0x5D[SI]		;0592  8E 44 5D          ES=FCB segment
+	CALL	CKFRO			;0595  E8 AE 04          file read-only?
+	JNE	WRFULL			;0598  75 7B             yes -> AL=2
+	CALL	CKDRO			;059A  E8 95 04          drive read-only?
+	JB	WRFULL			;059D  72 76             yes -> AL=2
+	CALL	CKFCBW#			;059F  E8 00 00          write permission (locks)?
+	TEST	AL,AL			;05A2  84 C0
+	JNE	WRFULL			;05A4  75 6F             no -> AL=2
+	AND	BYTE 0x89[SI],=0xF7	;05A6  80 A4 89 00 F7    flag 0x89 bit 3 := 0 (no new block yet)
+	CALL	GETBLK			;05AB  E8 3C 01          block of current record
+	JE	WRCKSPC			;05AE  74 03             allocated: done
+	JMP	WROK			;05B0  E9 BB 00
+WRCKSPC:
+	CALL	CKSPFN			;05B3  E8 7E 02          special file?
+	JNE	WRALLOC			;05B6  75 08             no: allocate
+	CALL	SPCBLK0			;05B8  E8 5D 02          special: block 0 legal?
+	JNE	WRFULL			;05BB  75 58
+	JMP	WROK			;05BD  E9 AE 00
+WRALLOC:
+	PUSH	BX			;05C0  53                save &map slot
+	PUSH	CX			;05C1  51                save map index
+	CALL	CHKALV			;05C2  E8 C7 02          make sure label+ALV exist
+	POP	CX			;05C5  59
+	JB	ALFAIL			;05C6  72 4C             fail -> AL=2
+	MOV	DX,=0			;05C8  BA 00 00          search from block 0 if first slot
+	TEST	CX,CX			;05CB  85 C9
+	JE	WRSTART			;05CD  74 04
+	DEC	CX			;05CF  49                previous map slot
+	CALL	MAPENT			;05D0  E8 35 01          DX = previous block number
+WRSTART:
+	MOV	BX,0x11[SI]		;05D3  8B 5C 11          BX = last block number
+	DEC	BX			;05D6  4B
+	PUSH	BX			;05D7  53                saved as range end
+	CMP	BX,DX			;05D8  39 D3             previous block beyond end?
+	JAE	WRRANGE			;05DA  73 03
+	MOV	DX,=0			;05DC  BA 00 00          DX := 0
+WRRANGE:
+	POP	BX			;05DF  5B
+ALSCAN:
+	PUSH	DX			;05E0  52                DX=start block
+	MOV	CX,=3			;05E1  B9 03 00          3 shifts: /8
+ALSHFT:
+	SHR	DX,=1			;05E4  D1 EA             DX = start byte
+	SHR	BX,=1			;05E6  D1 EB             BX = end byte
+	LOOP	ALSHFT			;05E8  E2 FA
+	SUB	BX,DX			;05EA  29 D3             BX = last-first byte
+	INC	BX			;05EC  43                +1 = bytes to scan
+	MOV	CX,BX			;05ED  89 D9             CX = scan length
+	MOV	BX,DX			;05EF  89 D3             BX = first byte index
+	POP	DX			;05F1  5A                DX = start block
+	PUSH	DX			;05F2  52
+	PUSH	BX			;05F3  53
+	PUSH	CX			;05F4  51
+	CALL	GETABA			;05F5  E8 B9 01          locate ALV byte of block DX
+	POP	CX			;05F8  59
+ALBYTE:
+	MOV	AL,[BX]			;05F9  8A 07             ALV byte
+	INC	AL			;05FB  FE C0             0xFF = all 8 blocks used?
+	JNE	ALFOUND			;05FD  75 19             no: free block here
+	MOV	BP,SP			;05FF  89 E5             yes: bump byte counter on stack
+	INC	WORD 0[BP]		;0601  FF 46 00
+	CALL	GETNAB			;0604  E8 4D 04          next ALV byte
+	JNE	ALBYTE			;0607  75 F0             more bytes?
+	POP	BX			;0609  5B                range exhausted: end of range
+	POP	DX			;060A  5A
+	MOV	BX,DX			;060B  89 D3             BX := start for wrap pass
+	MOV	DX,=0			;060D  BA 00 00          DX := 0 (scan 0..start)
+	TEST	BX,BX			;0610  85 DB             nothing before start?
+	JNE	ALSCAN			;0612  75 CC             no: second pass
+ALFAIL:
+	POP	BX			;0614  5B                drop saved map slot
+WRFULL:
+	MOV	AL,=2			;0615  B0 02             AL=2 disk full
+	RET				;0617  C3
+ALFOUND:
+	DEC	AL			;0618  FE C8             AL = byte with a zero bit
+	POP	BX			;061A  5B
+	POP	DX			;061B  5A
+	ADD	BX,BX			;061C  01 DB             byte index * 8
+	ADD	BX,BX			;061E  01 DB
+	ADD	BX,BX			;0620  01 DB
+	MOV	DX,BX			;0622  89 DA             DX = first block of byte
+ALBIT:
+	RCR	AL,=1			;0624  D0 D8             find first clear bit
+	JAE	ALSTORE			;0626  73 03             clear bit found
+	INC	DX			;0628  42                next block
+	JMPS	ALBIT			;0629  EB F9
+ALSTORE:
+	POP	BX			;062B  5B                BX=&map slot
+	MOV	ES,0x5D[SI]		;062C  8E 44 5D          ES=FCB seg
+	CALL	GETMMB			;062F  E8 25 05          2-byte block numbers?
+	JE	ALMAP			;0632  74 04             no
+	ES MOV	[BX],DH			;0634  26 88 37          high byte
+	DEC	BX			;0637  4B
+ALMAP:
+	ES MOV	[BX],DL			;0638  26 88 17          low byte of new block number
+	CALL	SETBIT			;063B  E8 3B 01          set ALV bit (SETBIT)
+	PUSH	DX			;063E  52                keep block no.
+	MOV	BX,&D002D		;063F  BB 2D 00          shift table up by one entry:
+	MOV	DX,&D0031		;0642  BA 31 00
+	MOV	CX,=0x1C		;0645  B9 1C 00          7 entries * 4 = 0x1C
+	MOV	AX,DS			;0648  8C D8
+	MOV	BP,DS			;064A  8C DD
+	CALL	LDDR#			;064C  E8 00 00          insert at front (oldest drops)
+	MOV	AL,0x27[SI]		;064F  8A 44 27          drive
+	CALL	GETXDR#			;0652  E8 00 00          -> physical index
+	MOV	NBLKTAB,AL		;0655  A2 12 00          entry 0 drive
+	POP	DX			;0658  5A                block no.
+	PUSH	DX			;0659  52
+	CALL	BLKADR			;065A  E8 6C 00          AL:DH:DL = record address of block
+	MOV	BX,&D0013		;065D  BB 13 00          &entry 0 hi byte
+	MOV	[BX],AL			;0660  88 07             store hi, mid, lo
+	INC	BX			;0662  43
+	MOV	[BX],DH			;0663  88 37
+	INC	BX			;0665  43
+	MOV	[BX],DL			;0666  88 17
+	OR	BYTE 0x89[SI],=8	;0668  80 8C 89 00 08    flag: new block allocated
+	POP	DX			;066D  5A
+WROK:
+	XOR	AL,AL			;066E  30 C0             AL=0 ok
+	RET				;0670  C3
+
+;------------------------------------------------------------------------------
+;  CLROTE - purge NBLKTAB entries of one drive (CL = physical drive index as
+;  stored): each match is deleted with NBTREM (table shifted down).
+;------------------------------------------------------------------------------
+CLROTE::
+	MOV	DX,&NBLKTAB		;0671  BA 12 00          DX=&entry 0
+	MOV	CH,=8			;0674  B5 08             8 entries
+CLRLOOP:
+	MOV	BX,DX			;0676  89 D3             BX=&entry
+	CMP	CL,[BX]			;0678  3A 0F             drive match?
+	JNE	CLRNEXT			;067A  75 09             no
+	PUSH	CX			;067C  51
+	PUSH	DX			;067D  52
+	CALL	NBTREM			;067E  E8 0C 00          remove, entries shift down
+	POP	DX			;0681  5A
+	POP	CX			;0682  59
+	JMPS	CLRCONT			;0683  EB 03
+CLRNEXT:
+	ADD	DX,=4			;0685  83 C2 04          next entry
+CLRCONT:
+	DEC	CH			;0688  FE CD
+	JNE	CLRLOOP			;068A  75 EA
+	RET				;068C  C3
+
+;------------------------------------------------------------------------------
+;  NBTREM - delete NBLKTAB entry at DX by moving the following entries down 4
+;  bytes (LDIR) and marking the last entry's drive 0xFF.
+;------------------------------------------------------------------------------
+NBTREM:
+	MOV	BX,&NBLKEND		;068D  BB 2E 00          BX=&last entry
+	SUB	BX,DX			;0690  29 D3             bytes to move
+	MOV	CX,BX			;0692  89 D9             CX = count
+	MOV	BX,=4			;0694  BB 04 00
+	ADD	BX,DX			;0697  01 D3             BX=&next entry
+	JCXZ	NBTMARK			;0699  E3 07             nothing to move?
+	MOV	AX,DS			;069B  8C D8
+	MOV	BP,DS			;069D  8C DD
+	CALL	LDIR#			;069F  E8 00 00          close the gap
+NBTMARK:
+	XCHG	BX,DX			;06A2  87 DA             BX=&last entry
+	MOV	BYTE [BX],=0xFF		;06A4  C6 07 FF          mark unused
+	RET				;06A7  C3
+
+;------------------------------------------------------------------------------
+;  SETDMA - copy the process DMA address (0x6A/0x6C[SI]) into the packet
+;  buffer pointer 0x2B/0x2D and clear 0x2F bit 7; falls into FLOADC.
+;------------------------------------------------------------------------------
+SETDMA:
+	MOV	AX,0x6A[SI]		;06A8  8B 44 6A          process DMA offset
+	MOV	0x2B[SI],AX		;06AB  89 44 2B          -> packet
+	MOV	AX,0x6C[SI]		;06AE  8B 44 6C          DMA segment
+	MOV	0x2D[SI],AX		;06B1  89 44 2D          -> packet
+	AND	BYTE 0x2F[SI],=0x7F	;06B4  80 64 2F 7F       data transfer, not directory
+
+;------------------------------------------------------------------------------
+;  FLOADC - set packet record address for the current FCB record: BLKADR
+;  (24-bit record address from block no. DX and CR&BLM) -> 0x28..0x2A; clears
+;  0x2F bit 6 (data area, not directory).
+;------------------------------------------------------------------------------
+FLOADC::
+	CALL	BLKADR			;06B8  E8 0E 00          AL:DH:DL = record address
+	AND	BYTE 0x2F[SI],=0xBF	;06BB  80 64 2F BF       flag 0x2F bit 6 := 0 (file area)
+SETREQ:
+	MOV	0x28[SI],DL		;06BF  88 54 28          lo
+	MOV	0x29[SI],DH		;06C2  88 74 29          mid
+	MOV	0x2A[SI],AL		;06C5  88 44 2A          hi
+	RET				;06C8  C3
+
+;------------------------------------------------------------------------------
+;  BLKADR - convert block number DX to a 24-bit record address AL:DH:DL =
+;  (block << BSH) | (CR & BLM). Shifts the block number left BSH bits, then
+;  ORs in the record offset inside the block.
+;------------------------------------------------------------------------------
+BLKADR:
+	MOV	BX,DX			;06C9  89 D3             BX = block number
+	CALL	GETABS#			;06CB  E8 00 00          AL = BSH
+	MOV	CL,AL			;06CE  88 C1             shift count
+	MOV	CH,=0			;06D0  B5 00
+	XOR	AL,AL			;06D2  30 C0             hi byte
+BLKSHL:
+	ADD	BX,BX			;06D4  01 DB             block << BSH, hi in AL
+	ADC	AL,AL			;06D6  10 C0
+	LOOP	BLKSHL			;06D8  E2 FA
+	PUSH	AX			;06DA  50
+	PUSH	BX			;06DB  53
+	CALL	GETBLM			;06DC  E8 69 04          BLM
+	CALL	GETCRA#			;06DF  E8 00 00          ES:BX=&CR
+	ES AND	AL,[BX]			;06E2  26 22 07          CR & BLM
+	POP	DX			;06E5  5A                + record offset in block
+	OR	DL,AL			;06E6  08 C2             DL |= offset
+	POP	AX			;06E8  58                AL = hi
+	RET				;06E9  C3
+
+;------------------------------------------------------------------------------
+;  GETBLK - find the disk block holding the FCB's current record.
+;  CX = ((EX & EXM) * 128 + CR) >> BSH = index into the FCB map; DX = map
+;  entry (1 or 2 bytes). EXIT ZF=1 (AL=0) if the entry is 0 (not allocated).
+;  L0708 (MAPENT) is the shared tail that reads map[CX].
+;------------------------------------------------------------------------------
+GETBLK::
+	CALL	GETCRA#			;06EA  E8 00 00          ES:BX=&CR
+	ES MOV	CL,[BX]			;06ED  26 8A 0F          CL = CR
+	ADD	CL,CL			;06F0  00 C9             CR*2
+	CALL	GETFXA#			;06F2  E8 00 00          EX
+	CALL	GETEXM			;06F5  E8 31 04          EXM
+	ES AND	AL,[BX]			;06F8  26 22 07          EX & EXM
+	MOV	CH,AL			;06FB  88 C5             CH = extent part
+	CALL	GETABS#			;06FD  E8 00 00          BSH
+	INC	AL			;0700  FE C0             +1
+GBSHIFT:
+	SHR	CX,=1			;0702  D1 E9             CX = (EX&EXM:CR*2) >> (BSH+1) = map index
+	DEC	AL			;0704  FE C8
+	JNE	GBSHIFT			;0706  75 FA
+MAPENT:
+	MOV	BX,0x55[SI]		;0708  8B 5C 55          BX=FCB
+	MOV	ES,0x5D[SI]		;070B  8E 44 5D
+	ADD	BX,=0x10		;070E  83 C3 10          BX=&map
+	ADD	BX,CX			;0711  01 CB             + index
+	CALL	GETMMB			;0713  E8 41 04          2-byte numbers?
+	JE	MAPRD			;0716  74 04             no
+	PUSHF				;0718  9C
+	ADD	BX,CX			;0719  01 CB             index twice
+	POPF				;071B  9D
+MAPRD:
+	ES MOV	DL,[BX]			;071C  26 8A 17          DL = block lo
+	MOV	DH,=0			;071F  B6 00
+	JE	MAPEND			;0721  74 04             1-byte: done
+	INC	BX			;0723  43                DH = block hi
+	ES MOV	DH,[BX]			;0724  26 8A 37
+MAPEND:
+	MOV	AL,DH			;0727  88 F0             nonzero?
+	OR	AL,DL			;0729  08 D0             AL = DH|DL (ZF=1 unallocated)
+	RET				;072B  C3
+
+;------------------------------------------------------------------------------
+;  SELFCB - select the FCB's drive and note f5/f6 attributes.
+;  0x8A[SI] bit 0 := f5 (FCB+5 bit 7), bit 1 := f6 (FCB+6 bit 7): the file
+;  open mode bits (Programmer's Guide p2-11). Drive from FCB byte 0 via GETFD
+;  (0/'?' = current drive 0x69[SI]); falls into SELSET.
+;------------------------------------------------------------------------------
+SELFCB::
+	AND	BYTE 0x8A[SI],=0xFC	;072C  80 A4 8A 00 FC    clear f5/f6 flags
+	CALL	GETF5A#			;0731  E8 00 00          f5 attribute?
+	JE	SELF6			;0734  74 05
+	OR	BYTE 0x8A[SI],=1	;0736  80 8C 8A 00 01    bit 0 := f5
+SELF6:
+	ES TEST	BYTE 1[BX],=0x80	;073B  26 F6 47 01 80    f6 attribute (FCB+6)?
+	JE	SELFD			;0740  74 05
+	OR	BYTE 0x8A[SI],=2	;0742  80 8C 8A 00 02    bit 1 := f6
+SELFD:
+	CALL	GETFD#			;0747  E8 00 00          AL = FCB drive
+	JMPS	SELSET			;074A  EB 03
+
+;------------------------------------------------------------------------------
+;  SELDSK - select drive = caller DL (0x55[SI]); SELSET stores it in
+;  0x27[SI], checks CKDRVL (drive locked by another process?). If locked:
+;  0[SI]=2, DSKERR(AL=drive, DX=-1) loop (AL=0 retry select, FF abort via
+;  ERRXIT, else ask again). On success tail-jumps to SELDRV with AL=drive.
+;------------------------------------------------------------------------------
+SELDSK::
+	MOV	AL,0x55[SI]		;074C  8A 44 55          AL = caller DL
+SELSET:
+	MOV	0x27[SI],AL		;074F  88 44 27          request drive
+SELCHK:
+	MOV	AL,0x27[SI]		;0752  8A 44 27          drive locked by other process?
+	CALL	CKDRVL#			;0755  E8 00 00          Check whether drive AL is locked by another process (T-function 25); AL=0 ok
+	TEST	AL,AL			;0758  84 C0             no
+	JE	SELOK			;075A  74 17
+	MOV	BYTE [SI],=2		;075C  C6 04 02          error code 2
+SELERR:
+	MOV	AL,0x27[SI]		;075F  8A 44 27          AL=drive, DX=-1
+	MOV	DX,=-1			;0762  BA FF FF
+	CALL	DSKERR#			;0765  E8 00 00          disk error handler
+	TEST	AL,AL			;0768  84 C0
+	JE	SELCHK			;076A  74 E6             0 = retry selection
+	INC	AL			;076C  FE C0             FF = abort
+	JNE	SELERR			;076E  75 EF             else ask again
+	JMP	ERRXIT#			;0770  E9 00 00          abort function
+SELOK:
+	MOV	AL,0x27[SI]		;0773  8A 44 27          AL=drive
+	JMP	SELDRV#			;0776  E9 00 00          select it (DSKMGR)
+
+;------------------------------------------------------------------------------
+;  SETBIT - mark block DX allocated (set its bit in the ALV). ALVPOS finds
+;  the ALV byte (BX=&byte, AL rotated so the bit is bit 0), SETBIT ORs 1,
+;  ALVWR rotates back, stores and WRITDE. Preserves BX,CX,DX; 0x6F[SI]
+;  restored. Out-of-range block numbers are ignored.
+;------------------------------------------------------------------------------
+SETBIT:
+	PUSH	CX			;0779  51
+	PUSH	DX			;077A  52
+	PUSH	BX			;077B  53
+	CALL	ALVPOS			;077C  E8 20 00          find ALV byte
+	PUSHF				;077F  9C                remember CF (out of range)
+	OR	AL,=1			;0780  0C 01             set bit 0
+	POPF				;0782  9D
+	JB	SBRET			;0783  72 03             out of range: skip
+	CALL	ALVWR			;0785  E8 77 00          store byte + write
+SBRET:
+	POP	BX			;0788  5B
+	POP	DX			;0789  5A
+	POP	CX			;078A  59
+	RET				;078B  C3
+
+;------------------------------------------------------------------------------
+;  RESBIT - release block DX: same as SETBIT but clears the ALV bit.
+;  Preserves BX,CX,DX.
+;------------------------------------------------------------------------------
+RESBIT::
+	PUSH	CX			;078C  51
+	PUSH	DX			;078D  52
+	PUSH	BX			;078E  53
+	CALL	ALVPOS			;078F  E8 0D 00          find ALV byte
+	PUSHF				;0792  9C
+	AND	AL,=0xFE		;0793  24 FE             clear bit 0
+	POPF				;0795  9D
+	JB	L079B			;0796  72 03             out of range: skip
+	CALL	ALVWR			;0798  E8 64 00          store byte + write
+L079B:
+	POP	BX			;079B  5B
+	POP	DX			;079C  5A
+	POP	CX			;079D  59
+	RET				;079E  C3
+
+;------------------------------------------------------------------------------
+;  ALVPOS - positions on the ALV byte of block DX (CF=1 and nothing done if
+;  DX >= total blocks).
+;  Saves 0x6F[SI] on the stack under the return address (restored by ALVWR)
+;  and falls into GETABA.
+;------------------------------------------------------------------------------
+ALVPOS:
+	MOV	BX,0x11[SI]		;079F  8B 5C 11          BX = total blocks
+	DEC	BX			;07A2  4B                last valid block
+	CMP	BX,DX			;07A3  39 D3
+	JAE	ALVPOS2			;07A5  73 01
+	RET				;07A7  C3                CF=1: out of range
+ALVPOS2:
+	MOV	BX,0x6F[SI]		;07A8  8B 5C 6F          save 0x6F[SI] under the return address
+	MOV	BP,SP			;07AB  89 E5
+	XCHG	BX,0[BP]		;07AD  87 5E 00          swap with return address
+	PUSH	BX			;07B0  53
+
+;------------------------------------------------------------------------------
+;  GETABA - locate allocation-vector byte for block DX.
+;  ALV byte index = DX>>3; bit = DX&7. Each ALV directory entry carries 30
+;  data bytes (positions 1-14, 16-31) after the label entry; the loop at
+;  ALVDIV converts byte index to directory byte offset (+1 or +2 skipped
+;  bytes per 30). 0x6F[SI] := entry number, GETDEN reads it. EXIT BX=&byte in
+;  the 0xBD[SI] copy, AL = byte rotated right by bit number (bit 0 = this
+;  block), CL = rotations done, CF=0.
+;------------------------------------------------------------------------------
+GETABA::
+	MOV	CX,=3			;07B1  B9 03 00          3 low bits of block no. -> top of AL
+L07B4:
+	SHR	DX,=1			;07B4  D1 EA             DX = block/8 = byte index
+	RCR	AL,=1			;07B6  D0 D8
+	LOOP	L07B4			;07B8  E2 FA
+	PUSH	AX			;07BA  50                keep bit number
+	MOV	BX,DX			;07BB  89 D3             BX = byte index
+	MOV	CX,=0x10		;07BD  B9 10 00
+ALVDIV:
+	INC	DX			;07C0  42                DX counts skipped bytes
+	INC	BX			;07C1  43
+	INC	BX			;07C2  43
+	SUB	BX,CX			;07C3  29 CB             BX -= 14 (bytes 1-14)
+	JB	ALVENT			;07C5  72 05             in first half: done
+	INC	DX			;07C7  42                skip RC byte
+	SUB	BX,CX			;07C8  29 CB             BX -= 16 (bytes 16-31)
+	JAE	ALVDIV			;07CA  73 F4             another 30-byte entry
+ALVENT:
+	MOV	BX,=0x20		;07CC  BB 20 00          BX = 0x20 + offset (skip label entry)
+	ADD	BX,DX			;07CF  01 D3
+	PUSH	BX			;07D1  53                keep
+	MOV	CL,=5			;07D2  B1 05             /32 = entry number
+	SHR	BX,CL			;07D4  D3 EB
+	MOV	0x6F[SI],BX		;07D6  89 5C 6F          current directory entry
+	CALL	GETDEN			;07D9  E8 71 FC          read it (BX=work copy)
+	POP	DX			;07DC  5A                byte offset in entry
+	AND	DL,=0x1F		;07DD  80 E2 1F
+	MOV	DH,=0			;07E0  B6 00
+	ADD	BX,DX			;07E2  01 D3             BX=&ALV byte
+	POP	AX			;07E4  58                bit number
+	ROL	AL,=1			;07E5  D0 C0             rotate bits 7-5 down
+	ROL	AL,=1			;07E7  D0 C0
+	ROL	AL,=1			;07E9  D0 C0
+	AND	AL,=7			;07EB  24 07
+	MOV	CH,AL			;07ED  88 C5             CH = bit number
+	MOV	CL,=0			;07EF  B1 00             CL = rotation count
+	MOV	AL,[BX]			;07F1  8A 07             AL = ALV byte
+	JE	ALVRET			;07F3  74 09             bit 0: no rotation
+ALVROT:
+	ROR	AL,=1			;07F5  D0 C8             rotate wanted bit into bit 0
+	INC	CL			;07F7  FE C1
+	DEC	CH			;07F9  FE CD
+	JNE	ALVROT			;07FB  75 F8
+	CLC				;07FD  F8                CF=0 ok
+ALVRET:
+	RET				;07FE  C3
+
+;------------------------------------------------------------------------------
+;  ALVWR - undo the rotation (CL times ROL), store AL in the ALV byte,
+;  WRITDE, then restore 0x6F[SI] from the stack and return.
+;------------------------------------------------------------------------------
+ALVWR:
+	INC	CL			;07FF  FE C1             CL+1 ...
+ALVWRL:
+	DEC	CL			;0801  FE C9             rotate back CL times
+	JE	ALVWR2			;0803  74 04
+	ROL	AL,=1			;0805  D0 C0
+	JMPS	ALVWRL			;0807  EB F8
+ALVWR2:
+	MOV	[BX],AL			;0809  88 07             store byte
+	CALL	WRITDE			;080B  E8 6C FC          write ALV directory entry
+	POP	BX			;080E  5B                return address
+	MOV	BP,SP			;080F  89 E5
+	XCHG	BX,0[BP]		;0811  87 5E 00          restore 0x6F[SI]
+	MOV	0x6F[SI],BX		;0814  89 5C 6F
+	RET				;0817  C3
+
+;------------------------------------------------------------------------------
+;  SPCBLK0 - special-file helper: ZF=1 (AL=0) only if the map index CX is 0
+;  and the FCB extent EX|S2 is 0, i.e. the first block of $.DIR/$.DSK where
+;  block number 0 is valid.
+;------------------------------------------------------------------------------
+SPCBLK0:
+	MOV	AL,CH			;0818  88 E8             CX=0 (first map slot)?
+	OR	AL,CL			;081A  08 C8
+	JNE	SB0END			;081C  75 15             no -> ZF=0
+	PUSH	DX			;081E  52
+	PUSH	BX			;081F  53
+	CALL	GETFXA#			;0820  E8 00 00          ES:BX=&EX
+	ES MOV	AL,[BX]			;0823  26 8A 07          EX
+	TEST	AL,AL			;0826  84 C0             nonzero?
+	JNE	SB0RET			;0828  75 07             yes -> ZF=0
+	INC	BX			;082A  43                S2
+	INC	BX			;082B  43
+	ES MOV	AL,[BX]			;082C  26 8A 07          EX|S2 = 0?
+	TEST	AL,AL			;082F  84 C0
+SB0RET:
+	POP	BX			;0831  5B
+	POP	DX			;0832  5A
+SB0END:
+	RET				;0833  C3
+
+;------------------------------------------------------------------------------
+;  CKSPFN - special file name test, only for privileged log-on (0x89[SI] bit
+;  7); otherwise AL=FF, ZF=0 ('not special').
+;------------------------------------------------------------------------------
+CKSPFN::
+	TEST	BYTE 0x89[SI],=0x80	;0834  F6 84 89 00 80    privileged log-on?
+	JNE	CKSPFI			;0839  75 05             yes: test name
+	XOR	AL,AL			;083B  30 C0             no: AL=FF, ZF=0
+	DEC	AL			;083D  FE C8
+	RET				;083F  C3
+
+;------------------------------------------------------------------------------
+;  CKSPFI - recognise '$.DIR' (AL=2) / '$.DSK' (AL=1) in the FCB: byte 1 =
+;  '$', bytes 2-8 = spaces, type compared with the 3-byte strings in SPCNAME.
+;  EXIT ZF=1 and AL=2/1 on match, ZF=0 AL=FF otherwise. Preserves BX,CX,DX.
+;------------------------------------------------------------------------------
+CKSPFI::
+	PUSH	CX			;0840  51
+	PUSH	DX			;0841  52
+	PUSH	BX			;0842  53
+	MOV	BX,0x55[SI]		;0843  8B 5C 55          BX=&FCB
+	INC	BX			;0846  43                +1 = name
+	MOV	ES,0x5D[SI]		;0847  8E 44 5D
+	MOV	CX,=8			;084A  B9 08 00          8 chars
+	MOV	AH,=0x24		;084D  B4 24             first must be '$'
+SPNAME:
+	ES MOV	AL,[BX]			;084F  26 8A 07          name byte
+	INC	BX			;0852  43
+	AND	AL,=0x7F		;0853  24 7F             strip attribute
+	CMP	AL,AH			;0855  38 E0             match?
+	MOV	AH,=0x20		;0857  B4 20             rest must be blanks
+	JNE	SPEND			;0859  75 2B             no -> not special
+	LOOP	SPNAME			;085B  E2 F2
+	MOV	DX,&SPCNAME		;085D  BA 32 00          DX=&'DIR' table
+	MOV	AH,=2			;0860  B4 02             2 candidates
+SPTYPE:
+	MOV	CX,=3			;0862  B9 03 00          3 type characters
+	PUSH	BX			;0865  53
+SPCMP:
+	XCHG	BX,DX			;0866  87 DA
+	MOV	AL,[BX]			;0868  8A 07             table char
+	XCHG	BX,DX			;086A  87 DA
+	ES SUB	AL,[BX]			;086C  26 2A 07          - FCB type char
+	AND	AL,=0x7F		;086F  24 7F             ignore attribute
+	JNE	SPSKIP			;0871  75 09             mismatch
+	INC	DX			;0873  42                next
+	INC	BX			;0874  43
+	LOOP	SPCMP			;0875  E2 EF
+	POP	BX			;0877  5B                match: AL=0
+	XOR	AL,AL			;0878  30 C0
+	JMPS	SPEND			;087A  EB 0A             AL=AH (2=DIR,1=DSK)
+SPSKIP:
+	INC	DX			;087C  42                skip rest of this candidate
+	LOOP	SPSKIP			;087D  E2 FD
+	POP	BX			;087F  5B
+	DEC	AH			;0880  FE CC
+	JNE	SPTYPE			;0882  75 DE             try 'DSK'
+	DEC	AH			;0884  FE CC             neither: AH=FF
+SPEND:
+	MOV	AL,AH			;0886  88 E0             return code
+	POP	BX			;0888  5B
+	POP	DX			;0889  5A
+	POP	CX			;088A  59
+	RET				;088B  C3
+
+;------------------------------------------------------------------------------
+;  CHKALV - ensure the disk has a volume label / ALV.
+;  If GETDLS<>0 nothing to do. If the drive is read-only, fail (CF).
+;  Otherwise entry 0 is freed (FREEDE moves a CP/M entry to a free slot),
+;  filled with a label template (11 spaces name, EX=0,S1=0,S2=0, RC=0xFF, 16
+;  zero map bytes), written, then ALVNIT builds the allocation map.
+;------------------------------------------------------------------------------
+CHKALV::
+	CALL	GETDLS			;088C  E8 4F 01          label state
+	TEST	AL,AL			;088F  84 C0             label exists?
+	JNE	CHKRET			;0891  75 34             yes: nothing to do
+	CALL	CKDRO			;0893  E8 9C 01          drive read-only?
+	JB	CHKRET			;0896  72 2F             yes: fail
+	CALL	ZERODN			;0898  E8 FC 01          entry 0
+	CALL	FREEDE			;089B  E8 F3 00          make it free (move old entry)
+	JB	CHKRET			;089E  72 27             no room
+	MOV	CX,=0xB			;08A0  B9 0B 00          11 name/type bytes
+L08A3:
+	MOV	BYTE [BX],=0x20		;08A3  C6 07 20          name := blanks
+	INC	BX			;08A6  43
+	LOOP	L08A3			;08A7  E2 FA
+	MOV	BYTE [BX],=0		;08A9  C6 07 00          EX := 0
+	INC	BX			;08AC  43
+	MOV	BYTE [BX],=0		;08AD  C6 07 00          S1 := 0
+	INC	BX			;08B0  43
+	MOV	BYTE [BX],=0		;08B1  C6 07 00          S2 := 0
+	INC	BX			;08B4  43
+	MOV	BYTE [BX],=0xFF		;08B5  C6 07 FF          RC := 0xFF (label marker)
+	INC	BX			;08B8  43
+	MOV	CX,=0x10		;08B9  B9 10 00          16 map bytes
+L08BC:
+	MOV	BYTE [BX],=0		;08BC  C6 07 00          = 0
+	INC	BX			;08BF  43
+	LOOP	L08BC			;08C0  E2 FA
+	CALL	WRITDE			;08C2  E8 B5 FB          write label entry
+	JMPS	ALVNIT			;08C5  EB 01             -> build ALV
+CHKRET:
+	RET				;08C7  C3
+
+;------------------------------------------------------------------------------
+;  ALVNIT - (re)build the allocation vector on the drive.
+;  1. DLSTBL[drive] := 0. 2. For each ALV entry (starting at directory entry
+;  1) get a free slot (FREEDE), clear 30 bytes (RC marker byte 15 = 0xFE) and
+;  write it. 3. Set the bits beyond the last block to 1 and write the tail.
+;  4. Mark the directory blocks (0x13[SI]) used. 5. Scan the whole directory;
+;  for every used entry (first byte <> 0xE5) set the bit of every nonzero
+;  block number in its map; entries after the new map with RC>=0xE6 (stale
+;  label/ALV) get RC := 0xE5.
+;  EXIT AL=0 ok; CF=1,AL=FF if no free directory slot was available for the
+;  map entries. Callers: CHKALV, FILMGR (Rebuild Disk Map, T-function 11).
+;------------------------------------------------------------------------------
+ALVNIT::
+	CALL	GETLSA			;08C8  E8 57 01          BX=&DLSTBL[drive]
+	MOV	BYTE [BX],=0		;08CB  C6 07 00          label state unknown
+	INC	WORD 0x6F[SI]		;08CE  FF 44 6F          start at directory entry 1
+	CALL	GETAVL			;08D1  E8 B5 01          CX = ALV bytes to create
+ALVENTR:
+	PUSH	CX			;08D4  51
+	CALL	FREEDE			;08D5  E8 B9 00          get free dir entry for ALV (BX=entry+1)
+	POP	CX			;08D8  59
+	JAE	ALVCLR0			;08D9  73 03             ok
+	JMP	ALVFULL			;08DB  E9 A2 00          no room
+ALVCLR0:
+	MOV	DL,=1			;08DE  B2 01             DL = byte position
+ALVCLR:
+	MOV	BYTE [BX],=0		;08E0  C6 07 00          clear ALV byte = all free
+ALVNXT:
+	CALL	NXTBYT			;08E3  E8 8C 01          next slot
+	JNE	ALVCLR			;08E6  75 F8             data byte: clear
+	JB	ALVLAST			;08E8  72 18             count exhausted: write last
+	TEST	AL,AL			;08EA  84 C0             AL=0: end of entry, AL=0x0F: RC position
+	JE	ALVWRT			;08EC  74 05             entry end: go and write it
+	MOV	BYTE [BX],=0xFE		;08EE  C6 07 FE          RC := 0xFE (ALV entry marker)
+	JMPS	ALVNXT			;08F1  EB F0
+ALVWRT:
+	PUSH	CX			;08F3  51                entry complete
+	CALL	WRITDE			;08F4  E8 83 FB          write ALV entry
+	INC	WORD 0x6F[SI]		;08F7  FF 44 6F          next directory entry
+	POP	CX			;08FA  59
+	CALL	DECCNT			;08FB  E8 82 01          count one
+	JNE	ALVENTR			;08FE  75 D4             more bytes: next entry
+	JMPS	ALVTAIL			;0900  EB 03
+ALVLAST:
+	CALL	WRITDE			;0902  E8 75 FB          write final entry
+ALVTAIL:
+	MOV	DX,0x11[SI]		;0905  8B 54 11          DX=last block
+	DEC	DX			;0908  4A
+	CALL	GETABA			;0909  E8 A5 FE          locate its ALV byte
+	MOV	AL,0x11[SI]		;090C  8A 44 11
+	DEC	AL			;090F  FE C8
+	AND	AL,=7			;0911  24 07             bits used in last byte
+	INC	AL			;0913  FE C0
+	MOV	CL,AL			;0915  88 C1
+	MOV	CH,=0			;0917  B5 00
+	MOV	AL,=0xFF		;0919  B0 FF             mask of nonexistent blocks
+ALVSHL:
+	ADD	AL,AL			;091B  00 C0             shift in zeros
+	LOOP	ALVSHL			;091D  E2 FC
+	MOV	[BX],AL			;091F  88 07             store
+	MOV	AL,=0x20		;0921  B0 20             fill rest of entry with FF
+	SUB	AL,DL			;0923  28 D0
+	MOV	CL,AL			;0925  88 C1
+	MOV	CH,=0			;0927  B5 00
+	JMPS	ALVFL2			;0929  EB 03
+ALVFILL:
+	MOV	BYTE [BX],=0xFF		;092B  C6 07 FF          nonexistent bytes = used
+ALVFL2:
+	CALL	NXTBYT			;092E  E8 41 01          next slot
+	JNE	ALVFILL			;0931  75 F8             data byte
+	TEST	AL,AL			;0933  84 C0             AL=0: end of entry, 0x0F: RC position
+	JE	ALVEND			;0935  74 05             entry end: write it
+	MOV	BYTE [BX],=0xFE		;0937  C6 07 FE          RC := 0xFE
+	JMPS	ALVFL2			;093A  EB F2
+ALVEND:
+	CALL	WRITDE			;093C  E8 3B FB          write tail entry
+	MOV	DL,0x13[SI]		;093F  8A 54 13          DL = number of directory blocks
+	MOV	DH,=0			;0942  B6 00
+ALVDIRB:
+	DEC	DL			;0944  FE CA             next dir block no.
+	CALL	SETBIT			;0946  E8 30 FE          mark used
+	TEST	DL,DL			;0949  84 D2
+	JNE	ALVDIRB			;094B  75 F7
+ALVSCAN:
+	CALL	ADVDNO			;094D  E8 50 01          next directory entry
+	JAE	ALVDONE			;0950  73 28             end of directory
+	CALL	GETDEA			;0952  E8 EE FA          read it
+	MOV	AL,[BX]			;0955  8A 07             first byte
+	CMP	AL,=0xE5		;0957  3C E5             free?
+	JE	ALVDEL			;0959  74 0F             yes
+	CALL	SAVEDM			;095B  E8 7A 01          save its block map
+ALVMAP:
+	CALL	GETABN			;095E  E8 96 01          next block number
+	JE	ALVMAP2			;0961  74 03             free slot?
+	CALL	SETBIT			;0963  E8 13 FE          mark block used
+ALVMAP2:
+	LOOP	ALVMAP			;0966  E2 F6             all 16 (or 8)
+	JMPS	ALVSCAN			;0968  EB E3
+ALVDEL:
+	MOV	AL,0xF[BX]		;096A  8A 47 0F          free entry: look at its RC
+	CMP	AL,=0xE6		;096D  3C E6             below 0xE6: ordinary deleted entry
+	JB	ALVSCAN			;096F  72 DC             ordinary: leave as is
+	MOV	BYTE 0xF[BX],=0xE5	;0971  C6 47 0F E5       stale label/ALV entry: make it ordinary free (RC=0xE5)
+	CALL	WRITDE			;0975  E8 02 FB
+	JMPS	ALVSCAN			;0978  EB D3
+ALVDONE:
+	CALL	GETDLS			;097A  E8 61 00          restore label state
+	XOR	AL,AL			;097D  30 C0             AL=0 ok
+	RET				;097F  C3
+ALVFULL:
+	CALL	ZERODN			;0980  E8 14 01          no room: entry 0
+	CALL	GETDEA			;0983  E8 BD FA
+	MOV	BYTE 0xF[BX],=0xE5	;0986  C6 47 0F E5       mark entry free again
+	CALL	WRITDE			;098A  E8 ED FA
+	MOV	AL,=0xFF		;098D  B0 FF             AL=FF, CF=1
+	STC				;098F  F9
+	RET				;0990  C3
+
+;------------------------------------------------------------------------------
+;  FREEDE - make the current directory entry (0x6F[SI]) free.
+;  If the entry is in use its 32 bytes are copied to the temp area 0x9C[SI],
+;  the next free entry is found (ADVDNO scan) and the data is written there,
+;  then the original slot is marked 0xE5 in the work copy. EXIT AL=0,
+;  BX=&work entry+1 (first byte set to 0xE5); CF=1,AL=FF if no free entry
+;  exists.
+;------------------------------------------------------------------------------
+FREEDE:
+	CALL	GETDEA			;0991  E8 AF FA          read entry
+	MOV	AL,[BX]			;0994  8A 07
+	CMP	AL,=0xE5		;0996  3C E5             already free?
+	JE	FRDOK			;0998  74 3B             yes
+	LEA	DX,0x9C[SI]		;099A  8D 94 9C 00       save entry in 0x9C..
+	MOV	CX,=0x20		;099E  B9 20 00          32 bytes
+	MOV	AX,DS			;09A1  8C D8
+	MOV	BP,DS			;09A3  8C DD
+	CALL	LDIR#			;09A5  E8 00 00          Block move AX:BX -> BP:DX, CX bytes
+	PUSH	0x6F[SI]		;09A8  FF 74 6F          remember position
+FRDSRCH:
+	CALL	ADVDNO			;09AB  E8 F2 00          next entry
+	JAE	FRDFAIL			;09AE  73 29             end: none free
+	CALL	GETDEA			;09B0  E8 90 FA          read it
+	MOV	AL,[BX]			;09B3  8A 07
+	CMP	AL,=0xE5		;09B5  3C E5             free?
+	JNE	FRDSRCH			;09B7  75 F2             no: continue
+	MOV	DX,BX			;09B9  89 DA             DX = &work copy of free entry
+	LEA	BX,0x9C[SI]		;09BB  8D 9C 9C 00       BX = saved entry
+	MOV	CX,=0x20		;09BF  B9 20 00
+	MOV	AX,DS			;09C2  8C D8
+	MOV	BP,DS			;09C4  8C DD
+	CALL	LDIR#			;09C6  E8 00 00          move into the free slot
+	CALL	WRITDE			;09C9  E8 AE FA          write it
+	POP	0x6F[SI]		;09CC  8F 44 6F          restore original position
+	CALL	GETDEA			;09CF  E8 71 FA          read original entry
+	MOV	BYTE [BX],=0xE5		;09D2  C6 07 E5          mark free
+FRDOK:
+	INC	BX			;09D5  43                BX=&work entry+1
+	XOR	AL,AL			;09D6  30 C0             AL=0
+	RET				;09D8  C3
+FRDFAIL:
+	POP	BX			;09D9  5B                no free entry
+	MOV	AL,=0xFF		;09DA  B0 FF
+	STC				;09DC  F9                CF=1
+	RET				;09DD  C3
+
+;------------------------------------------------------------------------------
+;  GETDLS - get directory label state of the drive.
+;  Returns the cached DLSTBL value if non-zero. Otherwise reads directory
+;  entry 0: if it is a label (first byte 0xE5, RC=0xFF) the state is 1
+;  (linear) or 0xFF (EX bit 7 set = hashed) and cached in DLSTBL; else AL=0.
+;  0x6F[SI] preserved.
+;------------------------------------------------------------------------------
+GETDLS::
+	CALL	GETLSA			;09DE  E8 41 00          BX=&DLSTBL entry
+	MOV	AL,[BX]			;09E1  8A 07             cached state
+	TEST	AL,AL			;09E3  84 C0             known?
+	JNE	GDLRET			;09E5  75 3A             yes
+	PUSH	BX			;09E7  53                save pointer
+	PUSH	0x6F[SI]		;09E8  FF 74 6F          save position
+	CALL	ZERODN			;09EB  E8 A9 00          entry 0
+	CALL	GETDEA			;09EE  E8 52 FA          read it
+	MOV	BP,SP			;09F1  89 E5
+	XCHG	BX,0[BP]		;09F3  87 5E 00          BX = saved 0x6F, stack = work entry
+	MOV	0x6F[SI],BX		;09F6  89 5C 6F
+	POP	BX			;09F9  5B                BX=work entry
+	POP	DX			;09FA  5A                DX=&DLSTBL
+	MOV	AL,[BX]			;09FB  8A 07             first byte
+	CMP	AL,=0xE5		;09FD  3C E5             0xE5?
+	JNE	GDLNONE			;09FF  75 1E             no: no label
+	ADD	BX,=0xC			;0A01  83 C3 0C          EX
+	MOV	CL,[BX]			;0A04  8A 0F             CL = EX
+	ADD	BX,=3			;0A06  83 C3 03          RC
+	MOV	AL,[BX]			;0A09  8A 07
+	INC	AL			;0A0B  FE C0             0xFF = label
+	JNE	GDLNONE			;0A0D  75 10             no
+	DEC	AL			;0A0F  FE C8             AL=FF
+	TEST	CL,=0x80		;0A11  F6 C1 80          EX bit 7 = hashed?
+	JNE	GDLSET			;0A14  75 02             yes: FF
+	MOV	AL,=1			;0A16  B0 01             no: 1 = linear
+GDLSET:
+	XCHG	BX,DX			;0A18  87 DA             cache it
+	MOV	[BX],AL			;0A1A  88 07
+	XCHG	BX,DX			;0A1C  87 DA
+	RET				;0A1E  C3
+GDLNONE:
+	XOR	AL,AL			;0A1F  30 C0             AL=0 no label
+GDLRET:
+	RET				;0A21  C3
+
+;------------------------------------------------------------------------------
+;  GETLSA - BX = &DLSTBL[GETXDR(0x27[SI])].
+;------------------------------------------------------------------------------
+GETLSA::
+	MOV	AL,0x27[SI]		;0A22  8A 44 27          drive
+	CALL	GETXDR#			;0A25  E8 00 00          physical index
+	MOV	DL,AL			;0A28  88 C2
+	MOV	DH,=0			;0A2A  B6 00
+	MOV	BX,&DLSTBL		;0A2C  BB 00 00          DLSTBL
+	ADD	BX,DX			;0A2F  01 D3             +index
+	RET				;0A31  C3
+
+;------------------------------------------------------------------------------
+;  CKDRO - drive read-only? ROVECT (FILMGR Data+0) & (1<<drive 0x27[SI]);
+;  CF=1,AL=FF if read-only else CF=0,AL=0.
+;------------------------------------------------------------------------------
+CKDRO::
+	MOV	AL,0x27[SI]		;0A32  8A 44 27          drive
+	CALL	CALCBV#			;0A35  E8 00 00          BX=1<<drive
+	AND	BX,ROVECT#		;0A38  23 1E 00 00       read-only vector
+	MOV	AL,BH			;0A3C  88 F8
+	OR	AL,BL			;0A3E  08 D8
+	JE	CDRRET			;0A40  74 03             writable
+	MOV	AL,=0xFF		;0A42  B0 FF             AL=FF
+	STC				;0A44  F9                CF=1
+CDRRET:
+	RET				;0A45  C3
+
+;------------------------------------------------------------------------------
+;  CKFRO - read-only attribute t1: tests ES:[BX+9] bit 7. ZF=1,AL=0 not
+;  read-only; ZF=0,AL=FF read-only.
+;------------------------------------------------------------------------------
+CKFRO::
+	ADD	BX,=9			;0A46  83 C3 09          BX+9 = t1 (read-only attribute)
+	XOR	AL,AL			;0A49  30 C0             AL=0
+	ES TEST	BYTE [BX],=0x80		;0A4B  26 F6 07 80       bit 7?
+	JE	CFRRET			;0A4F  74 02             no
+	NOT	AL			;0A51  F6 D0             AL=FF
+CFRRET:
+	RET				;0A53  C3
+
+;------------------------------------------------------------------------------
+;  GETNAB - step to the next ALV data byte, moving to the next ALV directory
+;  entry (INC 0x6F, GETDEA) at the end of an entry. DL = position in entry,
+;  CX = remaining byte count. Returns NZ with BX=&byte; ZF=1/CF=1 when the
+;  count is exhausted.
+;------------------------------------------------------------------------------
+GETNAB::
+	CALL	NXTBYT			;0A54  E8 1B 00          next ALV slot
+	JNE	GNBRET			;0A57  75 18             data byte
+	JB	GNBRET			;0A59  72 16             count exhausted
+	TEST	AL,AL			;0A5B  84 C0             RC position?
+	JNE	GETNAB			;0A5D  75 F5             yes: skip it
+	CALL	DECCNT			;0A5F  E8 1E 00          entry end: count
+	JE	GNBRET			;0A62  74 0D             exhausted
+	INC	WORD 0x6F[SI]		;0A64  FF 44 6F          next directory entry
+	CALL	GETDEA			;0A67  E8 D9 F9          read it
+	INC	BX			;0A6A  43                BX=&byte 1
+	XOR	AL,AL			;0A6B  30 C0             AL=0
+	INC	AL			;0A6D  FE C0             AL=1 (NZ)
+	MOV	DL,AL			;0A6F  88 C2             DL=1
+GNBRET:
+	RET				;0A71  C3
+
+;------------------------------------------------------------------------------
+;  NXTBYT - advance BX and position counter DL to the next byte slot of an
+;  ALV entry. EXIT NZ = data byte slot (count in CX decremented by DECCNT),
+;  ZF=1 AL=0x0F at the RC position, ZF=1 AL=0 at entry end.
+;------------------------------------------------------------------------------
+NXTBYT:
+	INC	BX			;0A72  43
+	INC	DL			;0A73  FE C2             position counter
+	MOV	AL,DL			;0A75  88 D0
+	CMP	AL,=0x0F		;0A77  3C 0F             RC position?
+	JE	NBRET			;0A79  74 04
+	AND	AL,=0x1F		;0A7B  24 1F             entry end?
+	JNE	DECCNT			;0A7D  75 01             no: count down
+NBRET:
+	RET				;0A7F  C3
+
+;------------------------------------------------------------------------------
+;  DECCNT - DEC CX; sets CF=1 (and ZF) when CX reaches 0.
+;------------------------------------------------------------------------------
+DECCNT:
+	DEC	CX			;0A80  49                count down
+	MOV	AL,CH			;0A81  88 E8
+	OR	AL,CL			;0A83  08 C8             zero?
+	JNE	DCRET			;0A85  75 01             no
+	STC				;0A87  F9                CF=1: exhausted
+DCRET:
+	RET				;0A88  C3
+
+;------------------------------------------------------------------------------
+;  GETAVL - CX = ((total blocks-1)>>3)+1 = size of the allocation vector in
+;  bytes.
+;------------------------------------------------------------------------------
+GETAVL::
+	MOV	CX,0x11[SI]		;0A89  8B 4C 11          total blocks
+	DEC	CX			;0A8C  49                last block
+	MOV	AL,=3			;0A8D  B0 03
+L0A8F:
+	SHR	CX,=1			;0A8F  D1 E9             /8
+	DEC	AL			;0A91  FE C8
+	JNE	L0A8F			;0A93  75 FA
+	INC	CX			;0A95  41                +1 bytes
+	RET				;0A96  C3
+
+;------------------------------------------------------------------------------
+;  ZERODN - 0x6F[SI] := 0 (directory entry 0).
+;------------------------------------------------------------------------------
+ZERODN::
+	XOR	AL,AL			;0A97  30 C0
+	MOV	0x6F[SI],AL		;0A99  88 44 6F          entry number := 0
+	MOV	0x70[SI],AL		;0A9C  88 44 70
+	RET				;0A9F  C3
+
+;------------------------------------------------------------------------------
+;  ADVDNO - next directory entry: 0x6F[SI]++, compare with total entries
+;  (DIRTOT). EXIT CF=1 (BX<DX) while inside the directory, CF=0 at/after the
+;  end; DX = total entries.
+;------------------------------------------------------------------------------
+ADVDNO::
+	CALL	DIRTOT			;0AA0  E8 22 00          DX = total entries
+	INC	WORD 0x6F[SI]		;0AA3  FF 44 6F          next entry
+	MOV	BX,0x6F[SI]		;0AA6  8B 5C 6F
+	SUB	BX,DX			;0AA9  29 D3             CF=1 while inside
+	RET				;0AAB  C3
+
+;------------------------------------------------------------------------------
+;  FILERNG - range of ordinary file entries on a labelled disk.
+;  Reserved entries = 1 (label) + number of ALV entries
+;  (ceil((total-1)/240)+1 since an ALV entry covers 240 blocks). EXIT BX =
+;  first file entry number (= reserved count), DX = number of file entries
+;  (total - reserved).
+;------------------------------------------------------------------------------
+FILERNG:
+	MOV	BX,0x11[SI]		;0AAC  8B 5C 11          total blocks
+	DEC	BX			;0AAF  4B                last block
+	MOV	DX,=1			;0AB0  BA 01 00          entry counter
+	MOV	CX,=0xF0		;0AB3  B9 F0 00          blocks per ALV entry
+FRNGLP:
+	INC	DX			;0AB6  42                1 + number of ALV entries
+	SUB	BX,CX			;0AB7  29 CB
+	JAE	FRNGLP			;0AB9  73 FB
+	CALL	DIRTOT			;0ABB  E8 07 00          DX=total entries, BX=reserved
+	XCHG	BX,DX			;0ABE  87 DA             BX=total, DX=reserved
+	SUB	BX,DX			;0AC0  29 D3             BX = file entries
+	XCHG	BX,DX			;0AC2  87 DA             BX=reserved, DX=file entries
+	RET				;0AC4  C3
+
+;------------------------------------------------------------------------------
+;  DIRTOT - total directory entries = (number of directory blocks 0x13[SI])
+;  << (BSH+2) (4 entries per record, 2^BSH records per block). EXIT DX =
+;  total, BX = (unchanged by caller use).
+;------------------------------------------------------------------------------
+DIRTOT:
+	MOV	BL,0x13[SI]		;0AC5  8A 5C 13          BX = directory blocks
+	MOV	BH,=0			;0AC8  B7 00
+	CALL	GETABS#			;0ACA  E8 00 00          BSH
+	ADD	AL,=2			;0ACD  04 02             +2
+DTLOOP:
+	ADD	BX,BX			;0ACF  01 DB             entries = blocks << (BSH+2)
+	DEC	AL			;0AD1  FE C8
+	JNE	DTLOOP			;0AD3  75 FA
+	XCHG	BX,DX			;0AD5  87 DA             DX = total, BX = old DX
+	RET				;0AD7  C3
+
+;------------------------------------------------------------------------------
+;  SAVEDM - copy the 16-byte map of directory entry BX to 0x9C+0x10[SI] so
+;  that later buffer fetches cannot destroy it. EXIT BX=&copy, CX=16.
+;------------------------------------------------------------------------------
+SAVEDM::
+	PUSH	BX			;0AD8  53                entry pointer
+	LEA	DX,0x9C[SI]		;0AD9  8D 94 9C 00       DX=&temp area
+	MOV	BX,=0x10		;0ADD  BB 10 00          map offset
+	ADD	BX,DX			;0AE0  01 D3
+	MOV	DX,BX			;0AE2  89 DA             DX=&temp map
+	POP	BX			;0AE4  5B                BX = entry
+	MOV	CX,=0x10		;0AE5  B9 10 00          16 bytes
+	ADD	BX,CX			;0AE8  01 CB             BX=&entry map
+	PUSH	DX			;0AEA  52                save dest
+	MOV	AX,DS			;0AEB  8C D8
+	MOV	BP,DS			;0AED  8C DD
+	CALL	LDIR#			;0AEF  E8 00 00          copy map
+	POP	BX			;0AF2  5B                BX=&copy
+	MOV	CX,=0x10		;0AF3  B9 10 00          CX=16
+	RET				;0AF6  C3
+
+;------------------------------------------------------------------------------
+;  GETABN - next block number from the saved map at BX: DL=[BX] (+DH=[BX+1],
+;  CX-- if 2-byte numbers). EXIT DX=block, AL=DH|DL (ZF=1: free slot).
+;------------------------------------------------------------------------------
+GETABN::
+	MOV	DL,[BX]			;0AF7  8A 17             block number lo
+	INC	BX			;0AF9  43
+	MOV	DH,=0			;0AFA  B6 00             hi := 0
+	CALL	GETMMB			;0AFC  E8 58 00          2-byte numbers?
+	JE	GBNRET			;0AFF  74 04             no
+	MOV	DH,[BX]			;0B01  8A 37             hi byte
+	INC	BX			;0B03  43
+	DEC	CX			;0B04  49                count
+GBNRET:
+	MOV	AL,DH			;0B05  88 F0             AL=DH|DL
+	OR	AL,DL			;0B07  08 D0
+	RET				;0B09  C3
+
+;------------------------------------------------------------------------------
+;  OSMCOM - Open/Search/Make common set-up: SELFCB, then EX := EX & 0x1F
+;  unless EX is '?' (bit 7 attribute stripped), S1 := 0, S2 := 0.
+;------------------------------------------------------------------------------
+OSMCOM::
+	CALL	SELFCB			;0B0A  E8 1F FC          drive + f5/f6
+	CALL	GETFXA#			;0B0D  E8 00 00          EX
+	ES MOV	AL,[BX]			;0B10  26 8A 07
+	AND	AL,=0x7F		;0B13  24 7F             strip attribute
+	CMP	AL,=0x3F		;0B15  3C 3F             '?'
+	JE	OSMNXT			;0B17  74 05             yes: keep
+	AND	AL,=0x1F		;0B19  24 1F             EX &= 0x1F
+	ES MOV	[BX],AL			;0B1B  26 88 07
+OSMNXT:
+	INC	BX			;0B1E  43                S1 := 0
+	XOR	AL,AL			;0B1F  30 C0
+	ES MOV	[BX],AL			;0B21  26 88 07
+	INC	BX			;0B24  43                S2 := 0
+	ES MOV	[BX],AL			;0B25  26 88 07
+	RET				;0B28  C3
+
+;------------------------------------------------------------------------------
+;  GETEXM - extent mask: AL=0 if 0x10[SI] bit 6 (EXM forced 0) else
+;  (BLM>>3)&0xF, halved when blocks are 2 bytes (GETMMB). 16K per extent /
+;  block size - 1.
+;------------------------------------------------------------------------------
+GETEXM::
+	XOR	AL,AL			;0B29  30 C0             AL=0
+	TEST	BYTE 0x10[SI],=0x40	;0B2B  F6 44 10 40       EXM forced 0?
+	JNE	GXMRET			;0B2F  75 16             yes
+	PUSH	CX			;0B31  51
+	CALL	GETBLM			;0B32  E8 13 00          BLM
+	MOV	CL,=3			;0B35  B1 03
+	SHR	AL,CL			;0B37  D2 E8             /8
+	AND	AL,=0x0F		;0B39  24 0F             mask 16K
+	MOV	CL,AL			;0B3B  88 C1             CL=value
+	CALL	GETMMB			;0B3D  E8 17 00          2-byte numbers?
+	MOV	AL,CL			;0B40  88 C8             AL=EXM
+	JE	GXMHLF			;0B42  74 02             1-byte: ok
+	SHR	AL,=1			;0B44  D0 E8             2-byte: halve
+GXMHLF:
+	POP	CX			;0B46  59
+GXMRET:
+	RET				;0B47  C3
+
+;------------------------------------------------------------------------------
+;  GETBLM - block mask BLM = 2^BSH - 1 (records per block - 1): loop shifts a
+;  1 in BSH times.
+;------------------------------------------------------------------------------
+GETBLM::
+	CALL	GETABS#			;0B48  E8 00 00          BSH
+	MOV	CL,AL			;0B4B  88 C1
+	MOV	CH,=0			;0B4D  B5 00
+	XOR	AL,AL			;0B4F  30 C0
+BLMLOOP:
+	STC				;0B51  F9                shift in 1 bits
+	ADC	AL,AL			;0B52  10 C0
+	LOOP	BLMLOOP			;0B54  E2 FB             BSH times
+	RET				;0B56  C3
+
+;------------------------------------------------------------------------------
+;  GETMMB - 2-byte block numbers? Let N = total blocks (0x11[SI]); AL = high
+;  byte of (N-1). EXIT ZF=1 (AL=0): 1-byte numbers; ZF=0: 2-byte.
+;------------------------------------------------------------------------------
+GETMMB::
+	MOV	AL,0x11[SI]		;0B57  8A 44 11          total blocks lo
+	DEC	AL			;0B5A  FE C8             last block
+	CMP	AL,=0xFF		;0B5C  3C FF             was 0 (-1)?
+	MOV	AL,0x12[SI]		;0B5E  8A 44 12          total blocks hi
+	JNE	MMBRET			;0B61  75 02
+	DEC	AL			;0B63  FE C8             borrow
+MMBRET:
+	OR	AL,AL			;0B65  08 C0             ZF=1 -> 1-byte
+	RET				;0B67  C3
+
+;------------------------------------------------------------------------------
+;  INITPOS - initial value of 0x6F[SI] for a search: -1 for disks without
+;  label; (first file entry - 1) on labelled disks (unless pattern user is
+;  '?', then -1) so that the first ADVDNO lands on the first file entry.
+;------------------------------------------------------------------------------
+INITPOS:
+	CALL	GETDLS			;0B68  E8 73 FE          label state
+	MOV	BX,=-1			;0B6B  BB FF FF          default -1
+	TEST	AL,AL			;0B6E  84 C0             no label?
+	JE	IPSAVE			;0B70  74 0C             yes
+	MOV	AL,0x9C[SI]		;0B72  8A 84 9C 00       pattern user
+	CMP	AL,=0x3F		;0B76  3C 3F             '?'
+	JE	IPSAVE			;0B78  74 04
+	CALL	FILERNG			;0B7A  E8 2F FF          BX=first file entry
+	DEC	BX			;0B7D  4B                -1
+IPSAVE:
+	MOV	0x6F[SI],BX		;0B7E  89 5C 6F          start position
+	RET				;0B81  C3
+
+	END

@@ -1,0 +1,506 @@
+;##############################################################################
+;  MEMBER CTVI925_KBRIPC   (source file CTVI925.O, module KBRIPC)
+;##############################################################################
+;==============================================================================
+;  MODULE KBRIPC - IBM PC keyboard / console driver front end (TVI925 terminal emulation: input side)
+;------------------------------------------------------------------------------
+;  Console driver CONDR_ for the IBM PC family (module names with IPC = IBM
+;  PC). It drives the PC keyboard through the BIOS (INT 16h) and sends all
+;  console output to the screen emulator module (CDAIPC for the colour
+;  adapter, MDAIPC for the monochrome adapter; entry SCREEN#), which emulates
+;  a TeleVideo 925 terminal. The same listing is used by MTVI925_KBRIPC
+;  (alias). Interface per Implementor's Guide p5-3/5-4: DL = 0 status (AL=0,
+;  or AL=-1 and next char in CL without consuming it), 1 input (waits), 2
+;  output char in CL, 8/9 enter/leave error-message mode, 10 conditional
+;  output (returns AL=-1 accepted; this driver always accepts). The console
+;  number in CH is ignored (one console).
+;  Input path: a circular console input buffer (CIB, size CIBSIZ bytes,
+;  default 0x20, allocated by CONNIT) with three pointers: CIBBAS base,
+;  CIBPUT put pointer, CIBGET get pointer (equal = empty). DL=0 first pulls
+;  at most one pending BIOS key through RDKEY (INT 16h AH=0), translates it
+;  and stores the resulting characters in the CIB with STOCIB, then looks at
+;  the CIB. DL=1 consumes from the CIB; if empty it links a poll routine
+;  (POLKBD, checks INT 16h AH=1 every dispatch) on the poll list and waits on
+;  the semaphore KEYSEM that the poll routine signals. Keys are discarded
+;  while the keyboard is locked (KBDLOK/KBDULK, set by the TVI925 escape
+;  sequences ESC # and ESC ", via CDAIPC/MDAIPC).
+;  Key translation (RDKEY/XTNKEY): ordinary keys are stored as 7-bit ASCII.
+;  Extended keys (ASCII 0, scan code in CH) are looked up with SCANTAB in
+;  four tables: (1) SCNTB1/CHRTB1: cursor and edit keys to TVI925 control
+;  characters (Home 1E, Up 0B, PgUp 12, Left 08, Right 0C, End 05, Down 0A,
+;  PgDn 14, Del 7F, Alt-F1..F10 80-89, Ctrl-Left 01, Ctrl-Right 17, Ctrl-@
+;  NUL); (2) SCNTB2/CHRTB2: function keys, sent as the TVI925 string SOH
+;  <char> CR (F1-F10 '@'..'I', Shift-F1-F10 '`'..'i', Ctrl-F1-F10 NUL,1..9,
+;  plus Alt-letter/digit keys giving their own letter); (3) SCNTB3/CHRTB3:
+;  ESC sequences ESC I (back tab), ESC Q (insert), ESC T, ESC Y, ESC * for
+;  Shift-Tab, Ins, Ctrl-End, Ctrl-PgDn, Ctrl-Home; (4) SCNTB4: Ctrl-Break,
+;  Ctrl-PrtSc and Ctrl-PgUp send the TurboDOS attention character ATNCHR
+;  followed by the abort, echo-print and end-print characters (ABTCHR,
+;  ECOCHR, PRTCHR patch points, copied at CONNIT), so the PC keys act as
+;  'attention + command'. A stored ATNCHR flushes all queued input (get
+;  pointer := put pointer) - the attention-character semantics of Impl. Guide
+;  p2 patch points (ATNCHR default 0x13).
+;  Poll node format: in a 1.43 kernel (byte GEV143 of NITIPC non-zero) a poll
+;  node is fwd, back, routine address (POLNOD in Data); for an older kernel
+;  the node IS code (OLDNOD: two words then the routine at +4), the two
+;  helpers LNKNOD/ULKNOD convert accordingly.
+;  CONNIT also points interrupt vector 5 (BIOS Shift-PrtSc print screen) at
+;  an IRET so that the key does nothing.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x01CE bytes, Data# 0x00D9 bytes
+;
+;  PUBLIC SYMBOLS
+;    CONNIT   Code+0000  Console initialisation (called from HDWNIT/NITIPC):
+;                           disable INT 5, ALLOC the CIB (CIBSIZ bytes), copy
+;                           ABTCHR/ECOCHR/PRTCHR, call SMSNIT# hook. Destroys
+;                           AX,BX
+;    ERRSI    Code+003A  17-byte patchable string displayed on DL=8 (enter
+;                           error-message mode); default CR LF, NUL, rest zero
+;    ERRSO    Code+004B  17-byte patchable string displayed on DL=9 (leave
+;                           error-message mode); default CR LF, NUL, rest zero
+;    CONDR_   Code+005C  Console driver entry (Impl. Guide p5-3): CH =
+;                           console number (ignored), DL = operation
+;                           0/1/2/8/9/10, CL = char for output; returns AL (and
+;                           CL for DL=0)
+;    STOCIB   Code+00FE  Store character CL in the console input buffer
+;                           (flushes buffer if CL = ATNCHR; drops it if full).
+;                           Used internally and by CDAIPC/MDAIPC to return ESC ?
+;                           replies. Destroys AX,BX
+;    KBDLOK   Code+01A0  Lock the keyboard (set KBLOCK=FF): typed keys are
+;                           discarded (called by the ESC # handler)
+;    KBDULK   Code+01A6  Unlock the keyboard (KBLOCK=0) (called by the ESC "
+;                           handler)
+;    CIBSIZ   Data+0000  Console input buffer size in bytes (word, default
+;                           0x20) - patch point
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ABTCHR#  CONTBL patch point: abort character after attention
+;              (default Ctrl-C)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    ATNCHR#  CONTBL patch point: attention character (default
+;              Ctrl-S); flushes the remote input queue
+;    DMSBX#   Display message: BX=&NUL-terminated message
+;    ECOCHR#  CONTBL patch point: echo-print character after attention
+;              (default Ctrl-P)
+;    GEV143#  NITCPS1/2 data byte: 0xFF = TurboDOS 1.43 poll-node
+;              format, 0 = old format
+;    LNKPOL#  Link poll routine onto dispatcher poll list: DX=&poll
+;              node (UNLINK removes it)
+;    PRTCHR#  CONTBL patch point: end-print character after attention
+;              (default Ctrl-L)
+;    SCREEN#  CDAIPC/MDAIPC: screen emulator output entry: CL = char;
+;              returns AL=FF
+;    SIGNAL#  Signal semaphore: BX=&semaphore; increments count, wakes
+;              longest waiter
+;    SMSNIT#  Initialisation hook called at the end of CONNIT (not
+;              defined in this package; default stub)
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;    WAIT#    Wait on semaphore: BX=&semaphore; decrements count,
+;              blocks if count<0
+;==============================================================================
+	MODULE	"KBRIPC"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+CIBSIZ::
+	WORD	0x20			;0000  default input buffer size 0x20 (patch point)
+CIBBAS:
+	WORD	0			;0002  CIBBAS: buffer base address (allocated by CONNIT)
+CIBPUT:
+	WORD	0			;0004  CIBPUT: put pointer (last stored char)
+CIBGET:
+	WORD	0			;0006  CIBGET: get pointer (last consumed char)
+KBLOCK:
+	BYTE	0			;0008 KBLOCK: nonzero = keyboard locked (ESC #), keys discarded
+KEYSEM:
+	WORD	0			;0009  KEYSEM: semaphore: count word, list head fwd/back
+D000B:
+	WORD	D000B,D000B		;000B
+
+;------------------------------------------------------------------------------
+;  SCNTB1/CHRTB1 - extended key table 1 (22 entries). scan code ->
+;  replacement control char: 03 NUL(Ctrl-@) -> 00; 47 Home -> 1E; 48 Up ->
+;  0B; 49 PgUp -> 12; 4B Left -> 08; 4D Right -> 0C; 4F End -> 05; 50 Down ->
+;  0A; 51 PgDn -> 14; 53 Del -> 7F; 68..71 Alt-F1..F10 -> 80..89; 73
+;  Ctrl-Left -> 01; 74 Ctrl-Right -> 17.
+;------------------------------------------------------------------------------
+SCNTB1:
+	BYTE	3,"GHIKMOPQShijklmnopqst"	;000F scan codes 03,47,48,49,4B,4D,4F,50,51,53,68-71,73,74
+CHRTB1:
+	BYTE	0,0x1E,0x0B,0x12,8,0x0C,5,0x0A	;0025
+	BYTE	0x14,0x7F,0x80,0x81,0x82,0x83,0x84,0x85	;002D
+	BYTE	0x86,0x87,0x88,0x89,1,0x17	;0035
+
+;------------------------------------------------------------------------------
+;  SCNTB2/CHRTB2 - function key table (0x44 = 68 entries): scan codes 10-19
+;  (Alt-Q..P), 1E-26 (Alt-A..L), 2C-32 (Alt-Z..M), 78-83 (Alt-1..=), 3B-44
+;  (F1-F10), 54-5D (Shift-F1..10), 5E-67 (Ctrl-F1..10) -> chars sent as
+;  SOH,char,CR: 'q'.. letters for Alt keys, '@'..'I', '`'..'i', NUL,'1'-9
+;  (the last ten are bytes 00,01..09).
+;------------------------------------------------------------------------------
+SCNTB2:
+	BYTE	0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17	;003B
+	BYTE	0x18,0x19,0x1E,0x1F," !\"#$%&,-./012xyz{|}~",0x7F,0x80	;0043
+	BYTE	0x81,0x82,0x83,";<=>?@ABCDTUVWXYZ[\\]^_`abcdefg"	;005E
+CHRTB2:
+	BYTE	"qwertyuiopasdfghjklzxcvbnm1234567890-=@ABCDEFGHI`abcdefghi\0"	;007F
+	BYTE	1,2,3,4,5,6,7,8		;00BA
+	BYTE	9			;00C2
+
+;------------------------------------------------------------------------------
+;  SCNTB3/CHRTB3 - ESC sequence keys: 0F (Shift-Tab) -> ESC I, 52 (Ins) ->
+;  ESC Q, 75 (Ctrl-End) -> ESC T, 76 (Ctrl-PgDn) -> ESC Y, 77 (Ctrl-Home) ->
+;  ESC *.
+;------------------------------------------------------------------------------
+SCNTB3:
+	BYTE	0x0F,"Ruvw"		;00C3 scan codes 0F,'R','u','v','w' (BackTab,Ins,Ctrl-End,Ctrl-PgDn,Ctrl-Home)
+CHRTB3:
+	BYTE	"IQTY*"			;00C8 CHRTB3: ESC sequence final chars 'I','Q','T','Y','*'
+
+;------------------------------------------------------------------------------
+;  SCNTB4 - 00 (Ctrl-Break), 72 (Ctrl-PrtSc), 84 (Ctrl-PgUp) -> ATNCHR +
+;  ABTSAV/ECOSAV/PRTSAV (next three bytes).
+;------------------------------------------------------------------------------
+SCNTB4:
+	BYTE	0,0x72,0x84		;00CD scan 00 (Ctrl-Break), 72 (Ctrl-PrtSc), 84 (Ctrl-PgUp)
+ABTSAV:
+	BYTE	0			;00D0 ABTSAV: abort char (copy of ABTCHR)
+ECOSAV:
+	BYTE	0			;00D1 ECOSAV: echo-print char (copy of ECOCHR)
+PRTSAV:
+	BYTE	0			;00D2 PRTSAV: end-print char (copy of PRTCHR)
+POLNOD:
+	WORD	0,0,POLKBD		;00D3  POLNOD: poll node fwd, back, routine = POLKBD
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  CONNIT - initialise the console.
+;  ENTRY: from HDWNIT with interrupts disabled. EXIT: RET, console buffer
+;  allocated (empty), vector 5 disabled.
+;  CALLS: ALLOC#, SMSNIT# (hook).
+;  NOTES: ATNCHR is not copied (read live by STOCIB and XTNKEY);
+;  ABTCHR/ECOCHR/PRTCHR are copied into ABTSAV/ECOSAV/PRTSAV for the
+;  Ctrl-Break/Ctrl-PrtSc/Ctrl-PgUp keys.
+;------------------------------------------------------------------------------
+CONNIT::
+	PUSH	DS			;0000  1E                save DS
+	XOR	AX,AX			;0001  31 C0             DS = 0: interrupt vector table
+	MOV	DS,AX			;0003  8E D8
+	MOV	WORD 0x14,&ISRNUL	;0005  C7 06 14 00 39 00 vector 5 (Shift-PrtSc BIOS print screen) ...
+	MOV	0x16,CS			;000B  8C 0E 16 00       ... = ISRNUL, an IRET stub (disable print screen)
+	POP	DS			;000F  1F                restore DS
+	MOV	BX,CIBSIZ		;0010  8B 1E 00 00       BX = console input buffer size
+	CALL	ALLOC#			;0014  E8 00 00          allocate buffer from heap (BX = &buffer)
+	MOV	CIBBAS,BX		;0017  89 1E 02 00       CIBBAS = buffer base
+	MOV	CIBPUT,BX		;001B  89 1E 04 00       CIBPUT = put pointer (empty)
+	MOV	CIBGET,BX		;001F  89 1E 06 00       CIBGET = get pointer (empty)
+	MOV	AL,ABTCHR#		;0023  A0 00 00          patch point ABTCHR (abort char)
+	MOV	ABTSAV,AL		;0026  A2 D0 00          keep copy for the Ctrl-Break key
+	MOV	AL,ECOCHR#		;0029  A0 00 00          patch point ECOCHR (echo-print char)
+	MOV	ECOSAV,AL		;002C  A2 D1 00          copy for Ctrl-PrtSc key
+	MOV	AL,PRTCHR#		;002F  A0 00 00          patch point PRTCHR (end-print char)
+	MOV	PRTSAV,AL		;0032  A2 D2 00          copy for Ctrl-PgUp key
+	CALL	SMSNIT#			;0035  E8 00 00          screen/other init hook (not defined here)
+	RET				;0038  C3
+
+;------------------------------------------------------------------------------
+;  ISRNUL - bare IRET installed as the INT 5 (print screen) handler.
+;------------------------------------------------------------------------------
+ISRNUL:
+	IRET				;0039  CF                BIOS INT 5 replacement: do nothing
+
+;------------------------------------------------------------------------------
+;  ERRSI - 17-byte message shown when TurboDOS enters error-message mode
+;  (DL=8). Patch it with e.g. a TVI925 escape sequence for reverse video or
+;  the 25th line.
+;  LAYOUT: 0D 0A 00 + 14 zero bytes (NUL-terminated string, DMSBX# prints
+;  it).
+;------------------------------------------------------------------------------
+ERRSI::
+	BYTE	0x0D,0x0A,0,0,0,0,0,0	;003A
+	BYTE	0,0,0,0,0,0,0,0		;0042
+	BYTE	0			;004A
+
+;------------------------------------------------------------------------------
+;  ERRSO - 17-byte message shown on leaving error-message mode (DL=9). Same
+;  layout/default as ERRSI.
+;------------------------------------------------------------------------------
+ERRSO::
+	BYTE	0x0D,0x0A,0,0,0,0,0,0	;004B
+	BYTE	0,0,0,0,0,0,0,0		;0053
+	BYTE	0			;005B
+
+;------------------------------------------------------------------------------
+;  CONDR_ - console driver (Impl. Guide p5-3, console routines
+;  DL=0/1/2/8/9/10).
+;  ENTRY: DL = operation, CL = char (DL=2/10), CH = console no. (unused).
+;  EXIT: DL=0: AL=0 no char / AL=FF + CL = char. DL=1: AL = char. DL=2: char
+;  displayed. DL=8/9: message ERRSI/ERRSO shown (tail call to DMSBX#). DL=10:
+;  AL=FF. Other DL: AL=0.
+;  CALLS: SCREEN# (output), DMSBX#, WAIT#, BIOS INT 16h.
+;------------------------------------------------------------------------------
+CONDR_::
+	MOV	AL,DL			;005C  88 D0             AL = operation code DL
+	CMP	AL,=0x0A		;005E  3C 0A             DL=10: conditional output
+	JE	TOSCRN			;0060  74 4D             -> screen driver (always accepts)
+	OR	AL,AL			;0062  08 C0             DL=0: status
+	JE	GETSTAT			;0064  74 1F
+	DEC	AL			;0066  FE C8             DL=1: input
+	JE	GETCHR			;0068  74 28
+	DEC	AL			;006A  FE C8             DL=2: output
+	JE	TOSCRN			;006C  74 41             -> screen driver
+	SUB	AL,=6			;006E  2C 06             DL=8 ?
+	JE	SHOWERI			;0070  74 07
+	DEC	AL			;0072  FE C8             DL=9 ?
+	JE	SHOWERO			;0074  74 09
+	XOR	AL,AL			;0076  30 C0             other DL: return AL=0
+	RET				;0078  C3
+SHOWERI:
+	MOV	BX,&ERRSI		;0079  BB 3A 00          DL=8: error-message mode ...
+	JMP	DMSBX#			;007C  E9 00 00          ... display message ERRSI (tail call)
+SHOWERO:
+	MOV	BX,&ERRSO		;007F  BB 4B 00          DL=9: leave error mode ...
+	JMP	DMSBX#			;0082  E9 00 00          ... display message ERRSO
+
+;------------------------------------------------------------------------------
+;  GETSTAT - DL=0: status. If a BIOS key is waiting, read and translate it
+;  into the CIB first (one key), then peek the CIB. Never blocks (no
+;  dispatch), as required for DL=0.
+;------------------------------------------------------------------------------
+GETSTAT:
+	MOV	AH,=1			;0085  B4 01             BIOS keyboard status (INT 16h AH=1)
+	INT	=0x16			;0087  CD 16             ZF=1: no key waiting
+	JE	L008E			;0089  74 03             no key: skip
+	CALL	RDKEY			;008B  E8 5C 00          fetch key, translate, append to CIB
+L008E:
+	CALL	PEEKCIB			;008E  E8 21 00          AL=0/FF + CL = next char of CIB (not consumed)
+	RET				;0091  C3
+
+;------------------------------------------------------------------------------
+;  GETCHR - DL=1: return next character, waiting if necessary. Waiting uses
+;  LNKNOD (poll routine POLKBD) + WAIT# on KEYSEM, then RDKEY.
+;------------------------------------------------------------------------------
+GETCHR:
+	CALL	PEEKCIB			;0092  E8 1D 00          look in CIB
+	JNE	GOTCHR			;0095  75 11             char available: go take it
+	MOV	DX,&POLNOD		;0097  BA D3 00          empty: link poll routine ...
+	CALL	LNKNOD			;009A  E8 0F 01          (node linked via LNKNOD)
+	MOV	BX,&KEYSEM		;009D  BB 09 00          BX = &KEYSEM
+	CALL	WAIT#			;00A0  E8 00 00          wait until poll routine signals a key
+	CALL	RDKEY			;00A3  E8 44 00          read the key into the CIB
+	JMPS	GETCHR			;00A6  EB EA             and look again
+GOTCHR:
+	MOV	CIBGET,BX		;00A8  89 1E 06 00       consume: get pointer = BX
+	MOV	AL,CL			;00AC  88 C8             AL = character
+	RET				;00AE  C3
+TOSCRN:
+	JMP	SCREEN#			;00AF  E9 00 00          JMP SCREEN: output / conditional output
+
+;------------------------------------------------------------------------------
+;  PEEKCIB - look at the next character without consuming it.
+;  EXIT: AL=0 if CIB empty; else AL=FF, CL = character, BX = would-be new get
+;  pointer.
+;------------------------------------------------------------------------------
+PEEKCIB:
+	MOV	BX,CIBGET		;00B2  8B 1E 06 00       BX = get pointer
+	XOR	AL,AL			;00B6  30 C0             AL = 0: empty
+	CMP	BX,CIBPUT		;00B8  3B 1E 04 00       get = put -> empty
+	JE	L00D2			;00BC  74 14
+	INC	BX			;00BE  43                candidate = get+1
+	MOV	AX,CIBBAS		;00BF  A1 02 00          AX = buffer base
+	ADD	AX,CIBSIZ		;00C2  03 06 00 00       AX = end of buffer
+	CMP	AX,BX			;00C6  39 D8             wrap?
+	JNE	L00CE			;00C8  75 04
+	MOV	BX,CIBBAS		;00CA  8B 1E 02 00       wrap to base
+L00CE:
+	MOV	CL,[BX]			;00CE  8A 0F             CL = next character
+	OR	AL,=0xFF		;00D0  0C FF             AL = FF: char present
+L00D2:
+	RET				;00D2  C3
+
+;------------------------------------------------------------------------------
+;  OLDNOD - code-resident poll node for pre-1.43 kernels (two link words,
+;  routine POLKBD follows at +4).
+;------------------------------------------------------------------------------
+	WORD	0,0			;00D3  old (pre-1.43) code-style poll node: fwd,back; routine follows at +4
+
+;------------------------------------------------------------------------------
+;  POLKBD - poll routine run by the dispatcher: if INT 16h AH=1 reports a
+;  key, unlink itself (ULKNOD) and SIGNAL KEYSEM to wake the waiting DL=1
+;  caller. (Poll routines must signal only once, Impl. Guide p4-7.)
+;------------------------------------------------------------------------------
+POLKBD:
+	MOV	AH,=1			;00D7  B4 01             BIOS: key waiting?
+	INT	=0x16			;00D9  CD 16             INT 16h AH=1
+	JE	POLRET			;00DB  74 0C             none: done
+	MOV	BX,&POLNOD		;00DD  BB D3 00          BX = &POLNOD
+	CALL	ULKNOD			;00E0  E8 DB 00          unlink poll routine
+	MOV	BX,&KEYSEM		;00E3  BB 09 00          BX = &KEYSEM
+	CALL	SIGNAL#			;00E6  E8 00 00          wake the waiting reader
+POLRET:
+	RET				;00E9  C3
+
+;------------------------------------------------------------------------------
+;  RDKEY - read one key from the BIOS (INT 16h AH=0) and put the translation
+;  into the CIB.
+;  If KBLOCK is set the key is dropped. ASCII 0 (extended key) goes to XTNKEY
+;  with CH = scan code, otherwise bit 7 is cleared and STOCIB stores it.
+;------------------------------------------------------------------------------
+RDKEY:
+	MOV	AH,=0			;00EA  B4 00             INT 16h AH=0: read key (AL=ascii, AH=scan)
+	INT	=0x16			;00EC  CD 16             BIOS keyboard
+	MOV	CX,AX			;00EE  89 C1             CX = key: CL=ascii, CH=scan code
+	TEST	BYTE KBLOCK,=0xFF	;00F0  F6 06 08 00 FF    keyboard locked (ESC #)?
+	JNE	L0128			;00F5  75 31             yes: discard key
+	OR	CL,CL			;00F7  08 C9             ASCII 0 = extended key
+	JE	XTNKEY			;00F9  74 2E             -> XTNKEY: scan code translation
+	AND	CL,=0x7F		;00FB  80 E1 7F          7-bit ASCII
+
+;------------------------------------------------------------------------------
+;  STOCIB - store CL in the console input buffer.
+;  ENTRY: CL = character. If CL = ATNCHR the queue is first emptied (get :=
+;  put). If the buffer is full the character is dropped.
+;  EXIT: none. Destroys AX,BX.
+;------------------------------------------------------------------------------
+STOCIB::
+	MOV	BX,CIBPUT		;00FE  8B 1E 04 00       BX = put pointer
+	CMP	CL,ATNCHR#		;0102  3A 0E 00 00       attention character stored?
+	JNE	L010C			;0106  75 04             no
+	MOV	CIBGET,BX		;0108  89 1E 06 00       yes: discard queued input (get = put)
+L010C:
+	INC	BX			;010C  43                put+1
+	MOV	AX,CIBBAS		;010D  A1 02 00          wrap at end of buffer
+	ADD	AX,CIBSIZ		;0110  03 06 00 00
+	CMP	AX,BX			;0114  39 D8             end of buffer?
+	JNE	L011C			;0116  75 04
+	MOV	BX,CIBBAS		;0118  8B 1E 02 00       wrap
+L011C:
+	CMP	BX,CIBGET		;011C  3B 1E 06 00       buffer full (next = get)?
+	JE	L0128			;0120  74 06             yes: drop character
+	MOV	[BX],CL			;0122  88 0F             store char
+	MOV	CIBPUT,BX		;0124  89 1E 04 00       advance put pointer
+L0128:
+	RET				;0128  C3
+
+;------------------------------------------------------------------------------
+;  XTNKEY - translate an extended key (CH = scan code) via the four scan
+;  tables into control chars, SOH<c>CR strings, ESC<c> sequences or ATNCHR +
+;  command char; unknown scan codes are ignored.
+;------------------------------------------------------------------------------
+XTNKEY:
+	MOV	AX,DS			;0129  8C D8             ES = DS for SCAS
+	MOV	ES,AX			;012B  8E C0
+	MOV	AL,CH			;012D  88 E8             AL = scan code
+	MOV	DX,&SCNTB1		;012F  BA 0F 00          table 1 of scan codes (22)
+	MOV	BX,&CHRTB1		;0132  BB 25 00          -> replacement chars
+	MOV	CX,=0x16		;0135  B9 16 00          22 entries
+	CALL	SCANTAB			;0138  E8 55 00          search
+	JNE	L0140			;013B  75 03             not found
+	JMP	STOCIB			;013D  E9 BE FF          found: store CL (control char)
+L0140:
+	MOV	DX,&SCNTB2		;0140  BA 3B 00          table 2: function keys (68)
+	MOV	BX,&CHRTB2		;0143  BB 7F 00          -> final chars
+	MOV	CX,=0x44		;0146  B9 44 00          68 entries
+	CALL	SCANTAB			;0149  E8 44 00          search
+	JNE	L015D			;014C  75 0F             not found
+	PUSH	CX			;014E  51                found: send ^A (TVI925 function key lead-in) ...
+	MOV	CL,=1			;014F  B1 01             SOH
+	CALL	STOCIB			;0151  E8 AA FF          store SOH
+	POP	CX			;0154  59
+	CALL	STOCIB			;0155  E8 A6 FF          store key code char
+	MOV	CL,=0x0D		;0158  B1 0D             then CR (end of function key string)
+	JMP	STOCIB			;015A  E9 A1 FF
+L015D:
+	MOV	DX,&SCNTB3		;015D  BA C3 00          table 3: ESC sequences (5)
+	MOV	BX,&CHRTB3		;0160  BB C8 00          -> final chars
+	MOV	CX,=5			;0163  B9 05 00          5 entries
+	CALL	SCANTAB			;0166  E8 27 00          search
+	JNE	L0175			;0169  75 0A             not found
+	PUSH	CX			;016B  51                found: send ESC ...
+	MOV	CL,=0x1B		;016C  B1 1B             ESC
+	CALL	STOCIB			;016E  E8 8D FF          store ESC
+	POP	CX			;0171  59
+	JMP	STOCIB			;0172  E9 89 FF          then the final char
+L0175:
+	MOV	DX,&SCNTB4		;0175  BA CD 00          table 4: attention commands (3)
+	MOV	BX,&ABTSAV		;0178  BB D0 00          -> chars ABTSAV,ECOSAV,PRTSAV
+	MOV	CX,=3			;017B  B9 03 00          3 entries
+	CALL	SCANTAB			;017E  E8 0F 00          search
+	JNE	L018F			;0181  75 0C             not found: key is ignored
+	PUSH	CX			;0183  51                found: send attention character ...
+	MOV	CL,ATNCHR#		;0184  8A 0E 00 00       ATNCHR
+	CALL	STOCIB			;0188  E8 73 FF          store attention char
+	POP	CX			;018B  59
+	JMP	STOCIB			;018C  E9 6F FF          then abort/echo/print char
+L018F:
+	RET				;018F  C3
+
+;------------------------------------------------------------------------------
+;  SCANTAB - search a byte table.
+;  ENTRY: AL = value, DX = &list (ES=DS), BX = &parallel result table, CX =
+;  list length.
+;  EXIT: ZF set (AL=0) and CL = result[index] if found; ZF clear if not.
+;  NOTES: REPNE SCASB then index = DI-1-DX.
+;------------------------------------------------------------------------------
+SCANTAB:
+	PUSH	DI			;0190  57                scan table: DX = &list, BX = &result table, CX = count, AL = key
+	MOV	DI,DX			;0191  89 D7             DI = &list
+	REPNE SCAS	BYTE		;0193  F2 AE             find AL in list (ES:DI)
+	JNE	L019E			;0195  75 07             not found: ZF clear
+	DEC	DI			;0197  4F                index = DI-1-&list
+	SUB	DI,DX			;0198  29 D7
+	MOV	CL,[BX+DI]		;019A  8A 09             CL = result[index]
+	XOR	AL,AL			;019C  30 C0             ZF set: found
+L019E:
+	POP	DI			;019E  5F
+	RET				;019F  C3
+
+;------------------------------------------------------------------------------
+;  KBDLOK - set KBLOCK = FF (keyboard locked).
+;------------------------------------------------------------------------------
+KBDLOK::
+	MOV	BYTE KBLOCK,=0xFF	;01A0  C6 06 08 00 FF    lock keyboard
+	RET				;01A5  C3
+
+;------------------------------------------------------------------------------
+;  KBDULK - clear KBLOCK.
+;------------------------------------------------------------------------------
+KBDULK::
+	MOV	BYTE KBLOCK,=0		;01A6  C6 06 08 00 00    unlock keyboard
+	RET				;01AB  C3
+
+;------------------------------------------------------------------------------
+;  LNKNOD - link a poll node: DX = &poll node (data form). For a pre-1.43
+;  kernel (GEV143 = 0) it converts to the code-resident node (DX = routine
+;  address at +4 minus 4). Then tail jumps to LNKPOL#.
+;------------------------------------------------------------------------------
+LNKNOD:
+	MOV	AL,GEV143#		;01AC  A0 00 00          GEV143: 1.43 kernel?
+	TEST	AL,AL			;01AF  84 C0             flag
+	JNE	L01BB			;01B1  75 08             yes: DX = &node as is
+	MOV	BX,DX			;01B3  89 D3             old kernel: node holds routine addr at +4 ...
+	MOV	DX,4[BX]		;01B5  8B 57 04
+	SUB	DX,=4			;01B8  83 EA 04          ... use code-resident node = routine-4
+L01BB:
+	JMP	LNKPOL#			;01BB  E9 00 00          link poll node
+
+;------------------------------------------------------------------------------
+;  ULKNOD - unlink a poll node: BX = &node (data form); converts like LNKNOD;
+;  tail jumps to UNLINK#.
+;------------------------------------------------------------------------------
+ULKNOD:
+	MOV	AL,GEV143#		;01BE  A0 00 00          GEV143: 1.43 kernel?
+	TEST	AL,AL			;01C1  84 C0             flag
+	JNE	L01CB			;01C3  75 06             yes: BX = node
+	MOV	BX,4[BX]		;01C5  8B 5F 04          old kernel: ...
+	SUB	BX,=4			;01C8  83 EB 04          ... code-resident node
+L01CB:
+	JMP	UNLINK#			;01CB  E9 00 00          unlink poll node
+
+	END

@@ -1,0 +1,696 @@
+;##############################################################################
+;  MEMBER LANLODPG   (source file LANLODPG.O, module LANLODPG)
+;##############################################################################
+;==============================================================================
+;  MODULE LANLODPG - LANLODPG - ARCNET network bootstrap loader for a PC (IBM PC ARCNET card): downloads the TurboDOS slave operating system from a network master and starts it.
+;------------------------------------------------------------------------------
+;  Banner text: 'Copyright (c) 1985,86 Intercontinental Micro Systems /
+;  Program LAN Loader Ver. 1.1 of 09/11/86'. The module is a single
+;  0x518-byte code image (no Data segment). It is not a circuit driver: it
+;  contains its own minimal polled ARCNET transmit/receive routines and
+;  speaks the master's download protocol (12-byte request/reply messages and
+;  0x8B-byte data record messages) directly on the controller. Boot flow:
+;  relocate itself to the top of memory, set up its own stack/work area at
+;  segment 0x30, reset and check the ARCNET board, read the node/circuit
+;  configuration, then loop: (1) send a 12-byte request with body byte 5 to
+;  the destination node; the reply's body byte is a suffix character
+;  0x20..0x5F selecting the system image; (2) send a request carrying that
+;  suffix; the server answers with a series of 0x8B-byte messages, each
+;  holding one 128-byte record that is stored at LODSG:offset (offset += 0x80
+;  per record), requested one after another; (3) a short 12-byte reply ends
+;  the download. On success it far-jumps to LODSG:0000 with AL = body byte of
+;  the final reply (the system drive, inferred) and AH = 0. Messages follow
+;  the Implementor's Guide network message format (MSGLEN, DID, PID, SID,
+;  OID, OPR, LVL, FCD, body) -- see the network message header description
+;  (impl p5-9/5-10) and the master side in the LANIMS/LANIPC/LANCPZ drivers
+;  (12-byte message with body 5 = slave boot request, body 0x15 = abandon;
+;  both inferred from the driver code).
+;  Hardware access (same controller model as the LAN drivers, ARCNET
+;  COM9026-class, inferred): status at LANIO (bit0 TA tx available, bit4 POR,
+;  bit7 RI receiver inhibited-done/message received), commands at LANIO+1
+;  (0x1E clear flags, 1 disable tx, 2 disable rx, 5 define configuration, 4
+;  enable receive into page 0, 0x0B enable transmit of page 1 at RAM 0x200),
+;  reset by touching LANIO+8, node ID read from board RAM byte 1 after the
+;  self-test byte RAM[0]=0xD1. The board RAM window is addressed through the
+;  segment at work area 0x80 (default 0xD000, immediate patched at SEGMNT-2).
+;  Port LANIO+4 supplies the destination (inferred: switch/jumper port): bits
+;  2..7 = destination node, bits 0..1 = circuit number.
+;  Patch points: LANIO (word, default 0x2E0 = I/O base), LANRP (byte, default
+;  0xFF: 0xFF = always reset the controller at start, 0 = only if
+;  power-on-reset flag set), LODSG (word, default 0x50 = segment where the
+;  system is loaded; it is also the segment half of the far pointer used to
+;  start it), SEGMNT (board RAM segment immediate, default 0xD000, at
+;  SEGMNT-2).
+;  Work area (DS = SS = 0x30, stack top 0x80): 0x80 word board RAM segment;
+;  0x82 own node ID; 0x83 word load offset within LODSG; 0x85 word retry
+;  counter (2); 0x87 flags (bit 0 = at least one data record received); 0x88
+;  word destination (low byte node, high byte circuit); 0x8A suffix character
+;  from the server; 0x8B quiet flag (0 = no screen output, 0xFF = verbose;
+;  set verbose by pressing RET while the board powers up); 0x8C..0x97 request
+;  message (0x8C MSGLEN=0x0C, 0x8D DID, 0x8F PID, 0x90 SID, 0x92 OID, 0x94
+;  OPR, 0x95 LVL, 0x96 FCD, 0x97 body); 0x98..0xA3 received message (same
+;  layout: 0x98 MSGLEN, 0x99 DID, 0x9B PID, 0x9C SID, 0x9E OID, 0xA0 OPR,
+;  0xA1 LVL, 0xA2 FCD, 0xA3 body).
+;  Strings: backslash (0x5C) in a string means newline (CR/LF), 0 ends the
+;  string. Text is written with BIOS INT 10h function 0x0E (teletype), keys
+;  are read with INT 16h.
+;  Listing notes: 'MOV AX,6', 'MOV AX,0', 'MOV AX,0x7FE', 'MOV 0x7FE,AX' and
+;  similar bare-number operands are direct-memory accesses (MOV AX,[0006]
+;  etc.). Strings, patch words and the far pointer are inside the code
+;  segment (code and data mixed; see the routine headers), and 'IRET' at
+;  0x26F is padding between main code and subroutines (never executed).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0518 bytes
+;
+;  PUBLIC SYMBOLS
+;    LANIO    Code+0026  Patch point (word): I/O base port of the ARCNET
+;                           controller, default 0x2E0
+;    LANRP    Code+0028  Patch point (byte): 0xFF = always hardware-reset the
+;                           controller at start (default); 0 = reset only if the
+;                           POR flag shows no valid state
+;    LODSG    Code+002B  Patch point (word, default 0x50): segment into which
+;                           the system image is loaded; also the segment half of
+;                           the far start pointer (offset word is at Code:0x29)
+;    SEGMNT   Code+00A4  Board RAM segment: the immediate (default 0xD000) of
+;                           the MOV AX,imm instruction just before this address
+;                           is stored into work area 0x80 (patch point,
+;                           inferred)
+;==============================================================================
+	MODULE	"LANLODPG"
+	TLINK	"DX"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  RELOC - entry point (bootstrap): copy this 0x518-byte image to the top of
+;  memory and continue there.
+;  ENTRY: loaded by the boot ROM/BIOS; CS = load segment. Interrupts off.
+;  DS=CS.
+;  ACTION: new segment = CS + (([0006] - 0x618) >> 4) (word at [6] = memory
+;  size/top, inferred); REP MOVSB copies CS:0000.. to NEWSEG:0000.., then MOV
+;  CS,AX switches to the copy and jumps to START (L0091).
+;------------------------------------------------------------------------------
+RELOC:
+	CLI				;0000  FA                interrupts off
+	MOV	AX,CS			;0001  8C C8             DS = CS
+	MOV	DS,AX			;0003  8E D8
+	MOV	SI,&RELOC		;0005  BE 00 00          SI = DI = 0 (copy source and dest offset)
+	MOV	DI,SI			;0008  89 F7
+	MOV	AX,6			;000A  A1 06 00          AX = [0006] memory top (inferred)
+	SUB	AX,=0x618		;000D  2D 18 06          minus image size rounded (0x618 bytes)
+	MOV	CL,=4			;0010  B1 04             convert to paragraphs
+	SHR	AX,CL			;0012  D3 E8
+	MOV	BX,CS			;0014  8C CB             add own segment: ...
+	ADD	AX,BX			;0016  01 D8
+	MOV	ES,AX			;0018  8E C0             ES = destination segment
+	MOV	CX,=0x518		;001A  B9 18 05          CX = image length 0x518
+	CLD				;001D  FC
+	REP MOVS	BYTE		;001E  F3 A4             copy image to the top of memory
+	MOV	AX,ES			;0020  8C C0             switch to the copy: CS = ES ...
+	MOV	CS,AX			;0022  8E C8
+	JMPS	START			;0024  EB 6B             ... and continue at START there
+
+;------------------------------------------------------------------------------
+;  LANIO - patch word: ARCNET I/O base (default 0x2E0).
+;------------------------------------------------------------------------------
+LANIO::
+	WORD	0x2E0			;0026
+
+;------------------------------------------------------------------------------
+;  LANRP - patch byte: 0xFF = always reset the controller at start.
+;------------------------------------------------------------------------------
+LANRP::
+	BYTE	0xFF			;0028
+
+;------------------------------------------------------------------------------
+;  STRTOFS / LODSG - far pointer used to start the loaded system: offset word
+;  0 here, segment word LODSG (0x50) at 0x2B. JMPFI at STARTOS jumps through
+;  this pointer.
+;------------------------------------------------------------------------------
+STRTOFS:
+	WORD	0			;0029
+LODSG::
+	WORD	0x50			;002B
+
+;------------------------------------------------------------------------------
+;  BANNER - copyright / version text (newline = backslash, 0 end).
+;------------------------------------------------------------------------------
+BANNER:
+	BYTE	"\\\\\\Copyright (c) 1985,86 Intercontinental Micro Systems\\Program LAN Loader Ver. 1.1 of 09/11/86.\\\\\\\0"	;002D
+
+;------------------------------------------------------------------------------
+;  START - main program (runs in the relocated copy).
+;  ENTRY: CS=new segment; DS=SS=0x30, SP=0x80 (work area, see module doc).
+;  Quiet flag cleared, board segment from SEGMNT immediate stored at 0x80,
+;  flags cleared.
+;  ACTION: reset/check the ARCNET board, read own node ID, print banner and
+;  configuration, read destination from port LANIO+4, init controller, then
+;  enter the download retry loop (NEWTRY/DLREQ). Never returns: ends by far
+;  jump to LODSG:0000 or by HLT (board missing).
+;------------------------------------------------------------------------------
+START:
+	CLI				;0091  FA                interrupts off
+	MOV	AX,=0x30		;0092  B8 30 00          data/stack segment 0x30
+	MOV	DS,AX			;0095  8E D8
+	MOV	SS,AX			;0097  8E D0
+	MOV	SP,=0x80		;0099  BC 80 00          stack top 0x80
+	MOV	BYTE 0x8B,=0		;009C  C6 06 8B 00 00    quiet flag = 0 (no output)
+	MOV	AX,=0xD000		;00A1  B8 00 D0          default board RAM segment (SEGMNT patch)
+SEGMNT::
+	MOV	0x80,AX			;00A4  A3 80 00          save board segment
+	STI				;00A7  FB                interrupts on
+	MOV	BYTE 0x87,=0		;00A8  C6 06 87 00 00    flags = 0
+	CS MOV	DX,LANIO		;00AD  2E 8B 16 26 00    DX = LANIO (status port)
+	CS TEST	BYTE LANRP,=0xFF	;00B2  2E F6 06 28 00 FF LANRP set?
+	JNE	RSTBRD			;00B8  75 10             yes: hard reset
+	IN	AL,DX			;00BA  EC                read status
+	TEST	AL,=0x10		;00BB  A8 10             POR flag (bit 4)?
+	JNE	GETID			;00BD  75 1D             set: board was reset, read RAM fresh
+	PUSH	DS			;00BF  1E                save DS
+	MOV	DS,0x80			;00C0  8E 1E 80 00       DS = board RAM segment
+	MOV	AX,0x7FE		;00C4  A1 FE 07          AX = RAM[0x7FE] cached self-test/ID
+	POP	DS			;00C7  1F                restore DS
+	JMPS	CHKID			;00C8  EB 1E             check the ID
+
+;------------------------------------------------------------------------------
+;  RSTBRD - reset the controller (LANRP<>0 path): touch port LANIO+8, then
+;  wait about 1000 x (0x1DD loops) while polling the keyboard (RET = verbose
+;  mode).
+;------------------------------------------------------------------------------
+RSTBRD:
+	ADD	DX,=8			;00CA  83 C2 08          DX = LANIO+8 (reset)
+	OUT	DX,AL			;00CD  EE                reset the controller
+	MOV	CX,=0x3E8		;00CE  B9 E8 03          wait 1000 x ...
+RSTDLY:
+	MOV	AX,=0x1DD		;00D1  B8 DD 01          ... inner delay loop
+L00D4:
+	DEC	AX			;00D4  48
+	JNE	L00D4			;00D5  75 FD
+	CALL	KEYQUIT			;00D7  E8 90 02          poll keyboard (RET = verbose)
+	LOOP	RSTDLY			;00DA  E2 F5             next delay round
+
+;------------------------------------------------------------------------------
+;  GETID - read the self-test byte and node ID from board RAM[0..1] and store
+;  them in RAM[0x7FE..0x7FF] (cache read by later starts).
+;------------------------------------------------------------------------------
+GETID:
+	PUSH	DS			;00DC  1E                save DS
+	MOV	DS,0x80			;00DD  8E 1E 80 00       DS = board RAM segment
+	MOV	AX,0			;00E1  A1 00 00          AX = RAM[0..1] self-test, node ID
+	MOV	0x7FE,AX		;00E4  A3 FE 07          cache it at RAM[0x7FE]
+	POP	DS			;00E7  1F                restore DS
+
+;------------------------------------------------------------------------------
+;  CHKID - AL = self-test byte (0xD1 = board present), AH = node ID. Missing
+;  board -> print error and HLT.
+;------------------------------------------------------------------------------
+CHKID:
+	CMP	AL,=0xD1		;00E8  3C D1             self-test byte = 0xD1?
+	MOV	AL,AH			;00EA  88 E0             AL = node ID
+	JE	IDOK			;00EC  74 09             board ok
+	MOV	SI,&MSGNOBD		;00EE  BE 4B 04          SI = 'ARCNET-PC not present'
+	CALL	PUTS			;00F1  E8 A1 02          print it
+HALTLP:
+	HLT				;00F4  F4                halt forever
+	JMPS	HALTLP			;00F5  EB FD
+IDOK:
+	MOV	0x82,AL			;00F7  A2 82 00          save own node ID
+	MOV	SI,&BANNER		;00FA  BE 2D 00          SI = banner text
+	CALL	PUTS			;00FD  E8 95 02          print it
+	MOV	SI,&MSGIO		;0100  BE F5 03          SI = 'ARCNET I/O base: '
+	CALL	PUTS			;0103  E8 8F 02          print it
+	CS MOV	AX,LANIO		;0106  2E A1 26 00       AX = LANIO
+	CALL	HEXW			;010A  E8 BF 02          print hex
+	MOV	SI,&MSGMEM		;010D  BE 09 04          SI = 'ARCNET MEM base: '
+	CALL	PUTS			;0110  E8 82 02          print it
+	MOV	AX,0x80			;0113  A1 80 00          AX = board RAM segment
+	CALL	HEXW			;0116  E8 B3 02          print hex
+	CS MOV	DX,LANIO		;0119  2E 8B 16 26 00    DX = LANIO
+	ADD	DX,=4			;011E  83 C2 04          DX = LANIO+4 (config port, inferred)
+	IN	AL,DX			;0121  EC                read it
+	MOV	AH,AL			;0122  88 C4             AH = raw value
+	ROR	AL,=1			;0124  D0 C8             rotate right 2: ...
+	ROR	AL,=1			;0126  D0 C8
+	AND	AX,=0x33F		;0128  25 3F 03          AL = node (bits 2..7), AH = circuit (bits 0..1)
+	MOV	0x88,AX			;012B  A3 88 00          destination = ckt/node
+
+;------------------------------------------------------------------------------
+;  NEWTRY - (re)build the 12-byte request message in the work area and send
+;  the first request. Loop target after a failed node or a Retry key.
+;------------------------------------------------------------------------------
+NEWTRY:
+	MOV	BYTE 0x8C,=0x0C		;012E  C6 06 8C 00 0C    MSGLEN = 12 (12-byte message)
+	MOV	AX,0x88			;0133  A1 88 00          DID := destination ...
+	MOV	0x8D,AX			;0136  A3 8D 00          ... at 0x8D
+	MOV	AL,0x82			;0139  A0 82 00          AL = own node
+	MOV	0x90,AX			;013C  A3 90 00          SID = own node, circuit
+	XOR	AX,AX			;013F  31 C0             AX = 0
+	MOV	0x8F,AL			;0141  A2 8F 00          PID = 0
+	MOV	0x92,AX			;0144  A3 92 00          OID = 0
+	MOV	0x94,AL			;0147  A2 94 00          OPR = 0
+	MOV	0x95,AL			;014A  A2 95 00          LVL = 0
+	MOV	0x96,AL			;014D  A2 96 00          FCD = 0
+	CS MOV	DX,LANIO		;0150  2E 8B 16 26 00    DX = LANIO
+	XOR	AL,AL			;0155  30 C0             AL = 0
+	OUT	DX,AL			;0157  EE                status/mask register := 0
+	ADD	DX,=1			;0158  83 C2 01          DX = LANIO+1 (command)
+	MOV	AL,=0x1E		;015B  B0 1E             clear flags
+	OUT	DX,AL			;015D  EE                send command
+	MOV	AL,=1			;015E  B0 01             1 = disable transmit
+	OUT	DX,AL			;0160  EE                send command
+	MOV	AL,=2			;0161  B0 02             2 = disable receive
+	OUT	DX,AL			;0163  EE                send command
+	MOV	AL,=5			;0164  B0 05             5 = define configuration
+	OUT	DX,AL			;0166  EE                send command
+	MOV	SI,&MSGSRC		;0167  BE 1E 04          SI = 'Source Ckt/Node: '
+	CALL	PUTS			;016A  E8 28 02          print it
+	MOV	AX,0x90			;016D  A1 90 00          AX = source ckt/node
+	CALL	HEXW			;0170  E8 59 02          print hex
+	MOV	SI,&MSGDST		;0173  BE 32 04          SI = 'Destination Ckt/Node: '
+	CALL	PUTS			;0176  E8 1C 02          print it
+	MOV	AX,0x8D			;0179  A1 8D 00          AX = destination ckt/node
+	CALL	HEXW			;017C  E8 4D 02          print hex
+	CALL	NEWLIN			;017F  E8 30 02          newline
+	CALL	ENARX			;0182  E8 54 01          enable receive
+	MOV	WORD 0x85,=2		;0185  C7 06 85 00 02 00 retry counter = 2
+
+;------------------------------------------------------------------------------
+;  DLREQ - one download attempt: request with body 5, get the suffix reply,
+;  then loop requesting records (DLDATA/RXDATA) until a short reply ends the
+;  download.
+;------------------------------------------------------------------------------
+DLREQ:
+	AND	BYTE 0x87,=0xFE		;018B  80 26 87 00 FE    clear 'record received' flag
+	MOV	WORD 0x83,=0		;0190  C7 06 83 00 00 00 load offset = 0
+	MOV	SI,&MSGREQ		;0196  BE A2 04          SI = 'Requesting network download'
+	CALL	PUTS			;0199  E8 F9 01          print it
+	MOV	AL,=5			;019C  B0 05             body 5 = download request
+	MOV	0x97,AL			;019E  A2 97 00          set body byte
+	MOV	DX,=0x8C		;01A1  BA 8C 00          DX = request message
+	CALL	TXMSG			;01A4  E8 4C 01          send it
+	JNE	DLERR1			;01A7  75 2D             send failed
+RXSUF:
+	MOV	DX,=0x98		;01A9  BA 98 00          DX = receive buffer
+	CALL	RXMSG			;01AC  E8 C1 00          receive reply
+	JNE	DLERR1			;01AF  75 25             timeout
+	MOV	AX,0x9C			;01B1  A1 9C 00          AX = SID of the reply
+	CMP	AX,0x8D			;01B4  3B 06 8D 00       from the node we asked?
+	JE	SUFCHK			;01B8  74 05             yes
+	CALL	SNDNAK			;01BA  E8 28 01          no: tell that node to abandon
+	JMPS	RXSUF			;01BD  EB EA             and wait for the real reply
+SUFCHK:
+	CMP	BYTE 0x98,=0x0C		;01BF  80 3E 98 00 0C    reply is a 12-byte message?
+	JNE	DLERR1			;01C4  75 10             no: error
+	MOV	AL,0xA3			;01C6  A0 A3 00          AL = suffix char (reply body)
+	CMP	AL,=0x20		;01C9  3C 20             below 0x20?
+	JB	DLERR1			;01CB  72 09             invalid
+	CMP	AL,=0x5F		;01CD  3C 5F             above 0x5F?
+	JA	DLERR1			;01CF  77 05             invalid
+	MOV	0x8A,AL			;01D1  A2 8A 00          save suffix
+	JMPS	DLDATA			;01D4  EB 03             proceed with the download
+DLERR1:
+	JMP	DLFAIL			;01D6  E9 66 00          error: try again
+DLDATA:
+	MOV	AX,0x88			;01D9  A1 88 00          AX = destination
+	MOV	0x8D,AX			;01DC  A3 8D 00          DID for the request
+	MOV	AL,0x8A			;01DF  A0 8A 00          AL = suffix
+	MOV	0x97,AL			;01E2  A2 97 00          body = suffix (selects the system)
+	MOV	AL,=0x21		;01E5  B0 21             progress mark '!'
+	CALL	PUTC			;01E7  E8 CF 01          print it
+	MOV	DX,=0x8C		;01EA  BA 8C 00          DX = request message
+	CALL	TXMSG			;01ED  E8 03 01          send it
+	JNE	DLFAIL			;01F0  75 4D             send failed
+RXDATA:
+	MOV	DX,=0x98		;01F2  BA 98 00          DX = receive buffer
+	CALL	RXMSG			;01F5  E8 78 00          receive reply / record
+	JNE	DLFAIL			;01F8  75 45             timeout
+	MOV	AX,0x9C			;01FA  A1 9C 00          AX = SID of the reply
+	CMP	AX,0x8D			;01FD  3B 06 8D 00       from our node?
+	JE	DATCHK			;0201  74 05             yes
+	CALL	SNDNAK			;0203  E8 DF 00          no: abandon it
+	JMPS	RXDATA			;0206  EB EA             wait again
+DATCHK:
+	CMP	BYTE 0x98,=0x0C		;0208  80 3E 98 00 0C    short (12-byte) reply = end?
+	JE	DLDONE			;020D  74 0D             yes
+	MOV	AL,=0x2B		;020F  B0 2B             progress mark '+' (record)
+	CALL	PUTC			;0211  E8 A5 01          print it
+	ADD	WORD 0x83,=0x80		;0214  81 06 83 00 80 00 next record offset += 0x80
+	JMPS	DLDATA			;021A  EB BD             request the next record
+DLDONE:
+	TEST	BYTE 0x87,=1		;021C  F6 06 87 00 01    any record received?
+	JE	NOSYS			;0221  74 28             none: no system on server
+	CMP	BYTE 0x8B,=0		;0223  80 3E 8B 00 00    verbose?
+	JE	STARTOS			;0228  74 0B             no
+	MOV	SI,&MSGDONE		;022A  BE C0 04          SI = 'Network download completed'
+	CALL	PUTS			;022D  E8 65 01          print it
+	MOV	CX,=0			;0230  B9 00 00          short pause ...
+L0233:
+	LOOP	L0233			;0233  E2 FE             ... 65536 loops
+STARTOS:
+	MOV	AL,0xA3			;0235  A0 A3 00          AL = body of last reply
+	XOR	AH,AH			;0238  30 E4             AH = 0 (AL = system drive, inferred)
+	CS JMPFI	STRTOFS		;023A  2E FF 2E 29 00    start the system: far jump via [0029]
+
+;------------------------------------------------------------------------------
+;  DLFAIL - error exit of an attempt: decrement the retry counter (2 tries),
+;  repeat DLREQ, else ask the operator (RETRYQ).
+;------------------------------------------------------------------------------
+DLFAIL:
+	MOV	SI,&MSGERR		;023F  BE DD 04          SI = 'Network download error'
+	DEC	WORD 0x85		;0242  FF 0E 85 00       retries left?
+	JE	RETRYQ			;0246  74 06             none
+	JMP	DLREQ			;0248  E9 40 FF          try again
+NOSYS:
+	MOV	SI,&MSGNOSY		;024B  BE F6 04          SI = 'OS download system not present'
+RETRYQ:
+	CMP	BYTE 0x8B,=0		;024E  80 3E 8B 00 00    verbose?
+	JE	RESTRT			;0253  74 14             no: skip the question
+	CALL	PUTS			;0255  E8 3D 01          print the message
+	CALL	RETRYP			;0258  E8 EF 00          Retry / next node?
+	JE	RESTRT			;025B  74 0C             retry same node
+	MOV	AX,0x88			;025D  A1 88 00          AX = destination
+	INC	AL			;0260  FE C0             next node number
+	JNE	NXTNOD			;0262  75 02             no wrap
+	INC	AL			;0264  FE C0             skip node 0 (broadcast)
+NXTNOD:
+	MOV	0x88,AX			;0266  A3 88 00          store new destination
+RESTRT:
+	CALL	NEWLIN			;0269  E8 46 01          newline
+	JMP	NEWTRY			;026C  E9 BF FE          start over
+	IRET				;026F  CF                filler (never executed)
+
+;------------------------------------------------------------------------------
+;  RXMSG - receive one message with timeout.
+;  ENTRY: DX = buffer in the work area (0x98) receiving the 11-byte header
+;  (MSGLEN..FCD).
+;  EXIT: AL=0, ZF=1 = a message was received and receive re-enabled; AL=0xFF,
+;  NZ = timeout (about 0x1388 x 0xB8 polls of the status register for bit 7
+;  RI).
+;  ACTION: packet in RAM page 0: RAM[2] = offset, data at [offset], length =
+;  256 - offset. Copies the 11-byte header to the buffer; length-11 = 1
+;  (12-byte message) copies the body byte too; length-11 = 0x80 (0x8B-byte
+;  message) copies the 128-byte record to LODSG:[0x83] and sets flags bit 0;
+;  other lengths are ignored.
+;------------------------------------------------------------------------------
+RXMSG:
+	MOV	DI,DX			;0270  89 D7             DI = receive buffer
+	CS MOV	DX,LANIO		;0272  2E 8B 16 26 00    DX = LANIO (status)
+	MOV	CX,=0x1388		;0277  B9 88 13          outer timeout count
+RXWT1:
+	MOV	BX,=0xB8		;027A  BB B8 00          inner count
+RXWT2:
+	IN	AL,DX			;027D  EC                read status
+	TEST	AL,=0x80		;027E  A8 80             RI (bit 7) set?
+	JNE	RXGOT			;0280  75 08             message received
+	DEC	BX			;0282  4B                inner loop
+	JNE	RXWT2			;0283  75 F8
+	LOOP	RXWT1			;0285  E2 F3             outer loop
+	OR	AL,=0xFF		;0287  0C FF             AL = 0xFF, NZ: timeout
+	RET				;0289  C3                return
+RXGOT:
+	MOV	AX,DS			;028A  8C D8             ES = work area segment
+	MOV	ES,AX			;028C  8E C0             ES = work area
+	PUSH	DS			;028E  1E                save DS
+	MOV	DS,0x80			;028F  8E 1E 80 00       DS = board RAM
+	MOV	SI,=0			;0293  BE 00 00          SI = 0 (packet header)
+	MOV	AL,2[SI]		;0296  8A 44 02          AL = offset byte RAM[2]
+	XOR	AH,AH			;0299  30 E4             AX = offset
+	ADD	SI,AX			;029B  01 C6             SI = start of data
+	MOV	CX,=0x100		;029D  B9 00 01          CX = 256 ...
+	SUB	CX,AX			;02A0  29 C1             ... minus offset = length
+	PUSH	CX			;02A2  51                save length
+	MOV	CX,=0xB			;02A3  B9 0B 00          11-byte header
+	CLD				;02A6  FC                forward
+	REP MOVS	BYTE		;02A7  F3 A4             copy header to the buffer
+	POP	CX			;02A9  59                restore length
+	SUB	CX,=0xB			;02AA  83 E9 0B          length - 11 = body size
+	CMP	CX,=1			;02AD  83 F9 01          1 byte (12-byte msg)?
+	JE	RXODD			;02B0  74 1F             yes: copy the body byte
+	CMP	CX,=0x80		;02B2  81 F9 80 00       128 bytes (data record)?
+	JNE	RXEND			;02B6  75 1A             no: ignore the rest
+	ES MOV	DI,0x83			;02B8  26 8B 3E 83 00    DI = load offset
+	CS MOV	ES,LODSG		;02BD  2E 8E 06 2B 00    ES = LODSG load segment
+	CLD				;02C2  FC                forward
+	REP MOVS	BYTE		;02C3  F3 A4             copy the 128-byte record
+	POP	DS			;02C5  1F                restore DS
+	OR	BYTE 0x87,=1		;02C6  80 0E 87 00 01    flag: record received
+	CALL	ENARX			;02CB  E8 0B 00          re-enable receive
+	XOR	AL,AL			;02CE  30 C0             AL = 0, ZF=1 ok
+	RET				;02D0  C3                return
+RXODD:
+	MOVS	BYTE			;02D1  A4                copy the body byte
+RXEND:
+	POP	DS			;02D2  1F                restore DS
+	CALL	ENARX			;02D3  E8 03 00          re-enable receive
+	XOR	AL,AL			;02D6  30 C0             AL = 0, ZF=1 ok
+	RET				;02D8  C3                return
+
+;------------------------------------------------------------------------------
+;  ENARX - enable reception into RAM page 0 (command 4 to LANIO+1). Destroys
+;  AL, DX.
+;------------------------------------------------------------------------------
+ENARX:
+	CS MOV	DX,LANIO		;02D9  2E 8B 16 26 00    DX = LANIO
+	ADD	DX,=1			;02DE  83 C2 01          DX = LANIO+1 (command)
+	MOV	AL,=4			;02E1  B0 04             4 = enable receive page 0
+	OUT	DX,AL			;02E3  EE                send command
+	RET				;02E4  C3                return
+
+;------------------------------------------------------------------------------
+;  SNDNAK - answer a message from an unexpected node: DID := SID of the
+;  received message (0x9C), body := 0x15 (abandon, inferred), then falls into
+;  TXMSG with DX=0x8C.
+;------------------------------------------------------------------------------
+SNDNAK:
+	MOV	AX,0x9C			;02E5  A1 9C 00          AX = SID of the received message
+	MOV	0x8D,AX			;02E8  A3 8D 00          becomes the destination
+	MOV	BYTE 0x97,=0x15		;02EB  C6 06 97 00 15    body 0x15 = abandon (inferred)
+	MOV	DX,=0x8C		;02F0  BA 8C 00          DX = request message
+
+;------------------------------------------------------------------------------
+;  TXMSG - send one message.
+;  ENTRY: DX = message buffer (byte 0 = MSGLEN, byte 1 = DID node).
+;  EXIT: AL=0, ZF=1 sent (TA seen); AL=0xFF, NZ timeout (transmit disabled
+;  again, about 0x7D0 x 0xB8 polls).
+;  ACTION: builds the ARCNET short packet in tx page 1 (RAM 0x200): [0] SID =
+;  own node, [1] DID = destination node, [2] offset = 256-len, data at
+;  [offset]; command 0x0B starts the transmission, wait for status bit 0
+;  (TA).
+;------------------------------------------------------------------------------
+TXMSG:
+	MOV	SI,DX			;02F3  89 D6             SI = message
+	MOV	ES,0x80			;02F5  8E 06 80 00       ES = board RAM segment
+	MOV	DI,=0x200		;02F9  BF 00 02          DI = tx page 1 (0x200)
+	MOV	AL,0x82			;02FC  A0 82 00          AL = own node
+	ES MOV	[DI],AL			;02FF  26 88 05          RAM[0] = SID
+	MOV	AL,1[SI]		;0302  8A 44 01          AL = DID node byte
+	ES MOV	1[DI],AL		;0305  26 88 45 01       RAM[1] = DID
+	MOV	CL,[SI]			;0309  8A 0C             CL = message length
+	XOR	CH,CH			;030B  30 ED             CX = length
+	MOV	AX,=0x100		;030D  B8 00 01          AX = 256 ...
+	SUB	AX,CX			;0310  29 C8             ... minus length = offset
+	ES MOV	2[DI],AL		;0312  26 88 45 02       RAM[2] = offset
+	ADD	DI,AX			;0316  01 C7             DI = data position
+	CLD				;0318  FC                forward
+	REP MOVS	BYTE		;0319  F3 A4             copy the message into the packet
+	CS MOV	DX,LANIO		;031B  2E 8B 16 26 00    DX = LANIO
+	ADD	DX,=1			;0320  83 C2 01          DX = LANIO+1
+	MOV	AL,=0x0B		;0323  B0 0B             0x0B = enable transmit page 1
+	OUT	DX,AL			;0325  EE                start transmission
+	SUB	DX,=1			;0326  83 EA 01          DX = LANIO (status)
+	MOV	CX,=0x7D0		;0329  B9 D0 07          outer timeout count
+TXWT1:
+	MOV	BX,=0xB8		;032C  BB B8 00          inner count
+TXWT2:
+	IN	AL,DX			;032F  EC                read status
+	TEST	AL,=1			;0330  A8 01             TA (bit 0) set?
+	JNE	TXOK			;0332  75 13             sent
+	DEC	BX			;0334  4B                inner loop
+	JNE	TXWT2			;0335  75 F8
+	LOOP	TXWT1			;0337  E2 F3             outer loop
+	CS MOV	DX,LANIO		;0339  2E 8B 16 26 00    timeout: DX = LANIO
+	ADD	DX,=1			;033E  83 C2 01          DX = LANIO+1
+	MOV	AL,=1			;0341  B0 01             1 = disable transmit
+	OUT	DX,AL			;0343  EE                send command
+	OR	AL,=0xFF		;0344  0C FF             AL = 0xFF, NZ: failure
+	RET				;0346  C3                return
+TXOK:
+	XOR	AL,AL			;0347  30 C0             AL = 0, ZF=1 ok
+	RET				;0349  C3                return
+
+;------------------------------------------------------------------------------
+;  RETRYP - print 'Press <RET> to Retry, <ESC> for next Node' and wait for a
+;  key (bell on other keys). EXIT: ZF=1 RET (retry the same node), NZ
+;  (AL=0x1B) ESC (try next node).
+;------------------------------------------------------------------------------
+RETRYP:
+	MOV	SI,&MSGRTRY		;034A  BE 74 04          SI = 'Press <RET> to Retry...'
+	CALL	PUTS			;034D  E8 45 00          print it
+	CALL	KEYFLSH			;0350  E8 27 00          discard pending keys
+KEYLP:
+	CALL	GETKEY			;0353  E8 31 00          wait for a key
+	CMP	AL,=0x0D		;0356  3C 0D             RET?
+	JE	KEYRET			;0358  74 0B             yes: retry
+	CMP	AL,=0x1B		;035A  3C 1B             ESC?
+	JE	KEYEND			;035C  74 09             yes: next node
+	MOV	AL,=7			;035E  B0 07             other key: bell
+	CALL	PUTC			;0360  E8 56 00          print it
+	JMPS	KEYLP			;0363  EB EE             ask again
+KEYRET:
+	XOR	AL,AL			;0365  30 C0             AL = 0: ZF=1
+KEYEND:
+	OR	AL,AL			;0367  08 C0             set flags from AL
+	RET				;0369  C3                return
+
+;------------------------------------------------------------------------------
+;  KEYQUIT - during delay loops: peek the keyboard (INT 16h AH=1); if RET is
+;  waiting, set the verbose flag (0x8B = 0xFF). Key stays in the buffer.
+;------------------------------------------------------------------------------
+KEYQUIT:
+	MOV	AH,=1			;036A  B4 01             peek keyboard
+	INT	=0x16			;036C  CD 16             BIOS keyboard
+	JE	KEYX			;036E  74 09             none
+	CMP	AL,=0x0D		;0370  3C 0D             RET?
+	JNE	KEYX			;0372  75 05             no
+	MOV	BYTE 0x8B,=0xFF		;0374  C6 06 8B 00 FF    verbose mode on
+KEYX:
+	RET				;0379  C3                return
+
+;------------------------------------------------------------------------------
+;  KEYFLSH - discard all pending keystrokes (INT 16h).
+;------------------------------------------------------------------------------
+KEYFLSH:
+	MOV	AH,=1			;037A  B4 01             peek keyboard
+	INT	=0x16			;037C  CD 16             BIOS keyboard
+	JE	KEYFEND			;037E  74 06             buffer empty
+	MOV	AH,=0			;0380  B4 00             read and discard
+	INT	=0x16			;0382  CD 16             BIOS keyboard
+	JMPS	KEYFLSH			;0384  EB F4             until empty
+KEYFEND:
+	RET				;0386  C3                return
+
+;------------------------------------------------------------------------------
+;  GETKEY - wait for a key (INT 16h AH=0). Returns AL = 7-bit ASCII; the Del
+;  key (scan 0x5300) is mapped to 0x7F.
+;------------------------------------------------------------------------------
+GETKEY:
+	MOV	AH,=0			;0387  B4 00             wait for key
+	INT	=0x16			;0389  CD 16             BIOS keyboard
+	CMP	AX,=0x5300		;038B  3D 00 53          Del key?
+	JNE	GETKY2			;038E  75 02             no
+	MOV	AL,=0x7F		;0390  B0 7F             map Del to 0x7F
+GETKY2:
+	AND	AL,=0x7F		;0392  24 7F             7-bit ASCII
+	RET				;0394  C3                return
+
+;------------------------------------------------------------------------------
+;  PUTS - print the string at CS:SI (0 terminated, backslash = newline);
+;  silent when the quiet flag is 0. Recursive call after a newline.
+;------------------------------------------------------------------------------
+PUTS:
+	CMP	BYTE 0x8B,=0		;0395  80 3E 8B 00 00    quiet?
+	JE	PUTSX			;039A  74 15             yes: print nothing
+	CS LODS	BYTE			;039C  2E AC             next char of the string
+	OR	AL,AL			;039E  08 C0             end (0)?
+	JE	PUTSX			;03A0  74 0F             yes
+	CMP	AL,=0x5C		;03A2  3C 5C             newline marker (backslash)?
+	JE	PUTSNL			;03A4  74 05             yes
+	CALL	PUTC			;03A6  E8 10 00          print the char
+	JMPS	PUTS			;03A9  EB EA             next
+PUTSNL:
+	CALL	NEWLIN			;03AB  E8 04 00          print CR/LF
+	CALL	PUTS			;03AE  E8 E4 FF          rest of the string
+PUTSX:
+	RET				;03B1  C3                return
+
+;------------------------------------------------------------------------------
+;  NEWLIN - print LF, CR (falls into PUTC for the CR).
+;------------------------------------------------------------------------------
+NEWLIN:
+	MOV	AL,=0x0A		;03B2  B0 0A             LF
+	CALL	PUTC			;03B4  E8 02 00          print it
+	MOV	AL,=0x0D		;03B7  B0 0D             CR (then falls into PUTC)
+
+;------------------------------------------------------------------------------
+;  PUTC - print character AL via BIOS INT 10h function 0x0E (teletype);
+;  silent when the quiet flag is 0. Preserves AX, BX.
+;------------------------------------------------------------------------------
+PUTC:
+	CMP	BYTE 0x8B,=0		;03B9  80 3E 8B 00 00    quiet?
+	JE	PUTCX			;03BE  74 0B             yes: print nothing
+	PUSH	AX			;03C0  50                save AX
+	PUSH	BX			;03C1  53                save BX
+	MOV	BX,=0			;03C2  BB 00 00          page 0
+	MOV	AH,=0x0E		;03C5  B4 0E             teletype output
+	INT	=0x10			;03C7  CD 10             BIOS video
+	POP	BX			;03C9  5B                restore BX
+	POP	AX			;03CA  58                restore AX
+PUTCX:
+	RET				;03CB  C3                return
+
+;------------------------------------------------------------------------------
+;  HEXW - print AX as four hex digits (high nibble first). Preserves CX.
+;------------------------------------------------------------------------------
+HEXW:
+	PUSH	CX			;03CC  51                save CX
+	MOV	CL,=4			;03CD  B1 04             4 bits per digit
+	ROL	AX,CL			;03CF  D3 C0             rotate next nibble to the low end
+	CALL	HEXD			;03D1  E8 11 00          print digit
+	ROL	AX,CL			;03D4  D3 C0             2nd nibble
+	CALL	HEXD			;03D6  E8 0C 00          print digit
+	ROL	AX,CL			;03D9  D3 C0             3rd nibble
+	CALL	HEXD			;03DB  E8 07 00          print digit
+	ROL	AX,CL			;03DE  D3 C0             4th nibble
+	CALL	HEXD			;03E0  E8 02 00          print digit
+	POP	CX			;03E3  59                restore CX
+	RET				;03E4  C3                return
+
+;------------------------------------------------------------------------------
+;  HEXD - print the low nibble of AL as one hex digit (0-9, A-F). Preserves
+;  AX.
+;------------------------------------------------------------------------------
+HEXD:
+	PUSH	AX			;03E5  50                save AX
+	AND	AL,=0x0F		;03E6  24 0F             low nibble
+	CMP	AL,=0x0A		;03E8  3C 0A             above 9?
+	JB	HEXD2			;03EA  72 02             no
+	ADD	AL,=7			;03EC  04 07             hex letter A-F
+HEXD2:
+	ADD	AL,=0x30		;03EE  04 30             to ASCII
+	CALL	PUTC			;03F0  E8 C6 FF          print it
+	POP	AX			;03F3  58                restore AX
+	RET				;03F4  C3                return
+
+;------------------------------------------------------------------------------
+;  STRING TABLE (each string is 0 terminated; backslash = newline): MSGIO '
+;  ARCNET I/O base: ', MSGMEM ' ARCNET MEM base: ', MSGSRC 'Source Ckt/Node:
+;  ', MSGDST 'Destination Ckt/Node: ', MSGNOBD 'ERROR: ARCNET-PC not present
+;  in system', MSGRTRY 'Press <RET> to Retry, <ESC> for next Node', MSGREQ
+;  'Requesting network download', MSGDONE 'Network download completed',
+;  MSGERR 'Network download error', MSGNOSY 'OS download system not present'.
+;------------------------------------------------------------------------------
+MSGIO:
+	BYTE	"\\ARCNET  I/O base: \0"	;03F5
+MSGMEM:
+	BYTE	"  ARCNET  MEM base: \0"	;0409
+MSGSRC:
+	BYTE	"\\\\Source Ckt/Node: \0"	;041E
+MSGDST:
+	BYTE	"  Destination Ckt/Node: \0"	;0432
+MSGNOBD:
+	BYTE	"\\ERROR: ARCNET-PC not present in system\\\0"	;044B
+MSGRTRY:
+	BYTE	"\\\\\\Press <RET> to Retry, <ESC> for next Node \0"	;0474
+MSGREQ:
+	BYTE	"\\Requesting network download\\\0"	;04A2
+MSGDONE:
+	BYTE	"\\Network download completed\\\0"	;04C0
+MSGERR:
+	BYTE	"\\Network download error\\\0"	;04DD
+MSGNOSY:
+	BYTE	"\\OS download system not present\\\0\0"	;04F6
+
+	END

@@ -1,0 +1,175 @@
+;==============================================================================
+;  MODULE FLUSHR - Periodic disk buffer flusher
+;------------------------------------------------------------------------------
+;  Background process created by BFLNIT (called from SYSNIT) unless BFLDLY is
+;  0. Every BFLDLY ticks (default 300, about 5 s at 60 ticks/s) it (1) polls
+;  every local drive A-P with a physical disk test-ready request (T-function
+;  22, PDR opcode 3) to build a bit map of ready drives, and (2) flushes
+;  (T-function 26) the written-to disk buffers of every local drive; for
+;  drives that were ready at the last poll but have become not ready (disk
+;  removed/changed) the buffers are also freed unconditionally.
+;  Data: BFLDLY (patch point), a 16-byte PDR packet at D0002 (opcode 3 at +0,
+;  drive number at +1) and two bit maps: FLRDY (drives ready now) and FLOLD
+;  (drives ready at the previous poll). A drive takes part only if it is
+;  local (DSKAST byte bit 7 clear) and has a disk specification table pointer
+;  in DSTPT.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x009E bytes, Data# 0x0016 bytes
+;
+;  PUBLIC SYMBOLS
+;    BFLNIT   Code+0000  Create the buffer-flusher process (process entry
+;                           FLPROC) unless BFLDLY=0. ENTRY none; destroys BX,DX;
+;                           tail-jumps CRPROC. Called from SYSNIT
+;    BFLDLY   Data+0000  Buffer flush delay in ticks (default 300 = ~5 s at
+;                           60 ticks/s) [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CALCBV#  AL=drive -> BX=1<<AL
+;    CRPROC#  Create process: DX=&entrypoint, BX=&workspace (-> DI in
+;              new process); SI=process area, SP=stack
+;    DSKAST#  Disk assignment table (DSKTBL): 3 bytes per logical
+;              drive (unit byte, bit 7 = unassigned/remote; driver
+;              entry word DSKDRx)
+;    DSTPT#   Table of DST pointers per local drive (DSKMGR Data); 0 =
+;              disk not logged
+;    OTNTRY#  Operating-system entry for T-functions
+;              (TurboDOS-specific calls): CL=T-function number
+;==============================================================================
+	MODULE	"FLUSHR"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  BFLDLY - flush interval in clock ticks (default 0x12C = 300), patch point;
+;  0 disables the flusher.
+;------------------------------------------------------------------------------
+BFLDLY::
+	WORD	0x12C			;0000
+
+;------------------------------------------------------------------------------
+;  FLPDR - 16-byte physical disk request packet passed to T-function 22: byte
+;  0 = opcode 3 (test drive ready; driver returns AL=-1 if ready), byte 1
+;  (FLPDRV) = drive number, rest unused.
+;------------------------------------------------------------------------------
+D0002:
+	BYTE	3			;0002
+D0003:
+	RES	0xF			;0003
+
+;------------------------------------------------------------------------------
+;  FLRDY - bit map of drives found ready in the current poll (bit n = drive
+;  n).
+;------------------------------------------------------------------------------
+D0012:
+	WORD	0			;0012
+
+;------------------------------------------------------------------------------
+;  FLOLD - bit map of drives ready at the previous poll.
+;------------------------------------------------------------------------------
+D0014:
+	WORD	0			;0014
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  BFLNIT - initialisation: if BFLDLY<>0 create a process with entry FLPROC
+;  (BX=BFLDLY is passed as workspace, harmlessly) and return via CRPROC; RET
+;  if BFLDLY=0.
+;------------------------------------------------------------------------------
+BFLNIT::
+	MOV	BX,BFLDLY		;0000  8B 1E 00 00       BX = interval in ticks
+	TEST	BX,BX			;0004  85 DB             0 = flusher disabled
+	JE	L000E			;0006  74 06
+	MOV	DX,&FLPROC		;0008  BA 0F 00          DX = entry point of the new process
+	JMP	CRPROC#			;000B  E9 00 00          create process (returns to SYSNIT)
+L000E:
+	RET				;000E  C3
+
+;------------------------------------------------------------------------------
+;  FLPROC - flusher process body. Logs on as privileged user 0 (T-function
+;  14, DL=0x80), then loops forever: FLSCAN (test-ready poll of drives
+;  15..0), compare with previous bit map, T-function 26 on drives, T-function
+;  2 delay BFLDLY ticks.
+;------------------------------------------------------------------------------
+FLPROC:
+	MOV	DL,=0x80		;000F  B2 80             user 0 with privilege bit
+	MOV	CL,=0x0E		;0011  B1 0E             T14 Log-On
+	CALL	OTNTRY#			;0013  E8 00 00          T-function 14: Log-On/Log-Off
+FLSCAN:
+	MOV	WORD D0012,=0		;0016  C7 06 12 00 00 00 FLRDY := 0
+	MOV	DX,=0xF			;001C  BA 0F 00          DX = drive 15, counting down
+FLRDYLP:
+	CALL	FLLOCAL			;001F  E8 5F 00          local drive with DST?
+	JE	FLRDYNX			;0022  74 1C             no: skip
+	PUSH	DX			;0024  52                save drive
+	MOV	D0003,DL		;0025  88 16 03 00       PDR drive number
+	MOV	DX,&D0002		;0029  BA 02 00          DX = &PDR
+	MOV	CL,=0x16		;002C  B1 16             T22 Physical Disk Access (test ready)
+	CALL	OTNTRY#			;002E  E8 00 00          T-function 22: Physical Disk Access
+	TEST	AL,AL			;0031  84 C0             AL=0 not ready
+	JE	FLRDYPP			;0033  74 0A
+	MOV	AL,D0003		;0035  A0 03 00          ready: set this drive's bit
+	CALL	CALCBV#			;0038  E8 00 00          BX = 1<<drive
+	OR	D0012,BX		;003B  09 1E 12 00       FLRDY |= bit
+FLRDYPP:
+	POP	DX			;003F  5A
+FLRDYNX:
+	DEC	DL			;0040  FE CA             next lower drive
+	JNS	FLRDYLP			;0042  79 DB
+	MOV	BX,D0012		;0044  8B 1E 12 00       BX = ready now
+	MOV	DX,D0014		;0048  8B 16 14 00       DX = ready at previous poll
+	MOV	D0014,BX		;004C  89 1E 14 00       remember for next poll
+	XOR	BX,DX			;0050  31 D3             BX = (new xor old) and old
+	AND	BX,DX			;0052  21 D3             = drives that just went not ready
+	MOV	DX,=0xF			;0054  BA 0F 00          DX = drive 15 again
+FLFLLP:
+	PUSH	BX			;0057  53
+	CALL	FLLOCAL			;0058  E8 26 00          local drive with DST?
+	POP	BX			;005B  5B
+	RCL	BX,=1			;005C  D1 D3             carry = this drive newly not ready (ZF kept)
+	JE	FLFLNX			;005E  74 11             invalid drive: skip
+	PUSH	DX			;0060  52
+	MOV	AL,=0x30		;0061  B0 30             flush only (bits 5,4)
+	JAE	FLFLAG			;0063  73 02             ready: plain flush
+	OR	AL,=0xC0		;0065  0C C0             not ready now: also free buffers (bits 7,6)
+FLFLAG:
+	MOV	DH,AL			;0067  88 C6             DH = flags, DL = drive
+	PUSH	BX			;0069  53
+	MOV	CL,=0x1A		;006A  B1 1A             T26 Flush/Free Buffers
+	CALL	OTNTRY#			;006C  E8 00 00          T-function 26: Flush/Free Buffers
+	POP	BX			;006F  5B
+	POP	DX			;0070  5A
+FLFLNX:
+	DEC	DL			;0071  FE CA
+	JNS	FLFLLP			;0073  79 E2
+	MOV	DX,BFLDLY		;0075  8B 16 00 00       DX = delay in ticks
+	MOV	CL,=2			;0079  B1 02             T2 Delay Process
+	CALL	OTNTRY#			;007B  E8 00 00          T-function 2: Delay Process
+	JMP	FLSCAN			;007E  E9 95 FF          poll again
+
+;------------------------------------------------------------------------------
+;  FLLOCAL - DX=drive 0-15: ZF=1 if the drive is not usable here (DSKAST byte
+;  bit 7 set = remote, or DSTPT[drive] = 0 = no disk specification table);
+;  ZF=0 for a local drive with a DST.
+;------------------------------------------------------------------------------
+FLLOCAL:
+	MOV	BX,&DSKAST#		;0081  BB 00 00          BX = &DSKAST
+	ADD	BX,DX			;0084  01 D3             3 bytes per drive
+	ADD	BX,DX			;0086  01 D3
+	ADD	BX,DX			;0088  01 D3
+	MOV	AL,[BX]			;008A  8A 07             first byte of the entry
+	AND	AL,=0x80		;008C  24 80             bit 7 = remote drive
+	CMP	AL,=0x80		;008E  3C 80
+	JE	FLLRET			;0090  74 0B
+	MOV	BX,&DSTPT#		;0092  BB 00 00          BX = &DSTPT table of disk spec table pointers
+	ADD	BX,DX			;0095  01 D3             2 bytes per drive
+	ADD	BX,DX			;0097  01 D3
+	MOV	AX,[BX]			;0099  8B 07             AX = DST pointer (0 = none)
+	TEST	AX,AX			;009B  85 C0             ZF=1 if no DST
+FLLRET:
+	RET				;009D  C3
+
+	END

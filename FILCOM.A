@@ -1,0 +1,422 @@
+;==============================================================================
+;  MODULE FILCOM - Common file-oriented functions
+;------------------------------------------------------------------------------
+;  Processes common file-oriented requests that are never sent over the
+;  network (reset disk system, select disk, set DMA, user number, log-on/off,
+;  error handling). Holds LOGUSR and COMPAT patch points.
+;  It also holds small helpers shared by FILMGR, FILSUP, FILLOK, FFOMGR:
+;  DSKERR (disk error reporting through the user's error address),
+;  SAVRRN/RESRRN/INCRRN (save/restore/increment the 24-bit random record
+;  number of the FCB), and the GETxxx routines that compute ES:BX = address
+;  of a field of the caller's FCB (FCB address = DX saved at 0x55[SI],
+;  segment = DS saved at 0x5D[SI]).
+;  Caller registers are read from the saved frame in the process area: 0x4F
+;  AX/AL (return value), 0x51 BX, 0x53 CX, 0x55 DX, 0x5D DS (segment of
+;  FCB/buffer arguments), 0x6A/0x6C current DMA offset/segment.
+;  FCB layout (pgmr p2-7/2-8): 0 drive (0 = current, 1=A..16=P, 0x3F '?'),
+;  1-8 name (bit 7 = attributes f1-f8; f5/f6 select the open mode, f1 FIFO),
+;  9-11 type (t1 read-only, t2 global, t3 archived), 12 EX extent low 5 bits,
+;  13 S1 (flag byte), 14 S2 (extent high 8 bits), 15 RC record count of
+;  extent (0-128), 16-31 allocation map, 32 CR current record, 33-35 random
+;  record number (R0 least significant).
+;  Process-area fields used here: 0x63 error address (T-function 7), 0x65
+;  abort address (T-function 8), 0x69 current drive (0-15), 0x6E current user
+;  number (0-31), 0x6A/0x6C DMA offset/segment, 0x89 log-on flags (0x80
+;  privileged log-on, 0x20 logged on, 0x40 logged off), 0x8A compatibility
+;  flags (T-function 13, initialised from COMPAT), 0x8B multi-sector count-1
+;  (C-function 44), 0x01 drive of the last disk error.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x017C bytes, Data# 0x0002 bytes
+;
+;  PUBLIC SYMBOLS
+;    RDSFCN   Code+0000  Handler for C-function 13 (Reset Disk System)
+;                           (dispatched by OSNTRY)
+;    SELFCN   Code+0006  Handler for C-function 14 (Select Disk) (dispatched
+;                           by OSNTRY)
+;    RCDFCN   Code+000F  Handler for C-function 25 (Return Current Disk)
+;                           (dispatched by OSNTRY)
+;    SDFCN    Code+0016  Handler for C-function 26 (Set DMA Offset)
+;                           (dispatched by OSNTRY)
+;    SRUFCN   Code+001D  Handler for C-function 32 (Get/Set User Number)
+;                           (dispatched by OSNTRY)
+;    SSCFCN   Code+003C  Handler for C-function 44 (Set Multi-Sector Count)
+;                           (dispatched by OSNTRY)
+;    DFSFCN   Code+0048  Handler for C-function 46 (Get Disk Free Space)
+;                           (dispatched by OSNTRY)
+;    SDBFCN   Code+006A  Handler for C-function 51 (Set DMA Base) (dispatched
+;                           by OSNTRY)
+;    RDBFCN   Code+0071  Handler for C-function 52 (Return DMA Address)
+;                           (dispatched by OSNTRY)
+;    SESFCN   Code+007E  Handler for T-function 7 (Set Error Address)
+;                           (dispatched by OSNTRY)
+;    SERFCN   Code+0085  Handler for T-function 8 (Set Abort Address)
+;                           (dispatched by OSNTRY)
+;    LOGFCN   Code+008C  Handler for T-function 14 (Log-On/Log-Off)
+;                           (dispatched by OSNTRY)
+;    SCFFCN   Code+00D8  Handler for T-function 13 (Set Compatibility)
+;                           (dispatched by OSNTRY)
+;    DSKERR   Code+00E0  Disk error: AL=drive, DX=-1 (local) or network
+;                           address of the remote drive; stores drive in 1[SI],
+;                           jumps to the user error address 0x63[SI] if set,
+;                           else returns AL=0xFF
+;    SAVRRN   Code+00FE  Save FCB random record number R0-R2 on the stack;
+;                           the caller's return address is preserved (call
+;                           RESRRN to restore); ES:BX = &FCB.CR
+;    RESRRN   Code+010F  Restore random record number saved by SAVRRN (pops
+;                           ES,BX,words) and return to the saved return address
+;    INCRRN   Code+011D  Increment the 24-bit random record number (FCB
+;                           33-35) of the caller's FCB
+;    INCRRC   Code+0120  Increment the 24-bit number at ES:BX+1 (BX =
+;                           &FCB.CR)
+;    GETFD    Code+0131  AL = drive 0..15 of the caller's FCB (FCB byte 0; 0
+;                           or '?' -> current drive 0x69[SI]); BX,ES trashed
+;    GETF5A   Code+0148  ZF=0 if attribute f5 (bit 7 of FCB byte 5) is set;
+;                           ES:BX = &FCB+5
+;    GETFXA   Code+0156  ES:BX = &FCB.EX (FCB+12); DX=12 trashed
+;    GETS1A   Code+015B  ES:BX = &FCB.S1 (FCB+13)
+;    GETS2A   Code+0160  ES:BX = &FCB.S2 (FCB+14)
+;    GETRCA   Code+0165  ES:BX = &FCB.RC (FCB+15)
+;    GETCRA   Code+016A  ES:BX = &FCB.CR (FCB+32)
+;    GETABS   Code+0176  AL = allocation block size code (DST BLKSIZ & 7:
+;                           3=1K .. 7=16K) of the currently selected disk (copy
+;                           of DST at 0x10[SI])
+;    LOGUSR   Data+0000  User number for the logged-off state (default 31)
+;                           [patch point]
+;    COMPAT   Data+0001  Default compatibility flags (file-sharing rules);
+;                           0xF8 relaxes most MP/M restrictions [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    DEXLAT#  Reverse translate remote drive through DSKAST
+;    DSKAST#  Disk assignment table (DSKTBL): 3 bytes per logical
+;              drive (unit byte, bit 7 = unassigned/remote; driver
+;              entry word DSKDRx)
+;    SYSDSK#  system disk number
+;    XTNTRY#  Recursive kernel entry for T-functions (callable from
+;              inside kernel / USRFCN)
+;==============================================================================
+	MODULE	"FILCOM"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  LOGUSR - user number assumed after log-off (T-function 14, DL=-1); default
+;  31 (log-on security user) [patch point].
+;------------------------------------------------------------------------------
+LOGUSR::
+	BYTE	0x1F			;0000
+
+;------------------------------------------------------------------------------
+;  COMPAT - default compatibility flags (bit 7 permissive, 6 suspend, 5
+;  global-write, 4 mixed-mode, 3 logical); copied to 0x8A[SI] at reset
+;  (NONFIL ROSFCN) [patch point]; default 0.
+;------------------------------------------------------------------------------
+COMPAT::
+	BYTE	0			;0001
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  RDSFCN - C-function 13 Reset Disk System: resets the DMA offset to 0x80
+;  (default buffer); drive/user unchanged.
+;------------------------------------------------------------------------------
+RDSFCN::
+	MOV	WORD 0x6A[SI],=0x80	;0000  C7 44 6A 80 00    default DMA buffer 0x80
+	RET				;0005  C3
+
+;------------------------------------------------------------------------------
+;  SELFCN - C-function 14 Select Disk: DL & 0x0F -> current drive 0x69[SI].
+;------------------------------------------------------------------------------
+SELFCN::
+	MOV	AL,0x55[SI]		;0006  8A 44 55          DL = drive
+	AND	AL,=0x0F		;0009  24 0F             A..P -> 0..15
+	MOV	0x69[SI],AL		;000B  88 44 69          current drive
+	RET				;000E  C3
+
+;------------------------------------------------------------------------------
+;  RCDFCN - C-function 25 Return Current Disk: AL = 0x69[SI].
+;------------------------------------------------------------------------------
+RCDFCN::
+	MOV	AL,0x69[SI]		;000F  8A 44 69
+	MOV	0x4F[SI],AL		;0012  88 44 4F
+	RET				;0015  C3
+
+;------------------------------------------------------------------------------
+;  SDFCN - C-function 26 Set DMA Offset: DX -> 0x6A[SI].
+;------------------------------------------------------------------------------
+SDFCN::
+	MOV	AX,0x55[SI]		;0016  8B 44 55
+	MOV	0x6A[SI],AX		;0019  89 44 6A
+	RET				;001C  C3
+
+;------------------------------------------------------------------------------
+;  SRUFCN - C-function 32 Get/Set User Number.
+;  ENTRY: DL = 0xFF to get, else new user number. EXIT: AL = user number
+;  (get) or -1 if the log-on is not privileged (0x89 bit 0x80 clear); set
+;  masks to 5 bits.
+;------------------------------------------------------------------------------
+SRUFCN::
+	MOV	AL,0x55[SI]		;001D  8A 44 55          DL
+	CMP	AL,=0xFF		;0020  3C FF             -1 = query
+	JNE	SRUSET			;0022  75 05
+	MOV	AL,0x6E[SI]		;0024  8A 44 6E          return current user
+	JMPS	SRURET			;0027  EB 0F
+SRUSET:
+	TEST	BYTE 0x89[SI],=0x80	;0029  F6 84 89 00 80    privileged log-on?
+	JE	SRUDNY			;002E  74 06
+	AND	AL,=0x1F		;0030  24 1F             user 0..31
+	MOV	0x6E[SI],AL		;0032  88 44 6E          set user
+	RET				;0035  C3
+SRUDNY:
+	MOV	AL,=0xFF		;0036  B0 FF             not privileged: error -1
+SRURET:
+	MOV	0x4F[SI],AL		;0038  88 44 4F
+	RET				;003B  C3
+
+;------------------------------------------------------------------------------
+;  SSCFCN - C-function 44 Set Multi-Sector Count: 0x8B[SI] = (DL-1) & 0x7F.
+;------------------------------------------------------------------------------
+SSCFCN::
+	MOV	AL,0x55[SI]		;003C  8A 44 55
+	DEC	AL			;003F  FE C8             count-1
+	AND	AL,=0x7F		;0041  24 7F             0..127
+	MOV	0x8B[SI],AL		;0043  88 84 8B 00       multi-sector count
+	RET				;0047  C3
+
+;------------------------------------------------------------------------------
+;  DFSFCN - C-function 46 Get Disk Free Space.
+;  Calls T-function 19 (Return Alloc Info) for drive DL; shifts the
+;  free-block count left by the block-size code (BLKSIZ&7) to get 128-byte
+;  records and stores the 24-bit result (word + byte) at the DMA address.
+;------------------------------------------------------------------------------
+DFSFCN::
+	MOV	DL,0x55[SI]		;0048  8A 54 55          DL = drive
+	MOV	CL,=0x13		;004B  B1 13             T-function 19
+	CALL	XTNTRY#			;004D  E8 00 00          T-function 19: Return Alloc Info
+	AND	AL,=7			;0050  24 07             block size code
+	XOR	AH,AH			;0052  30 E4
+DFSLP:
+	SHL	DX,=1			;0054  D1 E2             DX:AH = blocks << code (24 bit, in 128-byte records)
+	ADC	AH,AH			;0056  10 E4
+	DEC	AL			;0058  FE C8
+	JNE	DFSLP			;005A  75 F8
+	MOV	BX,0x6A[SI]		;005C  8B 5C 6A          DMA address ES:BX
+	MOV	ES,0x6C[SI]		;005F  8E 44 6C
+	ES MOV	[BX],DX			;0062  26 89 17          store 24-bit result
+	ES MOV	2[BX],AH		;0065  26 88 67 02       high byte
+	RET				;0069  C3
+
+;------------------------------------------------------------------------------
+;  SDBFCN - C-function 51 Set DMA Base: DX -> DMA segment 0x6C[SI].
+;------------------------------------------------------------------------------
+SDBFCN::
+	MOV	AX,0x55[SI]		;006A  8B 44 55
+	MOV	0x6C[SI],AX		;006D  89 44 6C
+	RET				;0070  C3
+
+;------------------------------------------------------------------------------
+;  RDBFCN - C-function 52 Return DMA Address: BX = DMA offset (via AX), ES =
+;  DMA segment (0x5F frame).
+;------------------------------------------------------------------------------
+RDBFCN::
+	MOV	AX,0x6A[SI]		;0071  8B 44 6A
+	MOV	0x4F[SI],AX		;0074  89 44 4F
+	MOV	AX,0x6C[SI]		;0077  8B 44 6C
+	MOV	0x5F[SI],AX		;007A  89 44 5F
+	RET				;007D  C3
+
+;------------------------------------------------------------------------------
+;  SESFCN - T-function 7 Set Error Address: DX -> 0x63[SI].
+;------------------------------------------------------------------------------
+SESFCN::
+	MOV	AX,0x55[SI]		;007E  8B 44 55
+	MOV	0x63[SI],AX		;0081  89 44 63
+	RET				;0084  C3
+
+;------------------------------------------------------------------------------
+;  SERFCN - T-function 8 Set Abort Address: DX -> 0x65[SI].
+;------------------------------------------------------------------------------
+SERFCN::
+	MOV	AX,0x55[SI]		;0085  8B 44 55
+	MOV	0x65[SI],AX		;0088  89 44 65
+	RET				;008B  C3
+
+;------------------------------------------------------------------------------
+;  LOGFCN - T-function 14 Log-On/Log-Off.
+;  ENTRY: DL = 0xFF log off; else DL bit 7 = privileged, bits 4-0 = user
+;  number. EXIT: AL=0 ok, -1 if already logged on/off.
+;  Log-on: sets user (0x6E), privilege flag 0x80 and logged-on flag 0x20 in
+;  0x89[SI]. Log-off: clears them, sets logged-off flag 0x40, user := LOGUSR,
+;  drive := SYSDSK (system disk).
+;------------------------------------------------------------------------------
+LOGFCN::
+	TEST	BYTE 0x89[SI],=0x40	;008C  F6 84 89 00 40    logged off?
+	JNE	LOGERR			;0091  75 40             yes -> error
+	MOV	AL,0x55[SI]		;0093  8A 44 55
+	CMP	AL,=0xFF		;0096  3C FF             DL=-1: log off
+	JE	LOGOFF			;0098  74 1D
+	TEST	BYTE 0x89[SI],=0x20	;009A  F6 84 89 00 20    already logged on
+	JNE	LOGERR			;009F  75 32
+	PUSH	AX			;00A1  50
+	AND	AL,=0x1F		;00A2  24 1F             user number 0..31
+	MOV	0x6E[SI],AL		;00A4  88 44 6E
+	POP	AX			;00A7  58
+	RCL	AL,=1			;00A8  D0 D0             bit 7 -> carry (privileged)
+	JAE	LOGON2			;00AA  73 05
+	OR	BYTE 0x89[SI],=0x80	;00AC  80 8C 89 00 80    privileged log-on
+LOGON2:
+	OR	BYTE 0x89[SI],=0x20	;00B1  80 8C 89 00 20    mark logged on
+	RET				;00B6  C3
+LOGOFF:
+	AND	BYTE 0x89[SI],=0xDF	;00B7  80 A4 89 00 DF    clear logged-on
+	AND	BYTE 0x89[SI],=0x7F	;00BC  80 A4 89 00 7F    clear privileged
+	OR	BYTE 0x89[SI],=0x40	;00C1  80 8C 89 00 40    mark logged off
+	MOV	AL,LOGUSR		;00C6  A0 00 00          user := LOGUSR
+	MOV	0x6E[SI],AL		;00C9  88 44 6E
+	MOV	AL,SYSDSK#		;00CC  A0 00 00          drive := system disk
+	MOV	0x69[SI],AL		;00CF  88 44 69
+	RET				;00D2  C3
+LOGERR:
+	MOV	BYTE 0x4F[SI],=0xFF	;00D3  C6 44 4F FF       error -1
+	RET				;00D7  C3
+
+;------------------------------------------------------------------------------
+;  SCFFCN - T-function 13 Set Compatibility Flags: DL -> 0x8A[SI].
+;------------------------------------------------------------------------------
+SCFFCN::
+	MOV	AL,0x55[SI]		;00D8  8A 44 55          DL = flags
+	MOV	0x8A[SI],AL		;00DB  88 84 8A 00       compat flags
+	RET				;00DF  C3
+
+;------------------------------------------------------------------------------
+;  DSKERR - report a disk error.
+;  ENTRY: AL = drive, DX = -1 if local else network address (then DEXLAT maps
+;  remote drive to local drive letter). Saves drive in 1[SI]; if an error
+;  address was set (T-function 7) jumps to it with AL=0xFF, otherwise returns
+;  AL=0xFF.
+;  CALLERS: BUFMGR, DSKMGR, FILSUP.
+;------------------------------------------------------------------------------
+DSKERR::
+	MOV	AH,AL			;00E0  88 C4             AH = AL (local drive)
+	CMP	DX,=-1			;00E2  83 FA FF          local circuit?
+	JE	DSKER2			;00E5  74 08
+	MOV	BX,&DSKAST#		;00E7  BB 00 00          remote: translate
+	CALL	DEXLAT#			;00EA  E8 00 00          AL = local drive for network addr
+	MOV	AH,AL			;00ED  88 C4
+DSKER2:
+	MOV	1[SI],AH		;00EF  88 64 01          remember failing drive
+	MOV	BX,0x63[SI]		;00F2  8B 5C 63          user error address
+	TEST	BX,BX			;00F5  85 DB
+	MOV	AL,=0xFF		;00F7  B0 FF             error code -1
+	JE	DSKNOEA			;00F9  74 02
+	JMPI	BX			;00FB  FF E3             go to user error handler
+DSKNOEA:
+	RET				;00FD  C3
+
+;------------------------------------------------------------------------------
+;  SAVRRN - save random record number. Pushes (low byte R0, word R1R2, BX,
+;  ES) beneath the return address; the caller must later JMP/CALL RESRRN in
+;  the same stack discipline.
+;------------------------------------------------------------------------------
+SAVRRN::
+	CALL	GETCRA			;00FE  E8 69 00          ES:BX = &FCB.CR
+	POP	DX			;0101  5A                DX = return addr
+	ES MOV	AL,1[BX]		;0102  26 8A 47 01       R0
+	PUSH	AX			;0106  50
+	ES PUSH	2[BX]			;0107  26 FF 77 02       R1,R2
+	PUSH	BX			;010B  53
+	PUSH	ES			;010C  06
+	JMPI	DX			;010D  FF E2             return
+
+;------------------------------------------------------------------------------
+;  RESRRN - undo SAVRRN: pops return, ES, BX, restores R1R2 and R0 into the
+;  FCB.
+;------------------------------------------------------------------------------
+RESRRN::
+	POP	DX			;010F  5A
+	POP	ES			;0110  07
+	POP	BX			;0111  5B
+	ES POP	2[BX]			;0112  26 8F 47 02       restore R1,R2
+	POP	AX			;0116  58
+	ES MOV	1[BX],AL		;0117  26 88 47 01       restore R0
+	JMPI	DX			;011B  FF E2
+
+;------------------------------------------------------------------------------
+;  INCRRN - increment random record number of caller's FCB (calls GETCRA
+;  first, then falls into INCRRC).
+;  INCRRC - 24-bit increment of bytes 1..3 at ES:[BX].
+;------------------------------------------------------------------------------
+INCRRN::
+	CALL	GETCRA			;011D  E8 4A 00
+INCRRC::
+	ES INC	BYTE 1[BX]		;0120  26 FE 47 01       increment 24-bit R0..R2
+	JNE	INCRET			;0124  75 0A
+	ES INC	BYTE 2[BX]		;0126  26 FE 47 02
+	JNE	INCRET			;012A  75 04
+	ES INC	BYTE 3[BX]		;012C  26 FE 47 03
+INCRET:
+	RET				;0130  C3
+
+;------------------------------------------------------------------------------
+;  GETFD - decode FCB drive byte (see publics).
+;------------------------------------------------------------------------------
+GETFD::
+	MOV	BX,0x55[SI]		;0131  8B 5C 55          BX = FCB offset
+	MOV	ES,0x5D[SI]		;0134  8E 44 5D          ES = caller DS
+	ES MOV	AL,[BX]			;0137  26 8A 07          FCB drive byte
+	AND	AL,=0x7F		;013A  24 7F             drop attribute bit
+	CMP	AL,=0x3F		;013C  3C 3F             '?' = current
+	JE	GETFCUR			;013E  74 04
+	DEC	AL			;0140  FE C8             1..16 -> 0..15
+	JNS	GETFRET			;0142  79 03
+GETFCUR:
+	MOV	AL,0x69[SI]		;0144  8A 44 69          0: current drive
+GETFRET:
+	RET				;0147  C3
+
+;------------------------------------------------------------------------------
+;  GETF5A - test FCB attribute f5 (open-mode bit).
+;------------------------------------------------------------------------------
+GETF5A::
+	MOV	BX,0x55[SI]		;0148  8B 5C 55          BX=&FCB
+	ADD	BX,=5			;014B  83 C3 05          name char 5
+	MOV	ES,0x5D[SI]		;014E  8E 44 5D
+	ES TEST	BYTE [BX],=0x80		;0151  26 F6 07 80       f5' attribute bit 7
+	RET				;0155  C3
+
+;------------------------------------------------------------------------------
+;  GETFXA/GETS1A/GETS2A/GETRCA/GETCRA - each loads DX with the FCB field
+;  offset (12,13,14,15,32) then falls into GETFLD: ES:BX = DX_FCB + offset.
+;  FCB address = 0x55[SI] (caller DX) in segment 0x5D[SI] (caller DS).
+;------------------------------------------------------------------------------
+GETFXA::
+	MOV	DX,=0xC			;0156  BA 0C 00
+	JMPS	GETFLD			;0159  EB 12
+GETS1A::
+	MOV	DX,=0xD			;015B  BA 0D 00
+	JMPS	GETFLD			;015E  EB 0D
+GETS2A::
+	MOV	DX,=0xE			;0160  BA 0E 00
+	JMPS	GETFLD			;0163  EB 08
+GETRCA::
+	MOV	DX,=0xF			;0165  BA 0F 00
+	JMPS	GETFLD			;0168  EB 03
+GETCRA::
+	MOV	DX,=0x20		;016A  BA 20 00
+GETFLD:
+	MOV	BX,0x55[SI]		;016D  8B 5C 55          BX = FCB pointer
+	ADD	BX,DX			;0170  01 D3             + field offset
+	MOV	ES,0x5D[SI]		;0172  8E 44 5D          ES = FCB segment
+	RET				;0175  C3
+
+;------------------------------------------------------------------------------
+;  GETABS - AL = 0x10[SI] & 7 (block-size code of current DST).
+;------------------------------------------------------------------------------
+GETABS::
+	MOV	AL,0x10[SI]		;0176  8A 44 10          DST BLKSIZ
+	AND	AL,=7			;0179  24 07             3=1K..7=16K
+	RET				;017B  C3
+
+	END

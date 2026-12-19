@@ -1,0 +1,1136 @@
+;##############################################################################
+;  MEMBER FDBTDRV   (source file FDBTDRV.O, module FDBTDRV)
+;##############################################################################
+;==============================================================================
+;  MODULE FDBTDRV - Floppy-disk bootstrap driver for the CP-Z186 board (hardware-dependent part of OSBOOT)
+;------------------------------------------------------------------------------
+;  Implements the hardware-dependent driver required by the standard
+;  bootstrap module OSBOOT.O (Implementor's Guide p5-16/5-17): public names
+;  INIT, SELECT, READ, XFER, and the EQUates CODE and DATA. OSBOOT searches
+;  drives 0-15 for OSLOAD.CMD: INIT performs hardware initialisation and
+;  returns AX = load base paragraph (LODSEG = 0x1D00); SELECT (AL = drive)
+;  returns AL=-1 and SI = address of the 11-byte disk specification table
+;  (DST) or AL=0 if the drive is not ready/unknown; READ reads one physical
+;  sector (CX = track, DX = sector, BX = DMA offset, ES = DMA base) returning
+;  AL=0 or -1; XFER sets DS=0x1D08 (load base + 8 for the .CMD header),
+;  clears the command tail length at DS:0x80 and does a far jump to
+;  0x1D08:0x0100.
+;  EQUates in the listing: LODAD=0xC00 (load address in bytes? = 0xC00,
+;  unused in this module (?)), LODSEG=0x1D00 (paragraph where OSLOAD is
+;  loaded, returned by INIT), CODE=0xBF8 and DATA=0xBF0 (the base paragraphs
+;  OSBOOT uses for this driver's code and its 128-byte data area), EX0VN=0x70
+;  and EX1VN=0x78 (vector bases of the two cascaded 8259 interrupt
+;  controllers), SCC0VN=0x80, SCC1VN=0x90, CIOVN=0xA0, CSLEN=0xA9 (vector
+;  bases / lengths for the SCC, CIO and a chip-select table; not used in this
+;  module).
+;  This is the boot-ROM flavour of the floppy driver: the algorithms are
+;  those of DSKCPZ1 (WD1797-style FDC, 80186 DMA channel 0, disk type
+;  detection by Read Address and search of a DST chain) but the hardware
+;  addresses differ - this module addresses the board at I/O 0xFB00..0xFB18
+;  (FDC command/status 0xFB00, track 0xFB02, sector 0xFB04, data 0xFB06,
+;  control latch 0xFB08, with the density bit written inverted), two cascaded
+;  8259 interrupt controllers at 0xFA00/0xFA02 and 0xFA80/0xFA82, and a Z8530
+;  SCC console channel at 0xF8A0 (control)/0xF8B0 (data) used by the debug
+;  print routines prn_msg/prn_hex/prn_hexb. It supports 8-inch drives (drives
+;  with DRVTBL flag 0 / 0x10) and 5.25-inch ones (flag bit 4 = 5.25-inch, bit
+;  5 = 80 track), single read of one sector at a time with up to 5 retries,
+;  no motor-timeout logic, no write/format. The DST chains are the external
+;  lists DSTBLA..DSTBLH (FMTTBL entries) of type DST58I.
+;  Differences from DSKCPZ1: latch image bits 1-0 = drive, bit 2 = side 1,
+;  bit 3 = MFM (latch gets image XOR 8), bit 4 = 5.25-inch; the FDC interrupt
+;  is 8259 input 0 (IRQ0 -> vector 0x70) and is one-shot: FDC commands are
+;  started with STI, unmasking IRQ0 and HLT; the ISR dskisr masks IRQ0 again;
+;  only 8-sector PC-DOS disks are recognised (media byte is not read; type
+;  0x1A is assumed to be 8 sectors/track); no alternate-format flag.
+;  Possible defects noticed (inferred, report only): (1) READ pushes SI after
+;  DS and then saves SP, but its error exit ABORT (shared with SELECT) does
+;  POP DS / RET, which would pop the saved SI value into DS and then return
+;  to the saved DS value as an address; only SELECT, which does not push SI,
+;  unwinds correctly. (2) VECINI (called from HWINIT) loops 64 times but
+;  never increments DL, so only vector 0x70 is actually set to the IRET stub.
+;  (3) HWINIT's four 'REP MOVSB' with CX=0 copy nothing (looks like a
+;  memory-clear loop whose count was never loaded).
+;  Misdecoded regions: none found; the Code segment simply also contains data
+;  (stack area, tables, variables, text) at 0x0476..0x058B and 0x065C..0x0696
+;  which is shown correctly as BYTE/WORD/RES.
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x0697 bytes
+;
+;  PUBLIC SYMBOLS
+;    INIT     Code+0000  Bootstrap hardware init (Impl. Guide p5-16): calls
+;                           HWINIT with DS=CS, returns AX=LODSEG (0x1D00, load
+;                           base paragraph for OSLOAD.CMD), enables interrupts
+;                           (STI).
+;    READ     Code+001A  Read one physical sector: CX=track, DX=sector
+;                           (0-based), BX=DMA offset, ES=DMA base. Returns AL=0
+;                           ok, AL=-1 after 5 failed attempts. Preserves SI, DS
+;                           (but see doc: error path flaw).
+;    SELECT   Code+0135  Select drive AL (low 2 bits = unit 0-3): returns
+;                           AL=-1 and SI = DST address (type chosen by Read
+;                           Address on side 0/1 and DRVTBL attribute bits,
+;                           searched in the DST chain FMTTBL[AL>>4]) or AL=0 if
+;                           not ready/unknown.
+;    dskisr   Code+037D  FDC interrupt service routine (8259 IRQ0, vector
+;                           0x70): EOI to the 8259, masks IRQ0 again (one-shot),
+;                           EOI type 0x0D to the 186, reads FDC status into
+;                           FDSTAT.
+;    XFER     Code+03CC  Transfer to the loader: DS=0x1D08, [DS:0x80]=0
+;                           (empty command tail), JMPF 0x1D08:0x0100.
+;    prn_hexb Code+03DB  Debug print: writes '[' + two hex digits of the low
+;                           byte of hex_num + ']' to the SCC console
+;                           (0xF8A0/0xF8B0). Uses a private stack, preserves all
+;                           registers and flags.
+;    prn_hex  Code+03F5  Debug print: writes '[' + four hex digits of hex_num
+;                           + ']'.
+;    prn_msg  Code+042D  Debug print: prints the NUL-terminated string that
+;                           follows the CALL instruction (like DMS#); returns
+;                           after the terminator. Preserves registers and flags.
+;    hex_num  Code+0488  Data word: argument of prn_hex / prn_hexb (caller
+;                           stores the value here first)
+;    INTNIT   Code+060D  Install ISR on master 8259 input CH (0-6): BX = ISR
+;                           offset in CS; unmasks the input (port 0xFA02) and
+;                           sets vector 0x70+CH. (Note: different register
+;                           convention than NITCPZ::INTNIT which takes DL.)
+;    VINIT    Code+0615  Same for the slave 8259 at 0xFA80/0xFA82, vector
+;                           base 0x78 (CH = input 0-6, BX = ISR offset).
+;    VECNIT   Code+0630  Set interrupt vector DL (DH ignored) to CS:BX;
+;                           destroys AX,BX,DX.
+;    DRVTBL   Code+065C  Per-unit drive attribute bytes (patch point): units
+;                           0,1 = 0 (8-inch), unit 2 = 0x10 (5.25-inch 40
+;                           track), unit 3 = 0x30 (5.25-inch 80 track); bit 4 =
+;                           5.25-inch, bit 5 = 80 track (merged into the DST
+;                           type code).
+;    FMTTBL   Code+0660  Table of 8 words: heads of the DST chains
+;                           DSTBLA..DSTBLH; selected by (SELECT drive number >>
+;                           4).
+;    DRVDLY   Code+0670  Patch point word (default 0x3C): drive-ready wait
+;                           loop count passed to DLYBX (about 500 loop
+;                           iterations per count) when a 5.25-inch drive is not
+;                           ready on first select.
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    DSTBLA#  Head of DST chain A (DST58I DSTBLS); DSTBLB..DSTBLH
+;              likewise (resolved by TLINK, FMTTBL entries)
+;    DSTBLB# 
+;    DSTBLC# 
+;    DSTBLD# 
+;    DSTBLE# 
+;    DSTBLF# 
+;    DSTBLG# 
+;    DSTBLH# 
+;==============================================================================
+	MODULE	"FDBTDRV"
+LODAD::	EQU	0xC00
+LODSEG::	EQU	0x1D00
+CODE::	EQU	0xBF8
+DATA::	EQU	0xBF0
+EX0VN::	EQU	0x70
+EX1VN::	EQU	0x78
+SCC0VN::	EQU	0x80
+SCC1VN::	EQU	0x90
+CIOVN::	EQU	0xA0
+CSLEN::	EQU	0xA9
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  INIT - bootstrap hardware initialisation (OSBOOT calls with CS = CODE
+;  paragraph)
+;  ENTRY: none. EXIT: AX = 0x1D00 (LODSEG, load base for OSLOAD.CMD),
+;  interrupts enabled. DS is set to CS around the call of HWINIT (the
+;  driver's variables live in the Code segment).
+;------------------------------------------------------------------------------
+INIT::
+	PUSH	DS			;0000  1E                save DS
+	PUSH	CS			;0001  0E                DS = CS: variables are in the code segment
+	POP	DS			;0002  1F
+	CALL	L058C			;0003  E8 86 05          HWINIT
+	MOV	AX,=0x1D00		;0006  B8 00 1D          AX = LODSEG, load paragraph for OSLOAD
+	POP	DS			;0009  1F
+	STI				;000A  FB                interrupts on
+	RET				;000B  C3
+
+;------------------------------------------------------------------------------
+;  SETISR - called at the end of HWINIT: force-interrupt the FDC (FRCINT) and
+;  install dskisr on master 8259 input 0 (INTNIT with CH=0, BX=&dskisr).
+;------------------------------------------------------------------------------
+SETISR:
+	CALL	FRCINT			;000C  E8 50 03          force FDC interrupt (terminate)
+	MOV	BX,&dskisr		;000F  BB 7D 03          BX = ISR
+	XOR	AX,AX			;0012  31 C0             AX = 0
+	MOV	CX,AX			;0014  89 C1             CH = 0: 8259 input 0 (FDC)
+	CALL	INTNIT			;0016  E8 F4 05          install and unmask
+	RET				;0019  C3
+
+;------------------------------------------------------------------------------
+;  READ - read one physical sector (Impl. Guide p5-16)
+;  ENTRY: CX = track, DX = sector (base 0), BX = DMA offset, ES = DMA base;
+;  SELECT must have been called. EXIT: AL=0 ok, AL=-1 unrecoverable; DS, SI
+;  preserved on success.
+;  Saves the arguments in ARGTRK/ARGSEC/ARGOFF/ARGSEG, SI = DSTPTR, RETRY=5;
+;  RDSETUP (compute track/sector/DMA count, select drive, seek), SECSET
+;  (sector register, side), FDC command 0x82 with error mask 0x9D (DX=0x829D)
+;  plus the side flag (SIDEFL), DMACMD; on error ERRHDL and retry.
+;------------------------------------------------------------------------------
+READ::
+	PUSH	DS			;001A  1E                save DS
+	PUSH	CS			;001B  0E                DS = CS
+	POP	DS			;001C  1F
+	PUSH	SI			;001D  56                save SI
+	MOV	SAVSP,SP		;001E  89 26 80 06       SAVSP (for ABORT)
+	MOV	ARGTRK,CX		;0022  89 0E 8C 06       ARGTRK = track
+	MOV	ARGSEC,DX		;0026  89 16 8E 06       ARGSEC = sector
+	MOV	ARGOFF,BX		;002A  89 1E 90 06       ARGOFF = DMA offset
+	PUSH	ES			;002E  06                ES = DMA base ...
+	POP	ARGSEG			;002F  8F 06 92 06       ... saved in ARGSEG
+	MOV	SI,DSTPTR		;0033  8B 36 95 06       SI = DST pointer
+	MOV	BYTE RETRY,=5		;0037  C6 06 7C 06 05    5 attempts
+RDRTRY:
+	CALL	RDSETUP			;003C  E8 1A 00          set up, select, seek
+	JNE	RDERR			;003F  75 13             NZ: failure
+	CALL	SECSET			;0041  E8 7C 00          sector register and side
+	MOV	DX,=0x829D		;0044  BA 9D 82          DH=0x82 Read Sector, DL=0x9D error mask
+	CALL	SIDEFL			;0047  E8 C6 00          S flag for side 1
+	CALL	DMACMD			;004A  E8 AC 02          DMA + command
+	TEST	AL,=0xFF		;004D  A8 FF             AL=0?
+	JNE	RDERR			;004F  75 03             error
+	POP	SI			;0051  5E                restore SI
+	POP	DS			;0052  1F                restore DS
+	RET				;0053  C3
+RDERR:
+	CALL	ERRHDL			;0054  E8 C5 00          retry handling (no beep in the boot driver)
+	JMPS	RDRTRY			;0057  EB E3             retry
+
+;------------------------------------------------------------------------------
+;  RDSETUP - translate the request: TRACK=ARGTRK low, SECTOR=ARGSEC low; if
+;  the DST type (TYPCOD with the double-sided bit ignored) is 0x1A (512-byte
+;  5.25-inch PC-DOS disk, the 'track' argument is a linear sector number):
+;  SECTOR = low 4 bits (3 bits if single sided), TRACK = number >> 3 (>> 4 if
+;  double sided), i.e. 8 sectors/side. Then DMAOFF/DMASEG from the arguments,
+;  DMACNT = 0x80 << SECSIZ (DST+4), ONEFLG=1, SELDRV and RDSEEK. Jumps to
+;  ABORT if the drive is not ready.
+;------------------------------------------------------------------------------
+RDSETUP:
+	MOV	AL,ARGTRK		;0059  A0 8C 06          AL = track argument
+	MOV	TRACK,AL		;005C  A2 79 06          TRACK
+	MOV	AL,ARGSEC		;005F  A0 8E 06          AL = sector argument
+	MOV	SECTOR,AL		;0062  A2 7A 06          SECTOR
+	CALL	GETTYP			;0065  E8 3C 03          BX = &TYPCOD
+	MOV	AL,[BX]			;0068  8A 07             type code
+	AND	AL,=0xFB		;006A  24 FB             ignore double-sided bit
+	CMP	AL,=0x1A		;006C  3C 1A             0x1A: 512-byte 5.25-inch PC-DOS
+	JNE	RDSET2			;006E  75 21
+	MOV	AL,ARGTRK		;0070  A0 8C 06          linear sector number in ARGTRK
+	AND	AL,=0x0F		;0073  24 0F             low 4 bits
+	TEST	BYTE [BX],=4		;0075  F6 07 04          double sided?
+	JNE	RDSEC2			;0078  75 02
+	AND	AL,=7			;007A  24 07             single sided: low 3 bits
+RDSEC2:
+	MOV	SECTOR,AL		;007C  A2 7A 06          SECTOR
+	MOV	DX,ARGTRK		;007F  8B 16 8C 06       DX = linear number
+	SHR	DX,=3			;0083  C1 EA 03          / 8 sectors per side
+	TEST	BYTE [BX],=4		;0086  F6 07 04          double sided?
+	JE	RDDS2			;0089  74 02
+	SHR	DX,=1			;008B  D1 EA             / 2
+RDDS2:
+	MOV	TRACK,DL		;008D  88 16 79 06       TRACK
+RDSET2:
+	MOV	BYTE ONEFLG,=1		;0091  C6 06 7B 06 01    ONEFLG = 1
+	MOV	BX,ARGOFF		;0096  8B 1E 90 06       DMA offset
+	MOV	DMAOFF,BX		;009A  89 1E 76 06       DMAOFF
+	MOV	BX,ARGSEG		;009E  8B 1E 92 06       DMA segment
+	MOV	DMASEG,BX		;00A2  89 1E 74 06       DMASEG
+	MOV	CL,4[SI]		;00A6  8A 4C 04          CL = SECSIZ (DST+4)
+	INC	CL			;00A9  FE C1             +1
+	MOV	BX,=0x40		;00AB  BB 40 00          0x40 << (SECSIZ+1) = 0x80 << SECSIZ
+	SHL	BX,CL			;00AE  D3 E3             bytes per sector
+	MOV	DMACNT,BX		;00B0  89 1E 72 06       DMACNT
+	CALL	SELDRV			;00B4  E8 8D 01          select drive, wait ready
+	JE	RDSEEK			;00B7  74 03             ready
+	JMP	ABORT			;00B9  E9 71 00          not ready: abort
+RDSEEK:
+	CALL	SEEKCK			;00BC  E8 2C 01          seek to track
+	RET				;00BF  C3                AL = seek status
+
+;------------------------------------------------------------------------------
+;  SECSET - program the sector register and side select: type bit 3 clear
+;  (FM) clears the MFM bit in IMAGE; for double-sided types (bit 2) sectors
+;  >= half of SECTRK (16 for type 0x1E, else DST+5) go to side 1 (IMAGE bit
+;  2) and half is subtracted; apply the translation table if any, +1, write
+;  sector register 0xFB04 and the latch (IMAGE XOR 8) to 0xFB08.
+;------------------------------------------------------------------------------
+SECSET:
+	CALL	GETTYP			;00C0  E8 E1 02          BX = &TYPCOD
+	MOV	CH,[BX]			;00C3  8A 2F             CH = type code
+	MOV	BX,&IMAGE		;00C5  BB 7F 06          BX = &IMAGE
+	TEST	CH,=8			;00C8  F6 C5 08          single density type?
+	JNE	SECST2			;00CB  75 03
+	AND	BYTE [BX],=0xF7		;00CD  80 27 F7          clear MFM bit
+SECST2:
+	MOV	AL,SECTOR		;00D0  A0 7A 06          AL = SECTOR
+	TEST	CH,=4			;00D3  F6 C5 04          double sided?
+	JE	SECREG			;00D6  74 19
+	MOV	AL,CH			;00D8  88 E8             AL = type code
+	CMP	AL,=0x1E		;00DA  3C 1E             0x1E: 5.25-inch PC-DOS DS?
+	MOV	AL,SECTOR		;00DC  A0 7A 06          AL = SECTOR
+	MOV	CL,=0x10		;00DF  B1 10             CL = 16 sectors
+	JE	L00E6			;00E1  74 03             yes
+	MOV	CL,5[SI]		;00E3  8A 4C 05          CL = SECTRK (DST+5)
+L00E6:
+	SHR	CL,=1			;00E6  D0 E9             sectors per side
+	CMP	AL,CL			;00E8  38 C8             on side 1?
+	JB	SECREG			;00EA  72 05
+	SUB	AL,CL			;00EC  28 C8             sector -= half
+	OR	BYTE [BX],=4		;00EE  80 0F 04          IMAGE bit 2 = side 1
+SECREG:
+	MOV	CL,AL			;00F1  88 C1             CL = sector
+	CALL	GETXLT			;00F3  E8 A4 02          translation table?
+	JE	SECOUT			;00F6  74 06
+	MOV	CH,=0			;00F8  B5 00             yes: ...
+	ADD	BX,CX			;00FA  01 CB
+	MOV	CL,[BX]			;00FC  8A 0F             ... CL = XLTBL[sector]
+SECOUT:
+	MOV	AL,CL			;00FE  88 C8             sectors are 1-based: AL = sector + 1
+	INC	AL			;0100  FE C0
+	MOV	DX,=0xFB04		;0102  BA 04 FB          FDC sector register 0xFB04
+	OUT	DX,AL			;0105  EE                write sector register
+	MOV	AL,IMAGE		;0106  A0 7F 06          IMAGE
+	MOV	DX,=0xFB08		;0109  BA 08 FB          0xFB08 latch
+	XOR	AL,=8			;010C  34 08             latch = IMAGE XOR 8 (bit 3 inverted)
+	OUT	DX,AL			;010E  EE                write latch
+	RET				;010F  C3
+
+;------------------------------------------------------------------------------
+;  SIDEFL - set bit 3 ('S') of the FDC command in DH if side 1 is selected
+;  (IMAGE bit 2).
+;------------------------------------------------------------------------------
+SIDEFL:
+	MOV	AL,IMAGE		;0110  A0 7F 06          IMAGE
+	TEST	AL,=4			;0113  A8 04             side 1?
+	JNE	SIDERT			;0115  75 01
+	RET				;0117  C3
+SIDERT:
+	OR	DH,=8			;0118  80 CE 08          yes: S flag in command
+	RET				;011B  C3
+
+;------------------------------------------------------------------------------
+;  ERRHDL - on odd RETRY do RESTOR; RETRY--; when it reaches 0 go to ABORT,
+;  else return to retry.
+;------------------------------------------------------------------------------
+ERRHDL:
+	TEST	BYTE RETRY,=1		;011C  F6 06 7C 06 01    odd retry count?
+	JE	ERRDEC			;0121  74 03             even: skip restore
+	CALL	RESTOR			;0123  E8 F9 00          odd: restore
+ERRDEC:
+	DEC	BYTE RETRY		;0126  FE 0E 7C 06       RETRY--
+	JE	ABORT			;012A  74 01             retries exhausted: abort
+	RET				;012C  C3                retry
+
+;------------------------------------------------------------------------------
+;  ABORT - restore SP from SAVSP, AL=-1, POP DS, RET (correct for SELECT; see
+;  doc for READ).
+;------------------------------------------------------------------------------
+ABORT:
+	MOV	SP,SAVSP		;012D  8B 26 80 06       unwind to caller of SELECT
+	MOV	AL,=0xFF		;0131  B0 FF             AL = -1 error
+	POP	DS			;0133  1F                DS (but see doc for READ)
+	RET				;0134  C3
+
+;------------------------------------------------------------------------------
+;  SELECT - select a drive and determine the disk format (Impl. Guide p5-16)
+;  ENTRY: AL = drive (bits 1-0 = unit; DRIVE keeps the whole value; bits 7-4
+;  choose the DST chain FMTTBL[AL>>4]). EXIT: AL=-1 and SI = DST pointer
+;  (entry+2 of the chain DST58I), or AL=0 if the drive is not ready or the
+;  disk type is unknown; DS preserved.
+;  RDYCHK, restore if the track register is 0xFF, RDIDS (Read Address, MFM
+;  then FM), type code CL = sector-length code | 8 if MFM | 4 if second side
+;  readable with same density/size and side field 1 (for 8-inch drives the
+;  second side is probed only if port 0xFB10 bit 11 is clear), | DRVTBL bits
+;  5,4; then compares CL with the type byte (entry+0x0F) of every entry of
+;  the chain.
+;------------------------------------------------------------------------------
+SELECT::
+	PUSH	DS			;0135  1E                save DS
+	PUSH	CS			;0136  0E                DS = CS
+	POP	DS			;0137  1F
+	MOV	SAVSP,SP		;0138  89 26 80 06       SAVSP
+	MOV	DRIVE,AL		;013C  A2 94 06          DRIVE = AL
+	CALL	RDYCHK			;013F  E8 F2 00          drive ready?
+	OR	AL,AL			;0142  08 C0             AL=0 not ready
+	JNE	SELRDY			;0144  75 02             ready: continue
+	POP	DS			;0146  1F
+	RET				;0147  C3
+SELRDY:
+	MOV	DX,=0xFB02		;0148  BA 02 FB          DX = FDC track register 0xFB02
+	IN	AL,DX			;014B  EC                read it
+	INC	AL			;014C  FE C0             0xFF = unknown
+	JNE	SELIDS			;014E  75 03
+	CALL	RESTOR			;0150  E8 CC 00          restore
+SELIDS:
+	CALL	RDIDS			;0153  E8 64 01          read ID field
+	JE	SELMOK			;0156  74 03             ID read ok
+	JMP	SELBAD			;0158  E9 80 00          failed: AL=0
+SELMOK:
+	MOV	CL,IDSIZE		;015B  8A 0E 89 06       CL = sector length code
+	MOV	AL,IMAGE		;015F  A0 7F 06          AL = IMAGE
+	TEST	AL,=8			;0162  A8 08             MFM?
+	JE	SELLAT			;0164  74 03
+	OR	CL,=8			;0166  80 C9 08          type bit 3
+SELLAT:
+	OR	AL,=4			;0169  0C 04             select side 1 (IMAGE bit 2)
+	MOV	DX,=0xFB08		;016B  BA 08 FB          DX = 0xFB08 latch
+	MOV	IMAGE,AL		;016E  A2 7F 06          IMAGE
+	XOR	AL,=8			;0171  34 08             latch = IMAGE XOR 8
+	OUT	DX,AL			;0173  EE                write
+	CALL	FRCINT			;0174  E8 E8 01          force interrupt
+	AND	AL,=0x80		;0177  24 80             not ready on side 1?
+	JNE	SELTYP			;0179  75 34             single sided
+	CALL	GETDRV			;017B  E8 30 02          BX = &DRVTBL[unit]
+	TEST	BYTE [BX],=0x10		;017E  F6 07 10          5.25-inch?
+	JNE	SELDS			;0181  75 09
+	MOV	DX,=0xFB10		;0183  BA 10 FB          DX = 0xFB10: 8-inch side-sense port
+	IN	AX,DX			;0186  ED                read word
+	AND	AX,=0x800		;0187  25 00 08          bit 11 set: no second side
+	JNE	SELTYP			;018A  75 23             single sided
+SELDS:
+	PUSH	CX			;018C  51                save type
+	CALL	RDIDS			;018D  E8 2A 01          read ID on side 1
+	POP	CX			;0190  59                restore type
+	JNE	SELTYP			;0191  75 1C             fails: single sided
+	MOV	AL,IMAGE		;0193  A0 7F 06          same density?
+	XOR	AL,CL			;0196  30 C8
+	AND	AL,=8			;0198  24 08             differs
+	JNE	SELTYP			;019A  75 13
+	MOV	AL,IDSIZE		;019C  A0 89 06          same sector size?
+	XOR	AL,CL			;019F  30 C8
+	AND	AL,=3			;01A1  24 03             differs
+	JNE	SELTYP			;01A3  75 0A
+	MOV	AL,IDSIDE		;01A5  A0 87 06          ID side field
+	DEC	AL			;01A8  FE C8             side 1?
+	JNE	SELTYP			;01AA  75 03
+	OR	CL,=4			;01AC  80 C9 04          type bit 2 = double sided
+SELTYP:
+	CALL	GETDRV			;01AF  E8 FC 01          BX = &DRVTBL[unit]
+	MOV	AL,[BX]			;01B2  8A 07             attribute bits (5.25, 80 track) ...
+	AND	AL,=0x30		;01B4  24 30             attribute bits 5,4 (80 track, 5.25-inch)
+	OR	CL,AL			;01B6  08 C1             merge into the type code
+	MOV	DL,DRIVE		;01B8  8A 16 94 06       DL = DRIVE
+	SHR	DL,=4			;01BC  C0 EA 04          chain number = drive >> 4 (0 for drives 0-15)
+	MOV	DH,=0			;01BF  B6 00
+	MOV	BX,&FMTTBL		;01C1  BB 60 06          BX = &FMTTBL
+	ADD	BX,DX			;01C4  01 D3             + 2*chain
+	ADD	BX,DX			;01C6  01 D3
+	MOV	DX,[BX]			;01C8  8B 17             DX = head of the DST chain
+SELLP:
+	MOV	BX,=0xF			;01CA  BB 0F 00          offset of type byte in entry (DTCO)
+	ADD	BX,DX			;01CD  01 D3             -> &type byte
+	CMP	CL,[BX]			;01CF  3A 0F             match?
+	XCHG	DX,BX			;01D1  87 D3             BX = entry
+	JE	SELFND			;01D3  74 0A             found
+	MOV	DX,[BX]			;01D5  8B 17             DX = link to next entry
+	OR	DX,DX			;01D7  09 D2
+	JNE	SELLP			;01D9  75 EF             more entries
+SELBAD:
+	XOR	AL,AL			;01DB  30 C0             AL=0: unknown
+	POP	DS			;01DD  1F
+	RET				;01DE  C3
+SELFND:
+	INC	BX			;01DF  43                skip link word to DST
+	INC	BX			;01E0  43
+	MOV	DSTPTR,BX		;01E1  89 1E 95 06       DSTPTR
+	MOV	SI,BX			;01E5  89 DE             SI = DST for OSBOOT
+	MOV	AL,=0xFF		;01E7  B0 FF             AL=-1: ok
+	POP	DS			;01E9  1F
+	RET				;01EA  C3
+
+;------------------------------------------------------------------------------
+;  SEEKCK - seek to TRACK if the track register differs (restore first if it
+;  is 0xFF): CMDX=4, Seek 0x18 | step rate (DRVTBL&3) via FDCMD. EXIT: AL =
+;  status & 0x91; ZF ok.
+;------------------------------------------------------------------------------
+SEEKCK:
+	MOV	DX,=0xFB02		;01EB  BA 02 FB          DX = 0xFB02 track register
+	IN	AL,DX			;01EE  EC                read
+	INC	AL			;01EF  FE C0             0xFF = unknown
+	JNE	SEEKC2			;01F1  75 03
+	CALL	RESTOR			;01F3  E8 29 00          restore
+SEEKC2:
+	MOV	DX,=0xFB02		;01F6  BA 02 FB          DX = track register
+	IN	AL,DX			;01F9  EC                read
+	CMP	AL,TRACK		;01FA  3A 06 79 06       on the right track?
+	JNE	SEEKNW			;01FE  75 01
+	RET				;0200  C3
+SEEKNW:
+	MOV	BYTE CMDX,=4		;0201  C6 06 7D 06 04    CMDX = 4 (settle)
+	CALL	FRCINT			;0206  E8 56 01          force interrupt
+	MOV	AL,TRACK		;0209  A0 79 06          target track
+	MOV	DX,=0xFB06		;020C  BA 06 FB          data register 0xFB06
+	OUT	DX,AL			;020F  EE                data := track
+	CALL	GETDRV			;0210  E8 9B 01          BX = &DRVTBL
+	MOV	AL,[BX]			;0213  8A 07             step rate bits
+	AND	AL,=3			;0215  24 03
+	OR	AL,=0x18		;0217  0C 18             Seek 0x10 + head load 0x08
+	CALL	FDCMD			;0219  E8 30 01          issue and wait
+	AND	AL,=0x91		;021C  24 91             not ready, seek error, busy
+	RET				;021E  C3
+
+;------------------------------------------------------------------------------
+;  RESTOR - Restore command 0x08 | step rate (DRVTBL & 3) with CMDX=4.
+;------------------------------------------------------------------------------
+RESTOR:
+	MOV	BYTE CMDX,=4		;021F  C6 06 7D 06 04    CMDX = 4
+	CALL	FRCINT			;0224  E8 38 01          force interrupt
+	CALL	GETDRV			;0227  E8 84 01          BX = &DRVTBL
+	MOV	AL,[BX]			;022A  8A 07             step rate
+	AND	AL,=3			;022C  24 03
+	OR	AL,=8			;022E  0C 08             Restore + head load
+	CALL	FDCMD			;0230  E8 19 01          issue and wait
+	RET				;0233  C3
+
+;------------------------------------------------------------------------------
+;  RDYCHK - drive in DRIVE & 3 selected and ready? EXIT: AL=-1 ready, AL=0
+;  not ready.
+;------------------------------------------------------------------------------
+RDYCHK:
+	MOV	AL,DRIVE		;0234  A0 94 06          AL = DRIVE
+	AND	AL,=3			;0237  24 03             unit 0-3
+	CALL	SELDRV			;0239  E8 08 00          select and test
+	MOV	AL,=0			;023C  B0 00             AL=0 not ready
+	JE	RDYOK			;023E  74 01             selected: AL = -1
+	RET				;0240  C3
+RDYOK:
+	MOV	AL,=0xFF		;0241  B0 FF
+	RET				;0243  C3
+
+;------------------------------------------------------------------------------
+;  SELDRV - select unit DRIVE&3 and wait until ready
+;  IMAGE = unit | 8 (MFM) | 0x10 for 5.25-inch drives; latch = IMAGE XOR 8;
+;  force interrupt; if not ready wait DRVDLY and re-test. If the unit
+;  changed, the old unit's track register is saved in TRKSAV and the new
+;  unit's saved track restored, followed by a Seek (0x10) to it. EXIT: ZF ok
+;  (AL=0), NZ not ready.
+;------------------------------------------------------------------------------
+SELDRV:
+	MOV	AL,DRIVE		;0244  A0 94 06          AL = DRIVE
+	AND	AL,=3			;0247  24 03             unit
+	OR	AL,=8			;0249  0C 08             MFM bit
+	CALL	GETDRV			;024B  E8 60 01          BX = &DRVTBL
+	TEST	BYTE [BX],=0x10		;024E  F6 07 10          5.25-inch?
+	JE	SELLT			;0251  74 02
+	OR	AL,=0x10		;0253  0C 10             5.25-inch bit 4
+SELLT:
+	MOV	DX,=0xFB08		;0255  BA 08 FB          latch address
+	MOV	IMAGE,AL		;0258  A2 7F 06          IMAGE
+	XOR	AL,=8			;025B  34 08             bit 3 inverted in the latch
+	OUT	DX,AL			;025D  EE                write latch
+	CALL	FRCINT			;025E  E8 FE 00          force interrupt, status
+	AND	AL,=0x80		;0261  24 80             not ready?
+	JE	SELDV2			;0263  74 0F             ready
+	MOV	BX,DRVDLY		;0265  8B 1E 70 06       BX = DRVDLY
+	CALL	DLYBX			;0269  E8 53 01          wait
+	CALL	FRCINT			;026C  E8 F0 00          retest
+	AND	AL,=0x80		;026F  24 80             still not ready?
+	JE	SELDV2			;0271  74 01             ready
+	RET				;0273  C3                NZ: not ready
+SELDV2:
+	MOV	CMDX,AL			;0274  A2 7D 06          CMDX = 0 (ready: no settle)
+	MOV	AL,DRIVE		;0277  A0 94 06          AL = DRIVE
+	AND	AL,=3			;027A  24 03             unit
+	MOV	CH,AL			;027C  88 C5             CH = unit
+	MOV	AL,CURDRV		;027E  A0 78 06          AL = current unit
+	CMP	AL,CH			;0281  38 E8             same unit as before?
+	JNE	SELDV3			;0283  75 01             different: switch unit
+	RET				;0285  C3                same: done (ZF set)
+SELDV3:
+	CMP	AL,=0xFF		;0286  3C FF             none selected yet?
+	JE	SELDV4			;0288  74 09             yes
+	CALL	TRKPTR			;028A  E8 23 00          BX = &TRKSAV[old unit]
+	MOV	DX,=0xFB02		;028D  BA 02 FB          DX = track register
+	IN	AL,DX			;0290  EC                read
+	MOV	[BX],AL			;0291  88 07             save track of old unit
+SELDV4:
+	MOV	AL,DRIVE		;0293  A0 94 06          AL = DRIVE
+	AND	AL,=3			;0296  24 03             new unit
+	MOV	CURDRV,AL		;0298  A2 78 06          CURDRV
+	CALL	TRKPTR			;029B  E8 12 00          BX = &TRKSAV[new]
+	MOV	AL,[BX]			;029E  8A 07             saved track
+	MOV	DX,=0xFB02		;02A0  BA 02 FB          into track register
+	OUT	DX,AL			;02A3  EE                write
+	MOV	DX,=0xFB06		;02A4  BA 06 FB          and into data register
+	OUT	DX,AL			;02A7  EE                write
+	MOV	AL,=0x10		;02A8  B0 10             Seek (to that track)
+	CALL	FDCMD			;02AA  E8 9F 00          issue and wait
+	XOR	AL,AL			;02AD  30 C0             AL=0, ZF: ok
+	RET				;02AF  C3
+
+;------------------------------------------------------------------------------
+;  TRKPTR - BX = &TRKSAV[AL] (per-unit saved FDC track register).
+;------------------------------------------------------------------------------
+TRKPTR:
+	MOV	DL,AL			;02B0  88 C2             index
+	MOV	DH,=0			;02B2  B6 00             DH = 0
+	MOV	BX,&TRKSAV		;02B4  BB 82 06          BX = &TRKSAV
+	ADD	BX,DX			;02B7  01 D3             + unit
+	RET				;02B9  C3
+
+;------------------------------------------------------------------------------
+;  RDIDS - read an ID field into IDBUF (6 bytes) with FDC command 0xC0 (Read
+;  Address), error mask 0x9D: first MFM, on failure FM. EXIT: ZF ok, NZ both
+;  failed. (As RDIDS in DSKCPZ1.)
+;------------------------------------------------------------------------------
+RDIDS:
+	MOV	BX,&IDBUF		;02BA  BB 86 06          BX = &IDBUF
+	MOV	DMAOFF,BX		;02BD  89 1E 76 06       DMAOFF
+	PUSH	DS			;02C1  1E                segment = DS
+	POP	DMASEG			;02C2  8F 06 74 06
+	MOV	BX,=6			;02C6  BB 06 00          6 bytes
+	MOV	DMACNT,BX		;02C9  89 1E 72 06       DMACNT
+	MOV	BX,&IMAGE		;02CD  BB 7F 06          BX = &IMAGE
+	OR	BYTE [BX],=8		;02D0  80 0F 08          MFM
+	MOV	AL,[BX]			;02D3  8A 07             AL = IMAGE
+	MOV	DX,=0xFB08		;02D5  BA 08 FB          latch address
+	XOR	AL,=8			;02D8  34 08             latch = IMAGE XOR 8
+	OUT	DX,AL			;02DA  EE                write
+RDIDLP:
+	MOV	DX,=0xC09D		;02DB  BA 9D C0          DH=0xC0 Read Address, DL=0x9D mask
+	CALL	DMACMD			;02DE  E8 18 00          DMA + command
+	JNE	RDIDTG			;02E1  75 01             NZ: error, toggle density
+	RET				;02E3  C3                ZF: ID read ok
+RDIDTG:
+	MOV	AL,IMAGE		;02E4  A0 7F 06          toggle density: IMAGE
+	XOR	AL,=8			;02E7  34 08             toggle MFM bit (new IMAGE)
+	MOV	DX,=0xFB08		;02E9  BA 08 FB          latch address
+	XOR	AL,=8			;02EC  34 08             latch = new IMAGE XOR 8
+	OUT	DX,AL			;02EE  EE                write
+	XOR	AL,=8			;02EF  34 08             AL = new IMAGE
+	MOV	IMAGE,AL		;02F1  A2 7F 06          store
+	AND	AL,=8			;02F4  24 08             MFM now set?
+	JE	RDIDLP			;02F6  74 E3             FM now: try again
+	RET				;02F8  C3                both densities failed (NZ)
+
+;------------------------------------------------------------------------------
+;  DMACMD - program 80186 DMA channel 0 for a read (memory destination) and
+;  run one FDC command
+;  ENTRY: DH = FDC command, DL = status error mask; DMASEG:DMAOFF = buffer,
+;  DMACNT = count. Source = I/O 0xFB06 (FDC data), destination = 20-bit
+;  address formed from segment and offset (high nibble to 0xFFC6), control
+;  0xA246. The command is FDCMD(CMDX | DH). EXIT: AL = status & mask (0 =
+;  ok); CMDX cleared.
+;------------------------------------------------------------------------------
+DMACMD:
+	PUSH	DX			;02F9  52                save command/mask
+	CALL	FRCINT			;02FA  E8 62 00          force interrupt
+	MOV	AX,DMACNT		;02FD  A1 72 06          AX = DMACNT
+	MOV	DX,=-0x38		;0300  BA C8 FF          DMA0 count 0xFFC8
+	OUT	DX,AX			;0303  EF                write
+	MOV	AX,=0xFB06		;0304  B8 06 FB          AX = 0xFB06 FDC data port
+	MOV	DX,=-0x40		;0307  BA C0 FF          DMA0 source low 0xFFC0
+	OUT	DX,AX			;030A  EF                write
+	XOR	AX,AX			;030B  31 C0             source high = 0
+	MOV	DX,=-0x3E		;030D  BA C2 FF          0xFFC2
+	OUT	DX,AX			;0310  EF                write
+	MOV	AX,DMASEG		;0311  A1 74 06          AX = segment
+	ROL	AX,=4			;0314  C1 C0 04          ROL 4: high nibble to the low bits
+	MOV	DX,=-0x3A		;0317  BA C6 FF          dest high 0xFFC6
+	OUT	DX,AX			;031A  EF                write
+	MOV	BX,AX			;031B  89 C3             keep A19..A16 in BX
+	AND	AL,=0xF0		;031D  24 F0             segment * 16 (low 16 bits)
+	ADD	AX,DMAOFF		;031F  03 06 76 06       + offset
+	MOV	DX,=-0x3C		;0323  BA C4 FF          dest low 0xFFC4
+	OUT	DX,AX			;0326  EF                write
+	JAE	DMAGO			;0327  73 07             no carry: skip
+	INC	BX			;0329  43                carry: A19..A16 + 1
+	MOV	AX,BX			;032A  89 D8             dest high
+	MOV	DX,=-0x3A		;032C  BA C6 FF          0xFFC6
+	OUT	DX,AX			;032F  EF                write
+DMAGO:
+	MOV	DX,=-0x36		;0330  BA CA FF          DMA0 control 0xFFCA
+	MOV	AX,=0xA246		;0333  B8 46 A2          0xA246: dest mem inc, source sync, start
+	OUT	DX,AX			;0336  EF                write
+	POP	DX			;0337  5A                restore command/mask
+	MOV	AL,CMDX			;0338  A0 7D 06          CMDX
+	OR	AL,DH			;033B  08 F0             | settle flag
+	PUSH	DX			;033D  52                save
+	CALL	FDCMD			;033E  E8 0B 00          issue and wait
+	POP	DX			;0341  5A                restore
+	AND	AL,DL			;0342  20 D0             keep error bits
+	PUSH	AX			;0344  50                save status
+	MOV	BYTE CMDX,=0		;0345  C6 06 7D 06 00    CMDX = 0
+	POP	AX			;034A  58                AL = status
+	RET				;034B  C3
+
+;------------------------------------------------------------------------------
+;  FDCMD - issue FDC command AL and wait: STI, unmask 8259 IRQ0 (port 0xFA02
+;  bit 0), write the command to 0xFB00 and HLT until dskisr; EXIT: AL =
+;  FDSTAT (status read by the ISR).
+;------------------------------------------------------------------------------
+FDCMD:
+	STI				;034C  FB                interrupts on
+	PUSH	AX			;034D  50                save command
+	MOV	DX,=0xFA02		;034E  BA 02 FA          8259 mask register
+	IN	AL,DX			;0351  EC                read
+	AND	AL,=0xFE		;0352  24 FE             unmask IRQ0
+	OUT	DX,AL			;0354  EE                write
+	POP	AX			;0355  58                command
+	MOV	DX,=0xFB00		;0356  BA 00 FB          FDC command port 0xFB00
+	OUT	DX,AL			;0359  EE                start command
+	HLT				;035A  F4                wait for dskisr
+	MOV	AL,FDSTAT		;035B  A0 7E 06          AL = FDSTAT
+	RET				;035E  C3
+
+;------------------------------------------------------------------------------
+;  FRCINT - Force Interrupt (0xD0), short delay, read data and status
+;  registers. EXIT: AL = FDC status; DX preserved.
+;------------------------------------------------------------------------------
+FRCINT:
+	PUSH	DX			;035F  52                save DX
+	MOV	AL,=0xD0		;0360  B0 D0             Force Interrupt
+	MOV	DX,=0xFB00		;0362  BA 00 FB          0xFB00
+	OUT	DX,AL			;0365  EE                write
+	PUSH	CX			;0366  51                save CX
+	MOV	CX,=0x10		;0367  B9 10 00          16 x 6 NOPs delay
+FRCLP:
+	NOP				;036A  90
+	NOP				;036B  90
+	NOP				;036C  90
+	NOP				;036D  90
+	NOP				;036E  90
+	NOP				;036F  90
+	LOOP	FRCLP			;0370  E2 F8
+	POP	CX			;0372  59                restore CX
+	MOV	DX,=0xFB06		;0373  BA 06 FB          data register
+	IN	AL,DX			;0376  EC                read (clear DRQ)
+	MOV	DX,=0xFB00		;0377  BA 00 FB          status register
+	IN	AL,DX			;037A  EC                AL = status
+	POP	DX			;037B  5A                restore DX
+	RET				;037C  C3
+
+;------------------------------------------------------------------------------
+;  dskisr - FDC interrupt (8259 IRQ0, vector 0x70)
+;  PUSHA; non-specific EOI (0x20) to 8259 #1 (0xFA00); read the mask register
+;  (0xFA02) and set bit 0 (mask IRQ0 so the one-shot interrupt cannot recur);
+;  EOI type 0x0D to 0xFF22 (186 INT1); read FDC status (0xFB00; clears INTRQ)
+;  into FDSTAT; POPA; IRET.
+;------------------------------------------------------------------------------
+dskisr::
+	PUSHA				;037D  60                save all
+	MOV	DX,=0xFA00		;037E  BA 00 FA          8259 #1 command port 0xFA00
+	MOV	AL,=0x20		;0381  B0 20             non-specific EOI
+	OUT	DX,AL			;0383  EE                write
+	MOV	DL,=2			;0384  B2 02             mask register 0xFA02
+	IN	AL,DX			;0386  EC                read
+	OR	AL,=1			;0387  0C 01             mask IRQ0
+	OUT	DX,AL			;0389  EE                write
+	MOV	DX,=-0xDE		;038A  BA 22 FF          0xFF22 186 EOI
+	MOV	AX,=0xD			;038D  B8 0D 00          AX = 0x0D
+	OUT	DX,AX			;0390  EF                specific EOI INT1
+	MOV	DX,=0xFB00		;0391  BA 00 FB          FDC status port
+	IN	AL,DX			;0394  EC                read status
+	MOV	FDSTAT,AL		;0395  A2 7E 06          FDSTAT
+	POPA				;0398  61                restore
+	IRET				;0399  CF                return from interrupt
+
+;------------------------------------------------------------------------------
+;  GETXLT - EXIT: BX = translation table pointer (DST+0xB), ZF set if none.
+;------------------------------------------------------------------------------
+GETXLT:
+	MOV	BX,DSTPTR		;039A  8B 1E 95 06       BX = DSTPTR
+	MOV	BX,0xB[BX]		;039E  8B 5F 0B          XLTBL pointer (DST+0xB)
+	OR	BX,BX			;03A1  09 DB             ZF = none
+	RET				;03A3  C3
+
+;------------------------------------------------------------------------------
+;  GETTYP - EXIT: BX = &TYPCOD (DST+0x0D); destroys DX.
+;------------------------------------------------------------------------------
+GETTYP:
+	MOV	BX,DSTPTR		;03A4  8B 1E 95 06       BX = DSTPTR
+	MOV	DX,=0xD			;03A8  BA 0D 00          TYPCOD offset
+	ADD	BX,DX			;03AB  01 D3             BX = &TYPCOD
+	RET				;03AD  C3
+
+;------------------------------------------------------------------------------
+;  GETDRV - EXIT: BX = &DRVTBL[DRIVE & 3]; preserves AX; destroys DX.
+;------------------------------------------------------------------------------
+GETDRV:
+	PUSH	AX			;03AE  50                save AX
+	MOV	AL,DRIVE		;03AF  A0 94 06          AL = DRIVE
+	AND	AL,=3			;03B2  24 03             unit
+	MOV	DL,AL			;03B4  88 C2             DL = unit
+	POP	AX			;03B6  58                restore AX
+	MOV	DH,=0			;03B7  B6 00             DH = 0
+	MOV	BX,&DRVTBL		;03B9  BB 5C 06          BX = &DRVTBL
+	ADD	BX,DX			;03BC  01 D3             + unit
+	RET				;03BE  C3
+
+;------------------------------------------------------------------------------
+;  DLYBX - software delay: BX x 500 iterations of a short loop (about 0.1 s
+;  for BX=0x3C on the board's CPU clock, inferred). Preserves CX.
+;------------------------------------------------------------------------------
+DLYBX:
+	PUSH	CX			;03BF  51                save CX
+DLYOUT:
+	MOV	CX,=0x1F4		;03C0  B9 F4 01          500 iterations
+DLYIN:
+	JMPS	L03C5			;03C3  EB 00             JMP $+2: delay filler
+L03C5:
+	LOOP	DLYIN			;03C5  E2 FC             loop
+	DEC	BX			;03C7  4B                BX--
+	JNE	DLYOUT			;03C8  75 F6             outer loop
+	POP	CX			;03CA  59
+	RET				;03CB  C3
+
+;------------------------------------------------------------------------------
+;  XFER - transfer to OSLOAD: AX=0x1D08 -> DS (load base 0x1D00 + 8
+;  paragraphs for the .CMD header), [DS:0x80] = 0 (null command tail), JMPF
+;  to 0x1D08:0x0100.
+;------------------------------------------------------------------------------
+XFER::
+	MOV	AX,=0x1D08		;03CC  B8 08 1D          AX = 0x1D08 (load base + 8)
+	MOV	DS,AX			;03CF  8E D8             DS = loader paragraph
+	MOV	BYTE 0x80,=0		;03D1  C6 06 80 00 00    [DS:0x80] = 0: empty command tail
+	JMPF	0x100,0x1D08		;03D6  EA 00 01 08 1D    far jump CS=0x1D08, IP=0x100
+
+;------------------------------------------------------------------------------
+;  prn_hexb - debug print '[xx]' of the low byte of hex_num; uses the private
+;  stack (STACK area, top = L058C), flags and registers preserved (PUSHF/CLI
+;  .. POPF).
+;------------------------------------------------------------------------------
+prn_hexb::
+	PUSHF				;03DB  9C                save flags
+	CLI				;03DC  FA                no interrupts
+	CS MOV	PSAVSP,SP		;03DD  2E 89 26 76 04    remember SP
+	MOV	SP,&L058C		;03E2  BC 8C 05          private stack
+	PUSHA				;03E5  60                save regs
+	MOV	CL,=0x5B		;03E6  B1 5B             '['
+	CALL	PUTC			;03E8  E8 7C 00          print
+	MOV	CX,=2			;03EB  B9 02 00          2 digits
+	MOV	AX,hex_num		;03EE  A1 88 04          AX = hex_num
+	MOV	AH,AL			;03F1  88 C4             AH = AL: low byte twice
+	JMPS	HEXLP			;03F3  EB 16             print digits
+
+;------------------------------------------------------------------------------
+;  prn_hex - debug print '[xxxx]' of hex_num (same mechanism).
+;------------------------------------------------------------------------------
+prn_hex::
+	PUSHF				;03F5  9C                save flags
+	CLI				;03F6  FA                no interrupts
+	CS MOV	PSAVSP,SP		;03F7  2E 89 26 76 04    remember SP
+	MOV	SP,&L058C		;03FC  BC 8C 05          private stack
+	PUSHA				;03FF  60                save regs
+	MOV	CL,=0x5B		;0400  B1 5B             '['
+	CALL	PUTC			;0402  E8 62 00          print
+	MOV	CX,=4			;0405  B9 04 00          4 digits
+	MOV	AX,hex_num		;0408  A1 88 04          AX = hex_num
+HEXLP:
+	PUSH	CX			;040B  51                digit count
+	ROL	AX,=4			;040C  C1 C0 04          next nibble to low position
+	PUSH	AX			;040F  50                save
+	AND	AX,=0xF			;0410  25 0F 00          low nibble
+	MOV	BX,&HEXTAB		;0413  BB 78 04          BX = &HEXTAB
+	XLAT				;0416  D7                AL = hex digit
+	MOV	CL,AL			;0417  88 C1             CL = char
+	CALL	PUTC			;0419  E8 4B 00          print
+	POP	AX			;041C  58                restore
+	POP	CX			;041D  59
+	LOOP	HEXLP			;041E  E2 EB             next digit
+	MOV	CL,=0x5D		;0420  B1 5D             ']'
+	CALL	PUTC			;0422  E8 42 00          print
+	POPA				;0425  61                restore regs
+	CS MOV	SP,PSAVSP		;0426  2E 8B 26 76 04    restore SP
+	POPF				;042B  9D                restore flags
+	RET				;042C  C3
+
+;------------------------------------------------------------------------------
+;  prn_msg - debug print of the inline NUL-terminated message following the
+;  CALL; the return address on the stack is advanced past the text. Registers
+;  and flags preserved.
+;------------------------------------------------------------------------------
+prn_msg::
+	PUSHF				;042D  9C                save flags
+	CLI				;042E  FA                no interrupts
+	PUSH	BX			;042F  53                save BX
+	PUSH	AX			;0430  50                save AX
+	MOV	BX,SP			;0431  89 E3             BX = SP
+	SS MOV	AX,6[BX]		;0433  36 8B 47 06       AX = return address = message
+	CS MOV	PSAVSP,SP		;0437  2E 89 26 76 04    remember SP
+	MOV	SP,&L058C		;043C  BC 8C 05          private stack
+	PUSHA				;043F  60                save regs
+	MOV	BX,AX			;0440  89 C3             BX = message
+MSGLP:
+	CS MOV	CL,[BX]			;0442  2E 8A 0F          next character (in code segment)
+	OR	CL,CL			;0445  08 C9             NUL?
+	JE	MSGEND			;0447  74 06             end
+	CALL	PUTC			;0449  E8 1B 00          print
+	INC	BX			;044C  43                next
+	JMPS	MSGLP			;044D  EB F3
+MSGEND:
+	INC	BX			;044F  43                skip the NUL
+	MOV	MSGRET,BX		;0450  89 1E 8A 04       new return address
+	POPA				;0454  61                restore regs
+	CS MOV	SP,PSAVSP		;0455  2E 8B 26 76 04    restore SP
+	MOV	AX,MSGRET		;045A  A1 8A 04          AX = new return address
+	MOV	BX,SP			;045D  89 E3             BX = SP
+	SS MOV	6[BX],AX		;045F  36 89 47 06       patch return address on the stack
+	POP	AX			;0463  58                restore
+	POP	BX			;0464  5B                restore
+	POPF				;0465  9D                restore flags
+	RET				;0466  C3
+
+;------------------------------------------------------------------------------
+;  PUTC - wait until SCC channel (control 0xF8A0) shows Tx buffer empty (RR0
+;  bit 2) then output CL to the data port 0xF8B0.
+;------------------------------------------------------------------------------
+PUTC:
+	MOV	DX,=0xF8A0		;0467  BA A0 F8          SCC control port
+PUTCLP:
+	IN	AL,DX			;046A  EC                read RR0
+	AND	AL,=4			;046B  24 04             Tx buffer empty?
+	JE	PUTCLP			;046D  74 FB             wait
+	MOV	DX,=0xF8B0		;046F  BA B0 F8          SCC data port
+	MOV	AL,CL			;0472  88 C8             AL = char
+	OUT	DX,AL			;0474  EE                send
+	RET				;0475  C3
+
+;------------------------------------------------------------------------------
+;  Variables of the debug printer: PSAVSP (saved SP), HEXTAB
+;  '0123456789abcdef', hex_num (argument), MSGRET (scratch).
+;------------------------------------------------------------------------------
+PSAVSP:
+	WORD	0			;0476
+HEXTAB:
+	BYTE	"0123456789abcdef"	;0478
+hex_num::
+	WORD	0			;0488
+MSGRET:
+	WORD	0			;048A
+
+;------------------------------------------------------------------------------
+;  Private 256-byte stack for the print routines (RES 0x100); its top
+;  coincides with the first instruction of HWINIT at 0x58C.
+;------------------------------------------------------------------------------
+	RES	0x100			;048C
+
+;------------------------------------------------------------------------------
+;  HWINIT (L058C) - hardware initialisation called by INIT (and, as a data
+;  address, the stack top of the debug printer)
+;  CLI; INTINI (8259s + 186 ICU); VECINI; four 'REP MOVSB' with CX=0 which do
+;  nothing (probably meant to clear memory); IN AL,0xFB18 (read of a
+;  status/reset port, purpose unknown); SETISR.
+;------------------------------------------------------------------------------
+L058C:
+	CLI				;058C  FA                no interrupts
+	CALL	INTINI			;058D  E8 36 00          set up 8259s and 186 ICU
+	CALL	VECINI			;0590  E8 B3 00          vectors
+	PUSH	DS			;0593  1E                save DS
+	PUSH	ES			;0594  06                save ES
+	MOV	BX,=0			;0595  BB 00 00          BX = 0
+	MOV	DS,BX			;0598  8E DB             DS = segment 0
+	MOV	ES,BX			;059A  8E C3             ES = 0
+	MOV	SI,BX			;059C  89 DE             SI = 0
+	MOV	DI,BX			;059E  89 DF             DI = 0
+	MOV	CX,BX			;05A0  89 D9             CX = 0
+	REP MOVS	BYTE		;05A2  F3 A4             CX = 0: copies nothing
+	MOV	BH,=0x10		;05A4  B7 10             segment 0x1000
+	MOV	DS,BX			;05A6  8E DB
+	MOV	ES,BX			;05A8  8E C3
+	REP MOVS	BYTE		;05AA  F3 A4
+	MOV	BH,=0x20		;05AC  B7 20             segment 0x2000
+	MOV	DS,BX			;05AE  8E DB
+	MOV	ES,BX			;05B0  8E C3
+	REP MOVS	BYTE		;05B2  F3 A4
+	MOV	BH,=0x30		;05B4  B7 30             segment 0x3000
+	MOV	DS,BX			;05B6  8E DB
+	MOV	ES,BX			;05B8  8E C3
+	REP MOVS	BYTE		;05BA  F3 A4
+	POP	ES			;05BC  07                restore ES
+	POP	DS			;05BD  1F                restore DS
+	MOV	DX,=0xFB18		;05BE  BA 18 FB          port 0xFB18
+	IN	AL,DX			;05C1  EC                read it (purpose unknown)
+	CALL	SETISR			;05C2  E8 47 FA          install FDC ISR
+	RET				;05C5  C3
+
+;------------------------------------------------------------------------------
+;  INTINI - interrupt controller setup: 186 INT1/INT0 control (0xFF3A/0xFF38)
+;  = 0x6B/0x6C (cascade, SFNM, masked), master 8259 (0xFA00/0xFA02):
+;  ICW1=0x11, ICW2=0x70 (vectors 0x70-0x77), ICW3=0x80 (slave on IR7),
+;  ICW4=0x13, all masked; slave 8259 (0xFA80/0xFA82): ICW1=0x11, ICW2=0x78,
+;  ICW3=7, ICW4=1, all masked; then 186 INT1/INT0 = 0x63/0x64 (unmasked,
+;  priorities 3 and 4).
+;------------------------------------------------------------------------------
+INTINI:
+	MOV	DX,=-0xC6		;05C6  BA 3A FF          DX = 0xFF3A INT1 control
+	MOV	AX,=0x6B		;05C9  B8 6B 00          cascade, SFNM, masked, priority 3
+	OUT	DX,AX			;05CC  EF
+	MOV	DX,=-0xC8		;05CD  BA 38 FF          DX = 0xFF38 INT0 control
+	MOV	AX,=0x6C		;05D0  B8 6C 00          cascade, SFNM, masked, priority 4
+	OUT	DX,AX			;05D3  EF
+	MOV	DX,=0xFA00		;05D4  BA 00 FA          master 8259 0xFA00
+	MOV	AL,=0x11		;05D7  B0 11             ICW1
+	OUT	DX,AL			;05D9  EE
+	ADD	DL,=2			;05DA  80 C2 02          0xFA02
+	MOV	AL,=0x70		;05DD  B0 70             ICW2: vector base 0x70
+	OUT	DX,AL			;05DF  EE
+	MOV	AL,=0x80		;05E0  B0 80             ICW3: slave on IR7
+	OUT	DX,AL			;05E2  EE
+	MOV	AL,=0x13		;05E3  B0 13             ICW4
+	OUT	DX,AL			;05E5  EE
+	MOV	AL,=0xFF		;05E6  B0 FF             mask all
+	OUT	DX,AL			;05E8  EE
+	MOV	DX,=0xFA80		;05E9  BA 80 FA          slave 8259 0xFA80
+	MOV	AL,=0x11		;05EC  B0 11             ICW1
+	OUT	DX,AL			;05EE  EE
+	ADD	DL,=2			;05EF  80 C2 02          0xFA82
+	MOV	AL,=0x78		;05F2  B0 78             ICW2: vector base 0x78
+	OUT	DX,AL			;05F4  EE
+	MOV	AL,=7			;05F5  B0 07             ICW3: slave id 7
+	OUT	DX,AL			;05F7  EE
+	MOV	AL,=1			;05F8  B0 01             ICW4
+	OUT	DX,AL			;05FA  EE
+	MOV	AL,=0xFF		;05FB  B0 FF             mask all
+	OUT	DX,AL			;05FD  EE
+	MOV	DX,=-0xC6		;05FE  BA 3A FF          INT1 control
+	MOV	AX,=0x63		;0601  B8 63 00          unmasked
+	OUT	DX,AX			;0604  EF
+	MOV	DX,=-0xC8		;0605  BA 38 FF          INT0 control
+	MOV	AX,=0x64		;0608  B8 64 00          unmasked
+	OUT	DX,AX			;060B  EF
+	RET				;060C  C3
+
+;------------------------------------------------------------------------------
+;  INTNIT - ENTRY: CH = master 8259 input 0-6 (7 = cascade, ignored), BX =
+;  ISR offset. Unmasks the input and sets vector 0x70+CH to CS:BX. VINIT
+;  (0x615) does the same on the slave 8259, vectors 0x78+CH. VECNIT (0x630):
+;  ENTRY DL = vector number, BX = ISR offset -> vector DL = CS:BX.
+;------------------------------------------------------------------------------
+INTNIT::
+	MOV	DX,=0xFA02		;060D  BA 02 FA          master 8259 mask register
+	MOV	BP,=0x70		;0610  BD 70 00          vector base 0x70
+	JMPS	INTSET			;0613  EB 06             common code
+VINIT::
+	MOV	DX,=0xFA82		;0615  BA 82 FA          slave 8259 mask register
+	MOV	BP,=0x78		;0618  BD 78 00          vector base 0x78
+INTSET:
+	CMP	CH,=7			;061B  80 FD 07          input 0-6 only
+	JAE	INTRET			;061E  73 25             7 = cascade: ignore
+	MOV	CL,CH			;0620  88 E9             CL = input
+	MOV	AH,=1			;0622  B4 01             AH = 1 << input
+	SHL	AH,CL			;0624  D2 E4
+	NOT	AH			;0626  F6 D4             inverted mask bit
+	IN	AL,DX			;0628  EC                read mask
+	AND	AL,AH			;0629  20 E0             clear the bit = unmask
+	OUT	DX,AL			;062B  EE                write
+	MOV	DX,BP			;062C  89 EA             DX = vector base
+	ADD	DL,CH			;062E  00 EA             + input = vector number
+VECNIT::
+	MOV	DH,=0			;0630  B6 00             DH = 0
+	ADD	DX,DX			;0632  01 D2             x 4
+	ADD	DX,DX			;0634  01 D2             = vector table offset
+	XCHG	BX,DX			;0636  87 DA             BX = vector offset, DX = ISR
+	PUSH	DS			;0638  1E                save DS
+	XOR	AX,AX			;0639  31 C0             segment 0
+	MOV	DS,AX			;063B  8E D8
+	MOV	AX,CS			;063D  8C C8             AX = CS
+	MOV	[BX],DX			;063F  89 17             ISR offset
+	MOV	2[BX],AX		;0641  89 47 02          ISR segment
+	POP	DS			;0644  1F
+INTRET:
+	RET				;0645  C3
+
+;------------------------------------------------------------------------------
+;  VECINI - intended to point 64 consecutive vectors from 0x70 at DUMISR
+;  (IRET); DL is never incremented so only vector 0x70 is set (see doc).
+;------------------------------------------------------------------------------
+VECINI:
+	MOV	DL,=0x70		;0646  B2 70             DL = 0x70 first vector
+	MOV	CL,=0x40		;0648  B1 40             CL = 64 vectors
+VECLP:
+	PUSH	CX			;064A  51                save
+	PUSH	DX			;064B  52
+	MOV	BX,&DUMISR		;064C  BB 5B 06          BX = IRET stub
+	CALL	VECNIT			;064F  E8 DE FF          set vector DL (DL never incremented!)
+	POP	DX			;0652  5A
+	POP	CX			;0653  59
+	INC	CH			;0654  FE C5             CH++ (unused)
+	DEC	CL			;0656  FE C9             count
+	JNE	VECLP			;0658  75 F0
+	RET				;065A  C3
+DUMISR:
+	IRET				;065B  CF                IRET
+
+;------------------------------------------------------------------------------
+;  DRVTBL (4 bytes, per unit 0-3: 0, 0, 0x10, 0x30) and FMTTBL (8 words,
+;  DSTBLA..DSTBLH heads of the DST chains) and DRVDLY (word 0x3C, patch
+;  point).
+;------------------------------------------------------------------------------
+DRVTBL::
+	BYTE	0,0,0x10,0x30		;065C
+FMTTBL::
+	WORD	DSTBLA#,DSTBLB#,DSTBLC#,DSTBLD#,DSTBLE#,DSTBLF#,DSTBLG#,DSTBLH#	;0660
+DRVDLY::
+	WORD	0x3C			;0670
+
+;------------------------------------------------------------------------------
+;  Driver variables: DMACNT (bytes per transfer), DMASEG, DMAOFF, CURDRV
+;  (0xFF = none), TRACK, SECTOR (as set up for the FDC), ONEFLG (=1), RETRY,
+;  CMDX (0 or 4 = E settle flag for the next command), FDSTAT (status saved
+;  by dskisr), IMAGE (latch image: bits 1-0 unit, 2 side 1, 3 MFM, 4
+;  5.25-inch; latch = IMAGE XOR 8), SAVSP (SP to restore on ABORT).
+;------------------------------------------------------------------------------
+DMACNT:
+	WORD	0			;0672
+DMASEG:
+	WORD	0			;0674
+DMAOFF:
+	WORD	0			;0676
+CURDRV:
+	BYTE	0xFF			;0678
+TRACK:
+	BYTE	0			;0679
+SECTOR:
+	BYTE	0			;067A
+ONEFLG:
+	BYTE	0			;067B
+RETRY:
+	BYTE	0			;067C
+CMDX:
+	BYTE	0			;067D
+FDSTAT:
+	BYTE	0			;067E
+IMAGE:
+	BYTE	0			;067F
+SAVSP:
+	WORD	0			;0680
+
+;------------------------------------------------------------------------------
+;  TRKSAV - per-unit saved track register (0xFF = unknown); IDBUF - 6-byte
+;  Read Address buffer: track, IDSIDE (side), sector, IDSIZE (length code),
+;  CRC1, CRC2.
+;------------------------------------------------------------------------------
+TRKSAV:
+	BYTE	0xFF,0xFF,0xFF,0xFF	;0682
+IDBUF:
+	BYTE	0			;0686
+IDSIDE:
+	BYTE	0,0			;0687
+IDSIZE:
+	BYTE	0,0,0			;0689
+
+;------------------------------------------------------------------------------
+;  READ/SELECT arguments: ARGTRK (CX), ARGSEC (DX), ARGOFF (BX), ARGSEG (ES),
+;  DRIVE (AL of SELECT), DSTPTR (selected DST pointer, entry+2).
+;------------------------------------------------------------------------------
+ARGTRK:
+	WORD	0			;068C
+ARGSEC:
+	WORD	0			;068E
+ARGOFF:
+	WORD	0			;0690
+ARGSEG:
+	WORD	0			;0692
+DRIVE:
+	BYTE	0			;0694
+DSTPTR:
+	WORD	0			;0695
+
+	END

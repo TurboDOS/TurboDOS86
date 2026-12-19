@@ -1,0 +1,554 @@
+;==============================================================================
+;  MODULE OSNTRY - Kernel entry point (function decoder)
+;------------------------------------------------------------------------------
+;  Kernel entrypoint module that decodes each C-function and T-function by
+;  number (CL) and invokes the appropriate kernel module via two dispatch
+;  tables (CFNTB1/CFNTB2 for C-functions, TFNTAB for T-functions; zero or
+;  unresolved entries mean 'not implemented'). OCNTRY/OTNTRY are the external
+;  entries, XCNTRY/XTNTRY the recursive in-kernel entries, ERRXIT the
+;  abort/unwind exit.
+;  Per-call state lives in the per-process 'process area' addressed by SI
+;  (see STRUCTURES.md): the caller's registers are saved at 0x4F..0x5F[SI]
+;  (AX result slot 0x4F, BX 0x51, CX 0x53, DX 0x55, caller SI 0x57, DI 0x59,
+;  BP 0x5B, caller DS 0x5D, ES 0x5F), SP at 0x61, error address 0x63, abort
+;  address 0x65, and the C/T mode flag is bit 0x10 of 0x89. Functions return
+;  values by storing into that frame, which RESTOR reloads before returning
+;  to the caller.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x013B bytes, Data# 0x00EE bytes
+;
+;  PUBLIC SYMBOLS
+;    OCNTRY   Code+0000  C-function entry: CL=C-function number (CP/M
+;                           compatible calls). Sets bit 4 of process flags
+;                           0x89[SI]
+;    OTNTRY   Code+000A  T-function entry: CL=T-function number. Clears bit 4
+;                           of process flags 0x89[SI]
+;    XCNTRY   Code+0023  Recursive in-kernel C-function entry (saves/restores
+;                           caller's mode bit)
+;    XTNTRY   Code+0030  Recursive in-kernel T-function entry
+;    ERRXIT   Code+0088  Abort exit: unwinds SP to 0x61[SI], returns AX=-1
+;                           and transfers to the process abort-intercept address
+;                           0x65[SI] if set (T-function 8) - see routine header
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    AAMFCN#  [MEMMGR] C-function 56 Allocate Absolute Memory:
+;              DS:DX=&MCB; allocates MCB-Length paragraphs at MCB-Base
+;              exactly; AL=0/FF
+;    ADFFCN#  [DOMGR] T-function 16 Activate Do-File: DS:DX=FCB (name
+;              bytes 0-11) -> AL=0 / 0xFF not found; DX=0 cancels all
+;              active and stacked do-files
+;    ALDFCN#  [AUTLOD] Handler for T-function 17 (Dis/Enable Autoload)
+;              (dispatched by OSNTRY)
+;    AMFCN#   [MEMMGR] T-function 3 Allocate Memory: DX=size ->
+;              BX=&segment, AL=0/FF (OSNTRY dispatch). Thin wrapper
+;              over ALLOC; only for resident processes
+;    ARMFCN#  [MEMMGR] C-function 55 Allocate Memory: DS:DX=&MCB;
+;              allocates exactly MCB-Length paragraphs (best fit),
+;              returns MCB-Base; AL=0/FF
+;    CCIFCN#  [COMMGR] Handler for T-function 35 (Comm Channel Input)
+;              (dispatched by OSNTRY)
+;    CCOFCN#  [COMMGR] Handler for T-function 36 (Comm Channel Output)
+;              (dispatched by OSNTRY)
+;    CCSFCN#  [COMMGR] Handler for T-function 34 (Get Comm Status)
+;              (dispatched by OSNTRY)
+;    CFFCN#   [FILMGR] Handler for C-function 16 (Close File)
+;              (dispatched by OSNTRY)
+;    CFSFCN#  [FILMGR] Handler for C-function 35 (Compute File Size)
+;              (dispatched by OSNTRY)
+;    CHNFCN#  [CMDINT] Handler for C-function 47 (Chain to Program)
+;              (dispatched by OSNTRY)
+;    CIBFCN#  [CONMGR] C-function 10 Read Console Buffer:
+;              ES:BX=buffer, jumps to INPLN (line editor)
+;    CIFCN#   [CONMGR] C-function 1 Console Input: wait for a
+;              character (CONIN), echo it if printable or CR/LF/TAB/BS,
+;              AL -> 0x4F[SI]
+;    CKATTN#  Console attention check for the current process (from
+;              the console manager)
+;    CLOFCN#  [NONFIL] Handler for C-function 0 (System Reset)
+;              (dispatched by OSNTRY)
+;    COFCN#   [CONMGR] C-function 2 Console Output: character DL
+;              (0x55[SI]) via ECHO
+;    CSFCN#   [CONMGR] C-function 11 Get Console Status: AL=-1 char
+;              ready else 0
+;    CTPFCN#  [DSPCHR] T-function 1: Create Process (DX=entrypoint,
+;              BX=workspace -> new process DI); DX=0 terminates the
+;              caller; result 0x4F[SI]=AL
+;    DCFCN#   [CONMGR] C-function 6 Direct Console I/O: DL=0xFF input
+;              if ready (else AL unchanged), 0xFE status, 0xFD wait for
+;              input, other = output
+;    DFFCN#   [FILMGR] Handler for C-function 19 (Delete File)
+;              (dispatched by OSNTRY)
+;    DFSFCN#  [FILCOM] Handler for C-function 46 (Get Disk Free Space)
+;              (dispatched by OSNTRY)
+;    DISDSP#  Disable dispatcher preemption for current process: sets
+;              bit 0x40 of 0x37[SI] (nesting marker bit 0x80). DSPCHR
+;    DMFCN#   [MEMMGR] T-function 4 Deallocate Memory: DX=&segment
+;              from T-function 3 (OSNTRY dispatch). Thin wrapper over
+;              DEALOC
+;    DPBFCN# 
+;    DPFCN#   [DSPCHR] T-function 2: Delay Process (DX=ticks,
+;              0=courtesy dispatch)
+;    DT1FCN#  [NONFIL] Handler for C-function 104 (Set Date and Time)
+;              (dispatched by OSNTRY)
+;    DT2FCN#  [NONFIL] Handler for C-function 105 (Get Date and Time)
+;              (dispatched by OSNTRY)
+;    DT3FCN#  C-function 155: Get Date and Time (variant 3) handler
+;    ENADSP#  DSPCHR re-enable preemption
+;    EOPFCN#  LSTMGR: end-of-print-job handler (jumped to on PRTCHR)
+;    EXTFCN#  [NONFIL] Handler for T-function 41 (User-Defined
+;              Function) (dispatched by OSNTRY)
+;    FAMFCN#  [MEMMGR] C-function 58 Free All Memory: clears both TPA
+;              tables and re-creates the free table from MEMTBL (done
+;              at warm start)
+;    FFBFCN#  [BUFMGR] Handler for T-function 26 (Flush/Free Buffers)
+;              (dispatched by OSNTRY)
+;    FLBFCN#  [SPOOLR] T-function 31 Flush List Buffer: in direct
+;              (non-spool) mode with a buffer active, send buffered
+;              characters to the remote printer (T-function 32)
+;              followed by a flush packet (DL=0)
+;    FMSFCN#  [MEMMGR] C-function 57 Free Memory: DS:DX=&MCB;
+;              MCB-Ext=0 frees just the named region, -1 frees all
+;              memory of the calling program's descendants; AL=0/FF
+;    FRRFCN#  [FILLOK] C-function 43 Unlock Record: for each record of
+;              the multi-sector count find the exactly matching lock in
+;              the entry's list and release it (FRELEP); positioning
+;              errors returned in 0x4F[SI].
+;    GETSDS#  Set DS to the system data segment (needed by ISRs before
+;              touching system data)
+;    GETWSB#  AX = current process area
+;    LFDFCN#  [DRVLOK] Handler for T-function 25 (Lock/Unlock Drive)
+;              (dispatched by OSNTRY)
+;    LFFCN#   [FILMGR] Handler for T-function 15 (Load File)
+;              (dispatched by OSNTRY)
+;    LKRFCN#  [FILLOK] C-function 42 Lock Record: for each of
+;              (0x8B[SI]+1) records from the FCB random record number,
+;              position the file, test for conflicting locks of other
+;              processes (waits or AL=8), add lock node. On error
+;              undoes locks made by this call; result in 0x4F[SI].
+;    LOFCN#   [LSTMGR] Handler for C-function 5 (List Output)
+;              (dispatched by OSNTRY)
+;    LOGFCN#  [FILCOM] Handler for T-function 14 (Log-On/Log-Off)
+;              (dispatched by OSNTRY)
+;    MFFCN#   [FILMGR] Handler for C-function 22 (Make File)
+;              (dispatched by OSNTRY)
+;    MPMFCN#  MP/M-compatible extension hook for C-functions >=0x80
+;              not handled here: returns BX=&table, AL=index, CF=1 if
+;              valid (undefined stub: AL=0,CF=0). Not in this package
+;    NETREQ#  Network requester hook called before every function
+;              decode: CF=1 means the request was handled/forwarded
+;              over the network (not in this package unless
+;              NETMGR/NETSVC provide it)
+;    OFFCN#   [FILMGR] Handler for C-function 15 (Open File)
+;              (dispatched by OSNTRY)
+;    PBCFCN#  [CONMGR] C-function 111 Print Block: DX -> 3 words
+;              {offset, segment, length}; prints length bytes via ECHO
+;    PBFCN#   [CONMGR] C-function 9 Print String: DS:DX up to the
+;              delimiter byte (default '$') through ECHO
+;    PBLFCN#  [LSTMGR] Handler for C-function 112 (List Block)
+;              (dispatched by OSNTRY)
+;    PDAFCN#  [DSKMGR] T-function 22: Physical Disk Access: user DX
+;              points to a 16-byte PDR packet (opcode 0/1/4, or 2/3
+;              when privileged); returns AL=driver result in 0x4F[SI]
+;    PFNFCN#  C-function 152: Parse Filename handler (CMDINT/FILCOM)
+;    PLFCN#   [PGMLOD] C-function 59 Program Load: DS:DX=FCB of the
+;              .CMD file -> BX=base page paragraph (the data group
+;              base, 0x4F[SI]=AX) or 0xFFFF; CX=0. Dispatched by
+;              OSNTRY; caller also AUTLOD/CMDINT via OCNTRY
+;    QPFFCN#  [DSPOOL] Handler for T-function 30 (Queue a Print File)
+;              (dispatched by OSNTRY)
+;    RAMFCN#  [MEMMGR] C-function 54 Allocate Absolute Maximum Memory:
+;              DS:DX=&MCB; largest free region starting at MCB-Base and
+;              <= MCB-Length; length returned; AL=0/FF
+;    RAVFCN#  [FILMGR] Handler for T-function 19 (Return Alloc Info)
+;              (dispatched by OSNTRY)
+;    RBPFCN#  [BUFMGR] Handler for T-function 24 (Get Buffer
+;              Parameters) (dispatched by OSNTRY)
+;    RCBFCN#  [COMMGR] Handler for T-function 38 (Get Comm Baud Rate)
+;              (dispatched by OSNTRY)
+;    RCDFCN#  [FILCOM] Handler for C-function 25 (Return Current Disk)
+;              (dispatched by OSNTRY)
+;    RCFCN#  
+;    RCIFCN#  [CONMGR] C-function 3 Raw Console Input: CONIN without
+;              echo
+;    RCOFCN#  [CONMGR] C-function 4 Raw Console Output: CL=DL to
+;              CONOUT, no column tracking
+;    RDBFCN#  [FILCOM] Handler for C-function 52 (Return DMA Address)
+;              (dispatched by OSNTRY)
+;    RDDFCN#  [FILMGR] Handler for T-function 42 (Reorg Disk
+;              Directory) (dispatched by OSNTRY)
+;    RDFCN#  
+;    RDMFCN#  [FILMGR] Handler for T-function 11 (Rebuild Disk Map)
+;              (dispatched by OSNTRY)
+;    RDPFCN#  [FILMGR] Handler for T-function 20 (Return Physical
+;              Info) (dispatched by OSNTRY)
+;    RDSFCN#  [FILCOM] Handler for C-function 13 (Reset Disk System)
+;              (dispatched by OSNTRY)
+;    RDTFCN#  [RTCMGR] Handler for T-function 10 (Get Date and Time)
+;              (dispatched by OSNTRY)
+;    RFFCN#   [FILMGR] Handler for C-function 23 (Rename File)
+;              (dispatched by OSNTRY)
+;    RFLFCN# 
+;    RIBFCN# 
+;    RLIFCN# 
+;    RMCFCN#  [COMMGR] Handler for T-function 40 (Get Modem Status)
+;              (dispatched by OSNTRY)
+;    RMFCN#   [DSPCHR] T-function 6: Receive I/P Message (DX=&msg
+;              node; returns BX=&msg, blocks)
+;    ROSFCN#  [NONFIL] Handler for T-function 0 (Reset Operating
+;              System) (dispatched by OSNTRY)
+;    ROUFCN#  [NONFIL] Handler for T-function 12 (Return Serial
+;              Number) (dispatched by OSNTRY)
+;    RRFFCN#  [FILMGR] Handler for C-function 33 (Read Random)
+;              (dispatched by OSNTRY)
+;    RRMFCN#  [MEMMGR] C-function 53 Allocate Maximum Memory:
+;              DS:DX=&MCB; allocates largest free region <= MCB-Length
+;              (from the top of the region), returns base+length,
+;              MCB-Ext:=1; AL=0/FF
+;    RROFCN# 
+;    RSFFCN#  [FILMGR] Handler for C-function 20 (Read Sequential)
+;              (dispatched by OSNTRY)
+;    RSNFCN# 
+;    RVNFCN#  [NONFIL] Handler for C-function 12 (Return Version)
+;              (dispatched by OSNTRY)
+;    SBPFCN#  [BUFMGR] Handler for T-function 23 (Set Buffer
+;              Parameters) (dispatched by OSNTRY)
+;    SCBFCN#  [COMMGR] Handler for T-function 37 (Set Comm Baud Rate)
+;              (dispatched by OSNTRY)
+;    SCFFCN#  [FILCOM] Handler for T-function 13 (Set Compatibility)
+;              (dispatched by OSNTRY)
+;    SCLFCN#  [CMDINT] Handler for T-function 18 (Send Command Line)
+;              (dispatched by OSNTRY)
+;    SDBFCN#  [FILCOM] Handler for C-function 51 (Set DMA Base)
+;              (dispatched by OSNTRY)
+;    SDFCN#   [FILCOM] Handler for C-function 26 (Set DMA Offset)
+;              (dispatched by OSNTRY)
+;    SDTFCN#  [RTCMGR] Handler for T-function 9 (Set Date and Time)
+;              (dispatched by OSNTRY)
+;    SELFCN#  [FILCOM] Handler for C-function 14 (Select Disk)
+;              (dispatched by OSNTRY)
+;    SERFCN#  [FILCOM] Handler for T-function 8 (Set Abort Address)
+;              (dispatched by OSNTRY)
+;    SESFCN#  [FILCOM] Handler for T-function 7 (Set Error Address)
+;              (dispatched by OSNTRY)
+;    SETDR1#  Set drive/user context for the process, variant 1 (cold:
+;              from the user/drive state of the caller; LCLUSR/DSKMGR
+;              (?))
+;    SFAFCN#  [FILMGR] Handler for C-function 30 (Set File Attributes)
+;              (dispatched by OSNTRY)
+;    SFFFCN#  [FILMGR] Handler for C-function 17 (Search for First)
+;              (dispatched by OSNTRY)
+;    SFLFCN# 
+;    SIBFCN# 
+;    SMCFCN#  [COMMGR] Handler for T-function 39 (Set Modem Controls)
+;              (dispatched by OSNTRY)
+;    SMFCN#   [DSPCHR] T-function 5: Send I/P Message (DX=&msg node,
+;              BX=&msg)
+;    SNFFCN#  [FILMGR] Handler for C-function 18 (Search for Next)
+;              (dispatched by OSNTRY)
+;    SRCFCN#  [NONFIL] Handler for C-function 108 (Get/Set Return
+;              Code) (dispatched by OSNTRY)
+;    SRDFCN#  [DSPOOL] Handler for T-function 29 (Get/Set De-Spool
+;              Mode) (dispatched by OSNTRY)
+;    SRPFCN#  [LSTMGR] Handler for T-function 27 (Get/Set Print Mode)
+;              (dispatched by OSNTRY)
+;    SRRFCN#  FILMGR: C-function 36 Set Random Record
+;    SRSFCN#  [FILMGR] Handler for T-function 21 (Get/Set Drive
+;              Status) (dispatched by OSNTRY)
+;    SRTFCN#  [CONMGR] C-function 110 Get/Set Delimiter: DX=-1 returns
+;              current delimiter in AL, else sets it to DL
+;    SRUFCN#  [FILCOM] Handler for C-function 32 (Get/Set User Number)
+;              (dispatched by OSNTRY)
+;    SSCFCN#  [FILCOM] Handler for C-function 44 (Set Multi-Sector
+;              Count) (dispatched by OSNTRY)
+;    TFRFCN# 
+;    TLRFCN# 
+;    TMFFCN# 
+;    TOFFCN# 
+;    TSTUND#  ZF=1 if BX is an undefined external (driver not linked)
+;    WPDFCN# 
+;    WRFFCN#  [FILMGR] Handler for C-function 34 (Write Random);
+;              C-function 40 (Write Random Zero Fill) (dispatched by
+;              OSNTRY)
+;    WSFFCN#  [FILMGR] Handler for C-function 21 (Write Sequential)
+;              (dispatched by OSNTRY)
+;==============================================================================
+	MODULE	"OSNTRY"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  CFNTB1 - C-function dispatch table 1: word index = C-function number 0..59
+;  (CP/M compatible numbering). 0 entries and unresolved entries (resolving
+;  to UndData) = not implemented. Handler names are the *FCN public symbols
+;  of the modules listed in xref.
+;------------------------------------------------------------------------------
+CFNTB1:
+	WORD	CLOFCN#,CIFCN#,COFCN#,RCIFCN#,RCOFCN#,LOFCN#,DCFCN#,RIBFCN#	;0000  C-functions 0-7
+	WORD	SIBFCN#,PBFCN#,CIBFCN#,CSFCN#,RVNFCN#,RDSFCN#,SELFCN#,OFFCN#	;0010  C-functions 8-15
+	WORD	CFFCN#,SFFFCN#,SNFFCN#,DFFCN#,RSFFCN#,WSFFCN#,MFFCN#,RFFCN#	;0020  C-functions 16-23
+	WORD	RLIFCN#,RCDFCN#,SDFCN#,0,WPDFCN#,RROFCN#,SFAFCN#,DPBFCN#	;0030  C-functions 24-31
+	WORD	SRUFCN#,RRFFCN#,WRFFCN#,CFSFCN#,SRRFCN#,RDFCN#,0,0	;0040  C-functions 32-39
+	WORD	WRFFCN#,0,LKRFCN#,FRRFCN#,SSCFCN#,0,DFSFCN#,CHNFCN#	;0050  C-functions 40-47
+	WORD	0,0,0,SDBFCN#,RDBFCN#,RRMFCN#,RAMFCN#,ARMFCN#	;0060  C-functions 48-55
+	WORD	AAMFCN#,FMSFCN#,FAMFCN#,PLFCN#	;0070  C-functions 56-59
+
+;------------------------------------------------------------------------------
+;  CFNTB2 - C-function dispatch table 2: index = C-function number - 104
+;  (functions 104..112: Set/Get Date and Time, serial number, return code,
+;  delimiter, Print/List Block).
+;------------------------------------------------------------------------------
+CFNTB2:
+	WORD	DT1FCN#,DT2FCN#,0,RSNFCN#,SRCFCN#,0,SRTFCN#,PBCFCN#	;0078  C-functions 104-111
+	WORD	PBLFCN#			;0088  C-functions 112-112
+
+;------------------------------------------------------------------------------
+;  TFNTAB - T-function dispatch table: word index = T-function number 0..49
+;  (T0 Reset OS, T1 Create Process, T2 Delay, T3/T4 Allocate/Deallocate
+;  memory, T5/T6 send/receive message, T7 Set Error Address, T8 Set Abort
+;  Address ...).
+;------------------------------------------------------------------------------
+TFNTAB:
+	WORD	ROSFCN#,CTPFCN#,DPFCN#,AMFCN#,DMFCN#,SMFCN#,RMFCN#,SESFCN#	;008A  T-functions 0-7
+	WORD	SERFCN#,SDTFCN#,RDTFCN#,RDMFCN#,ROUFCN#,SCFFCN#,LOGFCN#,LFFCN#	;009A  T-functions 8-15
+	WORD	ADFFCN#,ALDFCN#,SCLFCN#,RAVFCN#,RDPFCN#,SRSFCN#,PDAFCN#,SBPFCN#	;00AA  T-functions 16-23
+	WORD	RBPFCN#,LFDFCN#,FFBFCN#,SRPFCN#,EOPFCN#,SRDFCN#,QPFFCN#,FLBFCN#	;00BA  T-functions 24-31
+	WORD	0,RCFCN#,CCSFCN#,CCIFCN#,CCOFCN#,SCBFCN#,RCBFCN#,SMCFCN#	;00CA  T-functions 32-39
+	WORD	RMCFCN#,EXTFCN#,RDDFCN#,0,TOFFCN#,TMFFCN#,TLRFCN#,TFRFCN#	;00DA  T-functions 40-47
+	WORD	SFLFCN#,RFLFCN#		;00EA  T-functions 48-49
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  OCNTRY / OTNTRY - external kernel entry points (C-function / T-function).
+;  ENTRY: CL = function number; other registers = function arguments
+;  (BX,DX,DI,BP,ES,DS:DX buffer ...), as each function defines.
+;  EXIT: caller's registers restored from the process area; AX/AL = result
+;  (AL for T-functions; for C-functions BX=AX as well, CP/M style).
+;  NOTES: each entry runs SAVREG (stores the caller's registers in the
+;  process area), flags the call type in bit 0x10 of 0x89[SI] (1=C, 0=T),
+;  saves SP at 0x61[SI] (so ERRXIT can unwind), disables dispatcher
+;  preemption (DISDSP), calls SETDR1 and CKATTN (console attention check),
+;  decodes the function (DECODE) and leaves via EXITEN (ENADSP + RESTOR).
+;  Callers: the BIOS/INT entry in the loader/patch code and, for the
+;  in-kernel recursive case, XCNTRY/XTNTRY.
+;------------------------------------------------------------------------------
+OCNTRY::
+	CALL	SAVREG			;0000  E8 BF 00          save caller regs in process area, SI=process area
+	OR	BYTE 0x89[SI],=0x10	;0003  80 8C 89 00 10    mode bit 0x10 = C-function
+	JMPS	COMMON			;0008  EB 08
+
+;------------------------------------------------------------------------------
+;  OTNTRY - T-function entry (see OCNTRY). Clears the C/T mode bit 0x10 of
+;  0x89[SI].
+;------------------------------------------------------------------------------
+OTNTRY::
+	CALL	SAVREG			;000A  E8 B5 00          save caller regs in process area
+	AND	BYTE 0x89[SI],=0xEF	;000D  80 A4 89 00 EF    mode bit 0x10 = 0: T-function
+
+;------------------------------------------------------------------------------
+;  COMMON - join point of OCNTRY/OTNTRY: save SP, disable dispatcher, set
+;  drive context, check attention, decode and run the function, then EXITEN.
+;------------------------------------------------------------------------------
+COMMON:
+	MOV	0x61[SI],SP		;0012  89 64 61          remember SP for ERRXIT unwinding
+	CALL	DISDSP#			;0015  E8 00 00          no preemption while a function runs
+	CALL	SETDR1#			;0018  E8 00 00          set drive/user context (variant 1)
+	CALL	CKATTN#			;001B  E8 00 00          console attention (^C etc) check
+	CALL	DECODE			;001E  E8 C4 00          decode function number and execute it
+	JMPS	EXITEN			;0021  EB 75             re-enable dispatcher, restore regs, return
+
+;------------------------------------------------------------------------------
+;  XCNTRY / XTNTRY - recursive (in-kernel) entries, used by kernel modules
+;  that need a C- or T-function while already inside one.
+;  ENTRY: CL = function number, registers as for the external entry.
+;  EXIT: registers as the called function leaves them (outer call's saved
+;  register frame 0x4F..0x5F[SI] is preserved).
+;  NOTES: first saves the caller's C/T mode bit (flags pushed), forces the
+;  new mode, pushes the 9 saved-register words 0x4F..0x5F[SI] (XENTER)
+;  because the process area frame is single-instance, then runs
+;  SAVREG/DECODE/RESTOR and pops the frame back. Does not touch the
+;  dispatcher state or SP save word 0x61 (so ERRXIT still unwinds to the
+;  outermost call). The caller's mode bit is restored on exit.
+;------------------------------------------------------------------------------
+XCNTRY::
+	TEST	BYTE 0x89[SI],=0x10	;0023  F6 84 89 00 10    recursive C entry: remember outer C/T mode
+	PUSHF				;0028  9C                save ZF = outer mode was T
+	OR	BYTE 0x89[SI],=0x10	;0029  80 8C 89 00 10    force C-function mode
+	JMPS	XENTER			;002E  EB 0B
+XTNTRY::
+	TEST	BYTE 0x89[SI],=0x10	;0030  F6 84 89 00 10    recursive T entry: remember outer C/T mode
+	PUSHF				;0035  9C
+	AND	BYTE 0x89[SI],=0xEF	;0036  80 A4 89 00 EF    force T-function mode
+XENTER:
+	PUSH	0x4F[SI]		;003B  FF 74 4F          preserve outer frame 0x4F..0x5F on stack
+	PUSH	0x51[SI]		;003E  FF 74 51
+	PUSH	0x53[SI]		;0041  FF 74 53
+	PUSH	0x55[SI]		;0044  FF 74 55
+	PUSH	0x57[SI]		;0047  FF 74 57
+	PUSH	0x59[SI]		;004A  FF 74 59
+	PUSH	0x5B[SI]		;004D  FF 74 5B
+	PUSH	0x5D[SI]		;0050  FF 74 5D
+	PUSH	0x5F[SI]		;0053  FF 74 5F
+	CALL	SAVREG			;0056  E8 69 00          save this call's registers in the frame
+	CALL	DECODE			;0059  E8 89 00          decode and run function
+	CALL	RESTOR			;005C  E8 3C 00          restore registers (no ENADSP here)
+	POP	0x5F[SI]		;005F  8F 44 5F          pop outer frame back
+	POP	0x5D[SI]		;0062  8F 44 5D
+	POP	0x5B[SI]		;0065  8F 44 5B
+	POP	0x59[SI]		;0068  8F 44 59
+	POP	0x57[SI]		;006B  8F 44 57
+	POP	0x55[SI]		;006E  8F 44 55
+	POP	0x53[SI]		;0071  8F 44 53
+	POP	0x51[SI]		;0074  8F 44 51
+	POP	0x4F[SI]		;0077  8F 44 4F
+	AND	BYTE 0x89[SI],=0xEF	;007A  80 A4 89 00 EF    assume outer call was a T-function
+	POPF				;007F  9D                outer mode flags (ZF=1: T-function)
+	JE	L0087			;0080  74 05             T -> leave bit clear
+	OR	BYTE 0x89[SI],=0x10	;0082  80 8C 89 00 10    C -> set bit 0x10 again
+L0087:
+	RET				;0087  C3
+
+;------------------------------------------------------------------------------
+;  ERRXIT - abort/error exit from deep inside a function.
+;  ENTRY: none (jump or call from within any kernel function running on
+;  behalf of a C/T-function).
+;  EXIT: SP reset to the value saved at entry (0x61[SI]); saved AX (0x4F[SI])
+;  set to -1 (error return); if the process has an abort routine address in
+;  0x65[SI] (set by T-function 8, Set Abort Address; (?) 0x63 is the
+;  T-function 7 error address) it is pushed as a return address so the final
+;  RET transfers to it, then ENADSP and RESTOR return to the caller / abort
+;  handler.
+;  NOTES: this is the common unwinding path used e.g. by BUFMGR, FILMGR and
+;  FILCOM on fatal disk errors.
+;------------------------------------------------------------------------------
+ERRXIT::
+	MOV	SP,0x61[SI]		;0088  8B 64 61          unwind stack to the outermost entry
+	MOV	WORD 0x4F[SI],=-1	;008B  C7 44 4F FF FF    return value AX = -1 (error)
+	MOV	AX,0x65[SI]		;0090  8B 44 65          AX = abort routine address (T-function 8)
+	TEST	AX,AX			;0093  85 C0             none set -> normal return
+	JE	EXITEN			;0095  74 01
+	PUSH	AX			;0097  50                abort routine becomes the return address
+
+;------------------------------------------------------------------------------
+;  EXITEN - common exit: re-enable dispatcher (ENADSP, which also performs a
+;  deferred dispatch if an interrupt asked for one) then fall into RESTOR.
+;------------------------------------------------------------------------------
+EXITEN:
+	CALL	ENADSP#			;0098  E8 00 00          ENADSP also performs any deferred dispatch
+
+;------------------------------------------------------------------------------
+;  RESTOR - reload the caller's registers from the process-area frame
+;  0x4F..0x5F[SI] and return.
+;  ENTRY: SI = process area. EXIT: ES,BP,DI,DX,CX,BX,AX from frame; for
+;  C-functions (bit 0x10 of 0x89[SI] set) BX := AX (CP/M-style HL=A return);
+;  SI and DS restored from 0x57/0x5D via the stack; RET to the caller of
+;  OCNTRY/OTNTRY.
+;------------------------------------------------------------------------------
+RESTOR:
+	MOV	ES,0x5F[SI]		;009B  8E 44 5F          frame: ES from 0x5F
+	PUSH	0x5D[SI]		;009E  FF 74 5D          push caller DS for final POP
+	MOV	BP,0x5B[SI]		;00A1  8B 6C 5B
+	MOV	DI,0x59[SI]		;00A4  8B 7C 59
+	PUSH	0x57[SI]		;00A7  FF 74 57          push caller SI for final POP
+	MOV	DX,0x55[SI]		;00AA  8B 54 55
+	MOV	CX,0x53[SI]		;00AD  8B 4C 53
+	MOV	BX,0x51[SI]		;00B0  8B 5C 51
+	MOV	AX,0x4F[SI]		;00B3  8B 44 4F          AX = saved/returned AX
+	TEST	BYTE 0x89[SI],=0x10	;00B6  F6 84 89 00 10    C-function? then BX := AX (HL=A convention)
+	JE	RSTBX			;00BB  74 02
+	MOV	BX,AX			;00BD  89 C3
+RSTBX:
+	POP	SI			;00BF  5E
+	POP	DS			;00C0  1F                restore caller DS
+	RET				;00C1  C3
+
+;------------------------------------------------------------------------------
+;  SAVREG - save the caller's registers in the process area.
+;  ENTRY: called at the top of OCNTRY/OTNTRY/XCNTRY/XTNTRY (stack: return,
+;  then caller's return).
+;  EXIT: DS = system data segment (GETSDS), SI = current process area
+;  (GETWSB); BX,CX,DX -> 0x51,0x53,0x55; caller SI -> 0x57; DI -> 0x59; BP ->
+;  0x5B; caller DS -> 0x5D; ES -> 0x5F. AX (0x4F) is NOT saved: it is the
+;  return-value slot, cleared by DECODE.
+;------------------------------------------------------------------------------
+SAVREG:
+	PUSH	DS			;00C2  1E                save caller DS
+	CALL	GETSDS#			;00C3  E8 00 00          DS = system data segment
+	PUSH	SI			;00C6  56                save caller SI
+	CALL	GETWSB#			;00C7  E8 00 00          AX = address of current process area
+	MOV	SI,AX			;00CA  89 C6
+	MOV	0x51[SI],BX		;00CC  89 5C 51          frame: BX at 0x51
+	MOV	0x53[SI],CX		;00CF  89 4C 53
+	MOV	0x55[SI],DX		;00D2  89 54 55
+	POP	0x57[SI]		;00D5  8F 44 57          frame: caller SI at 0x57
+	MOV	0x59[SI],DI		;00D8  89 7C 59
+	MOV	0x5B[SI],BP		;00DB  89 6C 5B
+	POP	0x5D[SI]		;00DE  8F 44 5D          frame: caller DS at 0x5D (DS:DX user buffers)
+	MOV	0x5F[SI],ES		;00E1  8C 44 5F
+	RET				;00E4  C3
+
+;------------------------------------------------------------------------------
+;  DECODE - function decoder / dispatcher of C- and T-functions.
+;  ENTRY: SI = process area, saved CL at 0x53[SI], bit 0x10 of 0x89[SI] = 1
+;  for C-functions.
+;  EXIT: the selected handler is entered with JMPI BX and returns directly
+;  (RET) to the caller of DECODE; on 'no such function' (or when NETREQ
+;  forwards the call) simply returns with 0x4F[SI]=0.
+;  NOTES: 1) clears the return value slot 0x4F[SI]. 2) NETREQ (network
+;  requester hook; CF=1 means the request has been handled/forwarded to the
+;  master) is called first. 3) T-functions: table TFNTAB, valid 0..49. 4)
+;  C-functions 0..59 use CFNTB1; 60..103 invalid; 104..112 use CFNTB2 (index
+;  = n-104); >=0x80: 152 (0x98) = PFNFCN (Parse Filename), 155 (0x9B) =
+;  DT3FCN, anything else >=0x80 is passed to MPMFCN (MP/M-style extension
+;  hook which, when present, returns BX=&table, AL=index, CF=1 if valid). 5)
+;  A zero table entry, or an entry equal to &UndData (an unresolved external,
+;  tested by TSTUND) means 'not implemented': return with AX=0.
+;------------------------------------------------------------------------------
+DECODE:
+	MOV	WORD 0x4F[SI],=0	;00E5  C7 44 4F 00 00    clear return value (AX slot)
+	CALL	NETREQ#			;00EA  E8 00 00          network requester hook: CF=1 -> handled/failed
+	JB	DECRET			;00ED  72 4B
+	MOV	AL,0x53[SI]		;00EF  8A 44 53          AL = function number (saved CL)
+	TEST	BYTE 0x89[SI],=0x10	;00F2  F6 84 89 00 10    C or T function?
+	JNE	CFNHI			;00F7  75 07
+	MOV	BX,&TFNTAB		;00F9  BB 8A 00          BX = T-function table
+	CMP	AL,=0x32		;00FC  3C 32             valid T-functions: 0..49
+	JMPS	RANGCK			;00FE  EB 25
+CFNHI:
+	CMP	AL,=0x80		;0100  3C 80             C-functions >= 0x80 (MP/M-style range)?
+	JAE	CFNEXT			;0102  73 10
+	MOV	BX,&CFNTB1		;0104  BB 00 00          BX = C-function table 1
+	CMP	AL,=0x3C		;0107  3C 3C             0..59: direct lookup
+	JB	INDEXT			;0109  72 1C
+	SUB	AL,=0x68		;010B  2C 68             AL = n - 104
+	MOV	BX,&CFNTB2		;010D  BB 78 00          BX = C-function table 2 (104..112)
+	CMP	AL,=9			;0110  3C 09             valid: 9 entries
+	JMPS	RANGCK			;0112  EB 11
+CFNEXT:
+	MOV	BX,&PFNFCN#		;0114  BB 00 00          152 = Parse Filename
+	CMP	AL,=0x98		;0117  3C 98             function 152 (0x98)?
+	JE	CALLFN			;0119  74 18
+	MOV	BX,&DT3FCN#		;011B  BB 00 00          155 = Get Date and Time (variant 3)
+	CMP	AL,=0x9B		;011E  3C 9B             function 155 (0x9B)?
+	JE	CALLFN			;0120  74 11
+	CALL	MPMFCN#			;0122  E8 00 00          other: MP/M extension hook, CF=1 if valid
+RANGCK:
+	JAE	DECRET			;0125  73 13             index out of range -> return
+INDEXT:
+	MOV	AH,=0			;0127  B4 00             AH=0, AX = function index
+	ADD	BX,AX			;0129  01 C3             BX = table + 2*index
+	ADD	BX,AX			;012B  01 C3
+	MOV	BX,[BX]			;012D  8B 1F             BX = handler address
+	TEST	BX,BX			;012F  85 DB             zero entry = not implemented
+	JE	DECRET			;0131  74 07
+CALLFN:
+	CALL	TSTUND#			;0133  E8 00 00          is it the UndData default (not linked)?
+	JE	DECRET			;0136  74 02             yes -> not implemented
+	JMPI	BX			;0138  FF E3             jump to handler (it RETs to caller of DECODE)
+DECRET:
+	RET				;013A  C3
+
+	END

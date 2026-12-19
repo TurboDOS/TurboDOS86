@@ -1,0 +1,320 @@
+;##############################################################################
+;  MEMBER CPZ186_NITCPZ   (source file CPZ186.O, module NITCPZ)
+;##############################################################################
+;==============================================================================
+;  MODULE NITCPZ - CP-Z186 board hardware initialisation (HDWNIT), interrupt-vector set-up, MMU/DMA locks
+;------------------------------------------------------------------------------
+;  Initialisation module of the 'CP-Z186' 80186 slave board (HDWNIT is the
+;  Implementor's Guide p5-2 cold-start hook, called by the loader with
+;  interrupts disabled; it may not WAIT or DELAY). It programs the board's
+;  interrupt hardware, then chains to the driver initialisation hooks in a
+;  fixed order: SPINIT (serial/parallel), RTCNIT (clock), DSKINA-D (disk),
+;  CKTINA-D (network circuits) and USRPRA-D (user patch hooks). Undefined
+;  hooks resolve to a bare RET at link time (see STDMASTR).
+;  Board hardware as seen from this code (inferred from port numbers; no
+;  schematic in the manuals): an 8259A-style interrupt controller at I/O
+;  0x2F8 (A0=0) / 0x2FA (A0=1) initialised with ICW1=0x1B (edge/level,
+;  single, ICW4), ICW2=0xE8 (vector base 0xE8: IRQ n -> vector 0xE8+n),
+;  ICW4=3 (AEOI, 8086 mode), then all eight inputs masked; the 80186's INT1
+;  pin (peripheral-control-block register 0xFF3A) is set to 0x27 = cascade
+;  mode, priority 7, unmasked (the 8259 vectors are fed through INT1; drivers
+;  acknowledge the 186 with a specific EOI of type 0x0D at 0xFF22). A
+;  four-register map/MMU latch at I/O 0x300,0x302,0x304,0x306 is loaded with
+;  0..3 (identity), and the floppy control latch at I/O 0x308 gets 0x82
+;  (FDCONT, see DSKCPZ1).
+;  LOKMMU/FREMMU serialise use of the three upper 256K memory banks for DMA:
+;  three semaphores (6 bytes each) indexed by AL-1; bank 0 (AL=0) and AL>3
+;  are ignored. The disk driver calls LOKMMU with AL = bits A19..A18 of the
+;  DMA buffer address around each floppy DMA transfer (inferred).
+;  Data: GEV143 = 0xFF is the 'kernel version 1.43' flag tested by the serial
+;  drivers (when non-zero the poll nodes live in the Data segment; when zero
+;  a 4-byte node in the Code segment just before each poll routine is used).
+;  INTNIT is also called from FDBTDRV/DSKCPZ1 with the same register
+;  interface.
+;  This module is identical in CPZ186B_NITCPZ (aliased).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x0119 bytes, Data# 0x0013 bytes
+;
+;  PUBLIC SYMBOLS
+;    HDWNIT   Code+0000  Cold-start hardware init (Impl. Guide p5-2):
+;                           programs the 8259 at 0x2F8/0x2FA and 186 INT1,
+;                           clears map latch, sets FDCONT, points vectors 0-7 at
+;                           IRET, optionally init PATCSI ports, then calls
+;                           SPINIT, RTCNIT, DSKINA-D, CKTINA-D, USRPRA-D. Entry:
+;                           interrupts disabled. Called by OSLOAD/SYSNIT.
+;    INTNIT   Code+0064  Install interrupt handler: DL = 8259 input number
+;                           (0-7, not range-checked), BX = ISR offset (in CS).
+;                           Unmasks that IRQ in the 8259 mask register (0x2FA)
+;                           and stores BX:CS in vector (0xE8+DL). Destroys
+;                           AX,BX,CX,DX. Used by DSKCPZ1/DSKCPZB (DL=1: FDC) and
+;                           FDBTDRV.
+;    ENACSI   Code+008C  Patch-point byte (default 0xFF): non-zero enables
+;                           the PATCSI port initialisation loop in HDWNIT; 0
+;                           skips it
+;    PATCSI   Code+008D  Patch-point table of 32 I/O port numbers
+;                           (0x7F..0x70, 0x3F..0x30); HDWNIT writes 0 then 3 to
+;                           each port (purpose of these ports not documented,
+;                           'CSI' = ? (inferred: chip-select/slot initialise)
+;    LOKMMU   Code+00CA  Lock bank semaphore: AL = bank number (0..3 =
+;                           A19..A18 of the DMA address). AL=0 or AL>3: returns
+;                           immediately; else WAIT on semaphore AL-1. Preserves
+;                           BX,CX,DX; destroys AX.
+;    FREMMU   Code+00E5  Release bank semaphore taken by LOKMMU: AL = bank
+;                           number; SIGNAL on semaphore AL-1 (AL=0 / >3: no-op).
+;                           Preserves BX,CX,DX; destroys AX.
+;    GEV143   Data+0000  Data byte (default 0xFF): kernel 1.43 compatibility
+;                           flag (non-zero = poll nodes are in Data); tested by
+;                           SPICPZ/SPDCPZ and LAN drivers
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CKTINA#  Circuit driver A initialisation
+;    CKTINB#  Circuit driver B initialisation
+;    CKTINC#  Circuit driver C initialisation
+;    CKTIND#  Circuit driver D initialisation
+;    DSKINA#  Disk driver A initialisation
+;    DSKINB#  Disk driver B initialisation
+;    DSKINC#  Disk driver C initialisation
+;    DSKIND#  Disk driver D initialisation
+;    FDCONT#  Floppy control latch image byte in DSKCPZ1 Data+0x11
+;              (DSKCPZ1B for the B variant)
+;    RTCNIT#  Real-time clock driver init (RTCCPZ)
+;    SIGNAL#  Signal semaphore: BX=&semaphore; increments count, wakes
+;              longest waiter
+;    SPINIT#  Serial/parallel driver init hook (SPDCPZ/SPICPZ here)
+;    USRPRA#  User/patch hook A: initialisation called from HDWNIT
+;              (undefined = no-op)
+;    USRPRB#  User/patch hook B (see USRPRA)
+;    USRPRC#  User/patch hook C (see USRPRA)
+;    USRPRD#  User/patch hook D (see USRPRA)
+;    WAIT#    Wait on semaphore: BX=&semaphore; decrements count,
+;              blocks if count<0
+;==============================================================================
+	MODULE	"NITCPZ"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  GEV143 - kernel-1.43 flag (0xFF).
+;------------------------------------------------------------------------------
+GEV143::
+	BYTE	0xFF			;0000
+
+;------------------------------------------------------------------------------
+;  MMUSEM0..2 - three semaphores (count word, list fwd, list back = 6 bytes
+;  each, stride 6) used by LOKMMU/FREMMU; initial count 1 (= free), list
+;  heads point to themselves.
+;  MMUSEM0 = Data+0x01 (list +3), MMUSEM1 = Data+0x07 (list +9; inside the
+;  word run, no label), MMUSEM2 = Data+0x0D (list +0xF); indexed by (bank-1)
+;  * 6.
+;------------------------------------------------------------------------------
+MMUSEM0:
+	WORD	1			;0001
+D0003:
+	WORD	D0003,D0003,1		;0003
+D0009:
+	WORD	D0009,D0009,1		;0009
+D000F:
+	WORD	D000F,D000F		;000F
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  HDWNIT - cold-start hardware initialisation
+;  ENTRY: interrupts disabled (Impl. Guide p5-2). EXIT: all registers
+;  destroyed; RET.
+;  STEPS: (1) 8259 at 0x2F8/0x2FA: ICW1=0x1B, ICW2=0xE8, ICW4=3, mask all.
+;  (2) 186 PCB INT1 control (0xFF3A) = 0x27: cascade, priority 7. (3) write
+;  0..3 to 4 registers at 0x300+2n. (4) FDCONT |= 0x82 and out to 0x308
+;  (floppy control latch). (5) point vectors 0..7 at an IRET (VECINI). (6)
+;  CSINIT port loop. (7) call driver init hooks in order SPINIT, RTCNIT,
+;  DSKINA..D, CKTINA..D, USRPRA..D.
+;  CALLS: SPINIT (SPDCPZ/SPICPZ), RTCNIT (RTCCPZ), DSKINA-D, CKTINA-D,
+;  USRPRA-D (patch hooks).
+;------------------------------------------------------------------------------
+HDWNIT::
+	MOV	AL,=0x1B		;0000  B0 1B             8259 ICW1 = 0x1B: level, single, ICW4 needed
+	MOV	DX,=0x2F8		;0002  BA F8 02          DX = 8259 command port (A0=0)
+	OUT	DX,AL			;0005  EE
+	MOV	AL,=0xE8		;0006  B0 E8             ICW2: vector base 0xE8 (IRQ n -> 0xE8+n)
+	MOV	DX,=0x2FA		;0008  BA FA 02          DX = 8259 data port (A0=1)
+	OUT	DX,AL			;000B  EE
+	MOV	AL,=3			;000C  B0 03             ICW4 = 3: AEOI + 8086 mode
+	OUT	DX,AL			;000E  EE
+	MOV	AL,=0xFF		;000F  B0 FF             OCW1: mask all inputs
+	OUT	DX,AL			;0011  EE
+	MOV	DX,=-0xC6		;0012  BA 3A FF          DX = 0xFF3A: 186 INT1 control register
+	MOV	AX,=0x27		;0015  B8 27 00          0x27 = cascade mode, priority 7, unmasked
+	OUT	DX,AX			;0018  EF
+	XOR	AL,AL			;0019  30 C0
+	MOV	DX,=0x300		;001B  BA 00 03          map latch: 4 regs at 0x300,0x302,0x304,0x306
+	MOV	CX,=4			;001E  B9 04 00          4 registers, values 0,1,2,3
+MAPLP:
+	OUT	DX,AL			;0021  EE
+	ADD	DX,=2			;0022  83 C2 02
+	INC	AL			;0025  FE C0
+	LOOP	MAPLP			;0027  E2 F8
+	MOV	DX,=0x308		;0029  BA 08 03          DX = 0x308: floppy control latch
+	MOV	AL,=0x82		;002C  B0 82             initial FDCONT value 0x82
+	OR	FDCONT#,AL		;002E  08 06 00 00       merge into driver's FDCONT image (DSKCPZ1 Data+0x11)
+	OUT	DX,AL			;0032  EE
+	CALL	VECINI			;0033  E8 CA 00          vectors 0-7 -> IRET
+	CALL	CSINIT			;0036  E8 74 00          optional CSI port initialisation
+	CALL	SPINIT#			;0039  E8 00 00          serial/parallel hook (SPDCPZ SPINIT)
+	CALL	RTCNIT#			;003C  E8 00 00          clock init (RTCCPZ RTCNIT)
+	CALL	DSKINA#			;003F  E8 00 00          disk init hooks A-D
+	CALL	DSKINB#			;0042  E8 00 00          Disk driver B initialisation
+	CALL	DSKINC#			;0045  E8 00 00          Disk driver C initialisation
+	CALL	DSKIND#			;0048  E8 00 00          Disk driver D initialisation
+	CALL	CKTINA#			;004B  E8 00 00          network circuit init hooks A-D
+	CALL	CKTINB#			;004E  E8 00 00          Circuit driver B initialisation
+	CALL	CKTINC#			;0051  E8 00 00          Circuit driver C initialisation
+	CALL	CKTIND#			;0054  E8 00 00          Circuit driver D initialisation
+	CALL	USRPRA#			;0057  E8 00 00          user patch hooks A-D
+	CALL	USRPRB#			;005A  E8 00 00          User/patch hook B (see USRPRA)
+	CALL	USRPRC#			;005D  E8 00 00          User/patch hook C (see USRPRA)
+	CALL	USRPRD#			;0060  E8 00 00          User/patch hook D (see USRPRA)
+	RET				;0063  C3
+
+;------------------------------------------------------------------------------
+;  INTNIT - install interrupt service routine on 8259 input
+;  ENTRY: DL = IRQ number 0-7, BX = ISR offset in CS. EXIT: AX,BX,CX,DX
+;  destroyed; DS preserved.
+;  Clears bit DL in the 8259 mask register (port 0x2FA = unmask) and stores
+;  ISR address (BX,CS) in interrupt vector 0xE8+DL (vector table offset
+;  (0xE8+DL)*4 in segment 0).
+;------------------------------------------------------------------------------
+INTNIT::
+	MOV	CL,DL			;0064  88 D1             CL = IRQ number
+	MOV	AH,=1			;0066  B4 01             build mask bit 1<<IRQ ...
+	SHL	AH,CL			;0068  D2 E4
+	NOT	AH			;006A  F6 D4             ... inverted: clear bit = unmask
+	MOV	DX,=0x2FA		;006C  BA FA 02          8259 mask register
+	IN	AL,DX			;006F  EC
+	AND	AL,AH			;0070  20 E0
+	OUT	DX,AL			;0072  EE                unmask this IRQ
+	MOV	DL,CL			;0073  88 CA
+	ADD	DL,=0xE8		;0075  80 C2 E8          vector = 0xE8 + IRQ
+	MOV	DH,=0			;0078  B6 00
+	SHL	DX,=2			;007A  C1 E2 02          x4 = vector table offset
+	XCHG	BX,DX			;007D  87 DA             BX = vector address, DX = ISR offset
+	PUSH	DS			;007F  1E
+	MOV	AX,=0			;0080  B8 00 00          segment 0 = vector table
+	MOV	DS,AX			;0083  8E D8
+	MOV	[BX],DX			;0085  89 17             store ISR offset
+	MOV	2[BX],CS		;0087  8C 4F 02          store ISR segment (CS)
+	POP	DS			;008A  1F
+	RET				;008B  C3
+
+;------------------------------------------------------------------------------
+;  ENACSI - patch-point byte, default 0xFF (non-zero = do CSINIT).
+;------------------------------------------------------------------------------
+ENACSI::
+	BYTE	0xFF			;008C
+
+;------------------------------------------------------------------------------
+;  PATCSI - 32-byte table of I/O port numbers 0x7F,0x7E..0x70 then 0x3F..0x30
+;  (patch point); CSINIT writes 0 then 3 to each.
+;------------------------------------------------------------------------------
+PATCSI::
+	BYTE	0x7F,"~}|{zyxwvutsrqp?>=<;:9876543210"	;008D
+
+;------------------------------------------------------------------------------
+;  CSINIT - optional port initialisation
+;  If ENACSI is zero returns at once. Else for each of the 32 port numbers in
+;  PATCSI: OUT port,0 ; OUT port,3. (Port purpose unknown; (?).) Destroys
+;  AX,BX,CX,DX.
+;------------------------------------------------------------------------------
+CSINIT:
+	CS CMP	BYTE ENACSI,=0		;00AD  2E 80 3E 8C 00 00 CSI enabled? (ENACSI)
+	JE	CSIRET			;00B3  74 14
+	MOV	BX,&PATCSI		;00B5  BB 8D 00          BX = &PATCSI
+	MOV	CX,=0x20		;00B8  B9 20 00          32 ports
+CSILP:
+	CS MOV	DL,[BX]			;00BB  2E 8A 17          DL = port number from PATCSI
+	XOR	DH,DH			;00BE  30 F6
+	MOV	AL,=0			;00C0  B0 00             write 0 then 3 to the port
+	OUT	DX,AL			;00C2  EE
+	MOV	AL,=3			;00C3  B0 03
+	OUT	DX,AL			;00C5  EE
+	INC	BX			;00C6  43
+	LOOP	CSILP			;00C7  E2 F2
+CSIRET:
+	RET				;00C9  C3
+
+;------------------------------------------------------------------------------
+;  LOKMMU - take the memory-bank semaphore
+;  ENTRY: AL = bank number 0..3 (0 or >3: no action). EXIT: after WAIT
+;  returns; BX,CX,DX preserved, AX destroyed.
+;  Computes semaphore address MMUSEM0+6*(AL-1) and calls WAIT. Called around
+;  floppy DMA by DSKCPZ1/DSKCPZB and by LANCPZ/MCNCPS.
+;------------------------------------------------------------------------------
+LOKMMU::
+	DEC	AL			;00CA  FE C8             AL = bank-1; <0 -> no lock
+	JS	LOKRET			;00CC  78 16
+	CMP	AL,=3			;00CE  3C 03             banks 1..3 only
+	JAE	LOKRET			;00D0  73 12
+	PUSH	CX			;00D2  51
+	PUSH	DX			;00D3  52
+	PUSH	BX			;00D4  53
+	MOV	CL,=6			;00D5  B1 06             x6 = semaphore stride
+	MUL	CL			;00D7  F6 E1
+	MOV	BX,&MMUSEM0		;00D9  BB 01 00          BX = &MMUSEM0
+	ADD	BX,AX			;00DC  01 C3
+	CALL	WAIT#			;00DE  E8 00 00          block until bank free
+	POP	BX			;00E1  5B
+	POP	DX			;00E2  5A
+	POP	CX			;00E3  59
+LOKRET:
+	RET				;00E4  C3
+
+;------------------------------------------------------------------------------
+;  FREMMU - release the memory-bank semaphore
+;  ENTRY: AL = bank number 0..3 (0 or >3: no action). EXIT: BX,CX,DX
+;  preserved, AX destroyed. SIGNALs semaphore MMUSEM0+6*(AL-1).
+;------------------------------------------------------------------------------
+FREMMU::
+	DEC	AL			;00E5  FE C8
+	JS	FRERET			;00E7  78 16
+	CMP	AL,=3			;00E9  3C 03
+	JAE	FRERET			;00EB  73 12
+	PUSH	CX			;00ED  51
+	PUSH	DX			;00EE  52
+	PUSH	BX			;00EF  53
+	MOV	CL,=6			;00F0  B1 06
+	MUL	CL			;00F2  F6 E1
+	MOV	BX,&MMUSEM0		;00F4  BB 01 00
+	ADD	BX,AX			;00F7  01 C3
+	CALL	SIGNAL#			;00F9  E8 00 00          release
+	POP	BX			;00FC  5B
+	POP	DX			;00FD  5A
+	POP	CX			;00FE  59
+FRERET:
+	RET				;00FF  C3
+
+;------------------------------------------------------------------------------
+;  VECINI - point interrupt vectors 0..7 (divide error, single step, NMI,
+;  breakpoint, overflow, bound, ...) at DUMISR, an IRET, so stray exceptions
+;  are ignored. Destroys AX,BX,CX; DS preserved.
+;------------------------------------------------------------------------------
+VECINI:
+	PUSH	DS			;0100  1E
+	XOR	AX,AX			;0101  31 C0
+	MOV	BX,AX			;0103  89 C3
+	MOV	CX,=8			;0105  B9 08 00          8 vectors
+	MOV	DS,AX			;0108  8E D8
+VECLP:
+	MOV	WORD [BX],&DUMISR	;010A  C7 07 18 01       vector offset -> IRET stub
+	MOV	2[BX],CS		;010E  8C 4F 02          vector segment = CS
+	ADD	BX,=4			;0111  83 C3 04          next vector (4 bytes each)
+	LOOP	VECLP			;0114  E2 F4
+	POP	DS			;0116  1F
+	RET				;0117  C3
+
+;------------------------------------------------------------------------------
+;  DUMISR - dummy interrupt service routine: IRET.
+;------------------------------------------------------------------------------
+DUMISR:
+	IRET				;0118  CF
+
+	END

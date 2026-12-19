@@ -1,0 +1,179 @@
+;==============================================================================
+;  MODULE AUTLOD - Autoload (COLDSTRT.AUT / WARMSTRT.AUT)
+;------------------------------------------------------------------------------
+;  Autoload routine that processes the cold-start and warm-start auto-load
+;  files. Flags LDCOLD/LDWARM enable each, COLDFN/WARMFN hold the file names
+;  in FCB format (patch points). Implements T-function 17 (ALDFCN, Dis/Enable
+;  Autoload).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0092 bytes, Data# 0x003F bytes
+;
+;  PUBLIC SYMBOLS
+;    COLDLD   Code+0000  Cold-start autoload: if LDCOLD<>0 open+load COLDFN;
+;                           on success sets pending bit 0x40 in flags (ALFLAG).
+;                           Called by LCLUSR COLDST
+;    WARMLD   Code+0015  Warm-start autoload: returns AL=0xFF if a program is
+;                           now loaded and must be run (cold-start file pending,
+;                           or WARMFN loaded), AL=0 otherwise; called by LCLUSR
+;                           at every warm start
+;    ALDFCN   Code+007F  Handler for T-function 17 (Dis/Enable Autoload)
+;                           (dispatched by OSNTRY)
+;    LDCOLD   Data+0000  Cold-start autoload enable flag (0xFF on; patch to 0
+;                           to disable COLDSTRT.AUT) [patch point]
+;    LDWARM   Data+0001  Warm-start autoload enable flag (0xFF on; 0 disables
+;                           WARMSTRT.AUT) [patch point]
+;    COLDFN   Data+0002  Cold-start autoload file drive+name in FCB format
+;                           (default COLDSTRT.AUT) [patch point]
+;    WARMFN   Data+000E  Warm-start autoload file drive+name in FCB format
+;                           (default WARMSTRT.AUT) [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CKCBST#  CMDINT: ZF=0 while a command line is pending (current or
+;              saved)
+;    CKDOST#  DOMGR: ZF=0 (NE) while a do-file is active
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    OCNTRY#  Operating-system entry for C-functions (CP/M-compatible
+;              calls): CL=C-function number
+;==============================================================================
+	MODULE	"AUTLOD"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  AUTLOD data: LDCOLD/LDWARM enable bytes, COLDFN/WARMFN file specs, ALFLAG
+;  state byte and the work FCB.
+;  +0x00 LDCOLD  0xFF = load cold-start file (patch 0 to disable)
+;  +0x01 LDWARM  0xFF = load warm-start file (patch 0 to disable)
+;  +0x02 COLDFN  12 bytes: drive(0=current), name 'COLDSTRT', type 'AUT'
+;  +0x0E WARMFN  12 bytes: drive(0), 'WARMSTRT', 'AUT'
+;  +0x1A ALFLAG  state byte: bit 6 (0x40) = cold-start program loaded and
+;  awaiting execution; bit 7 (0x80) = warm-start autoload disabled (set after
+;  one warm autoload and by T-function 17 DL=0)
+;  +0x1B ALFCB   0x21-byte work FCB (copy of COLDFN/WARMFN, +6 bit7 set,
+;  extent +0x0C=0, current record at +0x20=ALFCBCR)
+;------------------------------------------------------------------------------
+LDCOLD::
+	BYTE	0xFF			;0000
+LDWARM::
+	BYTE	0xFF			;0001
+COLDFN::
+	BYTE	"\0COLDSTRTAUT"		;0002
+WARMFN::
+	BYTE	"\0WARMSTRTAUT"		;000E
+ALFLAG:
+	BYTE	0			;001A
+ALFCB:
+	RES	6			;001B
+ALFCBF7:
+	RES	6			;0021
+ALFCBEX:
+	RES	0x14			;0027
+ALFCBCR:
+	RES	4			;003B
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  COLDLD - cold-start autoload.
+;  ENTRY: none.  EXIT: flags/AL not meaningful; bit 0x40 of ALFLAG set if
+;  COLDSTRT.AUT was found and loaded.
+;  CALLS: LDAUT.  CALLED BY: LCLUSR COLDST (before the first command).
+;  NOTES: the loaded program is not run here; WARMLD reports it (AL=0xFF) so
+;  LCLUSR runs it instead of reading a command.
+;------------------------------------------------------------------------------
+COLDLD::
+	MOV	AL,LDCOLD		;0000  A0 00 00          AL = cold-load enable
+	TEST	AL,AL			;0003  84 C0
+	JE	CLDRET			;0005  74 0D
+	MOV	BX,&COLDFN		;0007  BB 02 00          BX = &COLDFN
+	CALL	LDAUT			;000A  E8 40 00          try to load it
+	JE	CLDRET			;000D  74 05
+	OR	BYTE ALFLAG,=0x40	;000F  80 0E 1A 00 40    loaded: mark cold program pending
+CLDRET:
+	RET				;0014  C3
+
+;------------------------------------------------------------------------------
+;  WARMLD - warm-start autoload decision.
+;  ENTRY: none.  EXIT: AL=0xFF = a program has been loaded into the TPA: run
+;  it; AL=0 = nothing to run, go to the command interpreter.
+;  LOGIC: (1) pending cold-start program (bit 0x40) -> clear bit, return FF. 
+;  (2) warm autoload disabled (bit 0x80), a do-file active (CKDOST) or a
+;  saved command line pending (CKCBST) -> return 0.  (3) LDWARM=0 -> return
+;  0.  (4) load WARMFN: success -> set bit 0x80 (so it runs only once until
+;  re-enabled by T-function 17) and return FF; failure -> return 0.
+;  CALLED BY: LCLUSR WARMST (L0144).
+;------------------------------------------------------------------------------
+WARMLD::
+	MOV	AL,ALFLAG		;0015  A0 1A 00          old flags
+	AND	BYTE ALFLAG,=0xBF	;0018  80 26 1A 00 BF    clear 'cold pending'
+	TEST	AL,=0x40		;001D  A8 40             was it pending?
+	MOV	AL,=0xFF		;001F  B0 FF             AL=FF = run the loaded program
+	JNE	WLRET			;0021  75 29
+	TEST	BYTE ALFLAG,=0x80	;0023  F6 06 1A 00 80    warm autoload disabled?
+	JNE	WLNONE			;0028  75 20
+	CALL	CKDOST#			;002A  E8 00 00          do-file active?
+	JNE	WLNONE			;002D  75 1B
+	CALL	CKCBST#			;002F  E8 00 00          saved/pending command line?
+	JNE	WLNONE			;0032  75 16
+	MOV	AL,LDWARM		;0034  A0 01 00          warm autoload enabled?
+	TEST	AL,AL			;0037  84 C0
+	JE	WLRET			;0039  74 11
+	MOV	BX,&WARMFN		;003B  BB 0E 00          BX = &WARMFN
+	CALL	LDAUT			;003E  E8 0C 00
+	MOV	AL,=0xFF		;0041  B0 FF
+	JNE	WLRET			;0043  75 07
+	OR	BYTE ALFLAG,=0x80	;0045  80 0E 1A 00 80    disable further warm autoload (run once)
+WLNONE:
+	XOR	AL,AL			;004A  30 C0             AL = 0: nothing to run
+WLRET:
+	RET				;004C  C3
+
+;------------------------------------------------------------------------------
+;  LDAUT - open and load an autoload file.
+;  ENTRY: BX = &12-byte file spec (COLDFN or WARMFN).  EXIT: ZF=0 loaded OK,
+;  ZF=1 not found / load failed.
+;  CALLS: LDIR (copy spec to ALFCB), C-function 15 Open File, C-function 59
+;  Program Load (AX=-1 on failure).
+;------------------------------------------------------------------------------
+LDAUT:
+	MOV	DX,&ALFCB		;004D  BA 1B 00          DX = &work FCB
+	MOV	AX,DS			;0050  8C D8             AX:BX source seg
+	MOV	BP,DS			;0052  8C DD             BP:DX dest seg
+	MOV	CX,=0xC			;0054  B9 0C 00          12 bytes: drive+name+type
+	CALL	LDIR#			;0057  E8 00 00          copy spec into ALFCB
+	OR	BYTE ALFCBF7,=0x80	;005A  80 0E 21 00 80    set bit 7 of FCB byte 6 (f7' attribute)
+	MOV	BYTE ALFCBEX,=0		;005F  C6 06 27 00 00    extent = 0
+	MOV	DX,&ALFCB		;0064  BA 1B 00
+	MOV	CL,=0x0F		;0067  B1 0F             C-function 15 Open File
+	CALL	OCNTRY#			;0069  E8 00 00          C-function 15: Open File
+	INC	AL			;006C  FE C0             AL=FF -> not found
+	JE	LDRET			;006E  74 0E
+	MOV	BYTE ALFCBCR,=0		;0070  C6 06 3B 00 00    current record = 0
+	MOV	DX,&ALFCB		;0075  BA 1B 00
+	MOV	CL,=0x3B		;0078  B1 3B             C-function 59 Program Load
+	CALL	OCNTRY#			;007A  E8 00 00          C-function 59: Program Load
+	INC	AX			;007D  40                AX=-1 -> ZF=1 (failure)
+LDRET:
+	RET				;007E  C3
+
+;------------------------------------------------------------------------------
+;  ALDFCN - T-function 17 Dis/Enable Autoload (dispatched by OSNTRY).
+;  ENTRY: saved DL (0x55[SI]) = 0 disable warm-start autoload, 0xFF enable. 
+;  EXIT: none.
+;  NOTES: sets/clears bit 0x80 of ALFLAG.  TurboDOS itself disables autoload
+;  after the first warm start to prevent loops.
+;------------------------------------------------------------------------------
+ALDFCN::
+	MOV	AL,0x55[SI]		;007F  8A 44 55          saved DL of caller
+	TEST	AL,AL			;0082  84 C0
+	JNE	ALDENA			;0084  75 06
+	OR	BYTE ALFLAG,=0x80	;0086  80 0E 1A 00 80    DL=0: disable warm autoload
+	RET				;008B  C3
+ALDENA:
+	AND	BYTE ALFLAG,=0x7F	;008C  80 26 1A 00 7F    DL<>0: enable
+	RET				;0091  C3
+
+	END

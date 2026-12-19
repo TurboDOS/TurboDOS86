@@ -1,0 +1,39 @@
+;##############################################################################
+;  MEMBER CPZ186_MSTCPZ   (source file CPZ186.O, module MSTCPZ)
+;##############################################################################
+;==============================================================================
+;  MODULE MSTCPZ - CP-Z186 memory specification table (MEMTBL)
+;------------------------------------------------------------------------------
+;  Data-only module (5 bytes). MEMTBL is the memory table required of every
+;  8086 TurboDOS system (Implementor's Guide p5-2): a byte giving the number
+;  of discontiguous regions (here 1), followed by one base word and one
+;  length word per region, both in paragraphs.
+;  This table describes one region starting at paragraph 0x0050 (physical
+;  address 0x00500; the lowest 0x500 bytes hold the 1K of 8086 interrupt
+;  vectors and an extra 256 bytes reserved by the board, inferred) with
+;  length 0x2FB0 paragraphs (0x2FB00 = 195,328 bytes), i.e. the region ends
+;  at paragraph 0x3000 = 192K. The first (and only) region is large enough
+;  for the resident TurboDOS plus its dynamic workspace (OSMLEN).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Data# 0x0005 bytes
+;
+;  PUBLIC SYMBOLS
+;    MEMTBL   Data+0000  Memory table: BYTE 1 region; WORD base=0x0050
+;                           paragraphs; WORD length=0x2FB0 paragraphs (top =
+;                           192K) [patch point / Impl. Guide p5-2]
+;==============================================================================
+	MODULE	"MSTCPZ"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  MEMTBL - memory table (Impl. Guide p5-2): +0 BYTE number of regions (1);
+;  +1 WORD base paragraph 0x0050; +3 WORD length in paragraphs 0x2FB0 (region
+;  ends at paragraph 0x3000 = 192K).
+;------------------------------------------------------------------------------
+MEMTBL::
+	BYTE	1			;0000 one memory region
+	WORD	0x50,0x2FB0		;0001  base 0x50 para (0x500), length 0x2FB0 para (-> 192K)
+
+	END

@@ -1,0 +1,87 @@
+;##############################################################################
+;  MEMBER LDRMSG   (source file LDRMSG.O, module LDRMSG)
+;##############################################################################
+;==============================================================================
+;  MODULE LDRMSG - error / progress message texts for the cold-start loader (OSLOAD)
+;------------------------------------------------------------------------------
+;  Five tiny message routines used by OSLOAD (module hierarchy: Loader level
+;  OSLOAD + LDRMSG). Each routine is `CALL LDRDMS#` followed in-line by a
+;  NUL-terminated string, then RET: LDRDMS (in OSLOAD) is the loader's own
+;  'display message string' routine, the loader-time equivalent of the
+;  kernel's DMS (the string address is taken from the return address and
+;  execution resumes after the NUL). OSLOAD calls MSG001..MSG004 (xref) to
+;  build messages like  'Fatal error loading O/S: <CR> to retry'  or 
+;  'OSMASTER SYS not found'  or  'OSMASTER SYS, bad memory'  or  'OSMASTER
+;  SYS loading at nnnn'. MSG005 is not referenced from within this package
+;  (end-of-file diagnostic, probably reached from a patched/other loader).
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x007A bytes
+;
+;  PUBLIC SYMBOLS
+;    MSG001   Code+0000  Prints 'Fatal error loading O/S: <CR> to retry ' via
+;                           LDRDMS (called by OSLOAD)
+;    MSG002   Code+002C  Prints ' not found' (file name already printed by
+;                           OSLOAD) (called by OSLOAD)
+;    MSG003   Code+003B  Prints ', bad memory' (loaded image does not fit in
+;                           the configured RAM) (called by OSLOAD)
+;    MSG004   Code+004C  Prints ' loading at ' (OSLOAD follows it with the
+;                           load address) (called by OSLOAD)
+;    MSG005   Code+005D  Prints ', unexpected end-of-file' (no caller in this
+;                           package)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    LDRDMS#  OSLOAD: loader display-message-string routine; the
+;              NUL-terminated text follows the CALL in-line (like DMS)
+;==============================================================================
+	MODULE	"LDRMSG"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  MSG001 - fatal loader error banner.
+;  ENTRY: none. EXIT: after displaying the text, RET to OSLOAD (which then
+;  waits for <CR> to retry, (inferred from the text)).
+;  CALLS: LDRDMS# (in-line string follows the call; control returns after the
+;  NUL).
+;------------------------------------------------------------------------------
+MSG001::
+	CALL	LDRDMS#			;0000  E8 00 00          display in-line text, then resume after NUL
+	BYTE	"Fatal error loading O/S: <CR> to retry \0"	;0003 text (NUL-terminated)
+	RET				;002B  C3                back to OSLOAD
+
+;------------------------------------------------------------------------------
+;  MSG002 - suffix ' not found' (follows the file name).
+;------------------------------------------------------------------------------
+MSG002::
+	CALL	LDRDMS#			;002C  E8 00 00          display in-line text
+	BYTE	" not found\0"		;002F text
+	RET				;003A  C3                return
+
+;------------------------------------------------------------------------------
+;  MSG003 - suffix ', bad memory'.
+;------------------------------------------------------------------------------
+MSG003::
+	CALL	LDRDMS#			;003B  E8 00 00          display in-line text
+	BYTE	", bad memory\0"	;003E text
+	RET				;004B  C3                return
+
+;------------------------------------------------------------------------------
+;  MSG004 - ' loading at ' (OSLOAD then prints the address).
+;------------------------------------------------------------------------------
+MSG004::
+	CALL	LDRDMS#			;004C  E8 00 00          display in-line text
+	BYTE	" loading at \0"	;004F text
+	RET				;005C  C3                return
+
+;------------------------------------------------------------------------------
+;  MSG005 - suffix ', unexpected end-of-file'.
+;------------------------------------------------------------------------------
+MSG005::
+	CALL	LDRDMS#			;005D  E8 00 00          display in-line text
+	BYTE	", unexpected end-of-file\0"	;0060 text
+	RET				;0079  C3                return
+
+	END

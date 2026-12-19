@@ -1,0 +1,41 @@
+;==============================================================================
+;  MODULE LCLTBL - Local user option table
+;------------------------------------------------------------------------------
+;  Three option bytes for the local user: initial print mode (PRTMOD, patch
+;  point), printer/queue pointer and spool drive.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Data# 0x0003 bytes
+;
+;  PUBLIC SYMBOLS
+;    PRTMOD   Data+0000  Initial print mode for local user: 1=spool
+;                           (default), 0=direct, 2=console [patch point]
+;    QUEPTR   Data+0001  Initial queue (PRTMOD=1) or printer (PRTMOD=0)
+;                           assignment: 1..16 = A..P, 0 = none [patch point,
+;                           default 1]
+;    SPLDRV   Data+0002  Initial spool drive; 0xFF (default) = spool to the
+;                           system disk [patch point]
+;==============================================================================
+	MODULE	"LCLTBL"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  LCLTBL option bytes (3 bytes, read once by LCLUSR COLDST at cold start).
+;  +0 PRTMOD  initial print mode: 1 = spool (default), 0 = direct, 2 =
+;  console.
+;  +1 QUEPTR  initial spool queue / printer letter (1..16 = A..P, 0 = none).
+;  +2 SPLDRV  initial spool drive; 0xFF = system disk (SYSDSK).
+;  USED BY: LCLUSR COLDST passes DL=PRTMOD, DH=QUEPTR, CH=spool drive to
+;  T-function 27 (Get/Set Print Mode).
+;------------------------------------------------------------------------------
+PRTMOD::
+	BYTE	1			;0000 PRTMOD: 1 = spool
+QUEPTR::
+	BYTE	1			;0001 QUEPTR: queue A
+SPLDRV::
+	BYTE	0xFF			;0002 SPLDRV: FF = system disk
+
+	END

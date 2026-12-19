@@ -1,0 +1,792 @@
+;==============================================================================
+;  MODULE LCLUSR - Local user support
+;------------------------------------------------------------------------------
+;  Glue between the kernel and the local (console) user: creates the local
+;  user process (LCLNIT), implements its cold start (COLDST: sign-on banner,
+;  logon, print mode, autoload) and warm start (WARMST: re-initialise, run
+;  submit/do-file/autoload or the command interpreter CMDINT, then execute
+;  the loaded program), and provides the local function entry CINTRY used by
+;  INT 0xDF/0xE0 and by the kernel-side command modules.
+;  CINTRY (AL<>0 = C-function, AL=0 = T-function, CL = function number)
+;  filters calls made by the local user before they reach OCNTRY/OTNTRY:
+;  console input functions flush the print/disk buffers, console status
+;  polling is answered directly from the driver (CONST) and flushes after 32
+;  idle polls, console output goes straight to the console driver (XFRCD)
+;  when it is the local console and not redirected, T-functions 7/8 (Set
+;  Error/Abort Address) are kept in this module's own vectors, T-function 14
+;  (log-on) is mirrored into DSKSAV/USRSAV, and function 0xFF / C-function 0
+;  / C-function 143 request a cold/warm restart. C-function 50 is passed to
+;  DBCFCN (BIOS).
+;  The module's Code segment starts with 0x14 bytes of variables (addressed
+;  CS-relative): L0000 system stack pointer, L0002/L0004 saved user SS:SP,
+;  L0006/L0008 user error vector (off:seg), L000A/L000C user abort vector,
+;  L000E/L0010 entry point (off:seg) of the program to run, L0012
+;  console-poll state byte, L0013 call type (0 T / FF C). Data+3..0x62 is the
+;  stack used while running (top = BANNER at 0x63).
+;  See STRUCTURES.md for process-area fields (0x67 console flag, 0x88 flag
+;  bits 0x10, 0x89 bit 0x40).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x041E bytes, Data# 0x009D bytes
+;
+;  PUBLIC SYMBOLS
+;    LCLNIT   Code+0014  Local user init (called by SYSNIT): CRPROC with
+;                           entry COLDST creates the local-user process, then
+;                           tail-jumps to CLBNIT (allocate command line buffer).
+;                           DX/BX as for CRPROC
+;    CINTRY   Code+0046  Local function entry: AL<>0 C-function / AL=0
+;                           T-function, CL = function number, other registers as
+;                           for OCNTRY/OTNTRY. Filters console/log-on calls,
+;                           forwards the rest to OCNTRY/OTNTRY; CL=0xFF cold
+;                           start, C-fn 0 warm start, C-fn 50 -> DBCFCN
+;    COLDST   Code+008C  Cold start of the local user process (entry of the
+;                           process created by LCLNIT; also BIOS function 0 and
+;                           CINTRY CL=0xFF): banner, T7/T8 handlers, print mode,
+;                           autoload, then falls into the common start-up
+;                           (L0144)
+;    WARMST   Code+012A  Warm start: reset stack, flush print, run SUBMIT /
+;                           warm autoload / CMDINT, then run the loaded program
+;                           and loop (never returns); BIOS function 1, CINTRY
+;                           C-function 0, C-function 143
+;    CLRCDC   Code+03C7  Clear command/do-file: T-function 16 with DX=0
+;                           (cancel do-file) then T-function 18 with DX=0
+;                           (cancel command line); returns T-function result
+;    DSKSAV   Data+0000  Saved default drive (0=A) of the local user,
+;                           restored at warm start (byte)
+;    USRSAV   Data+0001  Saved default user number of the local user,
+;                           restored at warm start (byte)
+;    GSX86    Data+0002  Flag byte controlling installation of the INT
+;                           0xDF/0xE0 vectors at warm start: 0 = install
+;                           (initial), 0xFF = install once then set to 1, any
+;                           other value = do not touch (GSX-86 owns the vectors
+;                           (?))
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ATNCHR#  CONTBL: attention character
+;    AUTLOG#  AUTLOG: automatic log-on
+;    BASPAG#  PGMLOD base page / program header filled by C-function
+;              59 (+3 code seg, +5 flag, +9 data seg, +0xF extra seg
+;              (?))
+;    CIRES#   buffer/cache reset service (driver/patch hook (?))
+;              AL=0x40
+;    CKBMST#  BUFMGR: status of buffer manager (flushable buffers
+;              present (?))
+;    CKDOST#  DOMGR: ZF=0 (NE) while a do-file is active
+;    CLBNIT#  CMDINT: allocate command line buffer
+;    CLSAQP#  queue close hook (external patch point (?))
+;    CMDINT#  command interpreter main routine
+;    COLCNT#  CONMGR console column counter
+;    COLDLD#  AUTLOD cold-start autoload
+;    CONST#   Raw console status: AL=0 no char / <>0 char available
+;    CRPROC#  Create process: DX=&entrypoint, BX=&workspace (-> DI in
+;              new process); SI=process area, SP=stack
+;    DBCFCN#  BIOS: C-function 50
+;    DSPIFR#  Dispatch if a deferred dispatch is pending
+;    GETSDS#  Set DS to the system data segment (needed by ISRs before
+;              touching system data)
+;    GETWSB#  AX = current process area
+;    LCLDES#  LCLMSG disk error report and Retry/Ignore/Abort prompt
+;    LOGUSR#  FILCOM logged-on user number
+;    OCNTRY#  Operating-system entry for C-functions (CP/M-compatible
+;              calls): CL=C-function number
+;    OTNTRY#  Operating-system entry for T-functions
+;              (TurboDOS-specific calls): CL=T-function number
+;    PRTMOD#  LCLTBL print mode
+;    QUEPTR#  LCLTBL queue/printer
+;    SETDR2#  set default drive/user after local call (external, AL =
+;              call type) (?)
+;    SPLDRV#  LCLTBL spool drive
+;    SUBMIT#  external submit-file (CP/M SUBMIT emulation) hook: AL<>0
+;              if it supplied a command
+;    SYSDAT#  Code-segment word holding the paragraph address of the
+;              system data segment (SYSNIT Code+0). COMSUB:GETSDS loads
+;              DS from it
+;    SYSDSK#  system disk number
+;    TSTUND#  ZF=1 if BX is an undefined external (driver not linked)
+;    USRSOM#  optional user sign-on message ('$'-terminated) [patch
+;              point]
+;    WARMLD#  AUTLOD warm-start autoload
+;    WSRES#   Optional hook outside this package; jumped to with
+;              AL=event code (0x10 here; LCLUSR uses 0x40) (?)
+;    XFRCD#   CONMGR: console driver transfer, DL = driver function
+;              code
+;==============================================================================
+	MODULE	"LCLUSR"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  DSKSAV/USRSAV/GSX86 bytes, then 0x60 bytes of stack (Data+3..0x62) and the
+;  '$'-terminated BANNER, LPAR '(', SLASH '/', RPAR ')' strings.
+;------------------------------------------------------------------------------
+DSKSAV::
+	BYTE	0			;0000
+USRSAV::
+	BYTE	0			;0001
+GSX86::
+	BYTE	0			;0002
+	RES	0x60			;0003
+BANNER:
+	BYTE	"TurboDOS 1.43, Copyright 1986, Software 2000, Inc. $"	;0063
+LPAR:
+	BYTE	0x28,0x24		;0097
+SLASH:
+	BYTE	0x2F,0x24		;0099
+RPAR:
+	BYTE	0x29,0x24		;009B
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  Local variable block (CS-relative words/bytes):
+;  SYSSP   system stack pointer (SS=SYSDAT); set once from SP by the first
+;  COLDST
+;  USRSS/USRSP  saved SS:SP of an INT 0xDF/0xE0 caller
+;  ERROFF/ERRSEG  user error address (T-function 7) far pointer, 0 = none
+;  ABTOFF/ABTSEG  user abort address (T-function 8) far pointer, 0 = none
+;  PGMOFF/PGMSEG  far entry point of the program to run (offset 0 or 0x100
+;  (8080 model (?)), segment from BASPAG+3)
+;  CONPOL  console poll state: low bits count status polls, 0x20 = buffers
+;  already flushed
+;  CTYPE   0 = current call is a T-function, 0xFF = C-function
+;------------------------------------------------------------------------------
+SYSSP:
+	WORD	0			;0000
+USRSS:
+	WORD	0			;0002
+USRSP:
+	WORD	0			;0004
+ERROFF:
+	WORD	0			;0006
+ERRSEG:
+	WORD	0			;0008
+ABTOFF:
+	WORD	0			;000A
+ABTSEG:
+	WORD	0			;000C
+PGMOFF:
+	WORD	0			;000E
+PGMSEG:
+	WORD	0			;0010
+CONPOL:
+	BYTE	0			;0012
+CTYPE:
+	BYTE	0			;0013
+
+;------------------------------------------------------------------------------
+;  LCLNIT - create the local-user process.
+;  ENTRY: BX = workspace for the new process (as given to CRPROC by SYSNIT). 
+;  Creates a process whose entry point is COLDST, then jumps to CLBNIT
+;  (CMDINT) to allocate the command line buffer.
+;  CALLED BY: SYSNIT.
+;------------------------------------------------------------------------------
+LCLNIT::
+	MOV	DX,&COLDST		;0014  BA 8C 00          DX = process entry point
+	CALL	CRPROC#			;0017  E8 00 00          create local-user process
+	JMP	CLBNIT#			;001A  E9 00 00          allocate command line buffer
+
+;------------------------------------------------------------------------------
+;  INTC / INTT - interrupt entries for INT 0xE0 (C-functions, AL=FF) and INT
+;  0xDF (T-functions, AL=0), installed by the warm start (SETVEC).  Both fall
+;  into INTCOM: save the caller's SS:SP, switch to the system stack
+;  (SS=SYSDAT, SP=SYSSP), enable interrupts, CALL CINTRY, restore SS:SP and
+;  IRET.
+;------------------------------------------------------------------------------
+INTC:
+	MOV	AL,=0xFF		;001D  B0 FF             AL = FF: C-function entry
+	JMPS	INTCOM			;001F  EB 02
+INTT:
+	XOR	AL,AL			;0021  30 C0             AL = 0: T-function entry
+INTCOM:
+	CS MOV	USRSS,SS		;0023  2E 8C 16 02 00    save user stack
+	CS MOV	USRSP,SP		;0028  2E 89 26 04 00
+	CS MOV	SS,SYSDAT#		;002D  2E 8E 16 00 00    switch to system stack
+	CS MOV	SP,SYSSP		;0032  2E 8B 26 00 00
+	STI				;0037  FB                interrupts on
+	CALL	CINTRY			;0038  E8 0B 00          do the call
+	CS MOV	SS,USRSS		;003B  2E 8E 16 02 00
+	CS MOV	SP,USRSP		;0040  2E 8B 26 04 00
+	IRET				;0045  CF                back to caller
+
+;------------------------------------------------------------------------------
+;  CINTRY - local function entry (see module doc).
+;  ENTRY: AL<>0 C-function / AL=0 T-function; CL = function number; DX,BX...
+;  as for the called function (registers are those of OCNTRY/OTNTRY).
+;  LOGIC: C-function 50 -> DBCFCN; CL=0xFF -> COLDST; C-function 0 -> WARMST.
+;  Otherwise remember AL in CTYPE, run FILTER: AL=0 -> function completed
+;  locally, return AX=BX=0 (after SETDR2/DSPIFR); AL<>0 -> forward to OCNTRY
+;  (C) or OTNTRY (T).
+;  CALLED BY: INTC/INTT (INT 0xDF/0xE0), AUTLOG, BIOS (CCALL), CMDINT
+;  (CCALL/TCALL).
+;------------------------------------------------------------------------------
+CINTRY::
+	TEST	AL,AL			;0046  84 C0             AL=0 -> T-function
+	JE	CFILT			;0048  74 13
+	CMP	CL,=0x32		;004A  80 F9 32          C-function 50 (BIOS)?
+	JNE	L0052			;004D  75 03
+	JMP	DBCFCN#			;004F  E9 00 00          yes: Direct BIOS call
+L0052:
+	INC	CL			;0052  FE C1             CL = FF ?
+	JE	COLDST			;0054  74 36             cold start request
+	DEC	CL			;0056  FE C9             CL = 0 ?
+	JNE	CFILT			;0058  75 03
+	JMP	WARMST			;005A  E9 CD 00          C-function 0: warm start
+CFILT:
+	CS MOV	CTYPE,AL		;005D  2E A2 13 00       remember call type
+	CALL	FILTER			;0061  E8 B9 01          local pre-filter
+	TEST	AL,AL			;0064  84 C0             0 = handled locally
+	JE	LOCDON			;0066  74 0E
+	CS MOV	AL,CTYPE		;0068  2E A0 13 00
+	TEST	AL,AL			;006C  84 C0
+	JNE	TOKC			;006E  75 03
+	JMP	OTNTRY#			;0070  E9 00 00          T-function to kernel
+TOKC:
+	JMP	OCNTRY#			;0073  E9 00 00          C-function to kernel
+LOCDON:
+	PUSH	DS			;0076  1E                handled locally:
+	PUSH	SI			;0077  56
+	CALL	GETCTX			;0078  E8 43 03          SI = process area
+	CS MOV	AL,CTYPE		;007B  2E A0 13 00
+	CALL	SETDR2#			;007F  E8 00 00          ?
+	CALL	DSPIFR#			;0082  E8 00 00          run deferred dispatch
+	POP	SI			;0085  5E
+	POP	DS			;0086  1F
+	XOR	AX,AX			;0087  31 C0             return AX = BX = 0
+	MOV	BX,AX			;0089  89 C3
+	RET				;008B  C3
+
+;------------------------------------------------------------------------------
+;  COLDST - cold start of the local user.
+;  Sets the process stack (first call remembers SP in SYSSP), SI = process
+;  area, 0x67[SI]=1 (local console); T-function 14 (Log-On) with DX=-1
+;  (default user/drive); installs LCLUSR's T7/T8 handlers (ERRHDL/ABTHDL);
+;  C-function 110 sets the print-string delimiter to '$'; prints the BANNER
+;  and, if T-function 12 returns a serial number, ' (n/n)' plus the optional
+;  USRSOM sign-on text; configures spooling with T-function 27 (DL=PRTMOD,
+;  DH=QUEPTR, CH=SPLDRV or SYSDSK); WRMINI; COLDLD (cold autoload); CLRCDC;
+;  then joins WARMST at RUNCMD.
+;  CALLED BY: process creation (LCLNIT), BIOS function 0, CINTRY CL=0xFF.
+;------------------------------------------------------------------------------
+COLDST::
+	CS MOV	AX,SYSSP		;008C  2E A1 00 00       first start: remember initial SP
+	TEST	AX,AX			;0090  85 C0
+	JNE	CSTK			;0092  75 05
+	CS MOV	SYSSP,SP		;0094  2E 89 26 00 00
+CSTK:
+	CS MOV	SS,SYSDAT#		;0099  2E 8E 16 00 00    system stack
+	CS MOV	SP,SYSSP		;009E  2E 8B 26 00 00
+	CALL	GETCTX			;00A3  E8 18 03          DS = sysdata, SI = process area
+	MOV	BYTE 0x67[SI],=1	;00A6  C6 44 67 01       console flag: local console
+	MOV	DX,=-1			;00AA  BA FF FF          default user and drive
+	MOV	CL,=0x0E		;00AD  B1 0E             T-function 14 Log-On
+	XOR	AL,AL			;00AF  30 C0
+	CALL	CINTRY			;00B1  E8 92 FF          via CINTRY (AL=0)
+	MOV	DX,&ERRHDL		;00B4  BA 7F 03          error handler
+	MOV	CL,=7			;00B7  B1 07
+	CALL	OTNTRY#			;00B9  E8 00 00          T-function 7
+	MOV	DX,&ABTHDL		;00BC  BA 90 03          abort handler
+	MOV	CL,=8			;00BF  B1 08
+	CALL	OTNTRY#			;00C1  E8 00 00          T-function 8: Set Abort Address
+	MOV	DX,=0x24		;00C4  BA 24 00          print delimiter '$'
+	MOV	CL,=0x6E		;00C7  B1 6E
+	CALL	OCNTRY#			;00C9  E8 00 00          C-function 110: Get/Set Delimiter
+	MOV	DX,&BANNER		;00CC  BA 63 00          DX = banner
+	CALL	PRSTR			;00CF  E8 47 03          print it
+	MOV	CL,=0x0C		;00D2  B1 0C             T-function 12 Return Serial Number
+	CALL	OTNTRY#			;00D4  E8 00 00          T-function 12: Return Serial Number
+	CALL	TSTUND#			;00D7  E8 00 00          serial number present?
+	JE	CHKUSM			;00DA  74 1C
+	PUSH	DX			;00DC  52
+	PUSH	BX			;00DD  53
+	MOV	DX,&LPAR		;00DE  BA 97 00          '('
+	CALL	PRSTR			;00E1  E8 35 03
+	POP	BX			;00E4  5B
+	CALL	PRNUM			;00E5  E8 EF 02          print first serial number
+	MOV	DX,&SLASH		;00E8  BA 99 00          '/'
+	CALL	PRSTR			;00EB  E8 2B 03
+	POP	BX			;00EE  5B
+	CALL	PRNUM			;00EF  E8 E5 02          print second serial number
+	MOV	DX,&RPAR		;00F2  BA 9B 00          ')'
+	CALL	PRSTR			;00F5  E8 21 03
+CHKUSM:
+	MOV	BX,&USRSOM#		;00F8  BB 00 00          optional user sign-on message
+	CALL	TSTUND#			;00FB  E8 00 00          ZF=1 if BX is an undefined external (driver not linked)
+	JE	SPLCFG			;00FE  74 05
+	MOV	DX,BX			;0100  89 DA
+	CALL	PRSTR			;0102  E8 14 03
+SPLCFG:
+	MOV	CH,SYSDSK#		;0105  8A 2E 00 00       CH = spool drive: system disk
+	MOV	AL,SPLDRV#		;0109  A0 00 00          or SPLDRV if patched
+	CMP	AL,=0xFF		;010C  3C FF
+	JE	L0112			;010E  74 02
+	MOV	CH,AL			;0110  88 C5
+L0112:
+	MOV	DL,PRTMOD#		;0112  8A 16 00 00       DL = print mode
+	MOV	DH,QUEPTR#		;0116  8A 36 00 00       DH = queue/printer
+	MOV	CL,=0x1B		;011A  B1 1B             T-function 27 Get/Set Print Mode
+	CALL	OTNTRY#			;011C  E8 00 00          T-function 27: Get/Set Print Mode
+	CALL	WRMINI			;011F  E8 B3 00          common re-init
+	CALL	COLDLD#			;0122  E8 00 00          cold-start autoload
+	CALL	CLRCDC			;0125  E8 9F 02          cancel do-file/command line
+	JMPS	RUNCMD			;0128  EB 1A
+
+;------------------------------------------------------------------------------
+;  WARMST - warm start.
+;  Resets SS:SP, SI; if process-area flag 0x89[SI] bit 6 is set clears
+;  do-file/command line (CLRCDC); WRMINI; then RUNCMD: SUBMIT# (CP/M submit
+;  emulation) -> if it supplied a command go to GETCMD; else WARMLD (warm
+;  autoload) -> if AL=FF a program is already loaded (RUNPGM); GETCMD:
+;  T-function 0 (reset OS state), CMDINT (read/parse/load next command);
+;  RUNPGM: T-function 0, stack in system data, install INT vectors (SETVEC),
+;  set DMA base/offset (C-functions 51/26 with DS = program data segment,
+;  DX=0x80) and far-call the program at PGMSEG:PGMOFF; when it returns jump
+;  to WARMST again.
+;  CALLED BY: CINTRY, BIOS function 1, CMDINT (after errors/drive
+;  change/chain), ABTHDL, CMDINT at EOF.  Never returns.
+;------------------------------------------------------------------------------
+WARMST::
+	CS MOV	SS,SYSDAT#		;012A  2E 8E 16 00 00    warm start: system stack
+	CS MOV	SP,SYSSP		;012F  2E 8B 26 00 00
+	CALL	GETCTX			;0134  E8 87 02          SI = process area
+	TEST	BYTE 0x89[SI],=0x40	;0137  F6 84 89 00 40    do-file active flag?
+	JE	WRM2			;013C  74 03
+	CALL	CLRCDC			;013E  E8 86 02          clear do-file state
+WRM2:
+	CALL	WRMINI			;0141  E8 91 00          common re-init
+RUNCMD:
+	CALL	SUBMIT#			;0144  E8 00 00          submit-file command available?
+	TEST	AL,AL			;0147  84 C0             AL<>0: go read command
+	JNE	GETCMD			;0149  75 07
+	CALL	WARMLD#			;014B  E8 00 00          warm autoload
+	INC	AL			;014E  FE C0             AL=FF: program already loaded
+	JE	RUNPGM			;0150  74 08
+GETCMD:
+	MOV	CL,=0			;0152  B1 00             T-function 0 Reset O/S
+	CALL	OTNTRY#			;0154  E8 00 00          T-function 0: Reset Operating System
+	CALL	CMDINT#			;0157  E8 00 00          get, parse and load next command
+RUNPGM:
+	MOV	CL,=0			;015A  B1 00             T-function 0 Reset O/S
+	CALL	OTNTRY#			;015C  E8 00 00          T-function 0: Reset Operating System
+	MOV	AX,DS			;015F  8C D8             stack in system data segment
+	MOV	SS,AX			;0161  8E D0
+	MOV	SP,&BANNER		;0163  BC 63 00          SP = top of local stack
+	MOV	BX,&INTC		;0166  BB 1D 00          BX = INT E0 handler
+	MOV	DX,&INTT		;0169  BA 21 00          DX = INT DF handler
+	MOV	AL,GSX86		;016C  A0 02 00          GSX86 flag
+	TEST	AL,AL			;016F  84 C0
+	JE	SETVEC			;0171  74 09             0: install vectors
+	INC	AL			;0173  FE C0             FF: install once
+	JNE	PGMGO			;0175  75 1B
+	MOV	BYTE GSX86,=1		;0177  C6 06 02 00 01    then mark as done
+SETVEC:
+	PUSH	DS			;017C  1E
+	XOR	AX,AX			;017D  31 C0             vector table at 0000:0
+	MOV	DS,AX			;017F  8E D8
+	MOV	0x380,BX		;0181  89 1E 80 03       INT E0 offset
+	MOV	0x382,CS		;0185  8C 0E 82 03       INT E0 segment
+	MOV	0x37C,DX		;0189  89 16 7C 03       INT DF offset
+	MOV	0x37E,CS		;018D  8C 0E 7E 03       INT DF segment
+	POP	DS			;0191  1F
+PGMGO:
+	MOV	AX,BASPAG#+3		;0192  A1 03 00          program header: entry segment
+	CS MOV	PGMSEG,AX		;0195  2E A3 10 00       -> PGMSEG
+	CS MOV	WORD PGMOFF,=0		;0199  2E C7 06 0E 00 00 00 entry offset 0
+	CMP	BYTE BASPAG#+5,=1	;01A0  80 3E 05 00 01    flag = 1: 8080 model?
+	JNE	L01AE			;01A5  75 07
+	CS MOV	WORD PGMOFF,=0x100	;01A7  2E C7 06 0E 00 00 01 entry offset 0x100
+L01AE:
+	MOV	ES,BASPAG#+0xF		;01AE  8E 06 0F 00       ES = extra/stack seg of program
+	MOV	DS,BASPAG#+9		;01B2  8E 1E 09 00       DS = data seg of program
+	MOV	AX,ES			;01B6  8C C0             ES=0 -> ES = DS
+	TEST	AX,AX			;01B8  85 C0
+	JNE	L01C0			;01BA  75 04
+	MOV	AX,DS			;01BC  8C D8
+	MOV	ES,AX			;01BE  8E C0
+L01C0:
+	MOV	DX,DS			;01C0  8C DA             DX = DS
+	MOV	CL,=0x33		;01C2  B1 33             C-function 51 Set DMA Base
+	INT	=0xE0			;01C4  CD E0             via INT E0
+	MOV	DX,=0x80		;01C6  BA 80 00          default DMA offset 0x80
+	MOV	CL,=0x1A		;01C9  B1 1A             C-function 26 Set DMA Offset
+	INT	=0xE0			;01CB  CD E0
+	CS CALLFI	PGMOFF		;01CD  2E FF 1E 0E 00    run the program (far call)
+	JMP	WARMST			;01D2  E9 55 FF          back to warm start
+
+;------------------------------------------------------------------------------
+;  WRMINI - common cold/warm re-initialisation.
+;  Clears the user error/abort vectors, T-function 28 (Signal End-of-Print),
+;  C-function 44 (multi-sector count = 1), CLSAQP#, T-function 0 and
+;  C-function 0 (system reset), AUTLOG (automatic log-on), re-selects the
+;  saved drive (C-function 14, DSKSAV) and user (C-function 32, USRSAV),
+;  C-function 58 (free all memory of this process), then tail-jumps to WSRES#
+;  with AL=0x40 (workspace reset (?)).
+;------------------------------------------------------------------------------
+WRMINI:
+	CS MOV	WORD ERROFF,=0		;01D5  2E C7 06 06 00 00 00 clear user error vector
+	CS MOV	WORD ABTOFF,=0		;01DC  2E C7 06 0A 00 00 00 clear user abort vector
+	MOV	CL,=0x1C		;01E3  B1 1C             T-function 28 Signal End-of-Print
+	XOR	AL,AL			;01E5  30 C0
+	CALL	CINTRY			;01E7  E8 5C FE          via CINTRY (T)
+	MOV	DL,=1			;01EA  B2 01             multi-sector count = 1
+	MOV	CL,=0x2C		;01EC  B1 2C             C-function 44
+	CALL	OCNTRY#			;01EE  E8 00 00          C-function 44: Set Multi-Sector Count
+	CALL	CLSAQP#			;01F1  E8 00 00          close all spool queues (?)
+	MOV	CL,=0			;01F4  B1 00             T-function 0 Reset O/S
+	CALL	OTNTRY#			;01F6  E8 00 00          T-function 0: Reset Operating System
+	MOV	CL,=0			;01F9  B1 00             C-function 0 System Reset
+	CALL	OCNTRY#			;01FB  E8 00 00          C-function 0: System Reset
+	CALL	AUTLOG#			;01FE  E8 00 00          automatic log-on
+	MOV	DL,DSKSAV		;0201  8A 16 00 00       DL = saved drive
+	MOV	CL,=0x0E		;0205  B1 0E             C-function 14 Select Disk
+	CALL	OCNTRY#			;0207  E8 00 00          C-function 14: Select Disk
+	MOV	DL,USRSAV		;020A  8A 16 01 00       DL = saved user
+	MOV	CL,=0x20		;020E  B1 20             C-function 32 Get/Set User
+	CALL	OCNTRY#			;0210  E8 00 00          C-function 32: Get/Set User Number
+	MOV	CL,=0x3A		;0213  B1 3A             C-function 58 Free All Memory
+	CALL	OCNTRY#			;0215  E8 00 00          C-function 58: Free All Memory
+	MOV	AL,=0x40		;0218  B0 40             AL = 0x40
+	JMP	WSRES#			;021A  E9 00 00          reset workspace (?)
+
+;------------------------------------------------------------------------------
+;  FILTER - local pre-filter for function calls.
+;  ENTRY: AL = call type (0 T / FF C), CL = function number.  EXIT: AL=0 call
+;  was fully handled here; AL<>0 (0xFF) pass the call on to the kernel.
+;  C-functions: 1,3,10 (input) and direct-I/O DL=0xFD flush buffers first
+;  (FLUSHB); 2,4 (output) and direct-I/O DL<0xFD go to FCOUT (direct console
+;  driver output); 11 and direct-I/O DL=0xFE/0xFF = status poll (FCSTAT); 143
+;  = restart (WARMST).  T-functions: 7 -> SETERR, 8 -> SETABT, 14 -> FTLOG,
+;  28 completes locally when the console is redirected (0x88[SI] bit 0x10). 
+;  All others pass (PASSK clears CONPOL).
+;------------------------------------------------------------------------------
+FILTER:
+	TEST	AL,AL			;021D  84 C0             test call type
+	MOV	AL,CL			;021F  88 C8             AL = function number
+	JNE	FCFN			;0221  75 03
+	JMP	FTFN			;0223  E9 B1 00          T-functions: FTFN
+FCFN:
+	DEC	AL			;0226  FE C8             C-fn 1 Console Input
+	JE	FFLUSH			;0228  74 56
+	DEC	AL			;022A  FE C8             C-fn 2 Console Output
+	JE	FCOUT			;022C  74 58
+	DEC	AL			;022E  FE C8             C-fn 3 Raw Console Input
+	JE	FFLUSH			;0230  74 4E
+	DEC	AL			;0232  FE C8             C-fn 4 Raw Console Output
+	JE	FCOUT			;0234  74 50
+	CMP	AL,=2			;0236  3C 02             C-fn 6 Direct Console I/O
+	JE	FDIRIO			;0238  74 17
+	SUB	AL,=6			;023A  2C 06             C-fn 10 Read Console Buffer
+	JE	FFLUSH			;023C  74 42
+	DEC	AL			;023E  FE C8             C-fn 11 Get Console Status
+	JE	FCSTAT			;0240  74 17
+	CMP	AL,=0x84		;0242  3C 84             C-fn 143 Terminate
+	JNE	PASSK			;0244  75 03
+	JMP	WARMST			;0246  E9 E1 FE
+PASSK:
+	CS MOV	BYTE CONPOL,=0		;0249  2E C6 06 12 00 00 other: clear poll count
+	JMPS	PASSFF			;024F  EB 32
+FDIRIO:
+	MOV	AL,DL			;0251  88 D0             DL = I/O mode
+	CMP	AL,=0xFD		;0253  3C FD             FD = input wait
+	JE	FFLUSH			;0255  74 29
+	JB	FCOUT			;0257  72 2D             < FD = output char
+
+;------------------------------------------------------------------------------
+;  FCSTAT - console status poll fast path: count polls in CONPOL; after 32
+;  consecutive polls flush the print/buffer caches once (FLUSHB, sets 0x20). 
+;  Then reads the driver status (CONST): AL<>0 -> forward to the kernel to
+;  fetch the char, AL=0 -> answered locally (no char).
+;  NOTES: this makes idle programs polling the console release buffered
+;  output/disk blocks.
+;------------------------------------------------------------------------------
+FCSTAT:
+	CS TEST	BYTE CONPOL,=0x20	;0259  2E F6 06 12 00 20 first poll since last flush?
+	JNE	FCST2			;025F  75 10
+	CS INC	BYTE CONPOL		;0261  2E FE 06 12 00    count the poll
+	CS TEST	BYTE CONPOL,=0x20	;0266  2E F6 06 12 00 20 32 idle polls reached?
+	JE	FCST2			;026C  74 03
+	CALL	FLUSHB			;026E  E8 E8 00          flush buffers once
+FCST2:
+	PUSH	CX			;0271  51
+	PUSH	DX			;0272  52
+	PUSH	DS			;0273  1E
+	PUSH	SI			;0274  56
+	CALL	GETCTX			;0275  E8 46 01
+	CALL	CONST#			;0278  E8 00 00          raw console status
+	POP	SI			;027B  5E
+	POP	DS			;027C  1F
+	POP	DX			;027D  5A
+	POP	CX			;027E  59
+	RET				;027F  C3
+FFLUSH:
+	CALL	FLUSHB			;0280  E8 D6 00          flush before waiting for input
+PASSFF:
+	MOV	AL,=0xFF		;0283  B0 FF             AL = FF: pass to kernel
+	RET				;0285  C3
+
+;------------------------------------------------------------------------------
+;  FCOUT - console output fast path.  If the console is redirected (0x88[SI]
+;  bit 0x10) or CL=DL=9 (tab expansion needed) pass to the kernel.  If a
+;  character is waiting and equals ATNCHR pass to the kernel (attention). 
+;  Otherwise send the char in CL straight to the console driver with XFRCD
+;  (DL=0x0A) and keep COLCNT updated (CR -> 0, printable -> +1); returns
+;  locally completed on success.
+;------------------------------------------------------------------------------
+FCOUT:
+	PUSH	DS			;0286  1E                save context
+	PUSH	SI			;0287  56
+	CALL	GETCTX			;0288  E8 33 01          SI = process area
+	TEST	BYTE 0x88[SI],=0x10	;028B  F6 84 88 00 10    console redirected?
+	JNE	FCOPAS			;0290  75 28
+	CMP	DL,=9			;0292  80 FA 09          DL = 9 (tab)?
+	JE	FCOPAS			;0295  74 23
+	PUSH	CX			;0297  51
+	PUSH	DX			;0298  52
+	CALL	CONST#			;0299  E8 00 00          char waiting?
+	MOV	BL,CL			;029C  88 CB             BL = char to print
+	POP	DX			;029E  5A
+	POP	CX			;029F  59
+	TEST	AL,AL			;02A0  84 C0
+	JE	L02AB			;02A2  74 07
+	MOV	AL,ATNCHR#		;02A4  A0 00 00          attention char (patch point)
+	CMP	AL,BL			;02A7  38 D8             attention typed: let kernel handle
+	JE	FCOPAS			;02A9  74 0F
+L02AB:
+	PUSH	CX			;02AB  51
+	PUSH	DX			;02AC  52
+	MOV	CL,DL			;02AD  88 D1             CL = char
+	MOV	DL,=0x0A		;02AF  B2 0A             DL = driver function 10 (?)
+	CALL	XFRCD#			;02B1  E8 00 00          direct driver call
+	POP	DX			;02B4  5A
+	POP	CX			;02B5  59
+	TEST	AL,AL			;02B6  84 C0             AL = 0 -> not handled
+	JNE	FCODIR			;02B8  75 05
+FCOPAS:
+	POP	SI			;02BA  5E
+	POP	DS			;02BB  1F
+	JMP	PASSK			;02BC  E9 8A FF
+FCODIR:
+	MOV	BX,&COLCNT#		;02BF  BB 00 00          BX = &column counter
+	CMP	DL,=0x20		;02C2  80 FA 20          printable?
+	JAE	COLINC			;02C5  73 0A
+	CMP	DL,=0x0D		;02C7  80 FA 0D          CR?
+	JNE	COLEND			;02CA  75 07
+	MOV	BYTE [BX],=0		;02CC  C6 07 00          CR resets column
+	JMPS	COLEND			;02CF  EB 02
+COLINC:
+	INC	BYTE [BX]		;02D1  FE 07             column + 1
+COLEND:
+	POP	SI			;02D3  5E
+	POP	DS			;02D4  1F
+	JMPS	LOCOK			;02D5  EB 7B             AL = 0: done locally
+FTFN:
+	SUB	AL,=7			;02D7  2C 07             T-fn: AL = CL - 7
+	JE	SETERR			;02D9  74 61             T-fn 7 Set Error Address
+	DEC	AL			;02DB  FE C8
+	JE	SETABT			;02DD  74 69             T-fn 8 Set Abort Address
+	CMP	AL,=6			;02DF  3C 06             T-fn 14 Log-On/Log-Off
+	JE	FTLOG			;02E1  74 15
+	CMP	AL,=0x14		;02E3  3C 14             T-fn 28 Signal End-of-Print
+	JNE	FTPASS			;02E5  75 0E
+	PUSH	DS			;02E7  1E
+	PUSH	SI			;02E8  56
+	CALL	GETCTX			;02E9  E8 D2 00
+	TEST	BYTE 0x88[SI],=0x10	;02EC  F6 84 88 00 10    console redirected?
+	POP	SI			;02F1  5E
+	POP	DS			;02F2  1F
+	JNE	LOCOK			;02F3  75 5D
+FTPASS:
+	JMP	PASSK			;02F5  E9 51 FF
+
+;------------------------------------------------------------------------------
+;  FTLOG - T-function 14 (Log-On/Log-Off) intercept: perform the kernel call
+;  (OTNTRY), and on success mirror the new user (low 5 bits) into USRSAV and
+;  new drive (low 4 bits) into DSKSAV so a warm start restores them.  DL=0xFF
+;  (log off) restores USRSAV from LOGUSR and DSKSAV from the system disk.
+;------------------------------------------------------------------------------
+FTLOG:
+	PUSH	DS			;02F8  1E                user/drive in DL/DH
+	PUSH	SI			;02F9  56
+	CALL	GETCTX			;02FA  E8 C1 00
+	PUSH	DX			;02FD  52
+	CALL	OTNTRY#			;02FE  E8 00 00          do the log-on
+	POP	DX			;0301  5A
+	TEST	AL,AL			;0302  84 C0             failed?
+	JNE	LOGEND			;0304  75 1C
+	MOV	AL,DL			;0306  88 D0
+	INC	AL			;0308  FE C0             DL = FF: log-off form
+	JE	LOGOFF			;030A  74 1F
+	MOV	AL,DL			;030C  88 D0
+	AND	AL,=0x1F		;030E  24 1F             user 0..31
+	MOV	USRSAV,AL		;0310  A2 01 00          save for warm start
+	MOV	AL,DH			;0313  88 F0             DH = drive
+	INC	AL			;0315  FE C0             DH = FF: keep drive
+	JE	LOGEND			;0317  74 09
+	DEC	AL			;0319  FE C8
+LOGDRV:
+	AND	AL,=0x0F		;031B  24 0F             drive 0..15
+LOGSET:
+	MOV	DSKSAV,AL		;031D  A2 00 00          remember default drive
+	XOR	AL,AL			;0320  30 C0
+LOGEND:
+	POP	SI			;0322  5E                restore regs
+	POP	DS			;0323  1F
+	TEST	AL,AL			;0324  84 C0
+	JE	LOCOK			;0326  74 2A
+	JMP	PASSK			;0328  E9 1E FF
+LOGOFF:
+	MOV	AL,LOGUSR#		;032B  A0 00 00          log-off: user from LOGUSR
+	MOV	USRSAV,AL		;032E  A2 01 00
+	MOV	AL,DH			;0331  88 F0
+	CMP	AL,=0xFF		;0333  3C FF             drive FF?
+	JNE	LOGDRV			;0335  75 E4
+	MOV	AL,SYSDSK#		;0337  A0 00 00          -> system disk
+	JMPS	LOGSET			;033A  EB E1
+SETERR:
+	CS MOV	ERROFF,DX		;033C  2E 89 16 06 00    user error address (offset)
+	CS MOV	ERRSEG,BX		;0341  2E 89 1E 08 00    user error address (segment)
+	JMPS	LOCOK			;0346  EB 0A
+SETABT:
+	CS MOV	ABTOFF,DX		;0348  2E 89 16 0A 00    user abort address (offset)
+	CS MOV	ABTSEG,BX		;034D  2E 89 1E 0C 00    user abort address (segment)
+LOCOK:
+	XOR	AL,AL			;0352  30 C0             AL = 0: handled
+	CS MOV	CONPOL,AL		;0354  2E A2 12 00       clear poll state
+	RET				;0358  C3
+
+;------------------------------------------------------------------------------
+;  FLUSHB - flush deferred output before waiting on the console: T-function
+;  31 Flush List Buffer; if no do-file (CKDOST) and the buffer manager state
+;  requires (CKBMST) call CIRES with AL=0x40 (flush/free buffers (?)); sets
+;  CONPOL=0x20.  Preserves CX,DX,DS,SI.
+;------------------------------------------------------------------------------
+FLUSHB:
+	PUSH	CX			;0359  51
+	PUSH	DX			;035A  52
+	PUSH	DS			;035B  1E
+	PUSH	SI			;035C  56
+	CALL	GETCTX			;035D  E8 5E 00          SI = process area
+	MOV	CL,=0x1F		;0360  B1 1F             T-function 31 Flush List Buffer
+	CALL	OTNTRY#			;0362  E8 00 00          T-function 31: Flush List Buffer
+	CALL	CKDOST#			;0365  E8 00 00          do-file active?
+	JNE	FLDONE			;0368  75 0A
+	CALL	CKBMST#			;036A  E8 00 00          buffer manager busy?
+	JE	FLDONE			;036D  74 05
+	MOV	AL,=0x40		;036F  B0 40             flush/free cached buffers
+	CALL	CIRES#			;0371  E8 00 00          buffer/cache reset service (driver/patch hook (?)) AL=0x40
+FLDONE:
+	CS MOV	BYTE CONPOL,=0x20	;0374  2E C6 06 12 00 20 mark flushed
+	POP	SI			;037A  5E
+	POP	DS			;037B  1F
+	POP	DX			;037C  5A
+	POP	CX			;037D  59
+	RET				;037E  C3
+
+;------------------------------------------------------------------------------
+;  ERRHDL - kernel error-address handler installed by COLDST (T-function 7):
+;  if the user has set an error vector (ERROFF) call it far, else jump to
+;  LCLDES (disk error report/Retry-Ignore-Abort).
+;------------------------------------------------------------------------------
+ERRHDL:
+	CS MOV	AX,ERROFF		;037F  2E A1 06 00       user error vector set?
+	TEST	AX,AX			;0383  85 C0
+	JNE	ERRUSR			;0385  75 03
+	JMP	LCLDES#			;0387  E9 00 00          no: default disk error report
+ERRUSR:
+	CS CALLFI	ERROFF		;038A  2E FF 1E 06 00    call user error routine
+	RET				;038F  C3
+
+;------------------------------------------------------------------------------
+;  ABTHDL - kernel abort-address handler installed by COLDST (T-function 8):
+;  with no user abort vector: reset stack, CLRCDC and WARMST; otherwise
+;  restore the user's SS:SP, AX=-1, far-call the user abort routine and IRET.
+;------------------------------------------------------------------------------
+ABTHDL:
+	CS MOV	AX,ABTOFF		;0390  2E A1 0A 00       user abort vector set?
+	TEST	AX,AX			;0394  85 C0
+	JNE	ABTUSR			;0396  75 13
+	CS MOV	SS,SYSDAT#		;0398  2E 8E 16 00 00    reset stack
+	CS MOV	SP,SYSSP		;039D  2E 8B 26 00 00
+	CALL	GETCTX			;03A2  E8 19 00          SI = process area
+	CALL	CLRCDC			;03A5  E8 1F 00          cancel do-file/command line
+	JMP	WARMST			;03A8  E9 7F FD          restart
+ABTUSR:
+	CS MOV	SS,USRSS		;03AB  2E 8E 16 02 00    restore user stack
+	CS MOV	SP,USRSP		;03B0  2E 8B 26 04 00
+	MOV	AX,=-1			;03B5  B8 FF FF          AX = -1 (abort code)
+	CS CALLFI	ABTOFF		;03B8  2E FF 1E 0A 00    call user abort routine
+	IRET				;03BD  CF
+
+;------------------------------------------------------------------------------
+;  GETCTX - GETSDS then SI = GETWSB (current process area).  Used by every
+;  path that may run on the caller's context.
+;------------------------------------------------------------------------------
+GETCTX:
+	CALL	GETSDS#			;03BE  E8 00 00          DS = system data segment
+	CALL	GETWSB#			;03C1  E8 00 00          AX = current process area
+	MOV	SI,AX			;03C4  89 C6
+	RET				;03C6  C3
+
+;------------------------------------------------------------------------------
+;  CLRCDC - cancel do-file (T-function 16, DX=0) and pending command line
+;  (T-function 18, DX=0).  CALLED BY: CMDINT error exit, LCLUSR.
+;------------------------------------------------------------------------------
+CLRCDC::
+	MOV	DX,=0			;03C7  BA 00 00          DX = 0: cancel
+	MOV	CL,=0x10		;03CA  B1 10             T-function 16 Activate Do-File
+	CALL	OTNTRY#			;03CC  E8 00 00          T-function 16: Activate Do-File
+	MOV	DX,=0			;03CF  BA 00 00          DX = 0: cancel
+	MOV	CL,=0x12		;03D2  B1 12             T-function 18 Send Command Line
+	JMP	OTNTRY#			;03D4  E9 00 00          T-function 18: Send Command Line
+
+;------------------------------------------------------------------------------
+;  PRNUM - print BX as decimal, leading zeros suppressed (5 digits max) using
+;  C-function 2.  CH = 'digit printed' flag; PRDIG/PRDIV divide by
+;  10000,1000,100,10,1.
+;------------------------------------------------------------------------------
+PRNUM:
+	MOV	CH,=0			;03D7  B5 00             no digit printed yet
+	MOV	DX,=0x2710		;03D9  BA 10 27          10000
+	CALL	PRDIG			;03DC  E8 17 00
+	MOV	DX,=0x3E8		;03DF  BA E8 03          1000
+	CALL	PRDIG			;03E2  E8 11 00
+	MOV	DX,=0x64		;03E5  BA 64 00          100
+	CALL	PRDIG			;03E8  E8 0B 00
+	MOV	DX,=0xA			;03EB  BA 0A 00          10
+	CALL	PRDIG			;03EE  E8 05 00
+	INC	CH			;03F1  FE C5
+	MOV	DX,=1			;03F3  BA 01 00          1
+PRDIG:
+	MOV	CL,=0xFF		;03F6  B1 FF             CL = quotient
+PRDIV:
+	INC	CL			;03F8  FE C1
+	SUB	BX,DX			;03FA  29 D3             BX -= divisor
+	JAE	PRDIV			;03FC  73 FA
+	ADD	BX,DX			;03FE  01 D3             undo last subtract
+	TEST	CL,CL			;0400  84 C9
+	JNE	PRCHR			;0402  75 04             leading zero?
+	TEST	CH,CH			;0404  84 ED
+	JE	PRRET			;0406  74 10
+PRCHR:
+	ADD	CL,=0x30		;0408  80 C1 30          -> ASCII digit
+	PUSH	CX			;040B  51
+	PUSH	BX			;040C  53
+	MOV	DL,CL			;040D  88 CA
+	MOV	CL,=2			;040F  B1 02
+	CALL	OCNTRY#			;0411  E8 00 00          C-function 2 Console Output
+	POP	BX			;0414  5B
+	POP	CX			;0415  59
+	INC	CH			;0416  FE C5
+PRRET:
+	RET				;0418  C3
+
+;------------------------------------------------------------------------------
+;  PRSTR - C-function 9 (Print String) of DX with the current delimiter
+;  ('$').
+;------------------------------------------------------------------------------
+PRSTR:
+	MOV	CL,=9			;0419  B1 09             C-function 9 Print String
+	JMP	OCNTRY#			;041B  E9 00 00          C-function 9: Print String
+
+	END

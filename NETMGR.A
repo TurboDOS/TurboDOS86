@@ -1,0 +1,746 @@
+;==============================================================================
+;  MODULE NETMGR - Network message manager
+;------------------------------------------------------------------------------
+;  Low level network message layer for TurboDOS master/slave nets. It owns
+;  the circuit receive processes (one per circuit listed in CKTAST), the
+;  pools of message buffers and 'mailboxes', message routing to the circuit
+;  drivers CKTDRx (with explicit forwarding via FWDTBL), delivery of incoming
+;  requests to the service manager (SVCMGR in NETSVC), delivery of replies to
+;  the process that sent the request, and notification of crashed remote
+;  processors.
+;  Message buffer (0xBC = 188 bytes, from ALLOC): +0..3 linkage (2 words,
+;  used on the free list or mailbox message list), +4 MSGLEN (max 0xB8), +5
+;  MSGDID word destination addr (high byte = circuit number), +7 MSGPID
+;  sender process id (0xFF = special: dummy/crash message), +8 MSGSID word
+;  source addr, +0xA MSGOID word originator, +0xC MSGOPR, +0xD MSGLVL, +0xE
+;  MSGFCD flags (bit 2 'continuation follows', bit 7 reply), +0xF body (7
+;  register bytes, user#/flags, 37 FCB, 128 record) (Impl. Guide p5-10).
+;  Mailbox ('reply packet', 0x17 = 23 bytes, patch point NMBRPS/MAXRPS),
+;  inferred from code: +0..3 list linkage on the request list RQLST or reply
+;  list RPLST, +4..7 linkage used while the mailbox sits on the new-request
+;  message node REQNOD (so the node address is mailbox+4), +8 word key1, +0xA
+;  byte key2 (process id), +0xB word key3, +0xD message node (5 words:
+;  semaphore +0xD count, +0xF/+0x11 waiters list, +0x13/+0x15 message list
+;  head) on which message buffers belonging to the conversation are queued by
+;  SNDMSG. Request mailboxes are keyed (source addr, pid) = (key1,key2), key3
+;  = dest addr; reply mailboxes are keyed (local addr = DID of reply, pid),
+;  key3 = replier addr. A mailbox is freed when the last message
+;  (continuation bit clear) is received.
+;  Data: FRMBUF/FRMBOX free lists, REQNOD (message node of new request
+;  mailboxes, waited on by RCVREQ), RQLST/RPLST lists of active request/reply
+;  mailboxes, KEY1/KEY3/KEY2 scratch for L0297. NMBMBS and NMBRPS are patch
+;  points (buffers/packets pre-allocated by NETNIT) but are also incremented
+;  at run time by every additional allocation; MAXMBS/MAXRPS bound the totals
+;  (0 = unlimited).
+;  Circuit process (one per circuit, created by NETNIT, started at CKPROC
+;  with DI = circuit index * 4): loop { allocate buffer; driver CL=0 receive
+;  on the circuit; on failure (AL<>0) report crashed processor; else if reply
+;  (MSGFCD bit 7): deliver to reply mailbox (RPLYIN); if request: deliver via
+;  SVCMGR mailbox (REQIN) }.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0356 bytes, Data# 0x0023 bytes
+;
+;  PUBLIC SYMBOLS
+;    NETNIT   Code+0000  Initialisation (from SYSNIT): create one circuit
+;                           receive process per NMBCKT circuit, preallocate
+;                           NMBMBS message buffers and NMBRPS mailboxes
+;    RCVREQ   Code+0071  Wait for the next new request; returns AL=0,
+;                           BX=&message buffer, DX=&mailbox; AL=0xFF if the
+;                           sender crashed (SVCMGR loop in NETSVC)
+;    RCVREP   Code+007C  Wait for a reply: BX=local source net addr,
+;                           DX=remote dest addr, CL=process id; returns as
+;                           RRRMSG (BX=&reply buffer, DX=&mailbox, AL=0 / 0xFF
+;                           if remote crashed)
+;    RRRMSG   Code+00AB  BX=&mailbox: receive next message for that
+;                           conversation (blocks); AL=0 BX=&message DX=&mailbox,
+;                           or AL=0xFF if the peer crashed; frees the mailbox
+;                           after the last message
+;    SNDREQ   Code+0187  DX=&message buffer: mark as request (MSGFCD bit 7
+;                           clear) and send via the circuit driver; AL=0 ok,
+;                           0xFF circuit/destination failure
+;    SNDREP   Code+0191  DX=&message buffer: mark as reply (MSGFCD bit 7 set)
+;                           and send; AL=0 ok, 0xFF failure
+;    XCHGSD   Code+02C6  DI=&message: swap MSGDID and MSGSID (turn a request
+;                           into a reply addressed back to the sender)
+;    ALOCMB   Code+02D5  Allocate a message buffer: BX=&buffer (0xBC bytes),
+;                           AL=0; waits (DELAY 0) when MAXMBS reached or memory
+;                           short
+;    DEALMB   Code+0309  DX=&buffer: return a message buffer to the free list
+;    NMBMBS   Data+001F  patch point / counter: message buffers preallocated
+;                           at cold start (incremented per extra buffer
+;                           allocated)
+;    NMBRPS   Data+0020  patch point / counter: reply packets (mailboxes)
+;                           preallocated at cold start
+;    MAXMBS   Data+0021  patch point: max message buffers (0 = memory
+;                           limited)
+;    MAXRPS   Data+0022  patch point: max mailboxes (0 = memory limited)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    CKTAST#  NETTBL circuit assignment table (4 bytes per circuit:
+;              WORD net addr, WORD driver entry)
+;    CRPROC#  Create process: DX=&entrypoint, BX=&workspace (-> DI in
+;              new process); SI=process area, SP=stack
+;    DELAY#   Delay process: BX=ticks (0 = courtesy dispatch)
+;    FWDTBL#  NETTBL forwarding table: pairs (foreign circuit,
+;              domestic circuit) terminated by 0xFF
+;    LNKBEG#  Link node at BEGINNING of list: BX=&list head, DX=&node
+;    NMBCKT#  NETTBL byte: number of circuits
+;    RCVMSG#  Receive inter-process message: BX=&message node ->
+;              BX=&message (waits if none)
+;    SETDDF#  Make process BX non-preemptible (DSPCHR)
+;    SNDMSG#  Send inter-process message: BX=&message node,
+;              DX=&message segment (first 2 words = link)
+;    SVCMGR#  NETSVC network service manager process entry (checked
+;              with TSTUND; if undefined requests are answered with an
+;              error)
+;    TSTUND#  ZF=1 if BX is an undefined external (driver not linked)
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;==============================================================================
+	MODULE	"NETMGR"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  FRMBUF - list head of free message buffers (2 words)
+;------------------------------------------------------------------------------
+FRMBUF:
+	WORD	FRMBUF,FRMBUF		;0000
+
+;------------------------------------------------------------------------------
+;  FRMBOX - list head of free mailboxes / reply packets (2 words)
+;------------------------------------------------------------------------------
+FRMBOX:
+	WORD	FRMBOX,FRMBOX		;0004
+
+;------------------------------------------------------------------------------
+;  REQNOD - message node (5 words at 0x8..0x11): queue of mailboxes carrying
+;  NEW requests, received by RCVREQ
+;------------------------------------------------------------------------------
+REQNOD:
+	WORD	0			;0008  REQNOD: semaphore count
+REQSEM:
+	WORD	REQSEM,REQSEM		;000A  semaphore waiters list (empty)
+REQMSL:
+	WORD	REQMSL,REQMSL		;000E  message list (empty)
+
+;------------------------------------------------------------------------------
+;  RQLST - list head of active request mailboxes
+;------------------------------------------------------------------------------
+RQLST:
+	WORD	RQLST,RQLST		;0012  RQLST empty
+
+;------------------------------------------------------------------------------
+;  RPLST - list head of active reply mailboxes (callers waiting for replies)
+;------------------------------------------------------------------------------
+RPLST:
+	WORD	RPLST,RPLST		;0016  RPLST empty
+
+;------------------------------------------------------------------------------
+;  KEY1/KEY3/KEY2 - scratch: key1 word, key3 word, key2 (pid) byte for the
+;  mailbox being created (SETKEY/NEWMBX)
+;------------------------------------------------------------------------------
+KEY1:
+	WORD	0			;001A  KEY1 scratch
+KEY3:
+	WORD	0			;001C  KEY3 scratch
+KEY2:
+	BYTE	0			;001E KEY2 (pid) scratch
+NMBMBS::
+	BYTE	0			;001F NMBMBS
+NMBRPS::
+	BYTE	0			;0020 NMBRPS
+MAXMBS::
+	BYTE	0			;0021 MAXMBS
+MAXRPS::
+	BYTE	0			;0022 MAXRPS
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  NETNIT - network manager initialisation
+;  For circuit n = NMBCKT-1..0: CRPROC (entry CKPROC, workspace = circuit
+;  index) then SETDDF. Then preallocates NMBMBS buffers (0xBC bytes) onto
+;  FRMBUF via DEALMB and NMBRPS mailboxes (0x17 bytes) onto FRMBOX.
+;  CALLER: SYSNIT. Destroys most registers.
+;------------------------------------------------------------------------------
+NETNIT::
+	MOV	BL,NMBCKT#		;0000  8A 1E 00 00       BL = number of circuits
+	TEST	BL,BL			;0004  84 DB
+	JE	NITRET			;0006  74 45             none: nothing to do
+L0008:
+	DEC	BL			;0008  FE CB             circuit index n-1..0
+	PUSH	BX			;000A  53
+	MOV	BH,=0			;000B  B7 00             BX = circuit index (workspace)
+	MOV	DX,&CKPROC		;000D  BA 4E 00          entry of circuit process
+	CALL	CRPROC#			;0010  E8 00 00          Create process: DX=&entrypoint, BX=&workspace (-> DI in new process); SI=process area, SP=stack
+	CALL	SETDDF#			;0013  E8 00 00          process runs non-preemptibly
+	POP	BX			;0016  5B
+	TEST	BL,BL			;0017  84 DB
+	JNE	L0008			;0019  75 ED
+	MOV	CL,NMBMBS		;001B  8A 0E 1F 00       CL = buffers to preallocate
+	TEST	CL,CL			;001F  84 C9
+	JE	L0034			;0021  74 11
+	MOV	CH,=0			;0023  B5 00
+L0025:
+	PUSH	CX			;0025  51
+	MOV	BX,=0xBC		;0026  BB BC 00          message buffer size 188
+	CALL	ALLOC#			;0029  E8 00 00          allocate
+	MOV	DX,BX			;002C  89 DA             DX = buffer
+	CALL	DEALMB			;002E  E8 D8 02          put on free list
+	POP	CX			;0031  59
+	LOOP	L0025			;0032  E2 F1
+L0034:
+	MOV	CL,NMBRPS		;0034  8A 0E 20 00       CL = mailboxes to preallocate
+	TEST	CL,CL			;0038  84 C9
+	JE	NITRET			;003A  74 11
+	MOV	CH,=0			;003C  B5 00
+L003E:
+	PUSH	CX			;003E  51
+	MOV	BX,=0x17		;003F  BB 17 00          mailbox size 23
+	CALL	ALLOC#			;0042  E8 00 00          Allocate memory segment: BX=size(bytes) -> BX=&segment (length word precedes it), AL=0 ok / <>0 no memory; segment not zeroed
+	MOV	DX,BX			;0045  89 DA
+	CALL	DEALRP			;0047  E8 F9 02          put on free-mailbox list
+	POP	CX			;004A  59
+	LOOP	L003E			;004B  E2 F1
+NITRET:
+	RET				;004D  C3
+
+;------------------------------------------------------------------------------
+;  CKPROC - circuit receive process (one per circuit)
+;  DI = circuit index (workspace); DI*4 indexes CKTAST; CH = circuit number
+;  (high byte of the network address). Loop forever: RCVBUF a message, then
+;  REQIN (MSGFCD bit 7 clear) or RPLYIN (reply).
+;------------------------------------------------------------------------------
+CKPROC:
+	SHL	DI,=1			;004E  D1 E7             DI = circuit*4 (CKTAST entry offset)
+	SHL	DI,=1			;0050  D1 E7
+	PUSH	DI			;0052  57
+CKLOOP:
+	POP	AX			;0053  58
+	PUSH	AX			;0054  50
+	MOV	BX,&CKTAST#+1		;0055  BB 01 00          BX = &CKTAST[n].addr high byte
+	ADD	BX,AX			;0058  01 C3
+	MOV	CH,[BX]			;005A  8A 2F             CH = circuit number
+	CALL	RCVBUF			;005C  E8 75 01          receive a message
+	MOV	DX,BX			;005F  89 DA             DX = message
+	TEST	BYTE 0xE[BX],=0x80	;0061  F6 47 0E 80       MSGFCD bit 7 = reply?
+	JNE	RPLYIN0			;0065  75 05
+	CALL	REQIN			;0067  E8 6E 00          request: REQIN
+	JMPS	CKLOOP			;006A  EB E7
+RPLYIN0:
+	CALL	RPLYIN			;006C  E8 C5 00          reply: RPLYIN
+	JMPS	CKLOOP			;006F  EB E2
+
+;------------------------------------------------------------------------------
+;  RCVREQ - receive next new request
+;  Waits on REQNOD; message = mailbox+4, so BX-4 = &mailbox, then continues
+;  in RRRMSG to fetch the first message of that mailbox. EXIT as RRRMSG.
+;  CALLER: SVCMGR (NETSVC).
+;------------------------------------------------------------------------------
+RCVREQ::
+	MOV	BX,&REQNOD		;0071  BB 08 00          BX = REQNOD
+	CALL	RCVMSG#			;0074  E8 00 00          wait for next new request mailbox
+	SUB	BX,=4			;0077  83 EB 04          BX = &mailbox (node is mailbox+4)
+	JMPS	RRRMSG			;007A  EB 2F
+
+;------------------------------------------------------------------------------
+;  RCVREP - receive reply for a request
+;  ENTRY: BX=local addr (key1), DX=remote addr (key3), CL=pid (key2). Finds a
+;  reply mailbox with (key1,key2) on RPLST or creates one (NEWMBX) and links
+;  it, then RRRMSG. CALLER: NETSVC.
+;------------------------------------------------------------------------------
+RCVREP::
+	CALL	SETKEY			;007C  E8 0B 02          save keys BX,DX,CL
+	MOV	BX,RPLST		;007F  8B 1E 16 00       scan reply mailbox list
+L0083:
+	CMP	BX,&RPLST		;0083  81 FB 16 00
+	JE	RPNEW			;0087  74 15
+	MOV	AX,KEY1			;0089  A1 1A 00          key1 equal?
+	CMP	AX,8[BX]		;008C  3B 47 08
+	JNE	RPNEXT			;008F  75 08
+	MOV	AL,KEY2			;0091  A0 1E 00          key2 (pid) equal?
+	CMP	AL,0xA[BX]		;0094  3A 47 0A
+	JE	RRRMSG			;0097  74 12
+RPNEXT:
+	MOV	BX,[BX]			;0099  8B 1F             next mailbox
+	JMPS	L0083			;009B  EB E6
+	RET				;009D  C3
+RPNEW:
+	CALL	NEWMBX			;009E  E8 F6 01          not found: create
+	PUSH	BX			;00A1  53
+	MOV	DX,BX			;00A2  89 DA
+	MOV	BX,&RPLST		;00A4  BB 16 00
+	CALL	LNKBEG#			;00A7  E8 00 00          link new mailbox at front of RPLST
+	POP	BX			;00AA  5B
+
+;------------------------------------------------------------------------------
+;  RRRMSG - receive next message of a mailbox
+;  ENTRY: BX=&mailbox. Waits on mailbox node +0xD. If the received 'message'
+;  is the mailbox itself the peer crashed: mailbox freed, AL=0xFF. Otherwise
+;  if MSGFCD bit 2 (continuation) is clear the mailbox is unlinked and
+;  returned to FRMBOX. EXIT: AL=0, BX=&message, DX=&mailbox.
+;------------------------------------------------------------------------------
+RRRMSG::
+	PUSH	BX			;00AB  53                save mailbox
+	LEA	BX,0xD[BX]		;00AC  8D 5F 0D          BX = &mailbox message node
+	CALL	RCVMSG#			;00AF  E8 00 00          wait for next message of the conversation
+	MOV	DX,BX			;00B2  89 DA             DX = message
+	POP	BX			;00B4  5B                BX = mailbox
+	CMP	BX,DX			;00B5  39 D3             message == mailbox: peer crashed
+	JE	RRCRSH			;00B7  74 19
+	XCHG	BX,DX			;00B9  87 DA
+	TEST	BYTE 0xE[BX],=4		;00BB  F6 47 0E 04       MSGFCD bit 2 (continuation follows)?
+	XCHG	BX,DX			;00BF  87 DA
+	JNE	L00CD			;00C1  75 0A             more follows: keep mailbox
+	PUSH	DX			;00C3  52
+	PUSH	BX			;00C4  53
+	CALL	UNLINK#			;00C5  E8 00 00          last message: unlink mailbox
+	CALL	DEALRP			;00C8  E8 78 02          return it to the free list
+	POP	BX			;00CB  5B
+	POP	DX			;00CC  5A
+L00CD:
+	XCHG	BX,DX			;00CD  87 DA             BX = message, DX = mailbox
+	XOR	AL,AL			;00CF  30 C0             AL=0 ok
+	RET				;00D1  C3
+RRCRSH:
+	CALL	DEALRP			;00D2  E8 6E 02          free the mailbox
+	MOV	AL,=0xFF		;00D5  B0 FF             AL=-1 crashed
+	RET				;00D7  C3
+
+;------------------------------------------------------------------------------
+;  REQIN - an incoming request message has arrived (DX=&buffer)
+;  If SVCMGR is not linked (TSTUND) -> NOSVC: swap addresses, clear
+;  continuation bit, set body byte 0xF=0xFF and send it back as reply. Else
+;  find request mailbox on RQLST with (MSGSID,MSGPID)=(key1,key2) and queue
+;  the message there (MBXSND); if none, MKMBX a new one, put on RQLST, queue
+;  message in it, and queue the mailbox on REQNOD for RCVREQ.
+;------------------------------------------------------------------------------
+REQIN:
+	MOV	BX,&SVCMGR#		;00D8  BB 00 00          service manager linked?
+	CALL	TSTUND#			;00DB  E8 00 00          ZF=1 if BX is an undefined external (driver not linked)
+	JE	NOSVC			;00DE  74 41             no: bounce with error
+	MOV	BX,RQLST		;00E0  8B 1E 12 00       scan request mailboxes
+L00E4:
+	CMP	BX,&RQLST		;00E4  81 FB 12 00
+	JE	RQNEW			;00E8  74 18
+	PUSH	DI			;00EA  57
+	MOV	DI,DX			;00EB  89 D7
+	MOV	AX,8[DI]		;00ED  8B 45 08          compare MSGSID with key1
+	CMP	AX,8[BX]		;00F0  3B 47 08
+	JNE	L00FB			;00F3  75 06
+	MOV	AL,7[DI]		;00F5  8A 45 07          compare MSGPID with key2
+	CMP	AL,0xA[BX]		;00F8  3A 47 0A
+L00FB:
+	POP	DI			;00FB  5F
+	JE	MBXSND			;00FC  74 69
+	MOV	BX,[BX]			;00FE  8B 1F             next mailbox
+	JMPS	L00E4			;0100  EB E2
+RQNEW:
+	MOV	CH,=0			;0102  B5 00             not found: new request mailbox, CH=0
+	CALL	MKMBX			;0104  E8 66 00          build mailbox for message DX
+	PUSH	DX			;0107  52
+	PUSH	BX			;0108  53
+	MOV	DX,BX			;0109  89 DA
+	MOV	BX,&RQLST		;010B  BB 12 00          link at front of RQLST
+	CALL	LNKBEG#			;010E  E8 00 00          Link node at BEGINNING of list: BX=&list head, DX=&node
+	POP	BX			;0111  5B
+	POP	DX			;0112  5A
+	PUSH	BX			;0113  53
+	CALL	MBXSND			;0114  E8 50 00          queue message in mailbox
+	POP	DX			;0117  5A                DX = mailbox
+	ADD	DX,=4			;0118  83 C2 04          mailbox+4 is the queue linkage
+	MOV	BX,&REQNOD		;011B  BB 08 00          announce on REQNOD
+	JMP	SNDMSG#			;011E  E9 00 00          wakes RCVREQ
+NOSVC:
+	PUSH	DI			;0121  57                no service manager: reply with error
+	MOV	DI,DX			;0122  89 D7
+	CALL	XCHGSD			;0124  E8 9F 01          swap DID/SID
+	AND	BYTE 0xE[DI],=0xFB	;0127  80 65 0E FB       clear continuation bit
+	MOV	BYTE 0xF[DI],=0xFF	;012B  C6 45 0F FF       body byte 0 = -1 (error)
+	MOV	DX,DI			;012F  89 FA
+	POP	DI			;0131  5F
+	JMPS	SNDREP			;0132  EB 5D             send as reply
+
+;------------------------------------------------------------------------------
+;  RPLYIN - incoming reply (DX=&buffer): find reply mailbox on RPLST with
+;  (MSGDID,MSGPID) = (key1,key2), creating one if absent, then queue the
+;  message with MBXSND.
+;------------------------------------------------------------------------------
+RPLYIN:
+	MOV	BX,RPLST		;0134  8B 1E 16 00       scan reply mailboxes
+L0138:
+	CMP	BX,&RPLST		;0138  81 FB 16 00
+	JE	RPNEW2			;013C  74 18
+	PUSH	DI			;013E  57
+	MOV	DI,DX			;013F  89 D7
+	MOV	AX,5[DI]		;0141  8B 45 05          MSGDID vs key1
+	CMP	AX,8[BX]		;0144  3B 47 08
+	JNE	L014F			;0147  75 06
+	MOV	AL,7[DI]		;0149  8A 45 07          MSGPID vs key2
+	CMP	AL,0xA[BX]		;014C  3A 47 0A
+L014F:
+	POP	DI			;014F  5F
+	JE	MBXSND			;0150  74 15
+	MOV	BX,[BX]			;0152  8B 1F             next
+	JMPS	L0138			;0154  EB E2
+RPNEW2:
+	MOV	CH,=1			;0156  B5 01             not found: new reply mailbox, CH=1
+	CALL	MKMBX			;0158  E8 12 00          build mailbox
+	PUSH	DX			;015B  52
+	PUSH	BX			;015C  53
+	MOV	DX,BX			;015D  89 DA
+	MOV	BX,&RPLST		;015F  BB 16 00
+	CALL	LNKBEG#			;0162  E8 00 00          link at front of RPLST
+	POP	BX			;0165  5B
+	POP	DX			;0166  5A
+
+;------------------------------------------------------------------------------
+;  MBXSND - SNDMSG buffer DX to the message node (+0xD) of mailbox BX
+;------------------------------------------------------------------------------
+MBXSND:
+	LEA	BX,0xD[BX]		;0167  8D 5F 0D          BX = &mailbox message node
+	JMP	SNDMSG#			;016A  E9 00 00          queue the message
+
+;------------------------------------------------------------------------------
+;  MKMBX - build a mailbox for message DX; CH=0 request: key1=MSGSID, CH=1
+;  reply: key1=MSGDID (swapped); returns BX=&mailbox (via SETKEY/NEWMBX)
+;------------------------------------------------------------------------------
+MKMBX:
+	PUSH	DX			;016D  52                DX=MSGDID
+	MOV	BX,DX			;016E  89 D3
+	MOV	DX,5[BX]		;0170  8B 57 05          CL = MSGPID
+	MOV	CL,7[BX]		;0173  8A 4F 07          BX = MSGSID
+	MOV	BX,8[BX]		;0176  8B 5F 08
+	DEC	CH			;0179  FE CD             CH=1: reply, swap
+	JNE	L017F			;017B  75 02
+	XCHG	BX,DX			;017D  87 DA
+L017F:
+	CALL	SETKEY			;017F  E8 08 01          key1/key3/key2
+	CALL	NEWMBX			;0182  E8 12 01          allocate and fill mailbox
+	POP	DX			;0185  5A
+	RET				;0186  C3
+
+;------------------------------------------------------------------------------
+;  SNDREQ - send a request
+;  ENTRY: DX=&message buffer. Clears MSGFCD bit 7 and falls to SNDCOM. Not
+;  referenced inside this package (used by network request code outside) (?).
+;------------------------------------------------------------------------------
+SNDREQ::
+	MOV	BX,=0xE			;0187  BB 0E 00          offset of MSGFCD
+	ADD	BX,DX			;018A  01 D3
+	AND	BYTE [BX],=0x7F		;018C  80 27 7F          MSGFCD bit 7 = 0: request
+	JMPS	SNDCOM			;018F  EB 08
+
+;------------------------------------------------------------------------------
+;  SNDREP - send a reply
+;  ENTRY: DX=&message buffer. Sets MSGFCD bit 7, then SNDCOM.
+;------------------------------------------------------------------------------
+SNDREP::
+	MOV	BX,=0xE			;0191  BB 0E 00          offset of MSGFCD
+	ADD	BX,DX			;0194  01 D3
+	OR	BYTE [BX],=0x80		;0196  80 0F 80          MSGFCD bit 7 = 1: reply
+
+;------------------------------------------------------------------------------
+;  SNDCOM - common send
+;  CH=circuit from MSGDID high byte. MSGPID=0xFF means dummy message:
+;  MSGLEN:=0 (tells the driver the slave's recovery is complete, Impl. Guide
+;  p5-11). CKTCAL with CL=1. On success the buffer is freed unless MSGFCD bit
+;  2 set; on failure CRASH is run, a synthetic crash request is injected
+;  through REQIN, AL=0xFF.
+;------------------------------------------------------------------------------
+SNDCOM:
+	MOV	BX,DX			;0199  89 D3             BX = message
+	MOV	CH,6[BX]		;019B  8A 6F 06          CH = circuit (MSGDID high byte)
+	MOV	AL,7[BX]		;019E  8A 47 07          AL = MSGPID
+	INC	AL			;01A1  FE C0             0xFF?
+	JNE	L01A9			;01A3  75 04
+	MOV	BYTE 4[BX],=0		;01A5  C6 47 04 00       yes: dummy msg, length 0
+L01A9:
+	MOV	CL,=1			;01A9  B1 01             CL=1: send
+	PUSH	DX			;01AB  52
+	CALL	CKTCAL			;01AC  E8 A3 00          call driver
+	POP	BX			;01AF  5B
+	JB	SNDNC			;01B0  72 10             carry: no such circuit
+	JNE	SNDERR			;01B2  75 15             driver failure
+SNDOK:
+	TEST	BYTE 0xE[BX],=4		;01B4  F6 47 0E 04       continuation bit set?
+	JNE	L01BF			;01B8  75 05
+	MOV	DX,BX			;01BA  89 DA             no: free the buffer
+	CALL	DEALMB			;01BC  E8 4A 01
+L01BF:
+	XOR	AL,AL			;01BF  30 C0             AL=0 ok
+	RET				;01C1  C3
+SNDNC:
+	MOV	AL,7[BX]		;01C2  8A 47 07          dummy message to unknown circuit is OK
+	INC	AL			;01C5  FE C0
+	JE	SNDOK			;01C7  74 EB
+SNDERR:
+	CALL	CRASH			;01C9  E8 1F 00          crash handling for DX
+	MOV	DX,BX			;01CC  89 DA
+	CALL	REQIN			;01CE  E8 07 FF          inject crash notice as a request
+	MOV	AL,=0xFF		;01D1  B0 FF             AL=-1
+	RET				;01D3  C3
+
+;------------------------------------------------------------------------------
+;  RCVBUF - allocate buffer (ALOCMB), MSGLEN=0xB8, CKTCAL with CL=0
+;  (receive); returns BX=&message with AL=0, or runs CRASH for the failure
+;------------------------------------------------------------------------------
+RCVBUF:
+	PUSH	CX			;01D4  51
+	CALL	ALOCMB			;01D5  E8 FD 00          get a buffer
+	POP	CX			;01D8  59
+	MOV	DX,BX			;01D9  89 DA
+	MOV	BYTE 4[BX],=0xB8	;01DB  C6 47 04 B8       MSGLEN = max (0xB8)
+	MOV	CL,=0			;01DF  B1 00             CL=0: receive
+	PUSH	DX			;01E1  52
+	CALL	CKTCAL			;01E2  E8 6D 00          driver receive
+	POP	BX			;01E5  5B
+	TEST	AL,AL			;01E6  84 C0
+	JNE	CRASH			;01E8  75 01             AL<>0: crashed processor DX
+	RET				;01EA  C3
+
+;------------------------------------------------------------------------------
+;  CRASH - processor DX crashed
+;  Aborts every request mailbox with key1==DX and every reply mailbox with
+;  key3==DX (ABTMBX sends the mailbox to itself, which RRRMSG recognises),
+;  then builds in message BX a synthetic request: MSGLEN 0x13, DID = CKTAST
+;  word 0, PID 0xFF, SID=OID=DX, FCD 0, body byte 0x10=0, 0x16=0x20 (?) - a
+;  'processor crashed' notice for the service manager.
+;------------------------------------------------------------------------------
+CRASH:
+	PUSH	BX			;01EB  53
+	MOV	BX,RQLST		;01EC  8B 1E 12 00       scan request mailboxes
+L01F0:
+	CMP	BX,&RQLST		;01F0  81 FB 12 00
+	JE	L0202			;01F4  74 0C
+	CMP	DX,8[BX]		;01F6  3B 57 08          key1 == crashed addr?
+	JNE	L01FE			;01F9  75 03
+	CALL	ABTMBX			;01FB  E8 45 00          abort that mailbox
+L01FE:
+	MOV	BX,[BX]			;01FE  8B 1F
+	JMPS	L01F0			;0200  EB EE
+L0202:
+	MOV	BX,RPLST		;0202  8B 1E 16 00
+L0206:
+	CMP	BX,&RPLST		;0206  81 FB 16 00       scan reply mailboxes
+	JE	L0218			;020A  74 0C
+	CMP	DX,0xB[BX]		;020C  3B 57 0B          key3 == crashed addr?
+	JNE	L0214			;020F  75 03
+	CALL	ABTMBX			;0211  E8 2F 00
+L0214:
+	MOV	BX,[BX]			;0214  8B 1F
+	JMPS	L0206			;0216  EB EE
+L0218:
+	POP	BX			;0218  5B
+	MOV	BYTE 4[BX],=0x13	;0219  C6 47 04 13       build crash-notice message: len 19
+	MOV	AX,CKTAST#		;021D  A1 00 00          DID = own address (CKTAST word 0)
+	MOV	5[BX],AX		;0220  89 47 05
+	MOV	BYTE 7[BX],=0xFF	;0223  C6 47 07 FF       PID = 0xFF
+	MOV	8[BX],DX		;0227  89 57 08          SID = crashed
+	MOV	0xA[BX],DX		;022A  89 57 0A          OID = crashed
+	MOV	BYTE 0xC[BX],=0xFF	;022D  C6 47 0C FF       OPR
+	MOV	BYTE 0xD[BX],=0xFF	;0231  C6 47 0D FF       LVL
+	MOV	BYTE 0xE[BX],=0		;0235  C6 47 0E 00       FCD = 0
+	XOR	AL,AL			;0239  30 C0
+	MOV	0x10[BX],AL		;023B  88 47 10          body
+	MOV	BYTE 0x16[BX],=0x20	;023E  C6 47 16 20       function code 0x20 (?)
+	RET				;0242  C3
+
+;------------------------------------------------------------------------------
+;  ABTMBX - abort mailbox BX: unlink from its list, send the mailbox to its
+;  own message node; BX/DX restored so the caller can continue walking the
+;  list
+;------------------------------------------------------------------------------
+ABTMBX:
+	PUSH	DX			;0243  52                save crashed addr
+	PUSH	2[BX]			;0244  FF 77 02          save predecessor to resume scan
+	CALL	UNLINK#			;0247  E8 00 00          unlink mailbox
+	MOV	BX,DX			;024A  89 D3             BX = mailbox
+	CALL	MBXSND			;024C  E8 18 FF          send mailbox to itself = abort token
+	POP	BX			;024F  5B
+	POP	DX			;0250  5A
+	RET				;0251  C3
+
+;------------------------------------------------------------------------------
+;  CKTCAL - call circuit driver
+;  ENTRY: DX=&message, CH=circuit number, CL=0 receive / 1 send. Maps CH
+;  through FWDTBL (pairs foreign,domestic until 0xFF), looks CH up in CKTAST
+;  (NMBCKT entries), CALLI to the driver. EXIT: ZF=1 AL=0 ok; AL<>0 driver
+;  failure with DX=crashed addr; carry set, AL=0xFF, DX=MSGDID if no such
+;  circuit.
+;------------------------------------------------------------------------------
+CKTCAL:
+	MOV	BX,&FWDTBL#		;0252  BB 00 00          BX = &FWDTBL
+L0255:
+	MOV	AL,[BX]			;0255  8A 07             foreign circuit
+	INC	BX			;0257  43
+	INC	AL			;0258  FE C0
+	JE	L0267			;025A  74 0B             0xFF: end of table
+	DEC	AL			;025C  FE C8
+	CMP	AL,CH			;025E  38 E8             equals CH?
+	JE	L0265			;0260  74 03
+	INC	BX			;0262  43
+	JMPS	L0255			;0263  EB F0
+L0265:
+	MOV	CH,[BX]			;0265  8A 2F             CH := domestic circuit
+L0267:
+	MOV	BX,&CKTAST#+1		;0267  BB 01 00          BX = &CKTAST+1
+	MOV	AH,NMBCKT#		;026A  8A 26 00 00       AH = NMBCKT
+L026E:
+	MOV	AL,[BX]			;026E  8A 07             circuit number of entry
+	INC	BX			;0270  43
+	CMP	AL,CH			;0271  38 E8             match?
+	JE	CKTGO			;0273  74 10
+	INC	BX			;0275  43                next entry (4 bytes)
+	INC	BX			;0276  43
+	INC	BX			;0277  43
+	DEC	AH			;0278  FE CC
+	JNE	L026E			;027A  75 F2
+	MOV	BX,DX			;027C  89 D3             no such circuit
+	MOV	DX,5[BX]		;027E  8B 57 05          DX = MSGDID
+	MOV	AL,=0xFF		;0281  B0 FF
+	STC				;0283  F9                carry = no circuit
+	RET				;0284  C3
+CKTGO:
+	CALLI	[BX]			;0285  FF 17             call circuit driver (CL op, DX buffer)
+	OR	AL,AL			;0287  08 C0             set ZF from AL
+	RET				;0289  C3
+
+;------------------------------------------------------------------------------
+;  SETKEY - save BX,DX,CL as KEY1,KEY3,KEY2
+;------------------------------------------------------------------------------
+SETKEY:
+	MOV	KEY1,BX			;028A  89 1E 1A 00       KEY1
+	MOV	KEY3,DX			;028E  89 16 1C 00       KEY3
+	MOV	KEY2,CL			;0292  88 0E 1E 00       KEY2 (pid)
+	RET				;0296  C3
+
+;------------------------------------------------------------------------------
+;  NEWMBX - get a mailbox (ALOCRP), fill keys from KEY1/KEY2/KEY3, initialise
+;  its message node (count 0, empty lists); returns BX=&mailbox, AL=0
+;------------------------------------------------------------------------------
+NEWMBX:
+	CALL	ALOCRP			;0297  E8 75 00          get a mailbox
+	MOV	AX,KEY1			;029A  A1 1A 00          fill key1
+	MOV	8[BX],AX		;029D  89 47 08
+	MOV	AL,KEY2			;02A0  A0 1E 00          key2
+	MOV	0xA[BX],AL		;02A3  88 47 0A
+	MOV	AX,KEY3			;02A6  A1 1C 00          key3
+	MOV	0xB[BX],AX		;02A9  89 47 0B
+	MOV	WORD 0xD[BX],=0		;02AC  C7 47 0D 00 00    semaphore count 0
+	LEA	AX,0xF[BX]		;02B1  8D 47 0F          semaphore waiter list empty
+	MOV	0xF[BX],AX		;02B4  89 47 0F
+	MOV	0x11[BX],AX		;02B7  89 47 11
+	LEA	AX,0x13[BX]		;02BA  8D 47 13          message list empty
+	MOV	0x13[BX],AX		;02BD  89 47 13
+	MOV	0x15[BX],AX		;02C0  89 47 15
+	XOR	AL,AL			;02C3  30 C0             AL=0
+	RET				;02C5  C3
+
+;------------------------------------------------------------------------------
+;  XCHGSD - swap MSGDID(+5) and MSGSID(+8) of message DI
+;------------------------------------------------------------------------------
+XCHGSD::
+	MOV	BX,8[DI]		;02C6  8B 5D 08          swap DID and SID
+	MOV	DX,5[DI]		;02C9  8B 55 05
+	XCHG	BX,DX			;02CC  87 DA
+	MOV	5[DI],DX		;02CE  89 55 05
+	MOV	8[DI],BX		;02D1  89 5D 08
+	RET				;02D4  C3
+
+;------------------------------------------------------------------------------
+;  ALOCMB - allocate message buffer
+;  From FRMBUF if non-empty. Otherwise if MAXMBS=0 or NMBMBS<MAXMBS
+;  ALLOC(0xBC) and count it in NMBMBS; if limit reached or no memory, YIELD
+;  (DELAY 0) and retry. EXIT BX=&buffer, AL=0. Public.
+;------------------------------------------------------------------------------
+ALOCMB::
+	MOV	BX,FRMBUF		;02D5  8B 1E 00 00       free buffer available?
+	CMP	BX,&FRMBUF		;02D9  81 FB 00 00
+	JE	ALNEW			;02DD  74 08
+	CALL	UNLINK#			;02DF  E8 00 00          unlink it
+	MOV	BX,DX			;02E2  89 D3
+	XOR	AL,AL			;02E4  30 C0
+	RET				;02E6  C3
+ALNEW:
+	MOV	BX,&MAXMBS		;02E7  BB 21 00          MAXMBS = 0: unlimited
+	MOV	AL,[BX]			;02EA  8A 07
+	TEST	AL,AL			;02EC  84 C0
+	JE	L02F7			;02EE  74 07
+	MOV	AL,NMBMBS		;02F0  A0 1F 00          NMBMBS >= MAXMBS?
+	CMP	AL,[BX]			;02F3  3A 07
+	JAE	ALWAIT			;02F5  73 0D
+L02F7:
+	MOV	BX,=0xBC		;02F7  BB BC 00          ALLOC 188 bytes
+	CALL	ALLOC#			;02FA  E8 00 00          Allocate memory segment: BX=size(bytes) -> BX=&segment (length word precedes it), AL=0 ok / <>0 no memory; segment not zeroed
+	MOV	DX,&NMBMBS		;02FD  BA 1F 00          DX = &counter
+	TEST	AL,AL			;0300  84 C0             success: count it
+	JE	CNTINC			;0302  74 45
+ALWAIT:
+	CALL	YIELD			;0304  E8 49 00          wait and retry
+	JMPS	ALOCMB			;0307  EB CC
+
+;------------------------------------------------------------------------------
+;  DEALMB - free message buffer DX: LNKBEG onto FRMBUF. Public.
+;------------------------------------------------------------------------------
+DEALMB::
+	MOV	BX,&FRMBUF		;0309  BB 00 00          FRMBUF
+	JMP	LNKBEG#			;030C  E9 00 00          Link node at BEGINNING of list: BX=&list head, DX=&node
+
+;------------------------------------------------------------------------------
+;  ALOCRP - allocate a mailbox (0x17 bytes): from FRMBOX or ALLOC with
+;  MAXRPS/NMBRPS accounting, waiting like ALOCMB; returns BX, DX=&node
+;------------------------------------------------------------------------------
+ALOCRP:
+	MOV	BX,FRMBOX		;030F  8B 1E 04 00       free mailbox available?
+	CMP	BX,&FRMBOX		;0313  81 FB 04 00
+	JE	L0321			;0317  74 08
+	CALL	UNLINK#			;0319  E8 00 00          Unlink node from its list: BX=&node (no search needed, doubly linked)
+	MOV	BX,DX			;031C  89 D3
+	XOR	AL,AL			;031E  30 C0
+	RET				;0320  C3
+L0321:
+	MOV	BX,&MAXRPS		;0321  BB 22 00          MAXRPS
+	MOV	AL,[BX]			;0324  8A 07
+	TEST	AL,AL			;0326  84 C0
+	JE	L0331			;0328  74 07
+	MOV	AL,NMBRPS		;032A  A0 20 00          NMBRPS >= MAXRPS?
+	CMP	AL,[BX]			;032D  3A 07
+	JAE	L033E			;032F  73 0D
+L0331:
+	MOV	BX,=0x17		;0331  BB 17 00          ALLOC 23 bytes
+	CALL	ALLOC#			;0334  E8 00 00          Allocate memory segment: BX=size(bytes) -> BX=&segment (length word precedes it), AL=0 ok / <>0 no memory; segment not zeroed
+	MOV	DX,&NMBRPS		;0337  BA 20 00          DX = &counter
+	TEST	AL,AL			;033A  84 C0
+	JE	CNTINC			;033C  74 0B
+L033E:
+	CALL	YIELD			;033E  E8 0F 00          wait and retry
+	JMPS	ALOCRP			;0341  EB CC
+
+;------------------------------------------------------------------------------
+;  DEALRP - free mailbox DX to FRMBOX
+;------------------------------------------------------------------------------
+DEALRP:
+	MOV	BX,&FRMBOX		;0343  BB 04 00          FRMBOX
+	JMP	LNKBEG#			;0346  E9 00 00          Link node at BEGINNING of list: BX=&list head, DX=&node
+CNTINC:
+	XCHG	BX,DX			;0349  87 DA             count one more allocated
+	INC	BYTE [BX]		;034B  FE 07
+	XCHG	BX,DX			;034D  87 DA
+	RET				;034F  C3
+
+;------------------------------------------------------------------------------
+;  YIELD - DELAY 0 (courtesy dispatch) before retrying an allocation
+;------------------------------------------------------------------------------
+YIELD:
+	MOV	BX,=0			;0350  BB 00 00          courtesy dispatch
+	JMP	DELAY#			;0353  E9 00 00          Delay process: BX=ticks (0 = courtesy dispatch)
+
+	END

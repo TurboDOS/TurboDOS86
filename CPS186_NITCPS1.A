@@ -1,0 +1,162 @@
+;##############################################################################
+;  MEMBER CPS186_NITCPS1   (source file CPS186.O, module NITCPS1)
+;##############################################################################
+;==============================================================================
+;  MODULE NITCPS1 - Hardware initialisation for the CPS-186 slave board (80186)
+;------------------------------------------------------------------------------
+;  HDWNIT:: is the cold-start hardware initialisation entry required by Impl.
+;  Guide p5-1 (called by TurboDOS with interrupts disabled; must not enable
+;  interrupts or WAIT/DELAY). It initialises the board's 8259A interrupt
+;  controller (I/O 0x200/0x202, vector base 0xE8, cascaded into the 80186
+;  INT1 input), fills the first vectors with a dummy IRET, and then calls the
+;  individual driver initialisation routines in turn: DMANIT, SPINIT
+;  (serial), RTCNIT (clock), DSKINA..D (disk drivers), CKTINA..D (circuit
+;  drivers: SCDCPS1's CKTIN_ ...), USRPRA..D (user/patch hooks, undefined =
+;  no-ops). Undefined externals resolve to UndCode (XOR AL,AL / RET).
+;  INTNIT is a helper for the other drivers (SCDCPS, RTCCPS...): it installs
+;  an ISR for 8259A interrupt request DL (0..7) and unmasks that request.
+;  GEV143 is a one-byte flag (0xFF) read by the serial and circuit drivers
+;  when they link/unlink poll nodes (see SPICPS1 LNKPLN): 0xFF means the
+;  kernel uses the TurboDOS 1.43 style of poll node (2-word linkage + routine
+;  address at offset 4); 0 selects the older style in which the 4 bytes in
+;  front of the poll routine act as the node (inferred from the code).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x008B bytes, Data# 0x0001 bytes
+;
+;  PUBLIC SYMBOLS
+;    HDWNIT   Code+0000  Cold-start hardware initialisation (Impl. Guide
+;                           p5-1). Called by SYSNIT with interrupts disabled;
+;                           calls all driver init routines. No arguments.
+;    INTNIT   Code+004A  Install an interrupt service routine: DL = 8259A
+;                           interrupt request number (0-7), BX = ISR offset in
+;                           the caller's code segment (CS). Unmasks IR(DL) and
+;                           sets vector 0xE8+DL. Destroys AX,BX,CL,DX.
+;    GEV143   Data+0000  Byte flag 0xFF: kernel is TurboDOS 1.43 (poll-node
+;                           format selector used by CPS/CPZ drivers).
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CKTINA#  Circuit driver A initialisation
+;    CKTINB#  Circuit driver B initialisation
+;    CKTINC#  Circuit driver C initialisation
+;    CKTIND#  Circuit driver D initialisation
+;    DMANIT#  DMA controller initialisation (module-defined elsewhere
+;              in the board support; not in this package list)
+;    DSKINA#  Disk driver A initialisation
+;    DSKINB#  Disk driver B initialisation
+;    DSKINC#  Disk driver C initialisation
+;    DSKIND#  Disk driver D initialisation
+;    RTCNIT#  Real-time clock driver init (RTCCPZ)
+;    SPINIT#  Serial/parallel driver init hook (SPDCPZ/SPICPZ here)
+;    USRPRA#  User/patch hook A: initialisation called from HDWNIT
+;              (undefined = no-op)
+;    USRPRB#  User/patch hook B (see USRPRA)
+;    USRPRC#  User/patch hook C (see USRPRA)
+;    USRPRD#  User/patch hook D (see USRPRA)
+;==============================================================================
+	MODULE	"NITCPS1"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  GEV143 - kernel format flag, default 0xFF (see module description).
+;------------------------------------------------------------------------------
+GEV143::
+	BYTE	0xFF			;0000
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  HDWNIT - cold-start hardware initialisation of the CPS-186 slave board.
+;  Order: 8259A init, 80186 INT1 control, dummy vectors, DMA, serial, clock,
+;  disks, circuits, user hooks.
+;  NOTES: I/O addresses 0x200/0x202 (8259A) and 0xFF3A (80186 peripheral
+;  control block: INT1 control register, since the PCB is relocated to
+;  0xFF00) are inferred from the 80186 data sheet layout.
+;------------------------------------------------------------------------------
+HDWNIT::
+	MOV	AL,=0x13		;0000  B0 13             8259A ICW1: edge triggered, single, needs ICW4
+	MOV	DX,=0x200		;0002  BA 00 02
+	OUT	DX,AL			;0005  EE                write ICW1 to port 0x200
+	MOV	AL,=0xE8		;0006  B0 E8             ICW2: interrupt vector base 0xE8
+	MOV	DX,=0x202		;0008  BA 02 02
+	OUT	DX,AL			;000B  EE                write to 0x202
+	MOV	AL,=3			;000C  B0 03             ICW4: 8086 mode, automatic EOI
+	OUT	DX,AL			;000E  EE
+	MOV	AL,=0xFF		;000F  B0 FF             OCW1: mask all requests
+	OUT	DX,AL			;0011  EE
+	MOV	DX,=-0xC6		;0012  BA 3A FF          80186 INT1 control register (0xFF3A)
+	MOV	AX,=0x27		;0015  B8 27 00          0x27 = unmask, priority 7 (8259A cascades here)
+	OUT	DX,AX			;0018  EF
+	CALL	DUMVEC			;0019  E8 56 00          fill vectors 0-7 with a dummy IRET
+	CALL	DMANIT#			;001C  E8 00 00          DMA controller init (external)
+	CALL	SPINIT#			;001F  E8 00 00          serial drivers (SPINIT)
+	CALL	RTCNIT#			;0022  E8 00 00          real-time clock driver
+	CALL	DSKINA#			;0025  E8 00 00          disk drivers A-D
+	CALL	DSKINB#			;0028  E8 00 00          Disk driver B initialisation
+	CALL	DSKINC#			;002B  E8 00 00          Disk driver C initialisation
+	CALL	DSKIND#			;002E  E8 00 00          Disk driver D initialisation
+	CALL	CKTINA#			;0031  E8 00 00          circuit (network) drivers A-D
+	CALL	CKTINB#			;0034  E8 00 00          Circuit driver B initialisation
+	CALL	CKTINC#			;0037  E8 00 00          Circuit driver C initialisation
+	CALL	CKTIND#			;003A  E8 00 00          Circuit driver D initialisation
+	CALL	USRPRA#			;003D  E8 00 00          user-supplied init hooks A-D
+	CALL	USRPRB#			;0040  E8 00 00          User/patch hook B (see USRPRA)
+	CALL	USRPRC#			;0043  E8 00 00          User/patch hook C (see USRPRA)
+	CALL	USRPRD#			;0046  E8 00 00          User/patch hook D (see USRPRA)
+	RET				;0049  C3
+
+;------------------------------------------------------------------------------
+;  INTNIT - install ISR for 8259A request line.
+;  ENTRY: DL = IR number (0-7), BX = ISR offset; CS is used as the ISR
+;  segment.
+;  EXIT: vector (0xE8+DL)*4 set in low memory, IR(DL) unmasked in the 8259A.
+;  CALLED BY: RTCNIT, SCDCPS1 CKTIN_ (and SPICPS1 uses vectors directly).
+;------------------------------------------------------------------------------
+INTNIT::
+	MOV	CL,DL			;004A  88 D1             CL = IR number
+	MOV	AH,=1			;004C  B4 01             AH = 1 << IR
+	SHL	AH,CL			;004E  D2 E4
+	NOT	AH			;0050  F6 D4             AH = mask with IR bit cleared
+	MOV	DX,=0x202		;0052  BA 02 02          8259A IMR port
+	IN	AL,DX			;0055  EC                read mask register
+	AND	AL,AH			;0056  20 E0             clear mask bit: enable IR
+	OUT	DX,AL			;0058  EE
+	MOV	DL,CL			;0059  88 CA             vector type = 0xE8 + IR
+	ADD	DL,=0xE8		;005B  80 C2 E8
+	MOV	DH,=0			;005E  B6 00
+	SHL	DX,=2			;0060  C1 E2 02          vector address = type * 4
+	XCHG	BX,DX			;0063  87 DA             BX = vector address, DX = ISR offset
+	PUSH	DS			;0065  1E
+	MOV	AX,=0			;0066  B8 00 00          segment 0: interrupt vector table
+	MOV	DS,AX			;0069  8E D8
+	MOV	[BX],DX			;006B  89 17             vector offset
+	MOV	2[BX],CS		;006D  8C 4F 02          vector segment = CS
+	POP	DS			;0070  1F
+	RET				;0071  C3
+
+;------------------------------------------------------------------------------
+;  DUMVEC - point interrupt vectors 0..7 (first 32 bytes of memory) at DUMISR
+;  so a spurious interrupt returns harmlessly.
+;------------------------------------------------------------------------------
+DUMVEC:
+	PUSH	DS			;0072  1E
+	XOR	AX,AX			;0073  31 C0
+	MOV	BX,AX			;0075  89 C3
+	MOV	CX,=8			;0077  B9 08 00          8 vectors
+	MOV	DS,AX			;007A  8E D8
+DUMLP:
+	MOV	WORD [BX],&DUMISR	;007C  C7 07 8A 00       vector offset = DUMISR
+	MOV	2[BX],CS		;0080  8C 4F 02          vector segment = CS
+	ADD	BX,=4			;0083  83 C3 04          next vector
+	LOOP	DUMLP			;0086  E2 F4
+	POP	DS			;0088  1F
+	RET				;0089  C3
+
+;------------------------------------------------------------------------------
+;  DUMISR - dummy interrupt service routine (IRET).
+;------------------------------------------------------------------------------
+DUMISR:
+	IRET				;008A  CF
+
+	END

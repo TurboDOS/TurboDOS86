@@ -1,0 +1,921 @@
+;==============================================================================
+;  MODULE BUFMGR - Disk buffer manager
+;------------------------------------------------------------------------------
+;  Maintains the pool of disk buffers (cache) through which
+;  FILMGR/FILSUP/FFOMGR do all 128-byte record and directory-entry access to
+;  local disks. Buffers are NMBUFS nodes of 0x14 bytes each (plus the data
+;  area of 2^BUFSIZ*128 bytes, from the dynamic pool or from the external
+;  region BUFBAS/BUFLEN). BUFMGR finds or reads the buffer holding a record,
+;  copies one 128-byte record to/from the caller (or returns a pointer into
+;  the buffer), marks written buffers dirty (written back lazily by FLUSHR
+;  through T-function 26 or when recycled). Also T-functions 23/24/26
+;  (set/get buffer parameters, flush/free buffers).
+;  Buffer node (0x14 bytes, allocated by ALLOC): +0,+2 list links; +4 drive
+;  (local drive index, FF = buffer unused); +5..+7 24-bit number of the first
+;  128-byte record held (multiple of the buffer's record count); +8 number of
+;  valid 128-byte records currently in buffer; +9 flags: 0x80 data area was
+;  ALLOC'd (+0x12 = its segment pointer), 0x40 dirty (needs write), 0x20
+;  already processed in the current flush pass; +0xA..+0xF semaphore (count
+;  word, list head) used as a per-buffer mutex, initial count 1; +0x10 data
+;  segment (paragraph), +0x12 data offset (or ALLOC pointer).
+;  Two lists: FREBUF (unused buffers, tag drive = FF) and ACTBUF (assigned
+;  buffers, most recently used first, so the least recently used is at the
+;  back). Replacement policy: on a miss, first use a free buffer; when the
+;  previous sequential buffer is found idle recycle it (read-ahead style,
+;  (?)); else take the least recently used idle buffer (blocking on the last
+;  one if all are busy).
+;  BUFMGR request packet lives in the caller's process area (SI): 0x26 flags
+;  (bit 0 = write: record is copied into the buffer and the buffer marked
+;  dirty; bit 1 = return pointer to the record in 0x2B/0x2D instead of
+;  copying), 0x27 logical drive, 0x28..0x2A 24-bit 128-byte record number,
+;  0x2B word offset / 0x2D word segment of the caller's 128-byte transfer
+;  area, 0x2F flags (0x80 = about to overwrite/extend from this record on, do
+;  not read the rest of the buffer from disk; 0x40 = no read-ahead recycle
+;  trick), 0x30 scratch = record index inside buffer, 0x31 scratch = current
+;  buffer node. Disk requests to DSKMGR are built in 0x1B..0x24 (0x1B op: 0
+;  read / 1 write, 0x1C drive, 0x1D..0x1F first record, 0x20 buffer offset,
+;  0x22 buffer segment, 0x24 count of records). 0x00..0x1A of the process
+;  area is the PDR packet (see Implementor's Guide disk driver).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x04D9 bytes, Data# 0x0011 bytes
+;
+;  PUBLIC SYMBOLS
+;    BMINIT   Code+0000  Cold-start / rebuild: flush+free every buffer, then
+;                           (re)allocate NMBUFS buffers of size BUFSIZ (reducing
+;                           BUFSIZ if not even one fits; NMBUFS set to the
+;                           number really obtained). Called by SYSNIT.
+;    BUFMGR   Code+00D2  Buffer manager entry for record access: request
+;                           packet in process area (0x26 flags, 0x27 drive,
+;                           0x28..0x2A record no., 0x2B/0x2D transfer address);
+;                           yields via DSPIFR first for reads. Callers: FILSUP,
+;                           FFOMGR (and via FILMGR).
+;    BUFMGN   Code+00DB  As BUFMGR but without the preliminary DSPIFR
+;                           (no-yield entry, used by FILSUP GETDEN).
+;    SBPFCN   Code+024C  Handler for T-function 23 (Set Buffer Parameters)
+;                           (dispatched by OSNTRY)
+;    RBPFCN   Code+0266  Handler for T-function 24 (Get Buffer Parameters)
+;                           (dispatched by OSNTRY)
+;    FFBFCN   Code+0271  Handler for T-function 26 (Flush/Free Buffers)
+;                           (dispatched by OSNTRY)
+;    CKBMST   Code+04CF  Check buffer manager status: ZF=1 if no assigned
+;                           buffers (ACTBUF list empty), ZF=0 otherwise. Called
+;                           by LCLUSR (idle-time flush check).
+;    BUFBAS   Data+0000  Patch point: base paragraph of external disk buffer
+;                           area (0 with BUFLEN=0)
+;    BUFLEN   Data+0002  Patch point: length in paragraphs of external buffer
+;                           area; 0 = buffers from dynamic pool
+;    BUFSIZ   Data+0004  Default disk buffer size code
+;                           (0=128,1=256,2=512,3=1K ... 7=16K), default 3 [patch
+;                           point]
+;    NMBUFS   Data+0005  Default number of disk buffers allocated at cold
+;                           start (min 2, default 4) [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    CALCBV#  AL=drive -> BX=1<<AL
+;    CKDRVL#  Check whether drive AL is locked by another process
+;              (T-function 25); AL=0 ok
+;    CLROTE#  Clear open-file table entries of a drive (FILSUP)
+;    DEALOC#  Deallocate memory segment: BX=&segment (from ALLOC);
+;              merges with free neighbours
+;    DLSTBL#  Per-drive login/DST-valid table (FILSUP Data)
+;    DSKERR#  Disk error reporter/retry handler (FILCOM): AL=drive/op,
+;              DX=error; AL=0 retry, FF abort
+;    DSKMGR#  Physical disk transfer; request in process area
+;              0x1B..0x24, AL=0 ok
+;    DSPIFR#  Dispatch if a deferred dispatch is pending
+;    DSTPT#   Table of DST pointers per local drive (DSKMGR Data); 0 =
+;              disk not logged
+;    ERRXIT#  Abort current function (unwind to 0x61[SI])
+;    GETXDR#  Translate drive AL (logical) to local drive index
+;              (DSKAST)
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LNKBEG#  Link node at BEGINNING of list: BX=&list head, DX=&node
+;    SELDRV#  Select drive AL: fetch/refresh its DST into PDR
+;              0x10..0x1A[SI]
+;    SIGNAL#  Signal semaphore: BX=&semaphore; increments count, wakes
+;              longest waiter
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;    WAIT#    Wait on semaphore: BX=&semaphore; decrements count,
+;              blocks if count<0
+;==============================================================================
+	MODULE	"BUFMGR"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  BUFFER MANAGER DATA
+;  BUFBAS word, BUFLEN word, BUFSIZ byte (size code, default 3 = 1K), NMBUFS
+;  byte (default 4), then FREBUF list head (0x06), ACTBUF list head
+;  (0x0A/0x0C), FLSHBV word (0x0E), RECMSK byte (0x10).
+;------------------------------------------------------------------------------
+BUFBAS::
+	WORD	0			;0000
+BUFLEN::
+	WORD	0			;0002
+BUFSIZ::
+	BYTE	3			;0004
+NMBUFS::
+	BYTE	4			;0005
+
+;------------------------------------------------------------------------------
+;  FREBUF: list head of unassigned buffers (node drive field = FF). Empty =
+;  points to itself.
+;------------------------------------------------------------------------------
+FREBUF:
+	WORD	FREBUF,FREBUF		;0006
+
+;------------------------------------------------------------------------------
+;  ACTBUF: list head of assigned buffers, MRU first (fwd = ACTBUF+0 at 0x0A,
+;  back = ACTBAK at 0x0C = least recently used).
+;------------------------------------------------------------------------------
+ACTBUF:
+	WORD	ACTBUF			;000A
+ACTBAK:
+	WORD	ACTBUF			;000C
+
+;------------------------------------------------------------------------------
+;  FLSHBV: bit vector of drives with a flush in progress (set by FLSHCOM).
+;  BUFMGN clears the drive's bit on any access, which makes the running flush
+;  stop early (?).
+;------------------------------------------------------------------------------
+FLSHBV:
+	WORD	0			;000E
+
+;------------------------------------------------------------------------------
+;  RECMSK: (records per buffer) - 1 = 2^BUFSIZ - 1; masks record number to
+;  the index inside a buffer. Computed by BMINIT.
+;------------------------------------------------------------------------------
+RECMSK:
+	BYTE	0			;0010
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  BMINIT: initialise / rebuild the buffer pool.
+;  ENTRY: none (BUFSIZ, NMBUFS, BUFBAS, BUFLEN patch values in Data).
+;  EXIT: BUFSIZ/NMBUFS updated to what was actually allocated; RET.
+;  NOTES: calls FLSHALL to write and free all buffers, deallocates every node
+;  of FREBUF (and its data area if flag 0x80), builds RECMSK, then allocates
+;  NMBUFS nodes (0x14 bytes) with data area of 128*2^BUFSIZ bytes from ALLOC
+;  or consecutively from the external region BUFBAS/BUFLEN, linking each onto
+;  FREBUF. If memory runs out after k>0 buffers NMBUFS=k; if none, BUFSIZ is
+;  decremented and the build is retried (hangs at L00C7 if BUFSIZ was already
+;  0). Entered also from SBPFCN.
+;------------------------------------------------------------------------------
+BMINIT::
+	CALL	FLSHALL			;0000  E8 86 02          flush/free all buffers first
+BMBLD:
+	MOV	BX,&FREBUF		;0003  BB 06 00          BX=&FREBUF head
+	CMP	BX,[BX]			;0006  3B 1F             list empty?
+	JE	L0024			;0008  74 1A             yes: free list now empty
+	MOV	BX,[BX]			;000A  8B 1F             BX = first node
+	TEST	BYTE 9[BX],=0x80	;000C  F6 47 09 80       data area ALLOC'd (flag 0x80)?
+	JE	L001A			;0010  74 08
+	PUSH	BX			;0012  53
+	MOV	BX,0x12[BX]		;0013  8B 5F 12          +0x12 = ALLOC pointer of data area
+	CALL	DEALOC#			;0016  E8 00 00          Deallocate memory segment: BX=&segment (from ALLOC); merges with free neighbours
+	POP	BX			;0019  5B
+L001A:
+	CALL	UNLINK#			;001A  E8 00 00          unlink node from FREBUF
+	MOV	BX,DX			;001D  89 D3             DX=node -> BX
+	CALL	DEALOC#			;001F  E8 00 00          free the node itself
+	JMPS	BMBLD			;0022  EB DF
+L0024:
+	MOV	AL,BUFSIZ		;0024  A0 04 00          AL=BUFSIZ
+	TEST	AL,AL			;0027  84 C0
+	JE	L0036			;0029  74 0B
+	MOV	CL,AL			;002B  88 C1             loop BUFSIZ times
+	MOV	CH,=0			;002D  B5 00
+	XOR	AL,AL			;002F  30 C0
+L0031:
+	STC				;0031  F9                AL = 2*AL+1  (builds 2^BUFSIZ-1)
+	ADC	AL,AL			;0032  10 C0
+	LOOP	L0031			;0034  E2 FB
+L0036:
+	MOV	RECMSK,AL		;0036  A2 10 00          RECMSK = records per buffer - 1
+	MOV	BX,BUFBAS		;0039  8B 1E 00 00       BX = external base paragraph
+	MOV	DX,BUFLEN		;003D  8B 16 02 00       DX = external length (paragraphs)
+	MOV	CL,NMBUFS		;0041  8A 0E 05 00       CX = number of buffers wanted
+	MOV	CH,=0			;0045  B5 00
+L0047:
+	PUSH	CX			;0047  51
+	PUSH	DX			;0048  52
+	PUSH	BX			;0049  53
+	MOV	BX,=0x14		;004A  BB 14 00          size of buffer node = 0x14 bytes
+	CALL	ALLOC#			;004D  E8 00 00          Allocate memory segment: BX=size(bytes) -> BX=&segment (length word precedes it), AL=0 ok / <>0 no memory; segment not zeroed
+	POP	DX			;0050  5A
+	POP	CX			;0051  59
+	TEST	AL,AL			;0052  84 C0
+	JNE	BMSHORT			;0054  75 62             no memory -> shorten
+	MOV	BYTE 9[BX],=0		;0056  C6 47 09 00       flags = 0
+	MOV	WORD 0xA[BX],=1		;005A  C7 47 0A 01 00    semaphore count = 1 (buffer free)
+	LEA	AX,0xC[BX]		;005F  8D 47 0C          semaphore list head empty: points to itself
+	MOV	0xC[BX],AX		;0062  89 47 0C
+	MOV	0xE[BX],AX		;0065  89 47 0E
+	MOV	0x10[BX],DS		;0068  8C 5F 10          +0x10 = data segment (default DS)
+	MOV	WORD 0x12[BX],=0	;006B  C7 47 12 00 00    +0x12 = data offset / ALLOC pointer = 0
+	MOV	AH,RECMSK		;0070  8A 26 10 00       AH = records per buffer
+	INC	AH			;0074  FE C4
+	MOV	AL,=0			;0076  B0 00             AX = records*256/2 = bytes (128 per record)
+	SHR	AX,=1			;0078  D1 E8
+	CMP	WORD BUFLEN,=0		;007A  83 3E 02 00 00    external region used?
+	JE	L0094			;007F  74 13
+	SHR	AX,=1			;0081  D1 E8             AX >>= 4: bytes -> paragraphs
+	SHR	AX,=1			;0083  D1 E8
+	SHR	AX,=1			;0085  D1 E8
+	SHR	AX,=1			;0087  D1 E8
+	SUB	CX,AX			;0089  29 C1             remaining paragraphs -= buffer size
+	JB	BMNOMEM			;008B  72 28             external region exhausted
+	MOV	0x10[BX],DX		;008D  89 57 10          +0x10 = segment of this buffer
+	ADD	DX,AX			;0090  01 C2             advance base paragraph
+	JMPS	L00A8			;0092  EB 14
+L0094:
+	PUSH	BX			;0094  53                dynamic: ALLOC the data area of AX bytes
+	MOV	BX,AX			;0095  89 C3
+	CALL	ALLOC#			;0097  E8 00 00          BX=size, ALLOC
+	POP	DX			;009A  5A
+	XCHG	BX,DX			;009B  87 DA
+	TEST	AL,AL			;009D  84 C0
+	JNE	BMNOMEM			;009F  75 14             no memory
+	MOV	0x12[BX],DX		;00A1  89 57 12          +0x12 = ALLOC pointer
+	OR	BYTE 9[BX],=0x80	;00A4  80 4F 09 80       flag 0x80: data area must be DEALLOC'd
+L00A8:
+	PUSH	CX			;00A8  51
+	PUSH	DX			;00A9  52
+	MOV	DX,BX			;00AA  89 DA             DX=node, put on FREBUF with drive=FF
+	CALL	BFTOFR			;00AC  E8 D4 03
+	POP	BX			;00AF  5B
+	POP	DX			;00B0  5A
+	POP	CX			;00B1  59
+	LOOP	L0047			;00B2  E2 93             next buffer
+	RET				;00B4  C3
+BMNOMEM:
+	CALL	DEALOC#			;00B5  E8 00 00          undo: free the node just allocated
+BMSHORT:
+	POP	CX			;00B8  59                CX = buffers still missing
+	MOV	AL,NMBUFS		;00B9  A0 05 00          AL = NMBUFS - missing = number obtained
+	SUB	AL,CL			;00BC  28 C8
+	JNE	BMDONE			;00BE  75 0E             none got: smaller buffers
+	MOV	BX,&BUFSIZ		;00C0  BB 04 00
+	MOV	AL,[BX]			;00C3  8A 07             BUFSIZ
+	DEC	AL			;00C5  FE C8             BUFSIZ-1; if it was 0 -> hang (out of memory?)
+L00C7:
+	JS	L00C7			;00C7  78 FE
+	MOV	[BX],AL			;00C9  88 07             store reduced size
+	JMP	BMBLD			;00CB  E9 35 FF
+BMDONE:
+	MOV	NMBUFS,AL		;00CE  A2 05 00          NMBUFS = number really allocated
+	RET				;00D1  C3
+
+;------------------------------------------------------------------------------
+;  BUFMGR: read/write one 128-byte record through the disk buffers.
+;  ENTRY: SI=process area; 0x26[SI] bit0 write, bit1 return pointer; 0x27
+;  logical drive; 0x28..0x2A record number; 0x2B/0x2D caller's transfer
+;  address (offset/segment).
+;  EXIT: on success returns (data copied, or 0x2B/0x2D = pointer to record in
+;  buffer); disk error -> ERRXIT.
+;  NOTES: reads dispatch-yield (DSPIFR) first. BUFMGN is the same without the
+;  yield. Algorithm: clear flush bit of the drive, split record number into
+;  buffer base (0x28) and index (0x30); search ACTBUF (BFFIND); hit -> lock
+;  buffer, move to MRU; miss -> take sequential predecessor / free buffer /
+;  LRU idle buffer, write it back if dirty, re-tag (BFTAG), read from disk;
+;  then copy the record (BFXFER) and release. Per-buffer semaphore is waited
+;  on via BFWAIT; if the wait blocked, the search is restarted.
+;------------------------------------------------------------------------------
+BUFMGR::
+	TEST	BYTE 0x26[SI],=1	;00D2  F6 44 26 01       write request (0x26 bit0)?
+	JNE	BUFMGN			;00D6  75 03
+	CALL	DSPIFR#			;00D8  E8 00 00          reads yield to dispatcher first
+BUFMGN::
+	CALL	XDRV			;00DB  E8 EB 03          AL=GETXDR(0x27[SI]) local drive
+	CALL	CALCBV#			;00DE  E8 00 00          BX = bit for this drive
+	NOT	BX			;00E1  F7 D3
+	AND	FLSHBV,BX		;00E3  21 1E 0E 00       cancel flush-in-progress bit of the drive
+	MOV	CL,RECMSK		;00E7  8A 0E 10 00       CL = RECMSK
+	MOV	CH,CL			;00EB  88 CD             CH = ~RECMSK
+	NOT	CH			;00ED  F6 D5
+	MOV	AL,0x28[SI]		;00EF  8A 44 28          0x28 = low byte of record number
+	AND	AL,CL			;00F2  20 C8             index of record inside buffer
+	MOV	0x30[SI],AL		;00F4  88 44 30          0x30[SI] = index
+	MOV	AL,0x28[SI]		;00F7  8A 44 28
+	AND	AL,CH			;00FA  20 E8             clear index bits: record number of buffer start
+	MOV	0x28[SI],AL		;00FC  88 44 28
+BFSRCH:
+	CALL	BFFIND			;00FF  E8 B3 02          search ACTBUF for the record
+	TEST	AL,AL			;0102  84 C0             0 = no buffer for this block
+	JE	BFMISS			;0104  74 0F
+	INC	AL			;0106  FE C0             FF -> 0 (hit); 1 -> 2 (partial)
+	JNE	BFLOCK			;0108  75 76             partial match: lock that buffer
+	CALL	BFWAIT			;010A  E8 90 03          wait for buffer semaphore
+	JNE	BFSRCH			;010D  75 F0             had to block: search again
+	CALL	BFMRU			;010F  E8 7F 03          move buffer to MRU position
+	JMP	BFXFER			;0112  E9 AE 00          go copy the record
+BFMISS:
+	MOV	AL,0x30[SI]		;0115  8A 44 30          miss: index inside buffer
+	TEST	AL,AL			;0118  84 C0             index<>0: no sequential-predecessor trick
+	JNE	BFNEW			;011A  75 2F
+	TEST	BYTE 0x2F[SI],=0x40	;011C  F6 44 2F 40       0x2F bit 0x40: trick disabled
+	JNE	BFNEW			;0120  75 29
+	MOV	BX,0x28[SI]		;0122  8B 5C 28          save record base number
+	PUSH	BX			;0125  53
+	MOV	DL,RECMSK		;0126  8A 16 10 00       DX = records per buffer
+	MOV	DH,=0			;012A  B6 00
+	INC	DL			;012C  FE C2
+	XOR	AL,AL			;012E  30 C0
+	SUB	BX,DX			;0130  29 D3             base - records per buffer = previous buffer
+	MOV	0x28[SI],BX		;0132  89 5C 28
+	JB	L013A			;0135  72 03             underflow: no previous buffer
+	CALL	BFFIND			;0137  E8 7B 02          look for the previous buffer
+L013A:
+	POP	BX			;013A  5B                restore record number
+	MOV	0x28[SI],BX		;013B  89 5C 28
+	TEST	AL,AL			;013E  84 C0             not found
+	JE	BFNEW			;0140  74 09
+	CALL	BNSEM			;0142  E8 7B 03          BX=&sem of found buffer
+	MOV	AL,[BX]			;0145  8A 07             sem count
+	DEC	AL			;0147  FE C8             idle (count>=1)?
+	JNS	BFLOCK			;0149  79 35             yes: recycle it
+BFNEW:
+	MOV	DX,FREBUF		;014B  8B 16 06 00       DX = first free buffer
+	MOV	BX,&FREBUF		;014F  BB 06 00          BX = &FREBUF head
+	CMP	BX,DX			;0152  39 D3             free list empty?
+	JE	BFLRU			;0154  74 0B
+	MOV	0x31[SI],DX		;0156  89 54 31          current node = free buffer
+	CALL	BFWAIT			;0159  E8 41 03          lock it
+	CALL	BFMRU			;015C  E8 32 03          link at MRU of ACTBUF
+	JMPS	BFRETG			;015F  EB 4C             re-tag and read
+BFLRU:
+	MOV	BX,ACTBAK		;0161  8B 1E 0C 00       no free buffer: start with LRU (back link)
+BFLRUL:
+	MOV	0x31[SI],BX		;0165  89 5C 31          candidate node
+	CALL	BNSEM			;0168  E8 55 03          BX=&its semaphore
+	MOV	AL,[BX]			;016B  8A 07             idle if count >= 1
+	DEC	AL			;016D  FE C8
+	JNS	BFLOCK			;016F  79 0F             idle: use it
+	MOV	BX,0x31[SI]		;0171  8B 5C 31          step to next-older node (back link)
+	MOV	DX,2[BX]		;0174  8B 57 02          DX=back link
+	MOV	BX,&ACTBUF		;0177  BB 0A 00          BX=&ACTBUF head
+	CMP	BX,DX			;017A  39 D3             wrapped around to head?
+	MOV	BX,DX			;017C  89 D3
+	JNE	BFLRUL			;017E  75 E5             no: test that one
+BFLOCK:
+	CALL	BFWAIT			;0180  E8 1A 03          lock chosen buffer (may block)
+	JE	BFGOT			;0183  74 03             did not block
+	JMP	BFSRCH			;0185  E9 77 FF          blocked: state changed, search again
+BFGOT:
+	CALL	BFMRU			;0188  E8 06 03          make it MRU
+	CALL	BNFLG			;018B  E8 2D 03          BX=&flags
+	TEST	BYTE [BX],=0x40		;018E  F6 07 40          dirty?
+	JE	BFRETG			;0191  74 1A
+	CALL	BFPREP			;0193  E8 7F 02          clear dirty, SELDRV old drive, build write request
+	PUSHF				;0196  9C                save ZF (nothing to write?)
+	CALL	BFTAG			;0197  E8 82 00          re-tag buffer with the new key
+	POPF				;019A  9D
+	JE	BFSELN			;019B  74 08             nothing to write
+	CALL	BFWRIT			;019D  E8 6B 02          write old contents
+	JE	BFSELN			;01A0  74 03             ok
+	JMP	BFABRT			;01A2  E9 CF 02          disk error
+BFSELN:
+	CALL	XDRV			;01A5  E8 21 03          select drive of new request
+	CALL	SELDRV#			;01A8  E8 00 00          Select drive AL: fetch/refresh its DST into PDR 0x10..0x1A[SI]
+	JMPS	BFREAD			;01AB  EB 03
+BFRETG:
+	CALL	BFTAG			;01AD  E8 6C 00          clean buffer: just re-tag
+BFREAD:
+	CALL	BFRQST			;01B0  E8 6D 02          build read request for new key
+	JE	BFXFER			;01B3  74 0E             nothing to read
+	MOV	BYTE 0x1B[SI],=0	;01B5  C6 44 1B 00       DSKMGR op = read
+	CALL	DSKMGR#			;01B9  E8 00 00          read the buffer from disk
+	TEST	AL,AL			;01BC  84 C0
+	JE	BFXFER			;01BE  74 03             ok
+	JMP	BFABRT			;01C0  E9 B1 02          error
+BFXFER:
+	MOV	BX,0x31[SI]		;01C3  8B 5C 31          BX = buffer node
+	MOV	AX,0x10[BX]		;01C6  8B 47 10          AX = data segment
+	MOV	BX,0x12[BX]		;01C9  8B 5F 12          BX = data offset
+	MOV	DH,0x30[SI]		;01CC  8A 74 30          DH = index in buffer
+	MOV	DL,=0			;01CF  B2 00
+	SHR	DX,=1			;01D1  D1 EA             DX = index*128
+	ADD	BX,DX			;01D3  01 D3             BX = address of record in buffer
+	TEST	BYTE 0x26[SI],=2	;01D5  F6 44 26 02       return-pointer mode?
+	JE	L01E3			;01D9  74 08
+	MOV	0x2B[SI],BX		;01DB  89 5C 2B          0x2B/0x2D = pointer to record
+	MOV	0x2D[SI],AX		;01DE  89 44 2D
+	JMPS	BFPOST			;01E1  EB 15
+L01E3:
+	MOV	DX,0x2B[SI]		;01E3  8B 54 2B          DX:BP = caller transfer address
+	MOV	BP,0x2D[SI]		;01E6  8B 6C 2D
+	TEST	BYTE 0x26[SI],=1	;01E9  F6 44 26 01       write: swap, caller -> buffer
+	JE	L01F2			;01ED  74 03
+	XCHG	BX,DX			;01EF  87 DA
+	XCHG	AX,BP			;01F1  95
+L01F2:
+	MOV	CX,=0x80		;01F2  B9 80 00          128 bytes
+	CALL	LDIR#			;01F5  E8 00 00          copy record
+BFPOST:
+	TEST	BYTE 0x26[SI],=1	;01F8  F6 44 26 01       write request?
+	JE	BFEXIT			;01FC  74 12
+	CALL	BNFLG			;01FE  E8 BA 02          BX=&flags
+	OR	BYTE [BX],=0x40		;0201  80 0F 40          set dirty
+	DEC	BX			;0204  4B                BX=&valid count
+	MOV	AL,0x30[SI]		;0205  8A 44 30          AL = index+1
+	INC	AL			;0208  FE C0
+	CMP	AL,[BX]			;020A  3A 07             valid count = max(count,index+1)
+	JB	BFEXIT			;020C  72 02
+	MOV	[BX],AL			;020E  88 07
+BFEXIT:
+	MOV	AL,0x28[SI]		;0210  8A 44 28          restore full record number in 0x28
+	OR	AL,0x30[SI]		;0213  0A 44 30
+	MOV	0x28[SI],AL		;0216  88 44 28
+	JMP	BFUNLK			;0219  E9 8A 02          release buffer and return
+
+;------------------------------------------------------------------------------
+;  BFTAG: assign the buffer node 0x31[SI] to the request: store local drive
+;  index, 3-byte record number base (0x28..0x2A), and valid count (RECMSK+1,
+;  or index 0x30 if 0x2F bit7) in node+4..+8; clear dirty/mark flags in +9.
+;------------------------------------------------------------------------------
+BFTAG:
+	CALL	XDRV			;021C  E8 AA 02          AL=local drive index
+	CALL	BNDRV			;021F  E8 8F 02          BX=&node+4
+	MOV	[BX],AL			;0222  88 07             tag: drive
+	INC	BX			;0224  43
+	MOV	AL,0x28[SI]		;0225  8A 44 28          tag: record number bytes 0..2
+	MOV	[BX],AL			;0228  88 07
+	INC	BX			;022A  43
+	MOV	AL,0x29[SI]		;022B  8A 44 29
+	MOV	[BX],AL			;022E  88 07
+	INC	BX			;0230  43
+	MOV	AL,0x2A[SI]		;0231  8A 44 2A
+	MOV	[BX],AL			;0234  88 07
+	INC	BX			;0236  43
+	MOV	AL,RECMSK		;0237  A0 10 00          AL = records per buffer
+	INC	AL			;023A  FE C0
+	TEST	BYTE 0x2F[SI],=0x80	;023C  F6 44 2F 80       0x2F bit7: only 'index' records valid
+	JE	L0245			;0240  74 03
+	MOV	AL,0x30[SI]		;0242  8A 44 30          valid count = index
+L0245:
+	MOV	[BX],AL			;0245  88 07             tag: valid count
+	INC	BX			;0247  43
+	AND	BYTE [BX],=0x9F		;0248  80 27 9F          clear dirty and mark flags
+	RET				;024B  C3
+
+;------------------------------------------------------------------------------
+;  SBPFCN: T-function 23 Set Buffer Parameters. DL (0x55[SI]) low 3 bits =
+;  new BUFSIZ; DH (0x56) = number of buffers, minimum 2. Flushes and frees
+;  all buffers (FLSHALL), then rebuilds the pool via BMBLD.
+;------------------------------------------------------------------------------
+SBPFCN::
+	CALL	FLSHALL			;024C  E8 3A 00          flush and free all old buffers
+	MOV	AL,0x55[SI]		;024F  8A 44 55          DL = size code
+	AND	AL,=7			;0252  24 07
+	MOV	BUFSIZ,AL		;0254  A2 04 00          BUFSIZ
+	MOV	AL,0x56[SI]		;0257  8A 44 56          DH = number of buffers
+	CMP	AL,=2			;025A  3C 02             minimum 2
+	JAE	L0260			;025C  73 02
+	MOV	AL,=2			;025E  B0 02
+L0260:
+	MOV	NMBUFS,AL		;0260  A2 05 00          NMBUFS
+	JMP	BMBLD			;0263  E9 9D FD          rebuild buffer pool
+
+;------------------------------------------------------------------------------
+;  RBPFCN: T-function 24 Get Buffer Parameters. Returns BH=NMBUFS, BL=BUFSIZ
+;  (stored into the saved BX 0x51[SI]).
+;------------------------------------------------------------------------------
+RBPFCN::
+	MOV	AL,BUFSIZ		;0266  A0 04 00          AL = BUFSIZ
+	MOV	AH,NMBUFS		;0269  8A 26 05 00       AH = NMBUFS
+	MOV	0x51[SI],AX		;026D  89 44 51          return in saved BX
+	RET				;0270  C3
+
+;------------------------------------------------------------------------------
+;  FFBFCN: T-function 26 Flush/Free Buffers. DL=drive (checked with CKDRVL;
+;  returns if drive locked, AL<>0), DH = subfunction flags: 0x80 free buffers
+;  unconditionally, 0x40 free after disk error abort, 0x20 continue after
+;  error abort, 0x10 return (no ERRXIT) after error abort. Falls into FLSHCOM
+;  with CL=local drive, CH=flags.
+;------------------------------------------------------------------------------
+FFBFCN::
+	MOV	AL,0x55[SI]		;0271  8A 44 55          DL = drive
+	CALL	CKDRVL#			;0274  E8 00 00          drive locked by someone?
+	TEST	AL,AL			;0277  84 C0
+	JE	L027C			;0279  74 01             yes: return AL<>0
+	RET				;027B  C3
+L027C:
+	MOV	AL,0x55[SI]		;027C  8A 44 55          drive
+	CALL	GETXDR#			;027F  E8 00 00          local drive index
+	MOV	CL,AL			;0282  88 C1             CL = drive
+	MOV	CH,0x56[SI]		;0284  8A 6C 56          CH = flags (DH)
+	JMPS	FLSHCOM			;0287  EB 03
+
+;------------------------------------------------------------------------------
+;  FLSHALL: flush and free every buffer of every drive (CL=FF, CH=F0: all
+;  flags set), no error exit.
+;------------------------------------------------------------------------------
+FLSHALL:
+	MOV	CX,=0xF0FF		;0289  B9 FF F0          CL=FF all drives, CH=F0 all options
+
+;------------------------------------------------------------------------------
+;  FLSHCOM: flush engine.
+;  ENTRY: CL = local drive index or FF = all drives; CH = flags as T-function
+;  26 (bit0 used internally as 'disk error occurred').
+;  NOTES: sets the drive's bit in FLSHBV; scans ACTBUF from the head: for
+;  each buffer of the drive that is idle and not yet marked (or any, when CH
+;  bit7), lock it, write it to disk if dirty (BFPREP/BFWRIT), mark 0x20,
+;  optionally free it (CH bit7). On write error: re-mark dirty, optionally
+;  free (CH bit6) and continue (bit5). If freeing all buffers of a removable
+;  drive it also zeroes DSTPT[drive] and DLSTBL[drive] and calls CLROTE so
+;  the media will be re-logged. Finally clears all 0x20 marks and, if an
+;  error occurred and CH bit4 clear, ERRXIT.
+;------------------------------------------------------------------------------
+FLSHCOM:
+	CMP	CL,=0xFF		;028C  80 F9 FF          all drives?
+	JE	FLSTRT			;028F  74 09
+	CALL	FLDBIT			;0291  E8 04 01          BX=bit, DX=FLSHBV
+	OR	BX,DX			;0294  09 D3             mark drive as being flushed
+	MOV	FLSHBV,BX		;0296  89 1E 0E 00
+FLSTRT:
+	AND	CH,=0xFE		;029A  80 E5 FE          clear error-occurred bit
+FLSCAN:
+	MOV	BX,&ACTBUF		;029D  BB 0A 00          BX = &ACTBUF head
+FLNEXT:
+	CMP	CL,=0xFF		;02A0  80 F9 FF          all drives?
+	JE	FLADV			;02A3  74 0C
+	PUSH	BX			;02A5  53
+	CALL	FLDBIT			;02A6  E8 EF 00          drive bit still set?
+	TEST	BX,DX			;02A9  85 D3
+	POP	BX			;02AB  5B
+	JNE	FLADV			;02AC  75 03
+	JMP	FLDONE			;02AE  E9 C1 00          bit cleared by BUFMGR access: stop
+FLADV:
+	MOV	DX,[BX]			;02B1  8B 17             DX = next node
+	MOV	BX,&ACTBUF		;02B3  BB 0A 00
+	CMP	BX,DX			;02B6  39 D3
+	JE	FLEND			;02B8  74 72             end of list
+	MOV	BX,DX			;02BA  89 D3             BX = node
+	MOV	0x31[SI],BX		;02BC  89 5C 31          current node
+	CMP	CL,=0xFF		;02BF  80 F9 FF
+	JE	FLPROC			;02C2  74 1B
+	CMP	CL,4[BX]		;02C4  3A 4F 04          node of our drive?
+	JNE	FLNEXT			;02C7  75 D7
+	TEST	CH,=0x80		;02C9  F6 C5 80          free-unconditionally: take busy ones too
+	JNE	FLPROC			;02CC  75 11
+	CALL	BNFLG			;02CE  E8 EA 01
+	TEST	BYTE [BX],=0x20		;02D1  F6 07 20          already processed in this pass?
+	JNE	FLSKIP			;02D4  75 50
+	CALL	BNSEM			;02D6  E8 E7 01          semaphore count
+	MOV	AL,[BX]			;02D9  8A 07
+	DEC	AL			;02DB  FE C8             busy: skip
+	JS	FLSKIP			;02DD  78 47
+FLPROC:
+	CALL	BFWAIT			;02DF  E8 BB 01          lock buffer
+	JNE	FLSCAN			;02E2  75 B9             blocked: rescan from head
+	CALL	BNFLG			;02E4  E8 D4 01          flags
+	TEST	BYTE [BX],=0x40		;02E7  F6 07 40          dirty?
+	JE	FLCLEAN			;02EA  74 32
+	PUSH	CX			;02EC  51                save flags
+	CALL	BFPREP			;02ED  E8 25 01          clear dirty, build write request
+	JE	FLWROK			;02F0  74 05
+	CALL	BFWRIT			;02F2  E8 16 01          write buffer
+	JNE	FLWERR			;02F5  75 06
+FLWROK:
+	POP	CX			;02F7  59                write done / nothing to write
+	CALL	BFREL			;02F8  E8 A6 00          release (and free if CH bit7)
+	JMPS	FLSCAN			;02FB  EB A0
+FLWERR:
+	CALL	BFUNLK			;02FD  E8 A6 01          write error: unlock
+	CALL	BNFLG			;0300  E8 B8 01          flags
+	OR	BYTE [BX],=0x40		;0303  80 0F 40          dirty again (data not on disk)
+	OR	BYTE [BX],=0x20		;0306  80 0F 20          mark processed
+	POP	CX			;0309  59
+	OR	CH,=1			;030A  80 CD 01          CH bit0 = error occurred
+	TEST	CH,=0x40		;030D  F6 C5 40          free after error?
+	JE	L0317			;0310  74 05
+	PUSH	CX			;0312  51
+	CALL	BFDROP			;0313  E8 67 01          drop buffer to free list
+	POP	CX			;0316  59
+L0317:
+	TEST	CH,=0x20		;0317  F6 C5 20          continue after error?
+	JNE	FLSCAN			;031A  75 81
+	JMPS	FLEND			;031C  EB 0E
+FLCLEAN:
+	CALL	BFREL			;031E  E8 80 00          clean buffer: release
+	JE	FLSKIP			;0321  74 03
+	JMP	FLSCAN			;0323  E9 77 FF
+FLSKIP:
+	MOV	BX,0x31[SI]		;0326  8B 5C 31          BX = current node
+	JMP	FLNEXT			;0329  E9 74 FF          continue scan
+FLEND:
+	CMP	CL,=0xFF		;032C  80 F9 FF          all drives -> done
+	JE	FLDONE			;032F  74 41
+	TEST	CH,=0x80		;0331  F6 C5 80          free-unconditional requested?
+	JE	FLDONE			;0334  74 3C
+	TEST	CH,=1			;0336  F6 C5 01          error occurred?
+	JE	FLFORG			;0339  74 08
+	MOV	AL,CH			;033B  88 E8
+	AND	AL,=0x60		;033D  24 60             only if free-after-abort and continue set
+	CMP	AL,=0x60		;033F  3C 60
+	JNE	FLDONE			;0341  75 2F
+FLFORG:
+	PUSH	CX			;0343  51
+	MOV	CH,=0			;0344  B5 00
+	MOV	BX,&DSTPT#		;0346  BB 00 00          BX=&DSTPT
+	ADD	BX,CX			;0349  01 CB
+	ADD	BX,CX			;034B  01 CB
+	MOV	DX,[BX]			;034D  8B 17             DX = DST pointer of drive
+	TEST	DX,DX			;034F  85 D2
+	JE	FLFRX			;0351  74 1E             none
+	PUSH	BX			;0353  53
+	PUSH	CX			;0354  51
+	MOV	AL,CL			;0355  88 C8
+	CALL	SELDRV#			;0357  E8 00 00          SELDRV drive
+	POP	CX			;035A  59
+	POP	BX			;035B  5B
+	TEST	BYTE 0x10[SI],=0x80	;035C  F6 44 10 80       DST bit7 = fixed disk?
+	JNE	FLFRX			;0360  75 0F
+	MOV	WORD [BX],=0		;0362  C7 07 00 00       removable: forget DST pointer
+	MOV	BX,&DLSTBL#		;0366  BB 00 00          BX=&DLSTBL
+	ADD	BX,CX			;0369  01 CB
+	MOV	BYTE [BX],=0		;036B  C6 07 00          clear drive-log table entry
+	CALL	CLROTE#			;036E  E8 00 00          clear open table entries of drive
+FLFRX:
+	POP	CX			;0371  59
+FLDONE:
+	MOV	BX,&ACTBUF		;0372  BB 0A 00          BX=&ACTBUF head
+FLUNMK:
+	MOV	DX,[BX]			;0375  8B 17
+	MOV	BX,&ACTBUF		;0377  BB 0A 00
+	CMP	BX,DX			;037A  39 D3
+	JE	FLXIT			;037C  74 0C
+	MOV	BX,=9			;037E  BB 09 00          BX = 9 (flags offset)
+	ADD	BX,DX			;0381  01 D3
+	AND	BYTE [BX],=0xDF		;0383  80 27 DF          clear 'processed' mark 0x20
+	MOV	BX,DX			;0386  89 D3
+	JMPS	FLUNMK			;0388  EB EB
+FLXIT:
+	TEST	CH,=1			;038A  F6 C5 01          error occurred?
+	JE	L0397			;038D  74 08
+	TEST	CH,=0x10		;038F  F6 C5 10          return-after-abort?
+	JNE	L0397			;0392  75 03
+	JMP	ERRXIT#			;0394  E9 00 00          no: abort the function (ERRXIT)
+L0397:
+	RET				;0397  C3
+
+;------------------------------------------------------------------------------
+;  FLDBIT: DX=FLSHBV, BX=drive bit (CALCBV of CL).
+;------------------------------------------------------------------------------
+FLDBIT:
+	MOV	DX,FLSHBV		;0398  8B 16 0E 00       DX = FLSHBV
+	MOV	AL,CL			;039C  88 C8
+	JMP	CALCBV#			;039E  E9 00 00          BX = drive bit
+
+;------------------------------------------------------------------------------
+;  BFREL: release buffer 0x31[SI] (BFUNLK); if CH bit7 (free unconditionally)
+;  also drop it to the free list (BFDROP). EXIT: AL=FF if freed, AL=0
+;  otherwise (flags from DEC AL).
+;------------------------------------------------------------------------------
+BFREL:
+	PUSH	CX			;03A1  51
+	CALL	BFUNLK			;03A2  E8 01 01          release buffer
+	POP	CX			;03A5  59
+	TEST	CH,=0x80		;03A6  F6 C5 80          free unconditionally?
+	JE	L03B4			;03A9  74 09
+	PUSH	CX			;03AB  51
+	CALL	BFDROP			;03AC  E8 CE 00          drop to FREBUF
+	POP	CX			;03AF  59
+	XOR	AL,AL			;03B0  30 C0             AL = FF = freed
+	DEC	AL			;03B2  FE C8
+L03B4:
+	RET				;03B4  C3
+
+;------------------------------------------------------------------------------
+;  BFFIND: search ACTBUF for the buffer matching request (drive via GETXDR,
+;  record base 0x28..0x2A) and record index 0x30.
+;  EXIT: AL=0 no such buffer; AL=FF buffer holds the record (index < valid
+;  count, or == count with 0x2F bit7); AL=1 buffer assigned to this block but
+;  record not valid yet. 0x31[SI]=node when found.
+;------------------------------------------------------------------------------
+BFFIND:
+	MOV	BX,&ACTBUF		;03B5  BB 0A 00          BX = &ACTBUF head
+BFFNXT:
+	MOV	DX,[BX]			;03B8  8B 17             DX = next node
+	MOV	BX,&ACTBUF		;03BA  BB 0A 00
+	XOR	AL,AL			;03BD  30 C0             AL=0 default: not found
+	CMP	BX,DX			;03BF  39 D3             end of list
+	JE	L03D1			;03C1  74 0E
+	MOV	BX,DX			;03C3  89 D3
+	PUSH	BX			;03C5  53
+	CALL	BFCMP			;03C6  E8 09 00          compare key
+	POP	BX			;03C9  5B
+	TEST	AL,AL			;03CA  84 C0             no match: next
+	JE	BFFNXT			;03CC  74 EA
+	MOV	0x31[SI],BX		;03CE  89 5C 31          remember node
+L03D1:
+	RET				;03D1  C3
+
+;------------------------------------------------------------------------------
+;  BFCMP: compare node (BX=node+4... ) with request key 0x27..0x2A (drive
+;  temporarily replaced by GETXDR result) and return AL=0/1/FF as BFFIND.
+;------------------------------------------------------------------------------
+BFCMP:
+	ADD	BX,=4			;03D2  83 C3 04          BX = &node.drive
+	MOV	AH,0x27[SI]		;03D5  8A 64 27          save 0x27 (logical drive)
+	CALL	XDRV			;03D8  E8 EE 00          local drive index
+	MOV	0x27[SI],AL		;03DB  88 44 27          0x27 temporarily = local drive
+	PUSH	SI			;03DE  56
+	MOV	CX,=4			;03DF  B9 04 00          compare 4 bytes: drive + 3 record bytes
+BFCMPL:
+	MOV	AL,0x27[SI]		;03E2  8A 44 27          request byte
+	CMP	AL,[BX]			;03E5  3A 07             = node byte?
+	MOV	AL,=0			;03E7  B0 00
+	JNE	L03F1			;03E9  75 06
+	INC	SI			;03EB  46
+	INC	BX			;03EC  43
+	LOOP	BFCMPL			;03ED  E2 F3
+	XOR	AL,AL			;03EF  30 C0
+L03F1:
+	POP	SI			;03F1  5E                restore SI
+	MOV	0x27[SI],AH		;03F2  88 64 27          restore 0x27
+	JNE	L040A			;03F5  75 13
+	MOV	AL,0x30[SI]		;03F7  8A 44 30          index in buffer
+	CMP	AL,[BX]			;03FA  3A 07             < valid count?
+	JB	BFHIT			;03FC  72 0A
+	MOV	AL,=1			;03FE  B0 01             AL=1: not valid yet
+	JNE	L040A			;0400  75 08
+	TEST	BYTE 0x2F[SI],=0x80	;0402  F6 44 2F 80       index = count: ok only when extending (0x2F bit7)
+	JE	L040A			;0406  74 02
+BFHIT:
+	MOV	AL,=0xFF		;0408  B0 FF             AL=FF = record present
+L040A:
+	RET				;040A  C3
+
+;------------------------------------------------------------------------------
+;  BFWRIT: DSKMGR write (0x1B=1) of the prepared request; ZF=1 ok.
+;------------------------------------------------------------------------------
+BFWRIT:
+	MOV	BYTE 0x1B[SI],=1	;040B  C6 44 1B 01       op = write
+	CALL	DSKMGR#			;040F  E8 00 00          DSKMGR (ZF=1 ok)
+	TEST	AL,AL			;0412  84 C0
+	RET				;0414  C3
+
+;------------------------------------------------------------------------------
+;  BFPREP: prepare write-back of buffer node BX: clears dirty flag, SELDRV to
+;  buffer's drive, then falls into BFRQST.
+;------------------------------------------------------------------------------
+BFPREP:
+	AND	BYTE [BX],=0xBF		;0415  80 27 BF          clear dirty flag
+	CALL	BNDRV			;0418  E8 96 00          BX = &node.drive
+	MOV	AL,[BX]			;041B  8A 07
+	CALL	SELDRV#			;041D  E8 00 00          select drive of buffer
+
+;------------------------------------------------------------------------------
+;  BFRQST: build the DSKMGR request from node 0x31[SI] (drive+record in
+;  0x1C..0x1F, buffer address 0x20/0x22, count in 0x24).
+;  EXIT: ZF=1 if node has zero valid records (nothing to transfer); otherwise
+;  NZ after checking that BUFSIZ >= disk sector size 0x14[SI] (else error 2
+;  via DSKERR, retry loop).
+;------------------------------------------------------------------------------
+BFRQST:
+	CALL	BNCNT			;0420  E8 93 00          BX = &valid count
+	MOV	AL,[BX]			;0423  8A 07             count
+	TEST	AL,AL			;0425  84 C0
+	JE	L0473			;0427  74 4A             zero: nothing to transfer
+	MOV	AH,=0			;0429  B4 00
+	MOV	0x24[SI],AX		;042B  89 44 24          0x24 = records to transfer
+BFSZCK:
+	MOV	AL,BUFSIZ		;042E  A0 04 00          BUFSIZ
+	CMP	AL,0x14[SI]		;0431  3A 44 14          buffer >= disk sector size (0x14[SI])?
+	JAE	BFFILL			;0434  73 19
+	MOV	BYTE [SI],=2		;0436  C6 04 02          error code 2: buffer too small (?)
+BFSZER:
+	CALL	BNDRV			;0439  E8 75 00
+	MOV	AL,[BX]			;043C  8A 07             drive
+	MOV	DX,=-1			;043E  BA FF FF          DX=-1
+	CALL	DSKERR#			;0441  E8 00 00          report error
+	TEST	AL,AL			;0444  84 C0
+	JE	BFSZCK			;0446  74 E6             retry
+	INC	AL			;0448  FE C0             FF = abort
+	JNE	BFSZER			;044A  75 ED
+	JMP	BFABRT			;044C  E9 25 00          abort
+BFFILL:
+	CALL	BNDRV			;044F  E8 5F 00          BX=&node.drive
+	MOV	CX,=4			;0452  B9 04 00          copy drive + 3 record bytes
+	PUSH	SI			;0455  56
+BFCPYK:
+	MOV	AL,[BX]			;0456  8A 07
+	INC	BX			;0458  43
+	MOV	0x1C[SI],AL		;0459  88 44 1C          into 0x1C..0x1F
+	INC	SI			;045C  46
+	LOOP	BFCPYK			;045D  E2 F7
+	POP	SI			;045F  5E
+	MOV	BX,0x31[SI]		;0460  8B 5C 31          node
+	MOV	AX,0x10[BX]		;0463  8B 47 10          buffer segment
+	MOV	0x22[SI],AX		;0466  89 44 22          0x22 = DMA segment
+	MOV	AX,0x12[BX]		;0469  8B 47 12          buffer offset
+	MOV	0x20[SI],AX		;046C  89 44 20          0x20 = DMA offset
+	XOR	AL,AL			;046F  30 C0             NZ = request ready
+	DEC	AL			;0471  FE C8
+L0473:
+	RET				;0473  C3
+
+;------------------------------------------------------------------------------
+;  BFABRT: error exit: release buffer, drop it (unlink, mark unused), ERRXIT.
+;------------------------------------------------------------------------------
+BFABRT:
+	CALL	BFUNLK			;0474  E8 2F 00          release buffer
+	CALL	BFDROP			;0477  E8 03 00          drop it
+	JMP	ERRXIT#			;047A  E9 00 00          abort the function
+
+;------------------------------------------------------------------------------
+;  BFDROP: unlink buffer node 0x31[SI] from its list and put it on FREBUF
+;  (BFTOFR).
+;------------------------------------------------------------------------------
+BFDROP:
+	MOV	BX,0x31[SI]		;047D  8B 5C 31          node
+	CALL	UNLINK#			;0480  E8 00 00          unlink
+
+;------------------------------------------------------------------------------
+;  BFTOFR: DX=node: set node drive field to FF and link at front of FREBUF.
+;------------------------------------------------------------------------------
+BFTOFR:
+	MOV	BX,=4			;0483  BB 04 00          BX = node + 4
+	ADD	BX,DX			;0486  01 D3
+	MOV	BYTE [BX],=0xFF		;0488  C6 07 FF          drive = FF (unused)
+	MOV	BX,&FREBUF		;048B  BB 06 00          &FREBUF head
+	JMP	LNKBEG#			;048E  E9 00 00          link at front
+
+;------------------------------------------------------------------------------
+;  BFMRU: unlink node 0x31[SI] and link it at the front of ACTBUF (most
+;  recently used).
+;------------------------------------------------------------------------------
+BFMRU:
+	MOV	BX,0x31[SI]		;0491  8B 5C 31          node
+	CALL	UNLINK#			;0494  E8 00 00          unlink
+	MOV	BX,&ACTBUF		;0497  BB 0A 00          &ACTBUF
+	JMP	LNKBEG#			;049A  E9 00 00          link at front (MRU)
+
+;------------------------------------------------------------------------------
+;  BFWAIT: WAIT on the buffer's semaphore; ZF=1 if acquired immediately, ZF=0
+;  if the process had to block (caller must restart search).
+;------------------------------------------------------------------------------
+BFWAIT:
+	CALL	BNSEM			;049D  E8 20 00          BX = &sem
+	CALL	WAIT#			;04A0  E8 00 00          WAIT
+	TEST	AL,AL			;04A3  84 C0             ZF=1 if not blocked
+	RET				;04A5  C3
+
+;------------------------------------------------------------------------------
+;  BFUNLK: release buffer 0x31[SI]: SIGNAL its semaphore repeatedly until no
+;  waiter is woken (wakes all waiters).
+;------------------------------------------------------------------------------
+BFUNLK:
+	CALL	BNSEM			;04A6  E8 17 00          BX = &sem
+	CALL	SIGNAL#			;04A9  E8 00 00          SIGNAL until no waiter woken
+	TEST	AL,AL			;04AC  84 C0
+	JNE	BFUNLK			;04AE  75 F6             waiter woken: again
+	RET				;04B0  C3
+
+;------------------------------------------------------------------------------
+;  BNDRV/BNCNT/BNFLG/BNSEM: BX = &(node 0x31[SI]) + 4 (drive) / +8 (valid
+;  count) / +9 (flags) / +0xA (semaphore). BNFLD: BX=0x31[SI]+DX.
+;------------------------------------------------------------------------------
+BNDRV:
+	MOV	DX,=4			;04B1  BA 04 00          +4: drive
+	JMPS	BNFLD			;04B4  EB 0D
+BNCNT:
+	MOV	DX,=8			;04B6  BA 08 00          +8: valid count
+	JMPS	BNFLD			;04B9  EB 08
+BNFLG:
+	MOV	DX,=9			;04BB  BA 09 00          +9: flags
+	JMPS	BNFLD			;04BE  EB 03
+BNSEM:
+	MOV	DX,=0xA			;04C0  BA 0A 00          +0xA: semaphore
+BNFLD:
+	MOV	BX,0x31[SI]		;04C3  8B 5C 31          BX = node + DX
+	ADD	BX,DX			;04C6  01 D3
+	RET				;04C8  C3
+
+;------------------------------------------------------------------------------
+;  XDRV: AL=GETXDR(0x27[SI]) - translate the request's logical drive to the
+;  local drive index.
+;------------------------------------------------------------------------------
+XDRV:
+	MOV	AL,0x27[SI]		;04C9  8A 44 27          logical drive
+	JMP	GETXDR#			;04CC  E9 00 00          -> local drive index
+
+;------------------------------------------------------------------------------
+;  CKBMST: ZF=1 if ACTBUF is empty (no assigned buffers).
+;------------------------------------------------------------------------------
+CKBMST::
+	MOV	BX,ACTBUF		;04CF  8B 1E 0A 00       BX = first node
+	MOV	DX,&ACTBUF		;04D3  BA 0A 00          DX = &head
+	CMP	BX,DX			;04D6  39 D3             ZF=1 if list empty
+	RET				;04D8  C3
+
+	END

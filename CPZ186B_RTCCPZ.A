@@ -1,0 +1,136 @@
+;##############################################################################
+;  MEMBER CPZ186B_RTCCPZ   (source file CPZ186B.O, module RTCCPZ)
+;##############################################################################
+;==============================================================================
+;  MODULE RTCCPZ - CP-Z186 real-time clock driver (80186 timer 2, 50 Hz)
+;------------------------------------------------------------------------------
+;  Clock driver for the CP-Z186 board, written in the style of the sample in
+;  Implementor's Guide p5-14 (clock driver = interrupt service routine, not a
+;  called subroutine). RTCNIT (called from HDWNIT in NITCPZ) points interrupt
+;  vector 0x13 (byte offset 0x4C = 80186 timer-2 interrupt) at the ISR and
+;  programs the 80186 on-chip timer 2: max-count A = 0x9C40 (40000), control
+;  = 0xE001 (enable, inhibit-allowed, interrupt enable, continuous), and
+;  unmasks the timer interrupt (ICU timer control 0xFF32 = 0). Timer 2 counts
+;  CLKOUT/4, so 40000 counts = 20 ms = 50 Hz assuming an 8 MHz CLKOUT
+;  (inferred; the manuals give no board data). The tick period agrees with
+;  the divide-by-50 (0x32) below.
+;  ISR flow: save all registers, GETSDS, count ticks in D0001 (TICDIV); every
+;  50th tick calls RTCSEC (once-per-second kernel time/date update) and
+;  decrements the floppy motor-off timer MOTCNT, calling MOTOFF when it
+;  expires; every tick calls DLYTIC (wake delayed processes), DSKTIC (floppy
+;  timeout poll, DSKCPZ1/B), then the two user tick hooks TCD86A/TCD86B;
+;  finally a specific EOI for the timer interrupt (type 8 written to 0xFF22)
+;  and a jump to ISRXIT for the dispatcher time slice.
+;  This module is identical in CPZ186B_RTCCPZ (aliased).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x006A bytes, Data# 0x0002 bytes
+;
+;  PUBLIC SYMBOLS
+;    RTCNIT   Code+0000  Clock initialisation (called from HDWNIT): set
+;                           vector 0x13 (0x4C) = RTC ISR, program 80186 timer 2
+;                           for 50 Hz and unmask it. Preserves SI,DS; destroys
+;                           AX,DX. Returns RET.
+;    MOTCNT   Data+0000  Data byte: floppy motor-off countdown in seconds;
+;                           decremented once per second by the ISR, MOTOFF is
+;                           called when it reaches 0 (0 = inactive). Written by
+;                           drivers that need a motor timer (not by DSKCPZ1,
+;                           which uses its own DSKTIC)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    DLYTIC#  DSPCHR/DSPSGL: clock tick hook (TICCNT++)
+;    DSKTIC#  Disk driver clock-tick hook (called each tick; DSKCPZ1B)
+;    GETSDS#  Set DS to the system data segment (needed by ISRs before
+;              touching system data)
+;    ISRXIT#  Dispatcher entry for interrupt-service exit
+;              (time-slicing)
+;    MOTOFF#  Floppy motor-off routine, called when MOTCNT expires
+;              (not defined in the additional package; supplied by a
+;              disk driver / patch)
+;    RTCSEC#  RTCMGR: advance the clock by one second
+;    TCD86A#  User clock-tick hook A, called every tick (patch point;
+;              undefined = RET)
+;    TCD86B#  User clock-tick hook B, called every tick (patch point;
+;              undefined = RET)
+;==============================================================================
+	MODULE	"RTCCPZ"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  MOTCNT - motor-off countdown (seconds); TICDIV (Data+1) - tick divider
+;  0..49.
+;------------------------------------------------------------------------------
+MOTCNT::
+	BYTE	0			;0000
+TICDIV:
+	BYTE	0			;0001
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  RTCNIT - initialise clock interrupt
+;  ENTRY: from HDWNIT (interrupts disabled). EXIT: SI and DS preserved, AX,DX
+;  destroyed.
+;  Sets vector 0x13 (offset 0x4C) -> RTCISR:CS; programs 80186 timer 2:
+;  0xFF62 (max count A) = 0x9C40, 0xFF66 (mode/control) = 0xE001
+;  (EN,INH,INT,CONT); 0xFF32 (timer interrupt control) = 0 (unmasked,
+;  priority 0).
+;------------------------------------------------------------------------------
+RTCNIT::
+	PUSH	SI			;0000  56
+	PUSH	DS			;0001  1E
+	XOR	AX,AX			;0002  31 C0
+	MOV	DS,AX			;0004  8E D8
+	MOV	SI,=0x4C		;0006  BE 4C 00          vector 0x13 = timer 2 at 0x4C
+	MOV	WORD [SI],&RTCISR	;0009  C7 04 2A 00       offset of ISR
+	ADD	SI,=2			;000D  83 C6 02
+	MOV	[SI],CS			;0010  8C 0C             segment of ISR
+	POP	DS			;0012  1F
+	MOV	DX,=-0x9E		;0013  BA 62 FF          DX = 0xFF62 timer 2 max count A
+	MOV	AX,=0x9C40		;0016  B8 40 9C          40000 counts = 20 ms at CLKOUT/4 = 2 MHz
+	OUT	DX,AX			;0019  EF
+	MOV	DX,=-0x9A		;001A  BA 66 FF          DX = 0xFF66 timer 2 mode/control
+	MOV	AX,=0xE001		;001D  B8 01 E0          EN + INH + INT + continuous
+	OUT	DX,AX			;0020  EF
+	MOV	DX,=-0xCE		;0021  BA 32 FF          DX = 0xFF32 timer interrupt control
+	MOV	AX,=0			;0024  B8 00 00          unmask, priority 0
+	OUT	DX,AX			;0027  EF
+	POP	SI			;0028  5E
+	RET				;0029  C3
+
+;------------------------------------------------------------------------------
+;  RTCISR - 50 Hz clock interrupt service routine (80186 timer 2)
+;  Follows the sample clock ISR of Impl. Guide p5-14: saves registers,
+;  GETSDS, DLYTIC every tick, RTCSEC every second, EOI, exits via JMP ISRXIT
+;  (dispatcher time slice).
+;  CALLS: RTCSEC (every 50 ticks), MOTOFF (when MOTCNT reaches 0), DLYTIC,
+;  DSKTIC, TCD86A, TCD86B (user tick hooks).
+;------------------------------------------------------------------------------
+RTCISR:
+	PUSHA				;002A  60                save all registers
+	PUSH	DS			;002B  1E
+	CALL	GETSDS#			;002C  E8 00 00          DS = system data segment
+	INC	BYTE TICDIV		;002F  FE 06 01 00       count ticks
+	CMP	BYTE TICDIV,=0x32	;0033  80 3E 01 00 32    50 ticks = 1 second?
+	JB	TICK			;0038  72 18
+	MOV	BYTE TICDIV,=0		;003A  C6 06 01 00 00    restart the 50-tick count
+	CALL	RTCSEC#			;003F  E8 00 00          once-per-second kernel time/date update
+	CMP	BYTE MOTCNT,=0		;0042  80 3E 00 00 00    motor-off timer running?
+	JE	TICK			;0047  74 09
+	DEC	BYTE MOTCNT		;0049  FE 0E 00 00       count down in seconds
+	JNE	TICK			;004D  75 03
+	CALL	MOTOFF#			;004F  E8 00 00          timer expired: switch floppy motor off
+TICK:
+	CALL	DLYTIC#			;0052  E8 00 00          wake delayed processes
+	CALL	DSKTIC#			;0055  E8 00 00          floppy timeout poll
+	CALL	TCD86A#			;0058  E8 00 00          user tick hook A
+	CALL	TCD86B#			;005B  E8 00 00          user tick hook B
+	MOV	DX,=-0xDE		;005E  BA 22 FF          DX = 0xFF22: 186 EOI register
+	MOV	AX,=8			;0061  B8 08 00          specific EOI, type 8 = timer interrupt
+	OUT	DX,AX			;0064  EF
+	POP	DS			;0065  1F
+	POPA				;0066  61
+	JMP	ISRXIT#			;0067  E9 00 00          to dispatcher (time slice)
+
+	END

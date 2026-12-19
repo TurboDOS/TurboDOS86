@@ -1,0 +1,139 @@
+;##############################################################################
+;  MEMBER SOMIPC   (source file SOMIPC.O, module SOMIPC)
+;##############################################################################
+;==============================================================================
+;  MODULE SOMIPC - sign-on message and decimal formatters for the IBM PC network slave/master
+;------------------------------------------------------------------------------
+;  Provides the optional user sign-on message USRSOM (Implementor's Guide
+;  p4-12: ASCII text terminated with a '$' delimiter, labelled USRSOM,
+;  displayed at cold start right after the TurboDOS banner; LCLUSR prints it
+;  with the '$'-delimited print-string function) and two tiny routines that
+;  patch the decimal circuit number and node number into the text before it
+;  is printed.
+;  The message data is: 56 (0x38) NUL bytes (patchable area for a custom text
+;  - NULs print as nothing), 4 more NULs, CR LF 'Circuit: ' + 3 digit slots,
+;  2 spaces + 'Node: ' + 3 digit slots, '$'. The LAN driver (LANIPC, at its
+;  CKTDR initialisation) calls PTMCKT with AL = circuit number and PTMNOD
+;  with AL = node (network) address, which overwrite the digit slots (leading
+;  zeros suppressed, unused slots stay NUL). Compare SOMCPS (CPS186_SOMCPS)
+;  which does the same with the text ', Node: '.
+;  Both formatters share one subroutine (FMTDEC) that converts AX (0..255
+;  used) to up to three ASCII digits at [DI]: it divides by 100, 10, 1 and
+;  suppresses leading zeros; the last digit is always printed.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0040 bytes, Data# 0x0056 bytes
+;
+;  PUBLIC SYMBOLS
+;    PTMCKT   Code+0000  Put circuit number into the sign-on text: AL =
+;                           circuit number; stores up to 3 ASCII digits at
+;                           USRSOM slot 'Circuit: ' (leading zeros suppressed).
+;                           Preserves DI; destroys AX,BX,CX,DX
+;    PTMNOD   Code+000B  Put node address into the sign-on text: AL = node
+;                           number; stores up to 3 ASCII digits at the 'Node: '
+;                           slot. Preserves DI; destroys AX,BX,CX,DX
+;    USRSOM   Data+0000  User sign-on message, '$'-terminated: 0x38 patchable
+;                           NULs, then CR LF 'Circuit: nnn  Node: nnn$' (0x56
+;                           bytes)
+;==============================================================================
+	MODULE	"SOMIPC"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  USRSOM - sign-on text printed after the TurboDOS banner (Impl. Guide
+;  p4-12).
+;  LAYOUT: +0x00..0x37 NUL bytes (free area; patch with text to show a
+;  customer message) | +0x38 4 NULs | +0x3C CR LF 'Circuit: ' | +0x47 CKTSLOT
+;  (3 bytes for digits, NUL initially) | +0x4A 2 NUL slack bytes and 2 spaces
+;  + 'Node: ' | +0x52 NODSLOT (3 digit bytes) | +0x55 '$' (0x24) terminator.
+;  NOTES: printed with the '$'-delimiter print-string call (LCLUSR), so NUL
+;  bytes display as nothing. Referenced by LCLUSR (via TSTUND, USRSOM may be
+;  undefined) and OSLOAD.
+;------------------------------------------------------------------------------
+USRSOM::
+	BYTE	0,0,0,0,0,0,0,0		;0000
+	BYTE	0,0,0,0,0,0,0,0		;0008 patch area continues (0x38 NULs in all)
+	BYTE	0,0,0,0,0,0,0,0		;0010
+	BYTE	0,0,0,0,0,0,0,0		;0018
+	BYTE	0,0,0,0,0,0,0,0		;0020
+	BYTE	0,0,0,0,0,0,0,0		;0028
+	BYTE	0,0,0,0,0,0,0,0		;0030
+	BYTE	0,0,0,0,"\r\nCircuit: "	;0038
+CKTSLOT:
+	BYTE	0,"\0\0  Node: "	;0047 3 digit slots (circuit number), then '  Node: '
+NODSLOT:
+	BYTE	0,0,0,0x24		;0052 3 digit slots (node), then '$' terminator
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  PTMCKT - print-to-message: circuit number.
+;  ENTRY: AL = circuit number (called from LANIPC after CKTAST lookup).
+;  EXIT: digits stored at CKTSLOT. AH cleared first so AX = circuit number.
+;  CALLS: FMTDEC.
+;------------------------------------------------------------------------------
+PTMCKT::
+	PUSH	DI			;0000  57                save caller's DI
+	MOV	DI,&CKTSLOT		;0001  BF 47 00          DI = digit slot after 'Circuit: '
+	XOR	AH,AH			;0004  30 E4             AX = circuit number (AH=0)
+	CALL	FMTDEC			;0006  E8 0D 00          format up to 3 digits
+	POP	DI			;0009  5F
+	RET				;000A  C3
+
+;------------------------------------------------------------------------------
+;  PTMNOD - print-to-message: node (network) address.
+;  ENTRY: AL = node address (called from LANIPC).
+;  EXIT: digits stored at NODSLOT.
+;  CALLS: FMTDEC.
+;------------------------------------------------------------------------------
+PTMNOD::
+	PUSH	DI			;000B  57                save DI
+	MOV	DI,&NODSLOT		;000C  BF 52 00          DI = digit slot after 'Node: '
+	XOR	AH,AH			;000F  30 E4             AX = node number
+	CALL	FMTDEC			;0011  E8 02 00          format digits
+	POP	DI			;0014  5F
+	RET				;0015  C3
+
+;------------------------------------------------------------------------------
+;  FMTDEC - convert AX (0..255) to decimal ASCII at [DI].
+;  ENTRY: AX = value (AH = 0), DI = destination.
+;  EXIT: DI advanced past the digits written; BL = FF once a digit was
+;  written.
+;  NOTES: BL = 'digit printed' flag; leading zeros of the hundreds and tens
+;  digits are suppressed; the units digit is always written (forced by OR
+;  BL,FF before the last DIGIT call).
+;------------------------------------------------------------------------------
+FMTDEC:
+	XOR	BL,BL			;0016  30 DB             BL = 0: no digit printed yet
+	MOV	CX,=0x64		;0018  B9 64 00          hundreds
+	CALL	DIGIT			;001B  E8 0C 00
+	MOV	CX,=0xA			;001E  B9 0A 00          tens
+	CALL	DIGIT			;0021  E8 06 00
+	MOV	CX,=1			;0024  B9 01 00          units
+	OR	BL,=0xFF		;0027  80 CB FF          force printing even if zero
+
+;------------------------------------------------------------------------------
+;  DIGIT - one decimal digit: AX / CX -> AL = quotient digit, DX = remainder;
+;  writes '0'+AL at [DI] unless it is a leading zero; returns AX = remainder
+;  (XCHG AX,DX).
+;------------------------------------------------------------------------------
+DIGIT:
+	XOR	DX,DX			;002A  31 D2             DX:AX / CX
+	DIV	CX			;002C  F7 F1             AL = digit, DX = remainder
+	OR	AL,AL			;002E  08 C0             zero digit?
+	JNE	PUTDIG			;0030  75 04
+	OR	BL,BL			;0032  08 DB             leading zero and nothing printed: skip
+	JE	DIGRET			;0034  74 08
+PUTDIG:
+	ADD	AL,=0x30		;0036  04 30             to ASCII
+	MOV	[DI],AL			;0038  88 05             store digit
+	INC	DI			;003A  47
+	OR	BL,=0xFF		;003B  80 CB FF          digits now printed
+DIGRET:
+	XCHG	AX,DX			;003E  92                AX = remainder for the next digit
+	RET				;003F  C3
+
+	END

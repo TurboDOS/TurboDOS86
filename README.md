@@ -1,0 +1,30 @@
+# TurboDOS 8086 (1.43) source
+
+This repository holds the disassembled TurboDOS 8086 operating-system modules as TASM source files (`*.A`), with the source defects found during verification fixed. It also holds the PACKAGE lists for the standard packages and the scripts that rebuild the modules and check them against the shipped distribution.
+
+## Verification status
+
+Every documented OS module was checked: the 38 in STDMASTR, the other standard-package and optional modules, and the DSKTBL and LSTTBL table variants. Each one assembles cleanly with TurboDOS `TASM.CMD`. Its code, data, symbols and fixups match the shipped `.O` file with serial number Origin 21, Unit 1118. The device-driver sources are included as they are and have not been verified yet.
+
+`build/build-*.sh` also adds an `exact` stage. That stage changes only the source layout, never the bytes produced. With it, all six standard packages come out **byte-identical** to the shipped files: STDLOADR, STDSINGL, STDSPOOL, STDMASTR, STDSLAVE and STDSLAVX. See [build/REPORT.md](build/REPORT.md) for the details, the list of defects, and notes on the `.O` format.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `*.A` | module sources; lines changed by the verification fixes are tagged `[fixed]` |
+| `pkg/STD*.PKG` | PACKAGE lists for the six standard packages, in the shipped module order. The slave packages use `DSKTBLS` and `LSTTBLS`. |
+| `build/` | rebuild and compare scripts, Python tools for `.O` files, and the report |
+
+## Rebuilding
+
+You need the `emu2-cpm86` emulator, TurboDOS `TASM.CMD` and `PACKAGE.CMD`, and the shipped `.O` files to compare against. These are not part of this repository. Point the scripts at them with environment variables: `EMU`, `TOOLS` (the folder with TASM.CMD and PACKAGE.CMD), and `SHIP`/`SHIPDIR` (the shipped .O files).
+
+```bash
+build/build-stdmastr.sh "$PWD/build/stdmastr"
+build/build-modules.sh "$PWD/build/others" "CONREM CPMSUP DSPSGL LDRMSG MPMSUP MSGFMT NETFWD NETLOD NETREQ OSLOAD PATCH QUEMGR RTCNUL SGLUSR SUBMIT OSBOOT USRSUP CMDHDR TPCSUP"
+build/build-modules.sh "$PWD/build/tables" "DSKTBLS LSTTBLS DSKTBLML LSTTBLM"
+build/build-packages.sh
+```
+
+To build a package by hand, assemble each module (`TASM module`), then run `PACKAGE STDMASTR` with `pkg/STDMASTR.PKG` in the same directory as the `.O` files.

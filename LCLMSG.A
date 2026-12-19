@@ -1,0 +1,190 @@
+;==============================================================================
+;  MODULE LCLMSG - Local O/S error messages
+;------------------------------------------------------------------------------
+;  Contains all operating-system error messages shown to the local user
+;  (messages MSG001..MSG005 are the command-interpreter strings; LCLDES
+;  prints a disk error report: Read/Write/Not ready error, drive, track,
+;  sector, then Retry/Ignore/Abort prompt). Uses the in-line message
+;  convention: CALL DMS# followed by a NUL-terminated string.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0111 bytes, Data# 0x0057 bytes
+;
+;  PUBLIC SYMBOLS
+;    LCLDES   Code+0000  Disk error report/prompt: process area SI = error
+;                           packet (+0 type 0 Read/1 Write/2 Not ready, +1
+;                           drive, +2 track, +4 sector, +6 count); prints
+;                           message, asks Retry/Ignore/Abort; returns AL = 0
+;                           retry, 1 ignore, 0xFF abort
+;    MSG001   Data+0000  ' <-- ^G$' prefix printed after an offending command
+;                           line
+;    MSG002   Data+0007  'Invalid command$' message (CMDINT)
+;    MSG003   Data+0017  'Command not found$' message
+;    MSG004   Data+0029  'Program load unsuccessful$' message
+;    MSG005   Data+0043  'Non-privileged user$' message
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CONINI#  CONMGR console driver function DL=1 (raw input, waits)
+;              (?)
+;    CONOUT#  Raw console output: char in CL
+;    CONSI#   CONMGR console driver function DL=9 (select console
+;              input (?))
+;    CONSO#   CONMGR console driver function DL=8 (select console
+;              output (?))
+;    CONST#   Raw console status: AL=0 no char / <>0 char available
+;    DECOUT#  Display BX as unsigned decimal on console
+;    DMS#     Display Message String: NUL-terminated text follows the
+;              CALL in-line
+;    UPRCAS#  Convert AL to upper case
+;==============================================================================
+	MODULE	"LCLMSG"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  Message strings, all '$'-terminated (printed by C-function 9 Print String
+;  with delimiter '$' set via C-function 110):
+;  MSG001 ' <-- ' + BEL; MSG002 'Invalid command'; MSG003 'Command not
+;  found'; MSG004 'Program load unsuccessful'; MSG005 'Non-privileged user'.
+;  Used by CMDINT's error exit (CMDERR).
+;------------------------------------------------------------------------------
+MSG001::
+	BYTE	" <-- \007$"		;0000
+MSG002::
+	BYTE	"Invalid command$"	;0007
+MSG003::
+	BYTE	"Command not found$"	;0017
+MSG004::
+	BYTE	"Program load unsuccessful$"	;0029
+MSG005::
+	BYTE	"Non-privileged user$"	;0043
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  LCLDES - default (local) disk error handler: report a disk error and ask
+;  the user what to do.
+;  ENTRY: SI = process area holding the error packet: +0 error type (0 =
+;  Read, 1 = Write, 2 = Not ready, other = unknown, treated as automatic
+;  Retry), +1 drive (0=A), +2 track word, +4 sector word, +6 sector count
+;  word.
+;  EXIT: AL = 0 Retry, AL = 1 Ignore (not offered for 'Not ready'), AL = 0xFF
+;  Abort.
+;  OUTPUT: BEL, then '<Read|Write|Not ready> error, Drive: X, Track: nn,
+;  Sector: nn[ - nn] (Retry, [Ignore, ]Abort) '. Track/sector omitted for Not
+;  ready.
+;  KEYS: the answer letters R / I / A are fetched from the message text
+;  itself (CS-relative reads of the first letter of each word). Pending
+;  type-ahead is discarded (CONINI drain loop) before waiting for the key;
+;  the answer is upper-cased; any other key repeats the prompt.
+;  CALLED BY: LCLUSR error-address handler (L037F) when no user error address
+;  was set with T-function 7.  EXTERNALS: CONSO/CONSI (console output/input
+;  select (?)), CONINI, CONST, CONOUT, DECOUT, DMS, UPRCAS.
+;------------------------------------------------------------------------------
+LCLDES::
+L00A6:	EQU	LCLDES+0xA6		;[fixed]
+L00B7:	EQU	LCLDES+0xB7		;[fixed]
+L00C3:	EQU	LCLDES+0xC3		;[fixed]
+	CALL	DMS#			;0000  E8 00 00          in-line message: BEL
+	BYTE	7,0			;0003
+	CALL	CONSO#			;0005  E8 00 00          switch console output (?)
+	MOV	AL,[SI]			;0008  8A 04             AL = error type
+	TEST	AL,AL			;000A  84 C0
+	JE	DERD			;000C  74 0F             0: Read
+	DEC	AL			;000E  FE C8
+	JE	DEWR			;0010  74 15             1: Write
+	DEC	AL			;0012  FE C8
+	JE	DENRDY			;0014  74 1C             2: Not ready
+	CS MOV	AL,L00A6		;0016  2E A0 A6 00       other: auto answer 'R' (letter in prompt text)
+	JMP	DECHK			;001A  E9 BD 00
+DERD:
+	CALL	DMS#			;001D  E8 00 00          Display Message String: NUL-terminated text follows the CALL in-line
+	BYTE	"Read\0"		;0020
+	JMPS	DEDRV			;0025  EB 18
+DEWR:
+	CALL	DMS#			;0027  E8 00 00          Display Message String: NUL-terminated text follows the CALL in-line
+	BYTE	"Write\0"		;002A
+	JMPS	DEDRV			;0030  EB 0D
+DENRDY:
+	CALL	DMS#			;0032  E8 00 00          Display Message String: NUL-terminated text follows the CALL in-line
+	BYTE	"Not ready\0"		;0035
+DEDRV:
+	CALL	DMS#			;003F  E8 00 00          Display Message String: NUL-terminated text follows the CALL in-line
+	BYTE	" error, Drive: \0"	;0042
+	MOV	AL,1[SI]		;0052  8A 44 01          AL = drive 0..15
+	ADD	AL,=0x41		;0055  04 41             -> letter
+	MOV	CL,AL			;0057  88 C1
+	CALL	CONOUT#			;0059  E8 00 00          print drive letter
+	MOV	AL,[SI]			;005C  8A 04
+	CMP	AL,=2			;005E  3C 02             Not ready has no track/sector
+	JE	DEPRMT			;0060  74 3F
+	CALL	DMS#			;0062  E8 00 00          Display Message String: NUL-terminated text follows the CALL in-line
+	BYTE	", Track: \0"		;0065
+	MOV	BX,2[SI]		;006F  8B 5C 02          BX = track
+	CALL	DECOUT#			;0072  E8 00 00          print track
+	CALL	DMS#			;0075  E8 00 00          Display Message String: NUL-terminated text follows the CALL in-line
+	BYTE	", Sector: \0"		;0078
+	MOV	BX,4[SI]		;0083  8B 5C 04          BX = first sector
+	PUSH	BX			;0086  53
+	CALL	DECOUT#			;0087  E8 00 00          Display BX as unsigned decimal on console
+	POP	BX			;008A  5B
+	MOV	DX,6[SI]		;008B  8B 54 06          DX = sector count
+	DEC	DX			;008E  4A                count-1
+	TEST	DX,DX			;008F  85 D2
+	JE	DEPRMT			;0091  74 0E             single sector: no range
+	ADD	BX,DX			;0093  01 D3             BX = last sector of range
+	PUSH	BX			;0095  53
+	CALL	DMS#			;0096  E8 00 00          Display Message String: NUL-terminated text follows the CALL in-line
+	BYTE	" - \0"			;0099
+	POP	BX			;009D  5B
+	CALL	DECOUT#			;009E  E8 00 00          Display BX as unsigned decimal on console
+DEPRMT:
+	CALL	DMS#			;00A1  E8 00 00          Display Message String: NUL-terminated text follows the CALL in-line
+	BYTE	" (Retry, \0"		;00A4
+	MOV	AL,[SI]			;00AE  8A 04             type again
+	CMP	AL,=2			;00B0  3C 02             Not ready: no Ignore option
+	JE	DEABRT			;00B2  74 0C
+	CALL	DMS#			;00B4  E8 00 00          Display Message String: NUL-terminated text follows the CALL in-line
+	BYTE	"Ignore, \0"		;00B7
+DEABRT:
+	CALL	DMS#			;00C0  E8 00 00          Display Message String: NUL-terminated text follows the CALL in-line
+	BYTE	"Abort) \0"		;00C3
+DEFLSH:
+	CALL	CONST#			;00CB  E8 00 00          discard type-ahead
+	TEST	AL,AL			;00CE  84 C0
+	JE	DEKEY			;00D0  74 05
+	CALL	CONINI#			;00D2  E8 00 00          read & drop pending key
+	JMPS	DEFLSH			;00D5  EB F4
+DEKEY:
+	CALL	CONINI#			;00D7  E8 00 00          wait for answer key
+DECHK:
+	PUSH	AX			;00DA  50
+	CALL	CONSI#			;00DB  E8 00 00          console input select (?)
+	POP	AX			;00DE  58
+	CALL	UPRCAS#			;00DF  E8 00 00          upper-case answer
+	MOV	CL,AL			;00E2  88 C1
+	CS MOV	AL,L00A6		;00E4  2E A0 A6 00       AL = 'R'
+	SUB	AL,CL			;00E8  28 C8             0 if key = R
+	JE	DERET			;00EA  74 24
+	CS MOV	AL,L00C3		;00EC  2E A0 C3 00       AL = 'A'
+	DEC	AL			;00F0  FE C8             FF if key = A
+	SUB	AL,CL			;00F2  28 C8
+	CMP	AL,=0xFF		;00F4  3C FF
+	JE	DERET			;00F6  74 18
+	MOV	AL,[SI]			;00F8  8A 04             Not ready?
+	CMP	AL,=2			;00FA  3C 02
+	JNE	DEIGN			;00FC  75 03
+	JMP	LCLDES			;00FE  E9 FF FE          yes: only R/A accepted, ask again
+DEIGN:
+	CS MOV	AL,L00B7		;0101  2E A0 B7 00       AL = 'I'
+	INC	AL			;0105  FE C0             AL = 1 if key = I
+	SUB	AL,CL			;0107  28 C8
+	CMP	AL,=1			;0109  3C 01
+	JE	DERET			;010B  74 03
+	JMP	LCLDES			;010D  E9 F0 FE          invalid key: ask again
+DERET:
+	RET				;0110  C3                AL: 0 retry, 1 ignore, FF abort
+
+	END

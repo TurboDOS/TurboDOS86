@@ -1,0 +1,81 @@
+;##############################################################################
+;  MEMBER DSKTBLML   (source file DSKTBLML.O, module DSKTBL)
+;##############################################################################
+;==============================================================================
+;  MODULE DSKTBL - Disk assignment table, master / local-disk default (DSKAST)
+;------------------------------------------------------------------------------
+;  Variant of the STDMASTR DSKTBL module (module name DSKTBL) for a processor
+;  that has its own floppy/hard-disk driver: 16 three-byte DSKAST entries
+;  (drives A-P) as described in Implementor's Guide p2-11 (patch-point table)
+;  and p2-26 (DSKAST example). Entry layout: byte 0 = driver-local drive
+;  number for a local drive (bit 7 clear), 0x80|n for a remote drive n on the
+;  processor whose network address is in the following word, or 0xFF for an
+;  invalid drive; bytes 1-2 = entry point of the disk driver (DSKDRA,
+;  resolved by TLINK) or network address.
+;  Defaults here: drive A = (unit 0, DSKDRA), drive B = (unit 1, DSKDRA) -
+;  both on driver DSKDRA, which on the CP-Z186 board is the floppy driver
+;  DSKDR_ of DSKCPZ1/DSKCPZB (TLINK maps DSKDR_ to DSKDRA) - and drives C..P
+;  invalid (0xFF,0). The 'ML' suffix in the file name suggests master/local;
+;  contents are the same as the table in STDMASTR.
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Data# 0x0030 bytes
+;
+;  PUBLIC SYMBOLS
+;    DSKAST   Data+0000  Disk assignment table, 16 entries x 3 bytes (drive
+;                           letters A-P): A=(0,DSKDRA), B=(1,DSKDRA),
+;                           C-P=(0xFF,0) invalid [patch point, Impl. Guide
+;                           p2-11]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    DSKDRA#  Disk driver A entry point (physical disk request in PDR
+;              packet at [SI], Impl. Guide p5-6); DSKDR_ in
+;              DSKCPZ1/DSKCPZB
+;==============================================================================
+	MODULE	"DSKTBL"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  DSKAST - disk assignment table. 3 bytes per drive letter A..P: +0 unit
+;  (0..) / 0x80|remote drive / 0xFF invalid, +1 WORD driver entry (local) or
+;  network address (remote).
+;  A: (0,DSKDRA)  B: (1,DSKDRA)  C..P: (0xFF,0).
+;------------------------------------------------------------------------------
+DSKAST::
+	BYTE	0			;0000 drive A: local, unit 0
+	WORD	DSKDRA#			;0001  driver entry DSKDRA
+	BYTE	1			;0003 drive B: local, unit 1
+	WORD	DSKDRA#			;0004  driver entry DSKDRA
+	BYTE	0xFF			;0006 drive C: invalid
+	WORD	0			;0007
+	BYTE	0xFF			;0009 drive D: invalid
+	WORD	0			;000A
+	BYTE	0xFF			;000C drive E: invalid
+	WORD	0			;000D
+	BYTE	0xFF			;000F drive F: invalid
+	WORD	0			;0010
+	BYTE	0xFF			;0012
+	WORD	0			;0013
+	BYTE	0xFF			;0015
+	WORD	0			;0016
+	BYTE	0xFF			;0018
+	WORD	0			;0019
+	BYTE	0xFF			;001B
+	WORD	0			;001C
+	BYTE	0xFF			;001E
+	WORD	0			;001F
+	BYTE	0xFF			;0021
+	WORD	0			;0022
+	BYTE	0xFF			;0024
+	WORD	0			;0025
+	BYTE	0xFF			;0027
+	WORD	0			;0028
+	BYTE	0xFF			;002A
+	WORD	0			;002B
+	BYTE	0xFF			;002D drive P: invalid
+	WORD	0			;002E
+
+	END

@@ -1,0 +1,103 @@
+;##############################################################################
+;  MEMBER NITIPC   (source file NITIPC.O, module NITIPC)
+;##############################################################################
+;==============================================================================
+;  MODULE NITIPC - hardware initialisation (HDWNIT) for the IBM PC configuration; GEV143 version flag
+;------------------------------------------------------------------------------
+;  HDWNIT is the cold-start hardware initialisation entry that TurboDOS
+;  (SYSNIT) calls with interrupts disabled (Implementor's Guide p5-1
+;  'Initialization'): it must not enable interrupts or call WAIT#/DELAY#, and
+;  consists mainly of calls to the individual drivers' init subroutines.
+;  This version: disables the BIOS user timer-tick hook by pointing interrupt
+;  vector 0x1C (low memory 0x70:0x72) at a bare IRET, then calls in turn:
+;  PCMNIT (PC machine/hardware-specific init, not defined in this package -
+;  an optional patch/driver hook), RTCNIT (RTCNUL poll-based clock), CONNIT
+;  (KBRIPC console/keyboard init), SPINIT (serial port init, SPDCPZ),
+;  DSKINA/DSKINB (disk driver A/B init hooks), CKTINA/CKTINB (network circuit
+;  driver A/B init hooks), DEBINI (debugger init hook). Any of the hook
+;  symbols that no linked module defines resolves to the default UndCode#
+;  stub (XOR AL,AL / RET), so unused drivers cost nothing.
+;  GEV143: a one-byte flag, 0xFF here, that tells the IBM PC drivers (KBRIPC,
+;  LANIPC and similar) that the host kernel is TurboDOS 1.43 where a poll
+;  node is (fwd, back, routine address at +4). If it were 0 they would build
+;  the pre-1.43 style where the routine's code starts at +4 inside the node
+;  itself (see KBRIPC L01AC/L01BE and LANIPC L03B9).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x002E bytes, Data# 0x0001 bytes
+;
+;  PUBLIC SYMBOLS
+;    HDWNIT   Code+0000  Cold-start hardware initialisation, called by SYSNIT
+;                           with interrupts disabled; calls the driver init
+;                           hooks (PCMNIT, RTCNIT, CONNIT, SPINIT, DSKINA/B,
+;                           CKTINA/B, DEBINI). Destroys AX
+;    GEV143   Data+0000  Byte flag 0xFF = TurboDOS 1.43 style poll nodes
+;                           (poll routine address stored at node+4); 0 = older
+;                           style (node is code, routine follows the 4-byte
+;                           linkage)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CKTINA#  Circuit driver A initialisation
+;    CKTINB#  Circuit driver B initialisation
+;    CONNIT#  Console initialisation (KBRIPC)
+;    DEBINI#  Optional debugger initialisation hook called from HDWNIT
+;              (not defined here; default stub)
+;    DSKINA#  Disk driver A initialisation
+;    DSKINB#  Disk driver B initialisation
+;    PCMNIT#  Optional PC hardware init hook called from HDWNIT (not
+;              defined in this package; default stub)
+;    RTCNIT#  Real-time clock driver init (RTCCPZ)
+;    SPINIT#  Serial/parallel driver init hook (SPDCPZ/SPICPZ here)
+;==============================================================================
+	MODULE	"NITIPC"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  GEV143 - 0xFF: kernel is TurboDOS 1.43 (poll-node layout selector for the
+;  IBM PC drivers).
+;------------------------------------------------------------------------------
+GEV143::
+	BYTE	0xFF			;0000 0xFF = TurboDOS 1.43 poll node format
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  HDWNIT - hardware initialisation entry (patch point HDWNIT:: of Impl.
+;  Guide p5-2).
+;  ENTRY: called from SYSNIT once, interrupts disabled.
+;  EXIT: RET (interrupts remain disabled).
+;  CALLS: PCMNIT#, RTCNIT# (RTCNUL), CONNIT# (KBRIPC), SPINIT# (SPDCPZ
+;  serial), DSKINA#, DSKINB#, CKTINA#, CKTINB#, DEBINI#.
+;  NOTES: first sets vector 0x1C (BIOS periodic timer-tick user hook) to a
+;  dummy IRET so that the PC BIOS tick cannot run a stale handler (inferred).
+;------------------------------------------------------------------------------
+HDWNIT::
+	CLI				;0000  FA                no interrupts during init
+	PUSH	DS			;0001  1E                save DS
+	XOR	AX,AX			;0002  31 C0             DS = 0: interrupt vector table
+	MOV	DS,AX			;0004  8E D8
+	MOV	WORD 0x70,&DUMISR	;0006  C7 06 70 00 2D 00 vector 0x1C offset = DUMISR
+	MOV	0x72,CS			;000C  8C 0E 72 00       vector 0x1C segment = CS
+	POP	DS			;0010  1F                restore DS
+	CALL	PCMNIT#			;0011  E8 00 00          PC hardware init hook
+	CALL	RTCNIT#			;0014  E8 00 00          null clock (poll-driven ticks)
+	CALL	CONNIT#			;0017  E8 00 00          console/keyboard buffer + INT 5 stub
+	CALL	SPINIT#			;001A  E8 00 00          serial ports
+	CALL	DSKINA#			;001D  E8 00 00          disk driver A init hook
+	CALL	DSKINB#			;0020  E8 00 00          disk driver B init hook
+	CALL	CKTINA#			;0023  E8 00 00          circuit driver A init hook
+	CALL	CKTINB#			;0026  E8 00 00          circuit driver B init hook
+	CALL	DEBINI#			;0029  E8 00 00          debugger init hook
+	RET				;002C  C3
+
+;------------------------------------------------------------------------------
+;  DUMISR - dummy interrupt service routine (IRET only); installed as the INT
+;  1Ch vector.
+;------------------------------------------------------------------------------
+DUMISR:
+	IRET				;002D  CF
+
+	END

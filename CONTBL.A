@@ -1,0 +1,75 @@
+;==============================================================================
+;  MODULE CONTBL - Console option / assignment table (patch points)
+;------------------------------------------------------------------------------
+;  Data-only module (9 bytes) with the console control characters used by
+;  CONMGR's attention handling and the console assignment table. Layout:
+;  ATNCHR 0x13 (^S) attention, RESCHR 0x11 (^Q) resume after attention,
+;  ABTCHR 0x03 (^C) abort, ECOCHR 0x10 (^P) toggle echo-to-printer, PRTCHR
+;  0x0C (^L) end print, CONAST (3-byte entries: channel byte passed to the
+;  driver in CH, word driver entry CONDRx), ATNBEL 0x07 (^G) bell sent when
+;  attention is recognised (0 = none). The default CONAST holds one entry:
+;  channel 0, driver CONDRA; a system with more consoles patches in a longer
+;  table (process-area byte 0x67 = console number, 1-based, selects the
+;  entry).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Data# 0x0009 bytes
+;
+;  PUBLIC SYMBOLS
+;    ATNCHR   Data+0000  Attention character, default 0x13 (CTRL-S); 0 lets
+;                           console BREAK act as attention [patch point]
+;    RESCHR   Data+0001  Resume character after attention, default 0x11
+;                           (CTRL-Q) [patch point]
+;    ABTCHR   Data+0002  Abort character (after attention), default 0x03
+;                           (CTRL-C) [patch point]
+;    ECOCHR   Data+0003  Echo-print character (after attention), default 0x10
+;                           (CTRL-P) [patch point]
+;    PRTCHR   Data+0004  End-print character (after attention), default 0x0C
+;                           (CTRL-L) [patch point]
+;    CONAST   Data+0005  Console assignment table: channel byte passed to
+;                           driver + entry address of console driver (CONDRx)
+;                           [patch point]
+;    ATNBEL   Data+0008  Attention-received warning character, default 0x07
+;                           (CTRL-G) [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CONDRA#  Console driver entry (console number in CH; DL=0 status
+;              AL/char in CL, 1 input, 2 output, 8/9 error-message mode
+;              on/off, 10 conditional output; Impl. Guide p5-3)
+;==============================================================================
+	MODULE	"CONTBL"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  Control character patch points: ATNCHR(0), RESCHR(1), ABTCHR(2),
+;  ECOCHR(3), PRTCHR(4) - one byte each
+;------------------------------------------------------------------------------
+ATNCHR::
+	BYTE	0x13			;0000 attention = ^S
+RESCHR::
+	BYTE	0x11			;0001 resume = ^Q
+ABTCHR::
+	BYTE	3			;0002 abort = ^C
+ECOCHR::
+	BYTE	0x10			;0003 echo to printer toggle = ^P
+PRTCHR::
+	BYTE	0x0C			;0004 end print = ^L
+
+;------------------------------------------------------------------------------
+;  CONAST - console assignment table; entry n (n=0..) at CONAST+3n: BYTE
+;  console channel (-> CH for the driver), WORD driver entry (CONDRx)
+;------------------------------------------------------------------------------
+CONAST::
+	BYTE	0			;0005 console 1: channel 0
+	WORD	CONDRA#			;0006  console 1: driver CONDRA
+
+;------------------------------------------------------------------------------
+;  ATNBEL - attention warning character
+;------------------------------------------------------------------------------
+ATNBEL::
+	BYTE	7			;0008 bell = ^G
+
+	END

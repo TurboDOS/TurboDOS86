@@ -1,0 +1,824 @@
+;##############################################################################
+;  MEMBER QUEMGR   (source file QUEMGR.O, module QUEMGR)
+;##############################################################################
+;==============================================================================
+;  MODULE QUEMGR - MP/M queue manager (RAM FIFO emulation)
+;------------------------------------------------------------------------------
+;  MP/M queue emulation (C-functions 134..140) on RAM FIFO files
+;  Optional module (impl p1-10: 'QUEMGR - to support MP/M queue emulation
+;  (C-fcns 134-140)'; it requires MPMSUP, whose dispatcher routes the
+;  C-functions to the public entry points here). A queue is realised as a
+;  TurboDOS RAM FIFO file (Programmer's Guide 'FIFO Files' p2-15/2-16 and
+;  C-function 134..140 pages): file NAME.QUE on the queue drive (QUEDRV,
+;  default = system disk), user 0, with attribute f1' (= FIFO) and t2' (=
+;  global). Record 0 of a FIFO is the 128-byte header: +0 type (0=RAM), +1
+;  mode (0=error return, -1=suspend), +2..3 maximum size in records, +4..5
+;  current size, +6..7 last record read, +8..9 last record written; bytes
+;  10..127 are 'not used' - QUEMGR keeps the MESSAGE LENGTH IN BYTES in the
+;  word at +0x7E. The FIFO is read and written with ordinary C-function
+;  20/21, one 128-byte record at a time; a message of N bytes occupies
+;  ceil(N/128) records.
+;  Public entry points (called by MPMSUP with SI = process area, DX/DS = QD
+;  or QPB pointer in the saved frame 0x55[SI]/0x5D[SI]): MQFCN = C-function
+;  134 Make Queue (QD: +6 name 8 chars, +14 message length, +16 maximum
+;  number of messages), OQFCN = 135 Open Queue (QPB: +2 queue pointer (filled
+;  in with the address of a QCB), +6 buffer address, +8 name), DQFCN = 136
+;  Delete Queue, URQFCN = 137 Read Queue (waits), CRQFCN = 138 Conditional
+;  Read, UWQFCN = 139 Write Queue (waits), CWQFCN = 140 Conditional Write.
+;  All return AL=0 in 0x4F[SI] or -1 (word 0xFFFF) on failure; CX (0x53[SI])
+;  is cleared on entry, and set to 14 (queue empty) by CRQFCN / 15 (queue
+;  full) by CWQFCN on a conditional failure (MP/M error codes, inferred).
+;  QCB (queue control block, 0xB2 bytes, ALLOCated by OQFCN, kept on the
+;  doubly linked list headed at OPNQUE): +0 fwd, +2 back link; +4..+0xB queue
+;  name (8 chars, as given by the caller); +0xC word message length in bytes
+;  (copied from header +0x7E when opened); +0xE..+0x31 the 36-byte FCB of the
+;  .QUE file (drive, name, 'QUE', ...), +0x32..+0xB1 128-byte record buffer
+;  used as the DMA area for the transfers. The address of the QCB is the
+;  'queue pointer' stored in the QPB.
+;  File-system protocol used: every user-level operation locks record
+;  0xFFFFFF (3 x 0xFF in FCB R0-R2) with C-function 42 as a mutual-exclusion
+;  lock for the whole queue (the process's compatibility byte 0x8A[SI] bit 6
+;  'suspend' is set meanwhile, so a busy lock suspends the process instead of
+;  failing; the old value is restored by UNLKQ), then reads/writes the FIFO
+;  with C20/C21, and unlocks with C-function 43. The FIFO is opened with FCB
+;  attribute f5' (FCB byte 5 bit 7 = shared open mode). While a process runs
+;  these file-system calls its DMA address (0x6A/0x6C[SI]) and user number
+;  (0x6E[SI], MQFCN only) are switched and restored afterwards.
+;  Data references: MQFCB (Data+4, used for the FCB arguments of the file
+;  calls) and MQBUF (Data+0x28, the 128-byte header/record buffer) are
+;  addressed as D0004 / D0028 in the listing.
+;  Patch points: QUEDRV (default 0xFF = system disk; 0..15 = drive A-P for
+;  the FIFOs) and QUEDLY (default 0 ticks: polling delay for a Read Queue on
+;  an empty queue / Write Queue on a full queue, impl p2-18; 0 = just yield).
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x0478 bytes, Data# 0x00AB bytes
+;
+;  PUBLIC SYMBOLS
+;    MQFCN    Code+0000  C-function 134 Make Queue: DX:DS=QD address in saved
+;                           frame. Creates (deleting any old) RAM FIFO NAME.QUE
+;                           user 0 with FIFO+global attributes and header;
+;                           0x4F[SI]=-1 on failure
+;    OQFCN    Code+00F7  C-function 135 Open Queue: QPB (+2 queue ptr out, +8
+;                           name): allocate a QCB (or reuse an open one), open
+;                           the FIFO and read its header; 0x4F[SI]=-1 on failure
+;    DQFCN    Code+01BC  C-function 136 Delete Queue: QPB queue pointer;
+;                           close, clear FIFO attribute, delete the file, free
+;                           the QCB
+;    URQFCN   Code+01F5  C-function 137 Read Queue: QPB (+2 queue ptr, +6
+;                           buffer address); waits (DELAY QUEDLY) while the
+;                           queue is empty
+;    CRQFCN   Code+0234  C-function 138 Conditional Read Queue: as URQFCN but
+;                           fails at once (-1, CX=14) when the queue is empty
+;    UWQFCN   Code+02BC  C-function 139 Write Queue: QPB (+2 queue ptr, +6
+;                           buffer address); waits (DELAY QUEDLY) while the
+;                           queue is full
+;    CWQFCN   Code+02FB  C-function 140 Conditional Write Queue: as UWQFCN
+;                           but fails at once (-1, CX=15) when the queue is full
+;    CLSAQP   Code+03CA  Close all open queues and free their QCBs (walks the
+;                           list OPNQUE). No caller inside this package
+;                           (presumably used at system/program reset - NOT
+;                           verified)
+;    QUEDLY   Data+00A8  Patch point (word, default 0): ticks to DELAY
+;                           between retries of an unconditional queue read of an
+;                           empty / write of a full queue
+;    QUEDRV   Data+00AA  Patch point (byte, default 0xFF): drive for the .QUE
+;                           FIFO files, 0xFF = system disk (SYSDSK), 0..15 =
+;                           A..P
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    DEALOC#  Deallocate memory segment: BX=&segment (from ALLOC);
+;              merges with free neighbours
+;    DELAY#   Delay process: BX=ticks (0 = courtesy dispatch)
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LNKBEG#  Link node at BEGINNING of list: BX=&list head, DX=&node
+;    SYSDSK#  SYSNIT: byte, drive number of the system disk (boot
+;              drive)
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;    UPRCAS#  Convert AL to upper case
+;    XCNTRY#  Recursive kernel entry for C-functions (callable from
+;              inside kernel / USRFCN)
+;==============================================================================
+	MODULE	"QUEMGR"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  OPNQUE - list head of all open queues (QCBs): 2 words fwd/back,
+;  initialised to point to itself (empty). OQFCN links new QCBs at the front
+;  (LNKBEG), FREEQCB unlinks them, FINDQ and CLSAQP walk it.
+;------------------------------------------------------------------------------
+OPNQUE:
+	WORD	OPNQUE,OPNQUE		;0000
+
+;------------------------------------------------------------------------------
+;  MQFCB - 36-byte FCB (0x24) used by Make Queue to build NAME.QUE (drive, 8
+;  name chars, 'QUE', EX..., random record R0-R2 at +0x21..+0x23).
+;------------------------------------------------------------------------------
+MQFCB:
+	RES	0x24			;0004
+
+;------------------------------------------------------------------------------
+;  MQBUF - 128-byte buffer holding the FIFO header record written by Make
+;  Queue (and used as DMA area during MQFCN): +0 type 0 (RAM), +1 mode 0, +2
+;  word maximum size in records, +0x7E word message length in bytes (QUEMGR
+;  extension).
+;------------------------------------------------------------------------------
+MQBUF:
+	RES	0x80			;0028
+QUEDLY::
+	WORD	0			;00A8
+QUEDRV::
+	BYTE	0xFF			;00AA
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  MQFCN - C-function 134 Make Queue.
+;  ENTRY: SI=process area, 0x55[SI]:0x5D[SI] = QD (queue descriptor): +6 name
+;  (8 chars), +14 message length (bytes), +16 maximum number of messages.
+;  EXIT: 0x4F[SI]=0 success, -1 failure; 0x53[SI] (CX) cleared. DMA address
+;  and user number are restored.
+;  NOTES: build FCB name (MKNAME) in MQFCB; DMA := MQBUF; user := 0. C30 on
+;  the FCB (clear attributes of a pre-existing file so that it can be deleted
+;  - delete of a FIFO is ignored while the FIFO attribute is set), C19 delete
+;  (a 'file not found' is not an error), C22 make. Zero MQBUF. Records per
+;  message = ceil(msglen/128); capacity in records = messages x
+;  records-per-message, limited to 127 (RAM FIFO max 16,256 bytes). Header:
+;  +0=0 +1=0 +2=capacity, +0x7E=message length; written with C34 to record 0,
+;  close (C16), then set attributes f1' (FIFO, FCB byte 1 bit 7) and t2'
+;  (global, FCB byte 10 bit 7) with C30.
+;------------------------------------------------------------------------------
+MQFCN::
+	MOV	WORD 0x53[SI],=0	;0000  C7 44 53 00 00    CX := 0 (return value)
+	MOV	BX,0x55[SI]		;0005  8B 5C 55          BX = QD pointer
+	MOV	ES,0x5D[SI]		;0008  8E 44 5D          ES = caller's DS
+	ADD	BX,=6			;000B  83 C3 06          BX = &QD.name (offset 6)
+	MOV	DX,&MQFCB		;000E  BA 04 00          DX = &MQFCB (Data:4)
+	CALL	MKNAME			;0011  E8 E3 03          build 'NAME.QUE' FCB
+	PUSH	0x6A[SI]		;0014  FF 74 6A          save caller's DMA offset ...
+	PUSH	0x6C[SI]		;0017  FF 74 6C          ... and segment
+	MOV	WORD 0x6A[SI],&MQBUF	;001A  C7 44 6A 28 00    DMA offset = &MQBUF (Data:0x28)
+	MOV	0x6C[SI],DS		;001F  8C 5C 6C          DMA segment = DS
+	MOV	AL,0x6E[SI]		;0022  8A 44 6E          save user number ...
+	PUSH	AX			;0025  50
+	MOV	BYTE 0x6E[SI],=0	;0026  C6 44 6E 00       user 0 (global files live in user 0)
+	MOV	DX,&MQFCB		;002A  BA 04 00          DX = FCB
+	MOV	CL,=0x1E		;002D  B1 1E             C30 Set File Attributes (clear old attrs)
+	CALL	XCNTRY#			;002F  E8 00 00          C-function 30: Set File Attributes
+	TEST	AL,AL			;0032  84 C0             0: file existed
+	JNE	MQMAKE			;0034  75 0F
+	MOV	DX,&MQFCB		;0036  BA 04 00          DX = FCB
+	MOV	CL,=0x13		;0039  B1 13             C19 Delete File
+	CALL	XCNTRY#			;003B  E8 00 00          C-function 19: Delete File
+	TEST	AL,AL			;003E  84 C0             delete failed
+	JE	MQMAKE			;0040  74 03
+	JMP	MQFAIL			;0042  E9 A2 00          -> error
+MQMAKE:
+	MOV	DX,&MQFCB		;0045  BA 04 00          C22 Make File
+	MOV	CL,=0x16		;0048  B1 16
+	CALL	XCNTRY#			;004A  E8 00 00          C-function 22: Make File
+	TEST	AL,AL			;004D  84 C0             failed
+	JE	MQHDR			;004F  74 03
+	JMP	MQFAIL			;0051  E9 93 00
+MQHDR:
+	MOV	BX,&MQBUF		;0054  BB 28 00          BX = header buffer
+	PUSH	BX			;0057  53                keep for header fill
+	MOV	CX,=0x80		;0058  B9 80 00          clear 128 bytes
+MQZERO:
+	MOV	BYTE [BX],=0		;005B  C6 07 00
+	INC	BX			;005E  43
+	LOOP	MQZERO			;005F  E2 FA
+	MOV	BX,0x55[SI]		;0061  8B 5C 55          BX = QD pointer again
+	MOV	ES,0x5D[SI]		;0064  8E 44 5D
+	ES MOV	DX,0xE[BX]		;0067  26 8B 57 0E       DX = message length (QD+14)
+	PUSH	DX			;006B  52                save length and QD
+	PUSH	BX			;006C  53
+	MOV	BX,DX			;006D  89 D3             BX = length (0 counts as 1)
+	TEST	BX,BX			;006F  85 DB
+	JNE	MQREC			;0071  75 01
+	INC	BX			;0073  43
+MQREC:
+	MOV	CX,=0x80		;0074  B9 80 00          CX = 128 = record size
+	MOV	DX,=-1			;0077  BA FF FF          DX = -1: records per message counter
+MQDIV:
+	INC	DX			;007A  42                DX := ceil(length/128) by repeated subtraction
+	SUB	BX,CX			;007B  29 CB
+	JAE	MQDIV			;007D  73 FB
+	ADD	BX,CX			;007F  01 CB             restore remainder
+	TEST	BX,BX			;0081  85 DB
+	JE	MQCAP			;0083  74 01
+	INC	DX			;0085  42
+MQCAP:
+	POP	BX			;0086  5B                QD pointer
+	ES MOV	CX,0x10[BX]		;0087  26 8B 4F 10       CX = max number of messages (QD+16)
+	MOV	BX,=0			;008B  BB 00 00          BX = total records
+MQSUM:
+	ADD	BX,DX			;008E  01 D3             add one message of DX records per message
+	DEC	CX			;0090  49
+	TEST	CX,CX			;0091  85 C9
+	JE	MQWRIT			;0093  74 08
+	CMP	BX,=0x80		;0095  81 FB 80 00       stop below 128 records (127 max)
+	JB	MQSUM			;0099  72 F3
+	SUB	BX,DX			;009B  29 D3             too many: back off one message
+MQWRIT:
+	MOV	CX,BX			;009D  89 D9             CX = capacity in records
+	POP	DX			;009F  5A                DX = original message length
+	POP	BX			;00A0  5B                BX = MQBUF
+	MOV	BYTE [BX],=0		;00A1  C6 07 00          header +0 type = 0 (RAM FIFO)
+	MOV	BYTE 1[BX],=0		;00A4  C6 47 01 00       header +1 mode = 0 (error return)
+	MOV	2[BX],CX		;00A8  89 4F 02          header +2 = maximum size in records
+	MOV	0x7E[BX],DX		;00AB  89 57 7E          header +0x7E = message length in bytes
+	MOV	DX,&MQFCB		;00AE  BA 04 00          DX = FCB
+	MOV	BX,=0x21		;00B1  BB 21 00          random record number R0-R2 at FCB+0x21
+	ADD	BX,DX			;00B4  01 D3
+	MOV	WORD [BX],=0		;00B6  C7 07 00 00       R0,R1 = 0
+	MOV	BYTE 2[BX],=0		;00BA  C6 47 02 00       R2 = 0 (record 0 = header)
+	MOV	CL,=0x22		;00BE  B1 22             C34 Write Random: header record
+	CALL	XCNTRY#			;00C0  E8 00 00          C-function 34: Write Random
+	TEST	AL,AL			;00C3  84 C0             error?
+	JNE	MQFAIL			;00C5  75 20
+	MOV	DX,&MQFCB		;00C7  BA 04 00          DX = FCB
+	MOV	CL,=0x10		;00CA  B1 10             C16 Close File
+	CALL	XCNTRY#			;00CC  E8 00 00          C-function 16: Close File
+	TEST	AL,AL			;00CF  84 C0
+	JNE	MQFAIL			;00D1  75 14
+	MOV	BX,&MQFCB		;00D3  BB 04 00          BX = FCB
+	OR	BYTE 1[BX],=0x80	;00D6  80 4F 01 80       f1' = FIFO attribute (byte 1 bit 7)
+	OR	BYTE 0xA[BX],=0x80	;00DA  80 4F 0A 80       t2' = global attribute (byte 10 bit 7)
+	MOV	DX,BX			;00DE  89 DA
+	MOV	CL,=0x1E		;00E0  B1 1E             C30 Set File Attributes
+	CALL	XCNTRY#			;00E2  E8 00 00          C-function 30: Set File Attributes
+	JMPS	MQEXIT			;00E5  EB 05
+MQFAIL:
+	MOV	WORD 0x4F[SI],=-1	;00E7  C7 44 4F FF FF    return value -1
+MQEXIT:
+	POP	AX			;00EC  58                restore user number ...
+	MOV	0x6E[SI],AL		;00ED  88 44 6E
+	POP	0x6C[SI]		;00F0  8F 44 6C          ... DMA segment ...
+	POP	0x6A[SI]		;00F3  8F 44 6A          ... and DMA offset
+	RET				;00F6  C3
+
+;------------------------------------------------------------------------------
+;  OQFCN - C-function 135 Open Queue.
+;  ENTRY: QPB at 0x5D:0x55[SI]: +2 queue pointer (out), +6 buffer address
+;  (ignored), +8 name.
+;  EXIT: 0x4F[SI]=0 and QPB+2 = &QCB; -1 on failure (not found, no memory).
+;  NOTES: FINDQ searches OPNQUE for an open QCB of that name (re-opens the
+;  same QCB if found, so several processes share it). Otherwise ALLOC 0xB2
+;  bytes (fail -> -1), copy name to QCB+4, build the FCB name at QCB+0xE,
+;  link into OPNQUE. Then DMA := QCB+0x32 (own record buffer, segment DS),
+;  FCB byte 5 bit 7 (f5') set = shared open, C15 Open; on failure free the
+;  QCB. Read header record 0 with C33 (random record 0) and save its +0x7E
+;  word (message length) into QCB+0xC.
+;------------------------------------------------------------------------------
+OQFCN::
+	MOV	WORD 0x53[SI],=0	;00F7  C7 44 53 00 00    CX := 0
+	MOV	BX,0x55[SI]		;00FC  8B 5C 55          BX = QPB pointer
+	MOV	ES,0x5D[SI]		;00FF  8E 44 5D          ES = caller's DS
+	ADD	BX,=8			;0102  83 C3 08          BX = &QPB.name (offset 8)
+	CALL	FINDQ			;0105  E8 2B 03          already open? AL=FF found, DX=name
+	TEST	AL,AL			;0108  84 C0
+	JNE	OQOPEN			;010A  75 41             yes: reuse that QCB (BX)
+	MOV	BX,=0xB2		;010C  BB B2 00          QCB size 0xB2 = 0x32 + 128-byte buffer
+	CALL	ALLOC#			;010F  E8 00 00          allocate QCB
+	TEST	AL,AL			;0112  84 C0
+	JE	OQALLC			;0114  74 06             AL<>0: no memory
+	MOV	WORD 0x4F[SI],=-1	;0116  C7 44 4F FF FF    return -1
+	RET				;011B  C3
+OQALLC:
+	PUSH	BX			;011C  53                BX=&QCB
+	MOV	DX,BX			;011D  89 DA
+	ADD	DX,=4			;011F  83 C2 04          DX = QCB+4 = name field
+	MOV	BP,DS			;0122  8C DD
+	MOV	BX,0x55[SI]		;0124  8B 5C 55          BX = QPB
+	MOV	AX,0x5D[SI]		;0127  8B 44 5D          AX = caller's DS
+	ADD	BX,=8			;012A  83 C3 08          BX = &QPB.name
+	MOV	CX,=8			;012D  B9 08 00          copy 8 name characters
+	CALL	LDIR#			;0130  E8 00 00          into the QCB
+	POP	DX			;0133  5A                DX = QCB
+	PUSH	DX			;0134  52
+	CALL	FCBADR			;0135  E8 2D 03          DX = &QCB.FCB, BX = QCB
+	MOV	CX,=4			;0138  B9 04 00          BX = &QCB.name
+	ADD	BX,CX			;013B  01 CB
+	MOV	AX,DS			;013D  8C D8             ES = DS (name is now in our segment)
+	MOV	ES,AX			;013F  8E C0
+	CALL	MKNAME			;0141  E8 B3 02          build 'NAME.QUE' FCB
+	POP	DX			;0144  5A
+	PUSH	DX			;0145  52
+	MOV	BX,&OPNQUE		;0146  BB 00 00          BX = &OPNQUE
+	CALL	LNKBEG#			;0149  E8 00 00          link QCB at the front
+	POP	BX			;014C  5B                BX = QCB
+OQOPEN:
+	MOV	DX,BX			;014D  89 DA             DX = QCB
+	PUSH	0x6A[SI]		;014F  FF 74 6A          save caller's DMA offset ...
+	PUSH	0x6C[SI]		;0152  FF 74 6C          ... and segment
+	MOV	0x6C[SI],DS		;0155  8C 5C 6C          DMA segment = DS
+	MOV	BX,=0x32		;0158  BB 32 00          record buffer at QCB+0x32
+	ADD	BX,DX			;015B  01 D3
+	MOV	0x6A[SI],BX		;015D  89 5C 6A          DMA offset
+	PUSH	DX			;0160  52                save QCB
+	CALL	FCBADR			;0161  E8 01 03          DX = &FCB
+	MOV	BX,DX			;0164  89 D3             BX = FCB
+	OR	BYTE 5[BX],=0x80	;0166  80 4F 05 80       f5' set: shared open mode
+	MOV	CL,=0x0F		;016A  B1 0F             C15 Open File
+	CALL	XCNTRY#			;016C  E8 00 00          C-function 15: Open File
+	POP	DX			;016F  5A                restore QCB
+	TEST	AL,AL			;0170  84 C0             open failed
+	JNE	OQFAIL			;0172  75 39
+	PUSH	DX			;0174  52                DX = FCB again
+	CALL	FCBADR			;0175  E8 ED 02
+	MOV	BX,DX			;0178  89 D3
+	MOV	BYTE 0x21[BX],=0	;017A  C6 47 21 00       random record R0..R2 := 0 (header)
+	MOV	BYTE 0x22[BX],=0	;017E  C6 47 22 00
+	MOV	BYTE 0x23[BX],=0	;0182  C6 47 23 00
+	MOV	CL,=0x21		;0186  B1 21             C33 Read Random
+	CALL	XCNTRY#			;0188  E8 00 00          C-function 33: Read Random
+	POP	DX			;018B  5A                DX = QCB
+	TEST	AL,AL			;018C  84 C0             read failed: close + free
+	JNE	OQCLOS			;018E  75 1A
+	MOV	BX,=0xB0		;0190  BB B0 00          BX = QCB+0xB0 = header +0x7E
+	ADD	BX,DX			;0193  01 D3
+	MOV	CX,[BX]			;0195  8B 0F             CX = message length in bytes
+	MOV	BX,=0xC			;0197  BB 0C 00          BX = &QCB.msglen (+0xC)
+	ADD	BX,DX			;019A  01 D3
+	MOV	[BX],CX			;019C  89 0F             save it
+	MOV	BX,0x55[SI]		;019E  8B 5C 55          BX = QPB
+	MOV	ES,0x5D[SI]		;01A1  8E 44 5D          ES = caller's DS
+	ES MOV	2[BX],DX		;01A4  26 89 57 02       QPB.queue pointer := QCB
+	JMPS	OQEXIT			;01A8  EB 0B
+OQCLOS:
+	CALL	CLOSEQ			;01AA  E8 30 02          close the file
+OQFAIL:
+	MOV	WORD 0x4F[SI],=-1	;01AD  C7 44 4F FF FF    return -1
+	CALL	FREEQCB			;01B2  E8 33 02          unlink and free the QCB
+OQEXIT:
+	POP	0x6C[SI]		;01B5  8F 44 6C          restore DMA segment ...
+	POP	0x6A[SI]		;01B8  8F 44 6A          ... and offset
+	RET				;01BB  C3
+
+;------------------------------------------------------------------------------
+;  DQFCN - C-function 136 Delete Queue.
+;  ENTRY: QPB queue pointer (QPB+2) = QCB. Closes the FIFO (CLOSEQ), clears
+;  the FIFO attribute (FCB byte 1 bit 7) with C30, deletes the file (C19) and
+;  frees the QCB (FREEQCB). EXIT 0x4F[SI]=-1 on failure.
+;------------------------------------------------------------------------------
+DQFCN::
+	MOV	WORD 0x53[SI],=0	;01BC  C7 44 53 00 00    CX := 0
+	CALL	GETQCB			;01C1  E8 A9 02          DX = queue pointer (QCB)
+	CALL	CLOSEQ			;01C4  E8 16 02          C16 Close File
+	TEST	AL,AL			;01C7  84 C0
+	JNE	DQFAIL			;01C9  75 22
+	PUSH	DX			;01CB  52                keep QCB
+	CALL	FCBADR			;01CC  E8 96 02          DX = FCB
+	MOV	BX,DX			;01CF  89 D3
+	AND	BYTE 1[BX],=0x7F	;01D1  80 67 01 7F       clear FIFO attribute f1'
+	MOV	CL,=0x1E		;01D5  B1 1E             C30 Set File Attributes
+	CALL	XCNTRY#			;01D7  E8 00 00          C-function 30: Set File Attributes
+	POP	DX			;01DA  5A
+	TEST	AL,AL			;01DB  84 C0
+	JNE	DQFREE			;01DD  75 13             failed -> free QCB
+	PUSH	DX			;01DF  52
+	CALL	FCBADR			;01E0  E8 82 02          DX = FCB
+	MOV	CL,=0x13		;01E3  B1 13             C19 Delete File
+	CALL	XCNTRY#			;01E5  E8 00 00          C-function 19: Delete File
+	POP	DX			;01E8  5A
+	TEST	AL,AL			;01E9  84 C0
+	JE	DQFREE			;01EB  74 05             ok -> free QCB
+DQFAIL:
+	MOV	WORD 0x4F[SI],=-1	;01ED  C7 44 4F FF FF
+DQFREE:
+	JMP	FREEQCB			;01F2  E9 F3 01          unlink + DEALOC the QCB
+
+;------------------------------------------------------------------------------
+;  URQFCN - C-function 137 Read Queue (unconditional).
+;  ENTRY: QPB (+2 queue pointer, +6 destination buffer address in the
+;  caller's DS).
+;  NOTES: loop: LOCKQ (lock queue, CX=message length); DMA := QCB+0x32;
+;  RDMSG; if the FIFO is empty (C20 returns <>0) unlock (UNLKQ), DELAY QUEDLY
+;  ticks and retry; else unlock and return. 0x4F[SI]=-1 if the lock fails.
+;  The caller's DMA address is restored on exit.
+;------------------------------------------------------------------------------
+URQFCN::
+	MOV	WORD 0x53[SI],=0	;01F5  C7 44 53 00 00    CX := 0
+	PUSH	0x6A[SI]		;01FA  FF 74 6A          save caller's DMA offset ...
+	PUSH	0x6C[SI]		;01FD  FF 74 6C          ... and segment
+	MOV	0x6C[SI],DS		;0200  8C 5C 6C          DMA segment = DS (QCB buffer)
+URRETRY:
+	CALL	LOCKQ			;0203  E8 7F 01          lock queue; DX=QCB CX=message length
+	TEST	AL,AL			;0206  84 C0
+	JNE	URFAIL			;0208  75 1B             lock failed
+	MOV	BX,=0x32		;020A  BB 32 00          record buffer = QCB+0x32
+	ADD	BX,DX			;020D  01 D3
+	MOV	0x6A[SI],BX		;020F  89 5C 6A          DMA offset
+	CALL	RDMSG			;0212  E8 57 00          read one message
+	TEST	AL,AL			;0215  84 C0
+	JE	UREXIT			;0217  74 11             0: got it
+	CALL	UNLKQ			;0219  E8 8C 01          empty: unlock ...
+	MOV	BX,QUEDLY		;021C  8B 1E A8 00       ... wait QUEDLY ticks ...
+	CALL	DELAY#			;0220  E8 00 00          Delay process: BX=ticks (0 = courtesy dispatch)
+	JMPS	URRETRY			;0223  EB DE             ... and try again
+URFAIL:
+	MOV	WORD 0x4F[SI],=-1	;0225  C7 44 4F FF FF    return -1
+UREXIT:
+	CALL	UNLKQ			;022A  E8 7B 01          unlock, restore flags
+	POP	0x6C[SI]		;022D  8F 44 6C          restore DMA segment ...
+	POP	0x6A[SI]		;0230  8F 44 6A          ... and offset
+	RET				;0233  C3
+
+;------------------------------------------------------------------------------
+;  CRQFCN - C-function 138 Conditional Read Queue: as URQFCN without waiting.
+;  If the queue is empty: CX (0x53[SI]) := 0x0E and 0x4F[SI] := -1.
+;------------------------------------------------------------------------------
+CRQFCN::
+	MOV	WORD 0x53[SI],=0	;0234  C7 44 53 00 00    CX := 0
+	PUSH	0x6A[SI]		;0239  FF 74 6A          save caller's DMA offset ...
+	PUSH	0x6C[SI]		;023C  FF 74 6C          ... and segment
+	MOV	0x6C[SI],DS		;023F  8C 5C 6C          DMA segment = DS
+	CALL	LOCKQ			;0242  E8 40 01          lock queue
+	TEST	AL,AL			;0245  84 C0
+	JNE	CRFAIL			;0247  75 14
+	MOV	BX,=0x32		;0249  BB 32 00          record buffer = QCB+0x32
+	ADD	BX,DX			;024C  01 D3
+	MOV	0x6A[SI],BX		;024E  89 5C 6A          DMA offset
+	CALL	RDMSG			;0251  E8 18 00          read one message
+	TEST	AL,AL			;0254  84 C0
+	JE	CREXIT			;0256  74 0A
+	MOV	WORD 0x53[SI],=0xE	;0258  C7 44 53 0E 00    empty: CX = 14 (queue empty)
+CRFAIL:
+	MOV	WORD 0x4F[SI],=-1	;025D  C7 44 4F FF FF    return -1
+CREXIT:
+	CALL	UNLKQ			;0262  E8 43 01          unlock
+	POP	0x6C[SI]		;0265  8F 44 6C
+	POP	0x6A[SI]		;0268  8F 44 6A
+	RET				;026B  C3
+
+;------------------------------------------------------------------------------
+;  RDMSG - read one message from the FIFO into the caller's buffer.
+;  ENTRY: DX=QCB, CX=message length in bytes (from LOCKQ), caller's buffer =
+;  ES:[QPB+6] (ES = caller's DS).
+;  EXIT: AL=0 ok (also for a zero-length message, which reads no record),
+;  AL<>0 = C20 error (EOF = FIFO empty).
+;  NOTES: per iteration one C20 Read Sequential into the QCB record buffer,
+;  then copy up to 128 bytes to the caller while counting down the remaining
+;  length (kept on the stack at [BP]); repeats until the whole message has
+;  been copied.
+;------------------------------------------------------------------------------
+RDMSG:
+	MOV	BX,0x55[SI]		;026C  8B 5C 55          BX = QPB pointer
+	MOV	ES,0x5D[SI]		;026F  8E 44 5D          ES = caller's DS
+	ES MOV	BX,6[BX]		;0272  26 8B 5F 06       BX = QPB.buffer address (+6)
+RDREC:
+	PUSH	CX			;0276  51                save length, QCB, buffer pointer
+	PUSH	DX			;0277  52
+	PUSH	BX			;0278  53
+	CALL	FCBADR			;0279  E8 E9 01          DX = FCB
+	MOV	CL,=0x14		;027C  B1 14             C20 Read Sequential
+	CALL	XCNTRY#			;027E  E8 00 00          C-function 20: Read Sequential
+	POP	BX			;0281  5B                restore buffer pointer
+	POP	DX			;0282  5A
+	POP	CX			;0283  59
+	TEST	AL,AL			;0284  84 C0             FIFO empty or error: AL<>0
+	JNE	RDRET			;0286  75 33
+	TEST	CX,CX			;0288  85 C9             zero-length message: done
+	JE	RDRET			;028A  74 2F
+	PUSH	DX			;028C  52                keep QCB and remaining length
+	PUSH	CX			;028D  51
+	XCHG	BX,DX			;028E  87 DA             BX=QCB, DX=user buffer pointer
+	MOV	CX,=0x32		;0290  B9 32 00          skip QCB header to the record buffer
+	ADD	BX,CX			;0293  01 CB             BX = source (QCB+0x32)
+	MOV	ES,0x5D[SI]		;0295  8E 44 5D          ES = caller's DS
+	MOV	BP,SP			;0298  89 E5             BP = &remaining length
+	MOV	CX,=0x80		;029A  B9 80 00          128 bytes per record
+RDCOPY:
+	MOV	AL,[BX]			;029D  8A 07             copy one byte to the caller's buffer
+	INC	BX			;029F  43
+	XCHG	BX,DX			;02A0  87 DA
+	ES MOV	[BX],AL			;02A2  26 88 07
+	INC	BX			;02A5  43
+	XCHG	BX,DX			;02A6  87 DA
+	MOV	AX,0[BP]		;02A8  8B 46 00          remaining length ...
+	DEC	AX			;02AB  48                ... minus 1
+	TEST	AX,AX			;02AC  85 C0
+	MOV	0[BP],AX		;02AE  89 46 00          store it back (ZF=1 when finished)
+	JE	RDNEXT			;02B1  74 02             done with this message
+	LOOP	RDCOPY			;02B3  E2 E8             next byte of the record
+RDNEXT:
+	MOV	BX,DX			;02B5  89 D3             BX = advanced user pointer
+	POP	CX			;02B7  59
+	POP	DX			;02B8  5A
+	JNE	RDREC			;02B9  75 BB             bytes left: read next record
+RDRET:
+	RET				;02BB  C3
+
+;------------------------------------------------------------------------------
+;  UWQFCN - C-function 139 Write Queue (unconditional): as URQFCN but with
+;  WRMSG; a full FIFO (C21 error disk-full) makes it DELAY QUEDLY and retry.
+;------------------------------------------------------------------------------
+UWQFCN::
+	MOV	WORD 0x53[SI],=0	;02BC  C7 44 53 00 00    CX := 0
+	PUSH	0x6A[SI]		;02C1  FF 74 6A          save caller's DMA offset ...
+	PUSH	0x6C[SI]		;02C4  FF 74 6C          ... and segment
+	MOV	0x6C[SI],DS		;02C7  8C 5C 6C          DMA segment = DS
+UWRETRY:
+	CALL	LOCKQ			;02CA  E8 B8 00          lock queue
+	TEST	AL,AL			;02CD  84 C0
+	JNE	UWFAIL			;02CF  75 1B
+	MOV	BX,=0x32		;02D1  BB 32 00          record buffer = QCB+0x32
+	ADD	BX,DX			;02D4  01 D3
+	MOV	0x6A[SI],BX		;02D6  89 5C 6A          DMA offset
+	CALL	WRMSG			;02D9  E8 57 00          write one message
+	TEST	AL,AL			;02DC  84 C0
+	JE	UWEXIT			;02DE  74 11             0: message written
+	CALL	UNLKQ			;02E0  E8 C5 00          queue full: unlock ...
+	MOV	BX,QUEDLY		;02E3  8B 1E A8 00       ... wait QUEDLY ticks ...
+	CALL	DELAY#			;02E7  E8 00 00          Delay process: BX=ticks (0 = courtesy dispatch)
+	JMPS	UWRETRY			;02EA  EB DE             ... and try again
+UWFAIL:
+	MOV	WORD 0x4F[SI],=-1	;02EC  C7 44 4F FF FF    return -1
+UWEXIT:
+	CALL	UNLKQ			;02F1  E8 B4 00          unlock, restore flags
+	POP	0x6C[SI]		;02F4  8F 44 6C          restore DMA segment ...
+	POP	0x6A[SI]		;02F7  8F 44 6A          ... and offset
+	RET				;02FA  C3
+
+;------------------------------------------------------------------------------
+;  CWQFCN - C-function 140 Conditional Write Queue: as UWQFCN without
+;  waiting; on a full queue CX := 0x0F and 0x4F[SI] := -1.
+;------------------------------------------------------------------------------
+CWQFCN::
+	MOV	WORD 0x53[SI],=0	;02FB  C7 44 53 00 00    CX := 0
+	PUSH	0x6A[SI]		;0300  FF 74 6A          save caller's DMA offset ...
+	PUSH	0x6C[SI]		;0303  FF 74 6C          ... and segment
+	MOV	0x6C[SI],DS		;0306  8C 5C 6C          DMA segment = DS
+	CALL	LOCKQ			;0309  E8 79 00          lock queue
+	TEST	AL,AL			;030C  84 C0
+	JNE	CWFAIL			;030E  75 14
+	MOV	BX,=0x32		;0310  BB 32 00          record buffer = QCB+0x32
+	ADD	BX,DX			;0313  01 D3
+	MOV	0x6A[SI],BX		;0315  89 5C 6A          DMA offset
+	CALL	WRMSG			;0318  E8 18 00          write one message
+	TEST	AL,AL			;031B  84 C0
+	JE	CWEXIT			;031D  74 0A
+	MOV	WORD 0x53[SI],=0xF	;031F  C7 44 53 0F 00    full: CX = 15 (queue full)
+CWFAIL:
+	MOV	WORD 0x4F[SI],=-1	;0324  C7 44 4F FF FF    return -1
+CWEXIT:
+	CALL	UNLKQ			;0329  E8 7C 00          unlock
+	POP	0x6C[SI]		;032C  8F 44 6C
+	POP	0x6A[SI]		;032F  8F 44 6A
+	RET				;0332  C3
+
+;------------------------------------------------------------------------------
+;  WRMSG - write one message to the FIFO from the caller's buffer.
+;  ENTRY: DX=QCB, CX=message length in bytes, caller's buffer = ES:[QPB+6].
+;  EXIT AL=0 ok, <>0 = C21 error (FIFO full).
+;  NOTES: a zero-length message writes one record (WRPUT) without copying.
+;  Otherwise per record: copy up to 128 bytes to the QCB buffer (the unused
+;  tail of the last record keeps its old contents), C21 Write Sequential,
+;  repeat while bytes remain.
+;------------------------------------------------------------------------------
+WRMSG:
+	MOV	BX,0x55[SI]		;0333  8B 5C 55          BX = QPB pointer
+	MOV	ES,0x5D[SI]		;0336  8E 44 5D          ES = caller's DS
+	ES MOV	BX,6[BX]		;0339  26 8B 5F 06       BX = QPB.buffer address
+	TEST	CX,CX			;033D  85 C9             zero length: write one empty record
+	JE	WRPUT			;033F  74 2D
+WRREC:
+	PUSH	DX			;0341  52                save QCB and remaining length
+	PUSH	CX			;0342  51
+	XCHG	BX,DX			;0343  87 DA             BX=QCB, DX=user buffer
+	MOV	CX,=0x32		;0345  B9 32 00          CX = QCB buffer offset 0x32
+	ADD	BX,CX			;0348  01 CB
+	XCHG	BX,DX			;034A  87 DA             DX = destination (QCB+0x32)
+	MOV	ES,0x5D[SI]		;034C  8E 44 5D          ES = caller's DS
+	MOV	BP,SP			;034F  89 E5             BP = &remaining length
+	MOV	CX,=0x80		;0351  B9 80 00          128 bytes per record
+WRCOPY:
+	ES MOV	AL,[BX]			;0354  26 8A 07          AL = next byte of the caller's message
+	INC	BX			;0357  43
+	XCHG	BX,DX			;0358  87 DA
+	MOV	[BX],AL			;035A  88 07
+	INC	BX			;035C  43
+	XCHG	BX,DX			;035D  87 DA
+	XCHG	BX,0[BP]		;035F  87 5E 00          remaining length ...
+	DEC	BX			;0362  4B                ... minus 1 (flags only)
+	TEST	BX,BX			;0363  85 DB
+	XCHG	BX,0[BP]		;0365  87 5E 00
+	JE	WRNEXT			;0368  74 02             message finished
+	LOOP	WRCOPY			;036A  E2 E8             next byte of the record
+WRNEXT:
+	POP	CX			;036C  59
+	POP	DX			;036D  5A
+WRPUT:
+	PUSH	CX			;036E  51                save state around the file call
+	PUSH	DX			;036F  52
+	PUSH	BX			;0370  53
+	CALL	FCBADR			;0371  E8 F1 00          DX = FCB
+	MOV	CL,=0x15		;0374  B1 15             C21 Write Sequential
+	CALL	XCNTRY#			;0376  E8 00 00          C-function 21: Write Sequential
+	POP	BX			;0379  5B
+	POP	DX			;037A  5A
+	POP	CX			;037B  59
+	TEST	AL,AL			;037C  84 C0             error (e.g. FIFO full)
+	JNE	WRRET			;037E  75 04
+	TEST	CX,CX			;0380  85 C9             more bytes: next record
+	JNE	WRREC			;0382  75 BD
+WRRET:
+	RET				;0384  C3
+
+;------------------------------------------------------------------------------
+;  LOCKQ - lock the queue and fetch its message length.
+;  ENTRY: DX via GETQCB = QCB (from QPB+2). Saves the compatibility byte
+;  0x8A[SI] on the stack (below the return address) and sets its bit 0x40
+;  (suspend instead of failing on a locked record), SETLCK (FCB R0-R2 :=
+;  FFFFFF) and C42 Lock Record. EXIT AL = lock result, CX = QCB+0xC message
+;  length, DX = QCB. UNLKQ must be called later: it pops that saved byte.
+;------------------------------------------------------------------------------
+LOCKQ:
+	POP	CX			;0385  59                CX = return address
+	MOV	AL,0x8A[SI]		;0386  8A 84 8A 00       AL = compatibility flags
+	PUSH	AX			;038A  50                keep the old flags on the stack
+	PUSH	CX			;038B  51                return address back on top
+	OR	BYTE 0x8A[SI],=0x40	;038C  80 8C 8A 00 40    suspend instead of fail on locked record
+	CALL	GETQCB			;0391  E8 D9 00          DX = queue pointer (QCB)
+	PUSH	DX			;0394  52                save QCB
+	CALL	SETLCK			;0395  E8 20 00          R0-R2 := FFFFFF (queue lock record)
+	MOV	CL,=0x2A		;0398  B1 2A             C42 Lock Record
+	CALL	XCNTRY#			;039A  E8 00 00          C-function 42: Lock Record
+	POP	DX			;039D  5A                DX = QCB
+	MOV	BX,=0xC			;039E  BB 0C 00          BX = &QCB.msglen
+	ADD	BX,DX			;03A1  01 D3
+	MOV	CX,[BX]			;03A3  8B 0F             CX = message length
+	TEST	AL,AL			;03A5  84 C0             AL = lock result
+	RET				;03A7  C3
+
+;------------------------------------------------------------------------------
+;  UNLKQ - unlock the queue (C43 Unlock Record with R0-R2=FFFFFF) and restore
+;  the compatibility byte saved by LOCKQ; returns by JMPI BX because the
+;  saved byte sits under the return address.
+;------------------------------------------------------------------------------
+UNLKQ:
+	CALL	SETLCK			;03A8  E8 0D 00          R0-R2 := FFFFFF
+	MOV	CL,=0x2B		;03AB  B1 2B             C43 Unlock Record
+	CALL	XCNTRY#			;03AD  E8 00 00          C-function 43: Unlock Record
+	POP	BX			;03B0  5B                return address
+	POP	AX			;03B1  58                saved compatibility flags
+	MOV	0x8A[SI],AL		;03B2  88 84 8A 00       restore them
+	JMPI	BX			;03B6  FF E3             return
+
+;------------------------------------------------------------------------------
+;  SETLCK - FCBADR then FCB random record R0..R2 (FCB+0x21..0x23) :=
+;  0xFF,0xFF,0xFF: the dummy record number used as the queue lock.
+;------------------------------------------------------------------------------
+SETLCK:
+	CALL	FCBADR			;03B8  E8 AA 00          DX = &FCB
+	MOV	BX,DX			;03BB  89 D3             BX = FCB
+	MOV	BYTE 0x21[BX],=0xFF	;03BD  C6 47 21 FF       R0 = FF
+	MOV	BYTE 0x22[BX],=0xFF	;03C1  C6 47 22 FF       R1 = FF
+	MOV	BYTE 0x23[BX],=0xFF	;03C5  C6 47 23 FF       R2 = FF
+	RET				;03C9  C3
+
+;------------------------------------------------------------------------------
+;  CLSAQP - close every open queue: repeat { DX=first QCB; stop if the list
+;  is empty; CLOSEQ; FREEQCB }.
+;------------------------------------------------------------------------------
+CLSAQP::
+	MOV	DX,OPNQUE		;03CA  8B 16 00 00       DX = first QCB
+	CMP	DX,&OPNQUE		;03CE  81 FA 00 00       list empty (points to head)?
+	JE	CLSRET			;03D2  74 08
+	CALL	CLOSEQ			;03D4  E8 06 00          close its file
+	CALL	FREEQCB			;03D7  E8 0E 00          unlink and free
+	JMPS	CLSAQP			;03DA  EB EE
+CLSRET:
+	RET				;03DC  C3
+
+;------------------------------------------------------------------------------
+;  CLOSEQ - DX=QCB: C16 Close File on its FCB (preserves DX).
+;------------------------------------------------------------------------------
+CLOSEQ:
+	PUSH	DX			;03DD  52                keep QCB
+	CALL	FCBADR			;03DE  E8 84 00          DX = FCB
+	MOV	CL,=0x10		;03E1  B1 10             C16 Close File
+	CALL	XCNTRY#			;03E3  E8 00 00          C-function 16: Close File
+	POP	DX			;03E6  5A
+	RET				;03E7  C3
+
+;------------------------------------------------------------------------------
+;  FREEQCB - DX=QCB (0 = none): UNLINK it from OPNQUE and DEALOC it.
+;------------------------------------------------------------------------------
+FREEQCB:
+	TEST	DX,DX			;03E8  85 D2             no QCB?
+	JE	FQRET			;03EA  74 0A
+	MOV	BX,DX			;03EC  89 D3             BX = QCB
+	CALL	UNLINK#			;03EE  E8 00 00          remove from OPNQUE
+	MOV	BX,DX			;03F1  89 D3             BX = QCB
+	CALL	DEALOC#			;03F3  E8 00 00          release the memory
+FQRET:
+	RET				;03F6  C3
+
+;------------------------------------------------------------------------------
+;  MKNAME - build the FIFO file name in an FCB.
+;  ENTRY: DX=&FCB (output), ES:BX = 8-character queue name. FCB byte 0 :=
+;  drive (QUEDRV, or SYSDSK if 0xFF) AND 0x0F + 1; the name characters are
+;  masked with 0x7F and upper-cased (UPRCAS); type bytes := 'QUE'; FCB byte
+;  12 := 0.
+;------------------------------------------------------------------------------
+MKNAME:
+	MOV	AL,QUEDRV		;03F7  A0 AA 00          AL = queue drive
+	CMP	AL,=0xFF		;03FA  3C FF             0xFF = system disk
+	JNE	MKDRV			;03FC  75 03
+	MOV	AL,SYSDSK#		;03FE  A0 00 00          AL = SYSDSK
+MKDRV:
+	AND	AL,=0x0F		;0401  24 0F             0..15
+	INC	AL			;0403  FE C0             FCB drive is 1-based
+	CALL	PUTCH			;0405  E8 23 00          FCB byte 0
+	MOV	CX,=8			;0408  B9 08 00          8 name characters
+MKCHR:
+	ES MOV	AL,[BX]			;040B  26 8A 07          next queue name character
+	INC	BX			;040E  43
+	AND	AL,=0x7F		;040F  24 7F             7-bit ASCII
+	CALL	UPRCAS#			;0411  E8 00 00          upper case
+	CALL	PUTCH			;0414  E8 14 00          FCB byte 1..8
+	LOOP	MKCHR			;0417  E2 F2
+	MOV	BX,DX			;0419  89 D3             DX = FCB+9
+	MOV	BYTE [BX],=0x51		;041B  C6 07 51          type 'Q'
+	INC	BX			;041E  43
+	MOV	BYTE [BX],=0x55		;041F  C6 07 55          type 'U'
+	INC	BX			;0422  43
+	MOV	BYTE [BX],=0x45		;0423  C6 07 45          type 'E'
+	INC	BX			;0426  43
+	MOV	BYTE [BX],=0		;0427  C6 07 00          EX = 0
+	RET				;042A  C3
+
+;------------------------------------------------------------------------------
+;  PUTCH - store AL at the FCB position DX and advance DX.
+;------------------------------------------------------------------------------
+PUTCH:
+	XCHG	BX,DX			;042B  87 DA
+	MOV	[BX],AL			;042D  88 07
+	INC	BX			;042F  43
+	XCHG	BX,DX			;0430  87 DA
+	RET				;0432  C3
+
+;------------------------------------------------------------------------------
+;  FINDQ - search the open-queue list for a QCB with the 8-character name at
+;  ES:BX.
+;  EXIT: AL=0xFF found, BX = QCB; AL=0 not found.
+;------------------------------------------------------------------------------
+FINDQ:
+	MOV	DX,OPNQUE		;0433  8B 16 00 00       DX = first QCB
+FQLOOP:
+	XOR	AL,AL			;0437  30 C0             AL=0 default: not found
+	CMP	DX,&OPNQUE		;0439  81 FA 00 00       end of list?
+	JE	FQRET2			;043D  74 25
+	PUSH	BX			;043F  53                keep name pointer and QCB
+	PUSH	DX			;0440  52
+	ADD	DX,=4			;0441  83 C2 04          DX = &QCB.name
+	MOV	CX,=8			;0444  B9 08 00          8 characters
+FQCMP:
+	XCHG	BX,DX			;0447  87 DA
+	MOV	AL,[BX]			;0449  8A 07
+	XCHG	BX,DX			;044B  87 DA
+	ES CMP	AL,[BX]			;044D  26 3A 07          compare with ES:[BX] (caller's name)
+	JNE	FQNEXT			;0450  75 06
+	INC	BX			;0452  43
+	INC	DX			;0453  42
+	LOOP	FQCMP			;0454  E2 F1
+	XOR	AL,AL			;0456  30 C0             all equal: ZF=1
+FQNEXT:
+	POP	BX			;0458  5B                BX = QCB, DX = name pointer
+	POP	DX			;0459  5A
+	MOV	AL,=0xFF		;045A  B0 FF             AL=FF found (flags kept)
+	JE	FQRET2			;045C  74 06
+	MOV	BX,[BX]			;045E  8B 1F             next QCB in the list
+	XCHG	BX,DX			;0460  87 DA             BX = name, DX = next node
+	JMPS	FQLOOP			;0462  EB D3
+FQRET2:
+	RET				;0464  C3
+
+;------------------------------------------------------------------------------
+;  FCBADR - DX=QCB -> DX = &FCB (QCB+0xE), BX = QCB.
+;------------------------------------------------------------------------------
+FCBADR:
+	MOV	BX,=0xE			;0465  BB 0E 00          BX = QCB + 0xE
+	ADD	BX,DX			;0468  01 D3
+	XCHG	BX,DX			;046A  87 DA             DX = &FCB, BX = QCB
+	RET				;046C  C3
+
+;------------------------------------------------------------------------------
+;  GETQCB - DX := queue pointer QPB+2 of the caller's QPB (ES:[0x55[SI]+2]).
+;------------------------------------------------------------------------------
+GETQCB:
+	MOV	BX,0x55[SI]		;046D  8B 5C 55          BX = QPB pointer
+	MOV	ES,0x5D[SI]		;0470  8E 44 5D          ES = caller's DS
+	ES MOV	DX,2[BX]		;0473  26 8B 57 02       DX = QPB.queue pointer (+2)
+	RET				;0477  C3
+
+	END

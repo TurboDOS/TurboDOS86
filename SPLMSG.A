@@ -1,0 +1,84 @@
+;==============================================================================
+;  MODULE SPLMSG - Spooler error prompt
+;------------------------------------------------------------------------------
+;  Single routine SPLERR called by SPOOLR when writing a spool file fails
+;  (disk full, make-file failure, no memory). It rings the bell, switches the
+;  console driver into error-message mode (CONSO, driver DL=8), displays
+;  'Spooler error (Ignore, Abort) ' and waits for a key (type-ahead is
+;  flushed first), then leaves error-message mode (CONSI, DL=9). The accepted
+;  letters I and A are not hard-coded in the compares: they are read from the
+;  message text itself (CS-relative loads of the 'I' of 'Ignore' and the 'A'
+;  of 'Abort').
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x005E bytes
+;
+;  PUBLIC SYMBOLS
+;    SPLERR   Code+0000  Prompt 'Spooler error (Ignore, Abort)' on the
+;                           console and read the answer. EXIT: AL=1 for Ignore
+;                           (I/i), AL=0xFF for Abort (A/a); any other key
+;                           re-displays the prompt. Called by SPOOLR.
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CONINI#  CONMGR console driver function DL=1 (raw input, waits)
+;              (?)
+;    CONSI#   CONMGR console driver function DL=9 (select console
+;              input (?))
+;    CONSO#   CONMGR console driver function DL=8 (select console
+;              output (?))
+;    CONST#   Raw console status: AL=0 no char / <>0 char available
+;    DMS#     Display Message String: NUL-terminated text follows the
+;              CALL in-line
+;    UPRCAS#  Convert AL to upper case
+;==============================================================================
+	MODULE	"SPLMSG"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  SPLERR - spooler error dialogue (Ignore/Abort).
+;  EXIT: AL=1 Ignore, AL=0xFF Abort.
+;  CALLS: DMS, CONSO (error-message mode on), CONST/CONINI (flush, then wait
+;  for key), CONSI (mode off), UPRCAS.
+;  NOTES: SPOOLR treats Abort (INC AL = 0) by jumping to ERRXIT, Ignore by
+;  turning spooling off (0x88[SI] bit 6 clear, assignment 0x68[SI]=0, output
+;  discarded).
+;------------------------------------------------------------------------------
+SPLERR::
+L001A:	EQU	SPLERR+0x1A		;[fixed]
+L0022:	EQU	SPLERR+0x22		;[fixed]
+	CALL	DMS#			;0000  E8 00 00          in-line message: BEL
+	BYTE	7,0			;0003
+	CALL	CONSO#			;0005  E8 00 00          enter error-message mode (driver DL=8)
+	CALL	DMS#			;0008  E8 00 00          in-line prompt text follows
+	BYTE	"Spooler error (Ignore, Abort) \0"	;000B
+FLUSHI:
+	CALL	CONST#			;002A  E8 00 00          flush any type-ahead characters
+	TEST	AL,AL			;002D  84 C0             AL=0: no key pending
+	JE	GETKEY			;002F  74 05
+	CALL	CONINI#			;0031  E8 00 00          discard pending char
+	JMPS	FLUSHI			;0034  EB F4
+GETKEY:
+	CALL	CONINI#			;0036  E8 00 00          wait for a raw key
+	PUSH	AX			;0039  50                keep key across CONSI
+	CALL	CONSI#			;003A  E8 00 00          leave error-message mode (driver DL=9)
+	POP	AX			;003D  58
+	CALL	UPRCAS#			;003E  E8 00 00          force upper case
+	MOV	CL,AL			;0041  88 C1             CL = answer
+	CS MOV	AL,L0022		;0043  2E A0 22 00       AL = 'A' (read from the prompt text, offset 0x22)
+	DEC	AL			;0047  FE C8             test AL = 'A'-1-CL: 0xFF if CL='A'
+	SUB	AL,CL			;0049  28 C8
+	CMP	AL,=0xFF		;004B  3C FF             Abort selected: AL=0xFF returned
+	JE	SPLRET			;004D  74 0E
+	CS MOV	AL,L001A		;004F  2E A0 1A 00       AL = 'I' (offset 0x1A)
+	INC	AL			;0053  FE C0             AL = 'I'+1-CL: 1 if CL='I'
+	SUB	AL,CL			;0055  28 C8
+	CMP	AL,=1			;0057  3C 01             Ignore selected: AL=1 returned
+	JE	SPLRET			;0059  74 02
+	JMPS	SPLERR			;005B  EB A3             other key: ask again
+SPLRET:
+	RET				;005D  C3                return with AL=1 (Ignore) or 0xFF (Abort)
+
+	END

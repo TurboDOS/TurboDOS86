@@ -1,0 +1,284 @@
+;##############################################################################
+;  MEMBER CPMSUP   (source file CPMSUP.O, module CPMSUP)
+;##############################################################################
+;==============================================================================
+;  MODULE CPMSUP - CPMSUP - CP/M-compatibility C-functions 7, 8, 24, 28, 29, 31, 37, 107
+;------------------------------------------------------------------------------
+;  Optional module (impl guide p1-10: 'CPMSUP: to support C-fcns 7, 8, 24,
+;  28, 29, 31, 37 and 107'; pgmr C-function pages) that supplies the eight
+;  CP/M-86 system calls which have no natural TurboDOS implementation. The
+;  handlers are dispatched by OSNTRY like all C-functions: they run in the
+;  kernel with SI = process area; arguments are read from the saved caller
+;  registers (0x55[SI] = user DX, 0x5D[SI] = user DS) and the result is
+;  stored in the saved AX slot 0x4F[SI] (single-word results are returned the
+;  CP/M way; for DPBFCN also the saved ES slot 0x5F[SI]). The drive related
+;  functions are implemented on top of the T-functions 19, 20, 21 through the
+;  recursive entry XTNTRY.
+;  C-function 7 RIBFCN (Get I/O Byte) / 8 SIBFCN (Set I/O Byte): the CP/M
+;  IOBYTE is simply a byte variable (IOBYTE, default 0) with no effect on
+;  devices. 24 RLIFCN (Return Login Vector): bit n of the result = drive n is
+;  ready (T-function 21 on each drive). 29 RROFCN (Get Read-Only Vector): bit
+;  n = drive n is write protected. 28 WPDFCN (Write Protect Disk): sets the
+;  current drive (0x69[SI]) read-only (T-function 21 with DH=1). 37 RDFCN
+;  (Reset Drive): for every drive whose bit is set in the user DX vector sets
+;  the drive read/write again (T-function 21, DH=0). 107 RSNFCN (Return
+;  Serial Number): zero-fills the 6-byte field at user DS:DX (TurboDOS always
+;  returns six zero bytes, pgmr C-function 107).
+;  C-function 31 DPBFCN (Get DPB Address): builds a CP/M-86 style Disk
+;  Parameter Block for the current drive in the 15-byte kernel buffer D0001
+;  and returns ES:BX = its address. Layout: +0 SPT word (128-byte records per
+;  track = physical sectors/track << sector-size code, T-function 20), +2
+;  BSH, +3 BLM (from the block size code of T-function 19: BSH = code, BLM =
+;  2^BSH - 1), +4 EXM (BLM >> 3 rotated; halved when DSM > 255), +5 DSM word
+;  = blocks - 1, +7 DRM word = directory entries - 1 (dir blocks << (code +
+;  2)), +9 AL0/AL1 word = bit vector of the directory blocks (top n bits of
+;  the 16-bit word set; note that it is stored as a word, so the byte order
+;  looks swapped relative to CP/M's AL0/AL1 as coded (?)), +0xB CKS = 0, +0xD
+;  OFF = reserved tracks.
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x0103 bytes, Data# 0x0010 bytes
+;
+;  PUBLIC SYMBOLS
+;    RIBFCN   Code+0000  C-function 7 Get I/O Byte: result AL := IOBYTE
+;                           (0x4F[SI])
+;    SIBFCN   Code+0007  C-function 8 Set I/O Byte: IOBYTE := user DL (low
+;                           byte of 0x55[SI])
+;    RLIFCN   Code+000E  C-function 24 Return Login Vector: result (0x4F[SI])
+;                           = 16-bit vector, bit n = 1 if drive n ready
+;                           (T-function 21 per drive 15..0)
+;    WPDFCN   Code+0032  C-function 28 Write Protect Disk: current drive
+;                           (0x69[SI]) set read-only via T-function 21 DH=1;
+;                           result AL (0 ok, -1 if files open)
+;    RROFCN   Code+0040  C-function 29 Get Read-Only Vector: result = 16-bit
+;                           vector, bit n = 1 if drive n is write protected
+;    DPBFCN   Code+0060  C-function 31 Get DPB Address: builds the CP/M DPB
+;                           of the current drive in the buffer at D0001; returns
+;                           ES:BX (0x4F[SI]=BX, 0x5F[SI]=DS)
+;    RDFCN    Code+00DA  C-function 37 Reset Drive: user DX = drive bit
+;                           vector; for each set bit calls T-function 21 with
+;                           DH=0 (set read/write)
+;    RSNFCN   Code+00F2  C-function 107 Return Serial Number: zero-fills the
+;                           6 bytes at user DS:DX
+;    IOBYTE   Data+0000  BYTE CP/M I/O byte (default 0), read/written by
+;                           C-functions 7 and 8
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    XTNTRY#  Recursive kernel entry for T-functions (callable from
+;              inside kernel / USRFCN)
+;==============================================================================
+	MODULE	"CPMSUP"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  IOBYTE - CP/M I/O byte (public), default 0.  DPBBUF (Data+1, 15 bytes) -
+;  the CP/M disk parameter block built by DPBFCN: +0 SPT w, +2 BSH, +3 BLM,
+;  +4 EXM, +5 DSM w, +7 DRM w, +9 AL0/AL1 w, +0xB CKS w, +0xD OFF w. Shared
+;  by all users (the buffer is rebuilt at each call).
+;------------------------------------------------------------------------------
+IOBYTE::
+	BYTE	0			;0000
+DPBBUF:
+	RES	0xF			;0001
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  RIBFCN - C-function 7 Get I/O Byte. EXIT: 0x4F[SI] (AL) := IOBYTE.
+;  SIBFCN (0x07) - C-function 8 Set I/O Byte. ENTRY: user DL = 0x55[SI].
+;  EXIT: IOBYTE := DL.
+;------------------------------------------------------------------------------
+RIBFCN::
+	MOV	AL,IOBYTE		;0000  A0 00 00          AL = I/O byte
+	MOV	0x4F[SI],AL		;0003  88 44 4F          return in AX slot
+	RET				;0006  C3
+SIBFCN::
+	MOV	AL,0x55[SI]		;0007  8A 44 55          user DL
+	MOV	IOBYTE,AL		;000A  A2 00 00          store I/O byte
+	RET				;000D  C3
+
+;------------------------------------------------------------------------------
+;  RLIFCN - C-function 24 Return Login Vector.
+;  For DL = 15 down to 0: T-function 21 (Get Drive Status, DH = -1): if AL =
+;  0 (query ok) and BL <> 0 (drive ready) CF := 1, else 0; RCL BX,1 builds
+;  the vector (bit n = drive n). EXIT: 0x4F[SI] := BX.
+;  CALLS: XTNTRY (T-function 21).
+;------------------------------------------------------------------------------
+RLIFCN::
+	MOV	DX,=-0xF1		;000E  BA 0F FF          DL = drive 15, DH = -1 (query)
+	MOV	BX,=0			;0011  BB 00 00          BX = vector under construction
+RLILP:
+	PUSH	DX			;0014  52                save drive and vector
+	PUSH	BX			;0015  53
+	MOV	CL,=0x15		;0016  B1 15             T-function 21
+	CALL	XTNTRY#			;0018  E8 00 00          drive status of drive DL
+	OR	AL,AL			;001B  08 C0             AL = 0: query ok
+	MOV	AL,BL			;001D  88 D8             AL = BL = ready flag
+	POP	BX			;001F  5B                recover vector
+	JNE	RLINXT			;0020  75 05             query failed: bit 0
+	OR	AL,AL			;0022  08 C0             ready?
+	JE	RLINXT			;0024  74 01
+	STC				;0026  F9                ready: CF = 1
+RLINXT:
+	RCL	BX,=1			;0027  D1 D3             shift the bit in
+	POP	DX			;0029  5A
+	DEC	DL			;002A  FE CA             next drive
+	JNS	RLILP			;002C  79 E6
+	MOV	0x4F[SI],BX		;002E  89 5C 4F          return the login vector
+	RET				;0031  C3
+
+;------------------------------------------------------------------------------
+;  WPDFCN - C-function 28 Write Protect Disk. DL := 0x69[SI] (current drive),
+;  DH := 1 (set read-only), T-function 21; 0x4F[SI] := AL.
+;------------------------------------------------------------------------------
+WPDFCN::
+	MOV	DL,0x69[SI]		;0032  8A 54 69          current drive
+	MOV	DH,=1			;0035  B6 01             DH = 1: set read-only
+	MOV	CL,=0x15		;0037  B1 15             T-function 21
+	CALL	XTNTRY#			;0039  E8 00 00          T-function 21: Get/Set Drive Status
+	MOV	0x4F[SI],AL		;003C  88 44 4F          AL = result
+	RET				;003F  C3
+
+;------------------------------------------------------------------------------
+;  RROFCN - C-function 29 Get Read-Only Vector: like RLIFCN but uses BH of
+;  T-function 21 (non-zero = read-only) -> bit n = drive n write protected.
+;  EXIT: 0x4F[SI] := BX.
+;------------------------------------------------------------------------------
+RROFCN::
+	MOV	DX,=-0xF1		;0040  BA 0F FF          DL = 15, DH = -1
+	MOV	BX,=0			;0043  BB 00 00          BX = vector
+ROLP:
+	PUSH	DX			;0046  52
+	PUSH	BX			;0047  53
+	MOV	CL,=0x15		;0048  B1 15
+	CALL	XTNTRY#			;004A  E8 00 00          T-function 21: Get/Set Drive Status
+	MOV	AL,BH			;004D  88 F8             AL = BH = read-only flag
+	POP	BX			;004F  5B
+	OR	AL,AL			;0050  08 C0             flag set?
+	JE	RONXT			;0052  74 01
+	STC				;0054  F9                read-only: CF = 1
+RONXT:
+	RCL	BX,=1			;0055  D1 D3             shift the bit in
+	POP	DX			;0057  5A
+	DEC	DL			;0058  FE CA
+	JNS	ROLP			;005A  79 EA
+	MOV	0x4F[SI],BX		;005C  89 5C 4F          return the read-only vector
+	RET				;005F  C3
+
+;------------------------------------------------------------------------------
+;  DPBFCN - C-function 31 Get DPB Address (CP/M-86 disk parameter block).
+;  Step 1: T-function 20 (Return Physical Info) for drive 0x69[SI]: AL =
+;  sector size code, BX = sectors/track, CX = reserved tracks, DX = tracks.
+;  SPT := BX << AL (in 128-byte records) -> DPBBUF+0.
+;  Step 2: T-function 19 (Return Alloc Info): AL = block size code (bits
+;  2-0), CL = directory blocks, BX = total blocks. DSM := BX - 1; BSH :=
+;  code; BLM := 2^code - 1; EXM := (BLM ROR 3) & 0x0F, ROR once more if DSM >
+;  255; DRM := (CL << (code+2)) - 1; AL0/AL1 := top CL bits of a word; CKS :=
+;  0; OFF := reserved tracks.
+;  EXIT: 0x4F[SI] := &DPBBUF, 0x5F[SI] (user ES) := DS (system data segment).
+;------------------------------------------------------------------------------
+DPBFCN::
+	MOV	DL,0x69[SI]		;0060  8A 54 69          current drive
+	MOV	CL,=0x14		;0063  B1 14             T-function 20
+	CALL	XTNTRY#			;0065  E8 00 00          AL = sector size code, BX = SPT, CX = reserved trks, DX = tracks
+BSHLP:
+	DEC	AL			;0068  FE C8             SPT := sectors/track << code ...
+	JS	MKDPB			;006A  78 04
+	SHL	BX,=1			;006C  D1 E3
+	JMPS	BSHLP			;006E  EB F8
+MKDPB:
+	MOV	DX,BX			;0070  89 DA             DX = SPT in 128-byte records
+	MOV	BX,&DPBBUF		;0072  BB 01 00          BX = &DPBBUF
+	MOV	0x4F[SI],BX		;0075  89 5C 4F          return BX in AX slot
+	MOV	0x5F[SI],DS		;0078  8C 5C 5F          ES := DS in caller frame
+	MOV	[BX],DX			;007B  89 17             DPB+0 = SPT
+	PUSH	CX			;007D  51                save reserved tracks (OFF)
+	PUSH	BX			;007E  53                save &DPB
+	MOV	DL,0x69[SI]		;007F  8A 54 69          current drive
+	MOV	CL,=0x13		;0082  B1 13             T-function 19
+	CALL	XTNTRY#			;0084  E8 00 00          Alloc info: AL = block code, CL = dir blocks, BX = blocks
+	DEC	BX			;0087  4B                DSM = blocks - 1
+	MOV	DX,BX			;0088  89 DA
+	POP	BX			;008A  5B                BX = &DPB
+	AND	AL,=7			;008B  24 07             block size code
+	PUSH	AX			;008D  50                keep code
+	MOV	2[BX],AL		;008E  88 47 02          BSH
+	XOR	AH,AH			;0091  30 E4
+BLMLP:
+	STC				;0093  F9                BLM = 2^code - 1
+	ADC	AH,AH			;0094  10 E4
+	DEC	AL			;0096  FE C8
+	JNE	BLMLP			;0098  75 F9
+	MOV	3[BX],AH		;009A  88 67 03          DPB+3 = BLM
+	ROR	AH,=1			;009D  D0 CC             EXM = (BLM ROR 3) & 0x0F
+	ROR	AH,=1			;009F  D0 CC
+	ROR	AH,=1			;00A1  D0 CC
+	AND	AH,=0x0F		;00A3  80 E4 0F
+	TEST	DH,DH			;00A6  84 F6             DSM > 255?
+	JE	EXMOK			;00A8  74 02
+	ROR	AH,=1			;00AA  D0 CC             yes: halve (rotate once more)
+EXMOK:
+	MOV	4[BX],AH		;00AC  88 67 04          DPB+4 = EXM
+	MOV	5[BX],DX		;00AF  89 57 05          DPB+5 = DSM
+	MOV	DL,CL			;00B2  88 CA             DX = number of directory blocks
+	MOV	DH,=0			;00B4  B6 00
+	POP	AX			;00B6  58                AL = code + 2
+	ADD	AL,=2			;00B7  04 02
+DRMLP:
+	SHL	DX,=1			;00B9  D1 E2             DX = dir blocks << (code+2)
+	DEC	AL			;00BB  FE C8
+	JNE	DRMLP			;00BD  75 FA
+	DEC	DX			;00BF  4A                DRM = entries - 1
+	MOV	7[BX],DX		;00C0  89 57 07          DPB+7 = DRM
+	MOV	DX,=0			;00C3  BA 00 00          allocation bit vector
+ALLP:
+	STC				;00C6  F9                one bit per directory block (from the top)
+	RCR	DX,=1			;00C7  D1 DA
+	DEC	CL			;00C9  FE C9
+	JNE	ALLP			;00CB  75 F9
+	MOV	9[BX],DX		;00CD  89 57 09          DPB+9 = AL0/AL1
+	MOV	WORD 0xB[BX],=0		;00D0  C7 47 0B 00 00    DPB+0xB = CKS = 0 (fixed disk)
+	POP	AX			;00D5  58                OFF = reserved tracks
+	MOV	0xD[BX],AX		;00D6  89 47 0D          DPB+0xD
+	RET				;00D9  C3
+
+;------------------------------------------------------------------------------
+;  RDFCN - C-function 37 Reset Drive. ENTRY: user DX (0x55[SI]) = vector of
+;  drives to reset. For DL = 15 down to 0: if its bit is set, T-function 21
+;  with DH = 0 (set read/write). No result.
+;------------------------------------------------------------------------------
+RDFCN::
+	MOV	BX,0x55[SI]		;00DA  8B 5C 55          user DX = drive vector
+	MOV	DX,=0xF			;00DD  BA 0F 00          start with drive 15
+RDLP:
+	RCL	BX,=1			;00E0  D1 D3             next vector bit -> CF
+	JAE	RDNXT			;00E2  73 09             bit clear: skip drive
+	PUSH	DX			;00E4  52
+	PUSH	BX			;00E5  53
+	MOV	CL,=0x15		;00E6  B1 15             T-function 21 (DH = 0: set read/write)
+	CALL	XTNTRY#			;00E8  E8 00 00          reset drive DL
+	POP	BX			;00EB  5B
+	POP	DX			;00EC  5A
+RDNXT:
+	DEC	DL			;00ED  FE CA
+	JNS	RDLP			;00EF  79 EF
+	RET				;00F1  C3
+
+;------------------------------------------------------------------------------
+;  RSNFCN - C-function 107 Return Serial Number: ES := user DS (0x5D[SI]), BX
+;  := user DX, six bytes of ES:[BX] := 0.
+;------------------------------------------------------------------------------
+RSNFCN::
+	MOV	BX,0x55[SI]		;00F2  8B 5C 55          user DX = address of the 6-byte field
+	MOV	ES,0x5D[SI]		;00F5  8E 44 5D          ES := user DS
+	MOV	CX,=6			;00F8  B9 06 00          6 bytes
+ZERLP:
+	ES MOV	BYTE [BX],=0		;00FB  26 C6 07 00       zero fill (always six zero bytes)
+	INC	BX			;00FF  43
+	LOOP	ZERLP			;0100  E2 F9
+	RET				;0102  C3
+
+	END

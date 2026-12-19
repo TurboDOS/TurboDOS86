@@ -1,0 +1,165 @@
+;##############################################################################
+;  MEMBER SGLUSR   (source file SGLUSR.O, module SGLUSR)
+;##############################################################################
+;==============================================================================
+;  MODULE SGLUSR - SGLUSR - single-user support: buffer flush/free hooks WSRES and CIRES
+;------------------------------------------------------------------------------
+;  Small module linked in the single-user configurations (STDLOADR, STDSINGL;
+;  impl guide p1-9). It supplies the two hooks that the local-user module
+;  LCLUSR (and DSPOOL) call to write out and release disk buffers when the
+;  user returns to the command level: WSRES (called at warm start by LCLUSR
+;  with AL = 0x40 after C-function 58 Free All Memory, and by DSPOOL after a
+;  de-spool job with AL = 0x10) and CIRES (called by LCLUSR when console
+;  input has been polled idle for a while and buffers are present, AL =
+;  0x40). Names are inferred from usage (WSRES = workspace reset, CIRES =
+;  console input reset (?)).
+;  Action: for each of the 16 logical drives (15 down to 0) that is a local
+;  drive (DSKAST bit 7 clear) it calls T-function 26 (Flush/Free Buffers,
+;  pgmr p5-?): DL = drive, DH = flag byte. The flags are the caller's AL
+;  (stored in FLAGS: bit 4 = return after disk error abort, bit 6 = free
+;  buffers after disk error abort) OR 0x20 (continue after disk error abort)
+;  and, for drives selected in a drive mask, OR 0xC0 (free buffers
+;  unconditionally + after abort). The mask (CIRES, or WSRES when no
+;  do-file/command line is pending) = all drives except the drives that hold
+;  an open file of a printer currently being de-spooled (DSPINP bit n -> FCB
+;  DSPFCB[n] -> drive byte): their buffers are only flushed, not freed. With
+;  a do-file active (CKDOST) or a pending command line (CKCBST) WSRES uses
+;  the mask 0 = flush only, because the next command is about to run and will
+;  reuse the buffers.
+;  Data: one byte, FLAGS (the caller's flag byte).
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x006F bytes, Data# 0x0001 bytes
+;
+;  PUBLIC SYMBOLS
+;    WSRES    Code+0000  Warm-start buffer reset: AL = T-function 26 flag
+;                           bits (0x40 from LCLUSR, 0x10 from DSPOOL). If a
+;                           do-file or pending command line exists: flush all
+;                           local drives without freeing; otherwise flush and
+;                           free (see description). Preserves nothing (all
+;                           registers)
+;    CIRES    Code+0012  Console-idle buffer reset: same as WSRES without the
+;                           do-file/command-line check (flush and free the
+;                           buffers of all drives except those used by active
+;                           de-spool files). AL = flags (0x40)
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CALCBV#  AL=drive -> BX=1<<AL
+;    CKCBST#  CMDINT: ZF=0 while a command line is pending
+;    CKDOST#  DOMGR: ZF=1 if no do-file is active
+;    DSKAST#  disk assignment table: 16 x (flag byte, word); flag bit
+;              7 = remote
+;    DSPFCB#  DSPOOL: table of 16 FCB pointers of the open de-spool
+;              files (one word per printer)
+;    DSPINP#  DSPOOL: bit vector of printers currently de-spooling
+;              (bit n = printer n)
+;    OTNTRY#  Operating-system entry for T-functions
+;              (TurboDOS-specific calls): CL=T-function number
+;==============================================================================
+	MODULE	"SGLUSR"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  FLAGS - byte: flag bits passed in AL to WSRES/CIRES, merged into DH for
+;  each T-function 26 call.
+;------------------------------------------------------------------------------
+FLAGS:
+	BYTE	0			;0000
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  WSRES - warm-start reset (see public description).
+;  ENTRY: AL = flag bits.  LOGIC: FLAGS := AL; if CKDOST (do-file active, NE)
+;  or CKCBST (command line pending, NE) then BX := 0 (flush only) else fall
+;  into the mask computation of CIRES.
+;  EXIT: via FLUSHAL; AX,BX,CX,DX changed.  CALLS: CKDOST (DOMGR), CKCBST
+;  (CMDINT), T-function 26 via OTNTRY.
+;------------------------------------------------------------------------------
+WSRES::
+	MOV	FLAGS,AL		;0000  A2 00 00          FLAGS := caller's flag bits
+	CALL	CKDOST#			;0003  E8 00 00          do-file active?
+	JNE	NOMASK			;0006  75 05             yes: keep buffers (flush only)
+	CALL	CKCBST#			;0008  E8 00 00          command line pending?
+	JE	MKMASK			;000B  74 08             none: flush and free
+NOMASK:
+	MOV	BX,=0			;000D  BB 00 00          mask 0: free nothing
+	JMPS	FLUSHAL			;0010  EB 2D
+
+;------------------------------------------------------------------------------
+;  CIRES - FLAGS := AL, then MKMASK.
+;------------------------------------------------------------------------------
+CIRES::
+	MOV	FLAGS,AL		;0012  A2 00 00          FLAGS := caller's flag bits
+
+;------------------------------------------------------------------------------
+;  MKMASK - build the 'free buffers' drive mask in BX: DX := 0xFFFF; for each
+;  bit n (15..0) of DSPINP (printers busy de-spooling) take the FCB address
+;  DSPFCB[n], its drive byte (1 = A) -> CALCBV -> clear that drive's bit in
+;  DX. BX := DX. A set bit = buffers of that drive may be freed. (DSPINP is
+;  the same bit vector used by LSTMGR/DSPOOL.)
+;------------------------------------------------------------------------------
+MKMASK:
+	MOV	DX,=-1			;0015  BA FF FF          DX = mask of drives to free (all)
+	MOV	BX,DSPINP#		;0018  8B 1E 00 00       BX = printers busy with a de-spool job
+	MOV	CX,=0xF			;001C  B9 0F 00          printer 15 downto 0
+MSKLP:
+	ADD	BX,BX			;001F  01 DB             next printer bit -> CF
+	JAE	MSKNXT			;0021  73 16             idle printer
+	PUSH	BX			;0023  53
+	MOV	BX,&DSPFCB#		;0024  BB 00 00          table of de-spool file FCB pointers
+	ADD	BX,CX			;0027  01 CB
+	ADD	BX,CX			;0029  01 CB
+	MOV	BX,[BX]			;002B  8B 1F             BX = FCB of that printer
+	MOV	AL,[BX]			;002D  8A 07             FCB drive byte (1 = A)
+	DEC	AL			;002F  FE C8             AL = drive 0-15
+	CALL	CALCBV#			;0031  E8 00 00          BX = 1 << drive
+	NOT	BX			;0034  F7 D3             do not free this drive
+	AND	DX,BX			;0036  21 DA             DX &= ~bit
+	POP	BX			;0038  5B
+MSKNXT:
+	DEC	CL			;0039  FE C9
+	JNS	MSKLP			;003B  79 E2
+	MOV	BX,DX			;003D  89 D3             BX = drive mask
+
+;------------------------------------------------------------------------------
+;  FLUSHAL - for DL = 15 down to 0: if DSKAST[drive] is a local drive (bit 7
+;  clear) then DH := FLAGS | 0x20 (or | 0xC0 | 0x20 when the mask bit (BX
+;  shifted out via RCL) is 1) and T-function 26 (Flush/Free Buffers) with DL
+;  = drive. Remote/unassigned drives are skipped. RET after drive 0.
+;------------------------------------------------------------------------------
+FLUSHAL:
+	MOV	DX,=0xF			;003F  BA 0F 00          start with drive P
+	MOV	AL,FLAGS		;0042  A0 00 00          AL = caller flags
+DRVLP:
+	PUSH	BX			;0045  53                save mask
+	MOV	BX,&DSKAST#		;0046  BB 00 00          BX = &DSKAST (3 bytes/drive)
+	ADD	BX,DX			;0049  01 D3
+	ADD	BX,DX			;004B  01 D3
+	ADD	BX,DX			;004D  01 D3
+	TEST	BYTE [BX],=0x80		;004F  F6 07 80          bit 7 set = remote/unassigned
+	POP	BX			;0052  5B
+	RCL	BX,=1			;0053  D1 D3             next mask bit -> CF (flags of TEST kept)
+	JNE	DRVNXT			;0055  75 13             skip non-local drive
+	PUSH	DX			;0057  52
+	PUSH	AX			;0058  50
+	JAE	SETFLG			;0059  73 02             mask bit set?
+	OR	AL,=0xC0		;005B  0C C0             yes: free unconditionally (bits 7,6)
+SETFLG:
+	OR	AL,=0x20		;005D  0C 20             bit 5: continue after disk error abort
+	MOV	DH,AL			;005F  88 C6             DH = flag bits
+	PUSH	BX			;0061  53
+	MOV	CL,=0x1A		;0062  B1 1A             T-function 26
+	CALL	OTNTRY#			;0064  E8 00 00          Flush/Free Buffers for drive DL
+	POP	BX			;0067  5B
+	POP	AX			;0068  58
+	POP	DX			;0069  5A
+DRVNXT:
+	DEC	DL			;006A  FE CA             next lower drive
+	JNS	DRVLP			;006C  79 D7
+	RET				;006E  C3
+
+	END

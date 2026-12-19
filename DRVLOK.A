@@ -1,0 +1,160 @@
+;==============================================================================
+;  MODULE DRVLOK - Drive interlock routines
+;------------------------------------------------------------------------------
+;  Implements T-function 25 (Lock/Unlock Drive, pgmr p5-28): a utility such
+;  as FORMAT, FIXDIR or BACKUP locks a drive so that no other process can use
+;  it while it works. A system-wide 16-bit bit vector (Data word LOCKED, bit
+;  n = drive n locked) records locked drives, and the process area word at
+;  0x80 (per-process) records which drives this process holds. A drive can be
+;  locked only if no file is open on it (CKOPND, FILLOK) and nobody else
+;  holds the lock. FREDRV drops all locks of the current process (called from
+;  Reset OS / program termination, NONFIL ROSFCN).
+;  Drive numbers are first passed through GETXDR (DSKMGR) so that the bit
+;  used is that of the translated drive (?), then CALCBV turns the number
+;  into a bit mask.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0094 bytes, Data# 0x0002 bytes
+;
+;  PUBLIC SYMBOLS
+;    LFDFCN   Code+0000  Handler for T-function 25 (Lock/Unlock Drive)
+;                           (dispatched by OSNTRY)
+;    FREDRV   Code+005C  Free all drives locked by the current process (SI):
+;                           clears its 0x80[SI] mask from LOCKED; no args;
+;                           destroys AX,BX,CX,DX
+;    CKDRVL   Code+006E  Check drive lock: AL=drive -> AL=0,ZF=1 if the drive
+;                           is not locked by ANOTHER process, AL=0xFF,ZF=0 if
+;                           locked by another; destroys BX,CX,DX. Used by
+;                           FILMGR/FILSUP/BUFMGR before file or disk access
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CALCBV#  AL=drive -> BX=1<<AL
+;    CKOPND#  FILLOK: AL=drive -> AL<>0 if files are open on that
+;              drive
+;    GETXDR#  Translate drive AL (logical) to local drive index
+;              (DSKAST)
+;==============================================================================
+	MODULE	"DRVLOK"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  LOCKED - system-wide drive lock bit vector (bit n = drive n locked by some
+;  process). Initially 0.
+;------------------------------------------------------------------------------
+LOCKED:
+	WORD	0			;0000
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  LFDFCN - T-function 25 Lock/Unlock Drive.
+;  ENTRY: DL (0x55[SI]) = drive 0..15; DH (0x56[SI]) = 0 to unlock, non-zero
+;  (-1) to lock.
+;  EXIT: 0x4F[SI] (AL) = 0 success, -1 if drive in use (files open) or locked
+;  by another process.
+;  CALLS: TSTMINE, CKOPND (FILLOK), CKDRVL.
+;  NOTES: locking a drive already held by this process is a no-op; unlocking
+;  one not held is OK unless held by another (then -1).
+;------------------------------------------------------------------------------
+LFDFCN::
+	MOV	AL,0x56[SI]		;0000  8A 44 56          DH = lock/unlock flag
+	TEST	AL,AL			;0003  84 C0
+	JE	UNLOCK			;0005  74 2A             0 -> unlock path
+	CALL	TSTMINE			;0007  E8 45 00          already mine?
+	JNE	LKRET			;000A  75 37             yes: nothing to do
+	MOV	AL,0x55[SI]		;000C  8A 44 55          drive number
+	CALL	CKOPND#			;000F  E8 00 00          any open files on drive?
+	TEST	AL,AL			;0012  84 C0
+	JE	L001A			;0014  74 04
+	MOV	0x4F[SI],AL		;0016  88 44 4F          error -1 returned in AL
+	RET				;0019  C3
+L001A:
+	MOV	AL,0x55[SI]		;001A  8A 44 55
+	CALL	CKDRVL			;001D  E8 4E 00          locked by another process?
+	JE	L0026			;0020  74 04
+	MOV	0x4F[SI],AL		;0022  88 44 4F
+	RET				;0025  C3
+L0026:
+	OR	0x80[SI],DX		;0026  09 94 80 00       add to this process' lock mask
+	OR	BX,DX			;002A  09 D3             BX = global locks
+	MOV	LOCKED,BX		;002C  89 1E 00 00       add to the system-wide lock vector
+	RET				;0030  C3
+UNLOCK:
+	CALL	TSTMINE			;0031  E8 1B 00          unlock request: do I hold it?
+	JNE	UNLKDRV			;0034  75 0E             yes -> release
+	MOV	AL,0x55[SI]		;0036  8A 44 55
+	CALL	CKDRVL			;0039  E8 32 00          no: error if held by another
+	TEST	AL,AL			;003C  84 C0
+	JE	LKRET			;003E  74 03
+	MOV	0x4F[SI],AL		;0040  88 44 4F
+LKRET:
+	RET				;0043  C3
+UNLKDRV:
+	NOT	DX			;0044  F7 D2             DX = ~bit
+	AND	0x80[SI],DX		;0046  21 94 80 00       clear in own mask
+	AND	LOCKED,DX		;004A  21 16 00 00       clear in global vector
+	RET				;004E  C3
+
+;------------------------------------------------------------------------------
+;  TSTMINE - drive bit test. ENTRY: 0x55[SI] = drive. EXIT: DX = drive bit
+;  mask, ZF=0 if this process already holds the lock (bit set in 0x80[SI]),
+;  ZF=1 otherwise.
+;------------------------------------------------------------------------------
+TSTMINE:
+	MOV	AL,0x55[SI]		;004F  8A 44 55          drive
+	CALL	DRVBIT			;0052  E8 39 00
+	XCHG	BX,DX			;0055  87 DA
+	TEST	DX,0x80[SI]		;0057  85 94 80 00
+	RET				;005B  C3
+
+;------------------------------------------------------------------------------
+;  FREDRV - release all drive locks of this process: LOCKED &= ~0x80[SI];
+;  0x80[SI] = 0.
+;------------------------------------------------------------------------------
+FREDRV::
+	MOV	BX,LOCKED		;005C  8B 1E 00 00       BX = global lock vector
+	CALL	OTHERS			;0060  E8 20 00          CX = others' locks
+	MOV	LOCKED,CX		;0063  89 0E 00 00       keep only locks of other processes
+	MOV	WORD 0x80[SI],=0	;0067  C7 84 80 00 00 00 this process holds none now
+	RET				;006D  C3
+
+;------------------------------------------------------------------------------
+;  CKDRVL - is the drive locked by another process? ENTRY: AL = drive. EXIT:
+;  AL=0/ZF=1 no (free or mine), AL=0xFF/ZF=0 yes. Leaves DX = drive bit, BX =
+;  LOCKED.
+;------------------------------------------------------------------------------
+CKDRVL::
+	CALL	DRVBIT			;006E  E8 1D 00
+	CALL	OTHERS			;0071  E8 0F 00
+	MOV	BX,LOCKED		;0074  8B 1E 00 00       BX = global locks
+	AND	CX,BX			;0078  21 D9             CX = bit if locked by someone else
+	MOV	AL,=0			;007A  B0 00             AL=0 free
+	TEST	CX,CX			;007C  85 C9
+	JE	L0082			;007E  74 02
+	MOV	AL,=0xFF		;0080  B0 FF             AL=-1 locked by another
+L0082:
+	RET				;0082  C3
+
+;------------------------------------------------------------------------------
+;  OTHERS - helper: CX = DX & ~0x80[SI] (the given bit mask minus drives this
+;  process owns); trashes BX (exchanged with DX).
+;------------------------------------------------------------------------------
+OTHERS:
+	XCHG	BX,DX			;0083  87 DA
+	MOV	CX,0x80[SI]		;0085  8B 8C 80 00       CX = own lock mask
+	NOT	CX			;0089  F7 D1             CX = ~own
+	AND	CX,DX			;008B  21 D1             CX &= mask
+	RET				;008D  C3
+
+;------------------------------------------------------------------------------
+;  DRVBIT - AL = drive -> BX = bit mask (1 << translated drive); via GETXDR
+;  then CALCBV (tail jump).
+;------------------------------------------------------------------------------
+DRVBIT:
+	CALL	GETXDR#			;008E  E8 00 00          DSKMGR translated drive number
+	JMP	CALCBV#			;0091  E9 00 00          BX = 1 << drive
+
+	END

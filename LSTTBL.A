@@ -1,0 +1,143 @@
+;==============================================================================
+;  MODULE LSTTBL - Printer/queue assignment tables
+;------------------------------------------------------------------------------
+;  Data-only module defining the printer and spool-queue configuration (all
+;  entries are patch points, normally overridden by the OSMASTER.PAR
+;  parameters). EOPCHR is the end-of-print character tested by LSTMGR. DSPPAT
+;  gives for each printer A-P the print queue (1-16, 0 = off line) its
+;  de-spool process (DSPOOL) listens to.
+;  PTRAST and QUEAST are arrays of 16 three-byte entries (printers A-P,
+;  queues A-P). Entry formats (impl guide, patch points): local = byte with
+;  bit 7 clear (printer: channel number passed to the driver in CH) + word
+;  driver entry point (printers) / 0 (queues; DSPNIT overwrites the word with
+;  a message-node pointer); remote = bit 7 set, low bits = printer/queue
+;  letter on the remote processor + word network address; invalid = 0xFF +
+;  word 0. Default: printer A local on LSTDRA, queue A local, everything else
+;  invalid.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Data# 0x0071 bytes
+;
+;  PUBLIC SYMBOLS
+;    EOPCHR   Data+0000  End-of-print character (0 disables; any non-null
+;                           value ends the print job when seen) [patch point]
+;    DSPPAT   Data+0001  De-spool printer assignment table: 16 bytes
+;                           (printers A-P) giving initial queue 1-16 (0 = off
+;                           line) [patch point]
+;    PTRAST   Data+0011  Printer assignment table: 16 three-byte entries
+;                           (local/remote/invalid like DSKAST) [patch point]
+;    QUEAST   Data+0041  Queue assignment table: 16 three-byte entries (local
+;                           = 0,0,0; remote = 0x80|queue + net addr; invalid =
+;                           0xFF,0) [patch point]
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    LSTDRA#  Default local printer driver entry (not in this package;
+;              supplied by the implementor, impl guide p5-5:
+;              CH=channel, DL=2 print CL / DL=7 end-of-print)
+;==============================================================================
+	MODULE	"LSTTBL"
+Origin::	EQU	2
+Unit::	EQU	0x5DE
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  EOPCHR - end-of-print character (patch point), default 0 = none.
+;  If non-zero, LSTMGR LSTOUT treats this character in the list output stream
+;  as an end-of-print-job request (EOPFCN) instead of printing it.
+;------------------------------------------------------------------------------
+EOPCHR::
+	BYTE	0			;0000
+
+;------------------------------------------------------------------------------
+;  DSPPAT - de-spool printer assignment table, 16 bytes, one per printer A-P:
+;  initial queue number 1-16 the printer serves (0 = off line). Default all 1
+;  (queue A). Updated at run time by T-function 29 (SRDFCN); DSPOOL sets an
+;  entry to 0 when its queue is remote or on an error. Patch point.
+;------------------------------------------------------------------------------
+DSPPAT::
+	BYTE	1,1,1,1,1,1,1,1		;0001 queue 1 (A) for printers A-H
+	BYTE	1,1,1,1,1,1,1,1		;0009 queue 1 (A) for printers A-H
+
+;------------------------------------------------------------------------------
+;  PTRAST - printer assignment table, 16 x 3 bytes (patch point). Local: byte
+;  0 = channel number (<0x80) passed to the driver in CH, word = driver entry
+;  LSTDR. Remote: byte 0 = 0x80 | remote printer letter, word = network
+;  address. Invalid: 0xFF,0,0. Used by LSTMGR (XFRLD, LSTOUT), DSPOOL
+;  (printer local test) and NETSVC (via LSTMGR).
+;------------------------------------------------------------------------------
+PTRAST::
+	BYTE	0			;0011 printer A: local (bit 7 clear), channel byte 0
+	WORD	LSTDRA#			;0012  printer A driver entry point LSTDRA
+	BYTE	0xFF			;0014 printer B: invalid (0xFF,0,0)
+	WORD	0			;0015
+	BYTE	0xFF			;0017 printer C: invalid (0xFF,0,0)
+	WORD	0			;0018
+	BYTE	0xFF			;001A printer D: invalid (0xFF,0,0)
+	WORD	0			;001B
+	BYTE	0xFF			;001D printer E: invalid (0xFF,0,0)
+	WORD	0			;001E
+	BYTE	0xFF			;0020 printer F: invalid (0xFF,0,0)
+	WORD	0			;0021
+	BYTE	0xFF			;0023 printer G: invalid (0xFF,0,0)
+	WORD	0			;0024
+	BYTE	0xFF			;0026 printer H: invalid (0xFF,0,0)
+	WORD	0			;0027
+	BYTE	0xFF			;0029 printer I: invalid (0xFF,0,0)
+	WORD	0			;002A
+	BYTE	0xFF			;002C printer J: invalid (0xFF,0,0)
+	WORD	0			;002D
+	BYTE	0xFF			;002F printer K: invalid (0xFF,0,0)
+	WORD	0			;0030
+	BYTE	0xFF			;0032 printer L: invalid (0xFF,0,0)
+	WORD	0			;0033
+	BYTE	0xFF			;0035 printer M: invalid (0xFF,0,0)
+	WORD	0			;0036
+	BYTE	0xFF			;0038 printer N: invalid (0xFF,0,0)
+	WORD	0			;0039
+	BYTE	0xFF			;003B printer O: invalid (0xFF,0,0)
+	WORD	0			;003C
+	BYTE	0xFF			;003E printer P: invalid (0xFF,0,0)
+	WORD	0			;003F
+
+;------------------------------------------------------------------------------
+;  QUEAST - queue assignment table, 16 x 3 bytes (patch point). Local queue:
+;  0,0,0 (DSPNIT stores a 10-byte message-node address in bytes 1-2); remote:
+;  0x80|queue letter + network address; invalid: 0xFF,0,0. Used by DSPOOL
+;  (QPFFCN/DSPNIT) and NETSVC (T-function 30 forwarding test).
+;------------------------------------------------------------------------------
+QUEAST::
+	BYTE	0			;0041 queue A: local (bit 7 clear); DSPNIT puts msg node ptr at +1
+	WORD	0			;0042  queue A: message node pointer (filled by DSPNIT)
+	BYTE	0xFF			;0044 queue B: invalid (0xFF,0,0)
+	WORD	0			;0045
+	BYTE	0xFF			;0047 queue C: invalid (0xFF,0,0)
+	WORD	0			;0048
+	BYTE	0xFF			;004A queue D: invalid (0xFF,0,0)
+	WORD	0			;004B
+	BYTE	0xFF			;004D queue E: invalid (0xFF,0,0)
+	WORD	0			;004E
+	BYTE	0xFF			;0050 queue F: invalid (0xFF,0,0)
+	WORD	0			;0051
+	BYTE	0xFF			;0053 queue G: invalid (0xFF,0,0)
+	WORD	0			;0054
+	BYTE	0xFF			;0056 queue H: invalid (0xFF,0,0)
+	WORD	0			;0057
+	BYTE	0xFF			;0059 queue I: invalid (0xFF,0,0)
+	WORD	0			;005A
+	BYTE	0xFF			;005C queue J: invalid (0xFF,0,0)
+	WORD	0			;005D
+	BYTE	0xFF			;005F queue K: invalid (0xFF,0,0)
+	WORD	0			;0060
+	BYTE	0xFF			;0062 queue L: invalid (0xFF,0,0)
+	WORD	0			;0063
+	BYTE	0xFF			;0065 queue M: invalid (0xFF,0,0)
+	WORD	0			;0066
+	BYTE	0xFF			;0068 queue N: invalid (0xFF,0,0)
+	WORD	0			;0069
+	BYTE	0xFF			;006B queue O: invalid (0xFF,0,0)
+	WORD	0			;006C
+	BYTE	0xFF			;006E queue P: invalid (0xFF,0,0)
+	WORD	0			;006F
+
+	END

@@ -1,0 +1,745 @@
+;##############################################################################
+;  MEMBER OSLOAD   (source file OSLOAD.O, module OSLOAD)
+;##############################################################################
+;==============================================================================
+;  MODULE OSLOAD - OSLOAD - TurboDOS loader: reads OSMASTER.SYS into memory and starts it
+;------------------------------------------------------------------------------
+;  OSLOAD.CMD is the second stage of the cold start (pgmr 'System Start-Up'
+;  step 2, impl guide p1-2 and p5-16): the bootstrap (OSBOOT or a PROM) loads
+;  this CMD into the TPA and runs it; OSLOAD scans disk drives A to P (or P
+;  to A when the patch point SCANDN is non-zero), looks for the file named in
+;  LOADFN (default 'OSMASTER.SYS'), reads it byte by byte into memory
+;  starting at paragraph LODSEG (default 0x0040 = byte address 0x400)
+;  verifying every byte written, and then jumps to LODSEG:0000 with AL = the
+;  drive from which the system was loaded (the 'system disk'). The loader is
+;  a miniature TurboDOS: the standard loader package STDLOADR links OSLOAD
+;  with LDRMSG, OSNTRY, FILMGR, FILSUP, FILCOM, BUFMGR, DSKMGR, DSKTBL,
+;  NONFIL, CONMGR, CONTBL, DSPSGL and COMSUB (impl guide PACKAGE example
+;  p3-9); it uses the normal C-function interface (OCNTRY) for console and
+;  file I/O and creates one process (CRPROC) so that the dispatcher DSPSGL
+;  can run it.
+;  Command line: a file name given after OSLOAD on the command line (default
+;  FCB at base page 0x5C, tail length byte at 0x80) overrides LOADFN; the
+;  drive byte (0 = scan all drives) is taken from it as well. The system
+;  loader is patched through two public data items: LOADFN (default file, FCB
+;  format) and SCANDN (scan direction) - see impl guide patch-point table.
+;  History: the Code range 0x008B-0x0328 was first mis-listed as data
+;  (inline-message calls to LDRDMS) and has since been re-decoded by the
+;  pipeline; the notes now refer to the real instruction addresses.
+;  DECODING NOTE: the pipeline lists Code+0x008B ... Code+0x0328 (about 670
+;  bytes) as BYTE/WORD data although it is executable code (the whole loader
+;  logic); the lines are only the bytes of 8086 instructions, with relocated
+;  words shown as WORD symbol. This note contains a hand decode of that
+;  region in the routine headers below (decoded from the object with ndisasm;
+;  branch targets are Code offsets). Also, many 'WORD 0x...' operands are
+;  relative CALL displacements. Region to report: OSLOAD Code 0x008B-0x0328.
+;  Inline messages: CALL LDRDMS is followed by a NUL-terminated text (LDRDMS
+;  prints the text at the return address and returns after the NUL). Loader
+;  error texts MSG001..MSG004 are in LDRMSG: MSG001 'Fatal error loading O/S:
+;  <CR> to retry ', MSG002 ' not found', MSG003 ', bad memory', MSG004 '
+;  loading at ' (MSG005 ', unexpected end-of-file' is not used by this
+;  module).
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x038D bytes, Data# 0x00F7 bytes
+;
+;  PUBLIC SYMBOLS
+;    LODSEG   Code+0000  WORD 0x0040: paragraph address at which OSMASTER.SYS
+;                           is loaded and to which control is passed (JMPF
+;                           LODSEG:0000). Patch point (impl guide: OS load base)
+;    SYSDAT   Code+0039  System data segment paragraph variable (here = CS,
+;                           set at start-up); read by GETSDS in the kernel
+;                           modules linked into the loader
+;    LDRDMS   Code+0329  Loader inline message print: CALL LDRDMS followed by
+;                           NUL-terminated text; prints it on the console via
+;                           C-function 4 (bit 7 stripped), returns after the
+;                           NUL; flags and registers preserved. Used by LDRMSG
+;                           MSG001-MSG005
+;    ALLOC    Code+037F  Memory allocation for the loader's kernel modules
+;                           (bump pointer): BX = size in bytes -> BX = start
+;                           address of the block (DS offset), AL = 0. Takes
+;                           space from FREEPTR (initially EndData#); no failure
+;                           check
+;    DEALOC   Code+038A  Deallocate stub: AL = 0, does nothing (the loader
+;                           never frees memory)
+;    LOADFN   Data+0000  Patch point: default load file in FCB format, 12
+;                           bytes: drive 0 (= scan all drives), name 'OSMASTER',
+;                           type 'SYS'. A non-zero drive inhibits scanning
+;    SCANDN   Data+000C  Patch point: BYTE scan direction for drive search: 0
+;                           = A to P (default), non-zero = P to A
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    BMINIT#  Buffer manager initialisation (BUFMGR)
+;    CRPROC#  Create process: DX=&entrypoint, BX=&workspace (-> DI in
+;              new process); SI=process area, SP=stack
+;    DSKNIT#  Disk manager initialisation (DSKMGR)
+;    EndData# First free byte after the module's Data segment (linker
+;              symbol)
+;    HDWNIT#  Hardware initialisation hook (NITIPC, CPS NIT modules)
+;    MSG001#  LDRMSG: 'Fatal error loading O/S: <CR> to retry '
+;    MSG002#  LDRMSG: ' not found'
+;    MSG003#  LDRMSG: ', bad memory'
+;    MSG004#  LDRMSG: ' loading at '
+;    OCNTRY#  Operating-system entry for C-functions (CP/M-compatible
+;              calls): CL=C-function number
+;    OTNTRY#  Operating-system entry for T-functions
+;              (TurboDOS-specific calls): CL=T-function number
+;    RESUME#  Dispatcher entry (DSPSGL): start the created process
+;    TSTUND#  COMSUB: ZF=1 if BX is an undefined external
+;    USRSOM#  User sign-on message (optional module SOMIPC / SOMCPS);
+;              text ending with NUL/0x80 delimiter
+;==============================================================================
+	MODULE	"OSLOAD"
+	TLINK	"8D"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  LOADFN - default file to load, FCB format (patch point, impl p3-3 'LOADFN
+;  = 0,"OSMASTER","SYS"'): byte 0 = drive (0 = search all drives), 8 name
+;  bytes, 3 type bytes. SCANDN (next byte) = scan direction patch point (0 =
+;  A to P, 0xFF = P to A).
+;------------------------------------------------------------------------------
+LOADFN::
+	BYTE	"\0OSMASTERSYS"		;0000
+SCANDN::
+	BYTE	0			;000C
+
+;------------------------------------------------------------------------------
+;  Loader working storage: SAVESP word (SP saved by FINDLD for abort
+;  recovery), BUFCNT byte (+1 pad) = bytes left + 1 in RECBUF (1 = empty),
+;  FREEPTR word = next free byte for ALLOC, FCB = 36-byte file control block
+;  (drive, FCBNAME name+type, FCBREST rest), RECBUF = 128-byte sequential
+;  read buffer, then a 64-byte stack ending at STKTOP (initial SP).
+;------------------------------------------------------------------------------
+SAVESP:
+	WORD	0			;000D
+BUFCNT:
+	WORD	1			;000F
+FREEPTR:
+	WORD	0			;0011
+FCB:
+	RES	1			;0013
+FCBNAME:
+	RES	0xB			;0014
+FCBREST:
+	RES	0x18			;001F
+RECBUF:
+	RES	0x80			;0037
+STKBOT:
+	RES	0x40			;00B7
+STKTOP:
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  LODSEG - WORD 0x0040 followed by the copyright string. LODSEG is the load
+;  paragraph of the operating system (patch point).
+;------------------------------------------------------------------------------
+LODSEG::
+	WORD	0x40			;0000
+	BYTE	"COPYRIGHT 1986, SOFTWARE 2000, INC. (VERSION 02/05/86) "	;0002
+
+;------------------------------------------------------------------------------
+;  SYSDAT / ENTPTR / ENTSEG - SYSDAT word = system data segment (set = CS at
+;  START). The two following words form the far pointer used by GOOS: ENTPTR
+;  = offset 0, ENTSEG = segment (set from LODSEG just before the jump).
+;------------------------------------------------------------------------------
+SYSDAT::
+	WORD	0			;0039
+ENTPTR:
+	WORD	0			;003B
+ENTSEG:
+	WORD	0			;003D
+
+;------------------------------------------------------------------------------
+;  START - loader entry (END address). Interrupts off, SYSDAT := CS, DS = SS
+;  = CS, SP := STKTOP; INITLDR (hardware init HDWNIT, create the main process
+;  MAINPRC with CRPROC, DSKNIT, BMINIT); STI; then JMP RESUME (DSPSGL) which
+;  starts the process.
+;  ENTRY: CS=DS from bootstrap XFER (base page: tail length at 0x80, default
+;  FCB at 0x5C).
+;------------------------------------------------------------------------------
+START:
+	CLI				;003F  FA
+	CS MOV	SYSDAT,CS		;0040  2E 8C 0E 39 00    SYSDAT := CS (loader data segment)
+	MOV	AX,CS			;0045  8C C8             DS = SS = CS
+	MOV	DS,AX			;0047  8E D8
+	MOV	SS,AX			;0049  8E D0
+	MOV	SP,&STKTOP		;004B  BC F7 00          SP = STKTOP (64-byte stack)
+	CALL	INITLDR			;004E  E8 18 03          init hardware, create process, init disk/buffer mgrs
+	STI				;0051  FB
+	JMP	RESUME#			;0052  E9 00 00          start the dispatcher: process MAINPRC runs
+
+;------------------------------------------------------------------------------
+;  MAINPRC - the single process of the loader. Sets error address (T-function
+;  7 -> ERRHDL, which returns AL=0xFF) and abort address (SETABT), prints the
+;  banner (SIGNON), derives the file name (GETNAME), then FINDLD searches the
+;  drives and loads the file. On failure FATAL; on success flows to GOOS.
+;  Process-area byte 0x67[SI] := 1 (inferred: marks the loader process as
+;  privileged / console attached; not otherwise documented).
+;------------------------------------------------------------------------------
+MAINPRC:
+	MOV	BYTE 0x67[SI],=1	;0055  C6 44 67 01       mark loader process (?)
+	MOV	DX,&ERRHDL		;0059  BA 43 01          error exit routine = ERRHDL
+	MOV	CL,=7			;005C  B1 07             T-function 7: Set Error Address
+	CALL	OTNTRY#			;005E  E8 00 00          T-function 7: Set Error Address
+	CALL	SETABT			;0061  E8 E2 00          set abort address
+	CALL	SIGNON			;0064  E8 1D 01          banner and serial number
+RETRY:
+	CALL	GETNAME			;0067  E8 E5 00          FCB := file name (LOADFN or command tail)
+	CALL	FINDLD			;006A  E8 4F 00          find and load; CF=1 on failure
+	JB	FATAL			;006D  72 1C             error: ask the operator
+	CALL	CRLF			;006F  E8 6F 01          newline
+	CS MOV	AX,LODSEG		;0072  2E A1 00 00       load segment
+	CS MOV	ENTSEG,AX		;0076  2E A3 3D 00       far pointer segment := LODSEG
+	MOV	AL,FCB			;007A  A0 13 00          FCB drive (0 = default)
+	DEC	AL			;007D  FE C8             AL = drive 0-15 of the system disk
+	JNS	GOOS			;007F  79 05
+	MOV	CL,=0x19		;0081  B1 19             no explicit drive: use current disk
+	CALL	OCNTRY#			;0083  E8 00 00          C-function 25: Return Current Disk
+
+;------------------------------------------------------------------------------
+;  GOOS - transfer to the loaded operating system: the far pointer
+;  ENTSEG:ENTPTR = LODSEG:0000 is jumped through. AL = system disk (drive
+;  0-15) = FCB drive - 1, or the current disk (C-function 25) if the FCB
+;  drive was 0. This is the 'system disk' hand-over described in pgmr System
+;  Start-Up.
+;------------------------------------------------------------------------------
+GOOS:
+	CS JMPFI	ENTPTR		;0086  2E FF 2E 3B 00    JMPF LODSEG:0 - start OSMASTER with AL = system disk
+
+;------------------------------------------------------------------------------
+;  FATAL - load failed: T-function 26 Flush/Free Buffers (DH = 0xFF free
+;  unconditionally) for drives 15 down to 0, CRLF, MSG001 'Fatal error
+;  loading O/S: <CR> to retry ', then BEEP loop: bell, GETKEY; ^C -> NOTAIL
+;  (command tail length at 0x80 := 0, so GETNAME uses LOADFN), CR -> RETRY
+;  (same name), any other key beeps again.
+;------------------------------------------------------------------------------
+FATAL:
+	MOV	DX,=-0xF1		;008B  BA 0F FF          DL = drive 15, DH = 0xFF (free buffers)
+FLSHLP:
+	PUSH	DX			;008E  52
+	MOV	CL,=0x1A		;008F  B1 1A             T-function 26 Flush/Free Buffers per drive
+	CALL	OTNTRY#			;0091  E8 00 00          T-function 26: Flush/Free Buffers
+	POP	DX			;0094  5A
+	DEC	DL			;0095  FE CA
+	JNS	FLSHLP			;0097  79 F5
+	CALL	LDRDMS			;0099  E8 8D 02          CRLF
+	BYTE	0x0D,0x0A,0		;009C
+	CALL	MSG001#			;009F  E8 00 00          LDRMSG: 'Fatal error loading O/S: <CR> to retry '
+BEEP:
+	CALL	LDRDMS			;00A2  E8 84 02
+	BYTE	7,0			;00A5
+	CALL	GETKEY			;00A7  E8 A1 02          wait for a key
+	CMP	AL,=3			;00AA  3C 03             ^C?
+	JE	NOTAIL			;00AC  74 07
+	CMP	AL,=0x0D		;00AE  3C 0D             CR = retry
+	JNE	BEEP			;00B0  75 F0
+	JMP	RETRY			;00B2  E9 B2 FF
+NOTAIL:
+	XOR	AL,AL			;00B5  30 C0
+	MOV	0x80,AL			;00B7  A2 80 00          command tail length := 0
+	JMPS	RETRY			;00BA  EB AB
+
+;------------------------------------------------------------------------------
+;  FINDLD - search the drives for the file named in FCB and load it.
+;  ENTRY: FCB set by GETNAME.  EXIT: CF=0 loaded, CF=1 failed (' not found'
+;  printed; also after a load error).
+;  LOGIC: SAVESP := SP; T-function 8 abort address := ABTHDL. FCB drive <> 0:
+;  EXPDRV (only that drive). Else first drive = A (AL=0) or P (SCANDN<>0);
+;  DRVSEL: C-function 14 Select Disk, OPENF; if opened: CRLF, SHOWFN, LOAD;
+;  success -> FINDRET. NXTDRV: C-function 25 current disk, step up (UPDRV, to
+;  15) or down (to 0) and retry at DRVSEL; end of scan -> NOTFND (CRLF,
+;  SHOWNM) -> FAILMSG.
+;  FAILMSG: MSG002 ' not found', STC. FINDRET: PUSHF, SETABT, POPF, RET.
+;------------------------------------------------------------------------------
+FINDLD:
+	MOV	SAVESP,SP		;00BC  89 26 0D 00       remember SP for abort recovery
+	MOV	DX,&ABTHDL		;00C0  BA F4 00          abort handler
+	MOV	CL,=8			;00C3  B1 08
+	CALL	OTNTRY#			;00C5  E8 00 00          T-function 8: Set Abort Address
+	MOV	AL,FCB			;00C8  A0 13 00          explicit drive in FCB?
+	TEST	AL,AL			;00CB  84 C0
+	JNE	EXPDRV			;00CD  75 57
+	MOV	AL,SCANDN		;00CF  A0 0C 00          scan direction
+	TEST	AL,AL			;00D2  84 C0
+	JE	DRVSEL			;00D4  74 02
+	MOV	AL,=0x0F		;00D6  B0 0F             downward: start at P
+DRVSEL:
+	MOV	DL,AL			;00D8  88 C2
+	MOV	CL,=0x0E		;00DA  B1 0E
+	CALL	OCNTRY#			;00DC  E8 00 00          C-function 14 Select Disk
+	CALL	OPENF			;00DF  E8 8E 01          open the file on this drive
+	JNE	NXTDRV			;00E2  75 1B
+	CALL	LDRDMS			;00E4  E8 42 02
+	BYTE	0x0D,0x0A,0		;00E7
+	CALL	SHOWFN			;00EA  E8 A9 01
+	CALL	LOAD			;00ED  E8 F8 00          load it
+	JAE	FINDRET			;00F0  73 4B
+	JMPS	NXTDRV			;00F2  EB 0B
+
+;------------------------------------------------------------------------------
+;  ABTHDL - abort handler (T-function 8 address set by FINDLD): reached on a
+;  disk error abort. SP := SAVESP; explicit drive -> FAILMSG, else NXTDRV
+;  (try the next drive).
+;------------------------------------------------------------------------------
+ABTHDL:
+	MOV	SP,SAVESP		;00F4  8B 26 0D 00       abort handler: restore SP
+	MOV	AL,FCB			;00F8  A0 13 00
+	TEST	AL,AL			;00FB  84 C0
+	JNE	FAILMSG			;00FD  75 3A
+NXTDRV:
+	MOV	CL,=0x19		;00FF  B1 19             next drive: current disk
+	CALL	OCNTRY#			;0101  E8 00 00          C-function 25: Return Current Disk
+	MOV	CL,AL			;0104  88 C1
+	MOV	AL,SCANDN		;0106  A0 0C 00
+	TEST	AL,AL			;0109  84 C0
+	MOV	AL,CL			;010B  88 C8
+	JE	UPDRV			;010D  74 06
+	DEC	AL			;010F  FE C8
+	JNS	DRVSEL			;0111  79 C5
+	JMPS	NOTFND			;0113  EB 06
+UPDRV:
+	INC	AL			;0115  FE C0
+	CMP	AL,=0x10		;0117  3C 10
+	JB	DRVSEL			;0119  72 BD
+NOTFND:
+	CALL	LDRDMS			;011B  E8 0B 02
+	BYTE	0x0D,0x0A,0		;011E
+	CALL	SHOWNM			;0121  E8 88 01
+	JMPS	FAILMSG			;0124  EB 13
+EXPDRV:
+	CALL	LDRDMS			;0126  E8 00 02          explicit drive: only try it
+	BYTE	0x0D,0x0A,0		;0129
+	CALL	SHOWFN			;012C  E8 67 01
+	CALL	OPENF			;012F  E8 3E 01
+	JNE	FAILMSG			;0132  75 05
+	CALL	LOAD			;0134  E8 B1 00
+	JMPS	FINDRET			;0137  EB 04
+FAILMSG:
+	CALL	MSG002#			;0139  E8 00 00          ' not found'
+	STC				;013C  F9
+FINDRET:
+	PUSHF				;013D  9C                CF = failure flag, reset abort address
+	CALL	SETABT			;013E  E8 05 00
+	POPF				;0141  9D
+	RET				;0142  C3
+
+;------------------------------------------------------------------------------
+;  ERRHDL - error address handler (T-function 7): returns AL = 0xFF to the
+;  interrupted C-function call, so that file errors are returned as results
+;  instead of aborting.
+;------------------------------------------------------------------------------
+ERRHDL:
+	MOV	AL,=0xFF		;0143  B0 FF             error handler: return AL = 0xFF
+	RET				;0145  C3
+
+;------------------------------------------------------------------------------
+;  SETABT - T-function 8 Set Abort Address := START (the loader restart
+;  point). Called at start and after FINDLD.
+;------------------------------------------------------------------------------
+SETABT:
+	MOV	DX,&START		;0146  BA 3F 00
+	MOV	CL,=8			;0149  B1 08
+	CALL	OTNTRY#			;014B  E8 00 00          T-function 8: Set Abort Address
+	RET				;014E  C3
+
+;------------------------------------------------------------------------------
+;  GETNAME - build the FCB: copy 12 bytes of LOADFN into FCB; if the command
+;  tail length (base page 0x80) is non-zero overlay drive byte from the
+;  parsed default FCB at 0x5C and, while the next byte is not blank, 8 name
+;  bytes and 3 type bytes.
+;------------------------------------------------------------------------------
+GETNAME:
+	PUSH	SI			;014F  56                copy LOADFN (6 words) into FCB, apply command tail
+	MOV	SI,&LOADFN		;0150  BE 00 00
+	MOV	DI,&FCB			;0153  BF 13 00
+	MOV	CX,=6			;0156  B9 06 00
+	MOV	AX,DS			;0159  8C D8
+	MOV	ES,AX			;015B  8E C0
+	CLD				;015D  FC
+	REP MOVS	WORD		;015E  F3 A5
+	MOV	AL,0x80			;0160  A0 80 00
+	TEST	AL,AL			;0163  84 C0
+	JE	GNRET			;0165  74 1B
+	MOV	SI,=0x5C		;0167  BE 5C 00
+	MOV	DI,&FCB			;016A  BF 13 00
+	MOVS	BYTE			;016D  A4
+	CMP	BYTE [SI],=0x20		;016E  80 3C 20
+	JE	GNRET			;0171  74 0F
+	MOV	CX,=8			;0173  B9 08 00
+	REP MOVS	BYTE		;0176  F3 A4
+	CMP	BYTE [SI],=0x20		;0178  80 3C 20
+	JE	GNRET			;017B  74 05
+	MOV	CX,=3			;017D  B9 03 00
+	REP MOVS	BYTE		;0180  F3 A4
+GNRET:
+	POP	SI			;0182  5E
+	RET				;0183  C3
+
+;------------------------------------------------------------------------------
+;  SIGNON - print banner '\r\nCopyright 1986, Software 2000, Inc. ', then
+;  T-function 12 Return Serial Number; if BX is not an undefined external
+;  (TSTUND ZF=0 (?)) print '(' origin '/' unit ')' in decimal (DECOUT); then
+;  if USRSOM is linked (TSTUND) print it with C-function 9 Print String.
+;------------------------------------------------------------------------------
+SIGNON:
+	CALL	LDRDMS			;0184  E8 A2 01
+	BYTE	"\r\nCopyright 1986, Software 2000, Inc. \0"	;0187
+	MOV	CL,=0x0C		;01AE  B1 0C
+	CALL	OTNTRY#			;01B0  E8 00 00          T-function 12: Return Serial Number
+	CALL	TSTUND#			;01B3  E8 00 00          COMSUB: ZF=1 if BX is an undefined external
+	JE	SNRET			;01B6  74 28
+	PUSH	DX			;01B8  52
+	PUSH	BX			;01B9  53
+	CALL	LDRDMS			;01BA  E8 6C 01
+	BYTE	0x28,0			;01BD
+	POP	BX			;01BF  5B
+	CALL	DECOUT			;01C0  E8 09 01
+	CALL	LDRDMS			;01C3  E8 63 01
+	BYTE	0x2F,0			;01C6
+	POP	BX			;01C8  5B
+	CALL	DECOUT			;01C9  E8 00 01
+	CALL	LDRDMS			;01CC  E8 5A 01
+	BYTE	0x29,0			;01CF
+	MOV	BX,&USRSOM#		;01D1  BB 00 00
+	CALL	TSTUND#			;01D4  E8 00 00          COMSUB: ZF=1 if BX is an undefined external
+	JE	SNRET			;01D7  74 07
+	MOV	DX,BX			;01D9  89 DA
+	MOV	CL,=9			;01DB  B1 09
+	CALL	OCNTRY#			;01DD  E8 00 00          C-function 9: Print String
+SNRET:
+	RET				;01E0  C3
+
+;------------------------------------------------------------------------------
+;  CRLF - print CR LF through LDRDMS.
+;------------------------------------------------------------------------------
+CRLF:
+	CALL	LDRDMS			;01E1  E8 45 01
+	BYTE	0x0D,0x0A,0		;01E4
+	RET				;01E7  C3
+
+;------------------------------------------------------------------------------
+;  LOAD - load the opened file at LODSEG:0. Prints MSG004 ' loading at ' and
+;  'LLLL:0000' (HEXWORD). ES := LODSEG, BX := 0; loop per paragraph (16
+;  bytes): RDBYTE; at end of file (carry) CLC -> LDEND; store the byte at
+;  ES:[BX] and compare it back (RAM verify); mismatch -> LDBAD (MSG003 ', bad
+;  memory', STC); next paragraph ES := ES+1.
+;  EXIT: CF=0 ok / CF=1 bad memory; the file is closed (CLOSEF) in both
+;  cases.
+;------------------------------------------------------------------------------
+LOAD:
+	CALL	MSG004#			;01E8  E8 00 00          LDRMSG: ' loading at '
+	MOV	BX,LODSEG		;01EB  8B 1E 00 00
+	CALL	HEXWORD			;01EF  E8 15 01
+	CALL	LDRDMS			;01F2  E8 34 01
+	BYTE	0x3A,0			;01F5
+	MOV	BX,=0			;01F7  BB 00 00
+	CALL	HEXWORD			;01FA  E8 0A 01
+	CS MOV	ES,LODSEG		;01FD  2E 8E 06 00 00
+LDPARA:
+	MOV	BX,=0			;0202  BB 00 00
+	MOV	CX,=0x10		;0205  B9 10 00
+LDBYTE:
+	PUSH	BX			;0208  53
+	PUSH	CX			;0209  51
+	PUSH	ES			;020A  06
+	CALL	RDBYTE			;020B  E8 24 00
+	POP	ES			;020E  07
+	POP	CX			;020F  59
+	POP	BX			;0210  5B
+	JB	LDEOF			;0211  72 12
+	ES MOV	[BX],AL			;0213  26 88 07
+	ES CMP	AL,[BX]			;0216  26 3A 07
+	JNE	LDBAD			;0219  75 0D
+	INC	BX			;021B  43
+	LOOP	LDBYTE			;021C  E2 EA
+	MOV	AX,ES			;021E  8C C0
+	INC	AX			;0220  40
+	MOV	ES,AX			;0221  8E C0
+	JMPS	LDPARA			;0223  EB DD
+LDEOF:
+	CLC				;0225  F8
+	JMPS	LDEND			;0226  EB 04
+LDBAD:
+	CALL	MSG003#			;0228  E8 00 00          LDRMSG: ', bad memory'
+	STC				;022B  F9
+LDEND:
+	PUSHF				;022C  9C
+	CALL	CLOSEF			;022D  E8 5D 00
+	POPF				;0230  9D
+	RET				;0231  C3
+
+;------------------------------------------------------------------------------
+;  RDBYTE - next file byte: GETREC; CF=1 at EOF/error, else AL = byte at
+;  BUFPTR.
+;------------------------------------------------------------------------------
+RDBYTE:
+	CALL	GETREC			;0232  E8 08 00
+	JB	RBRET			;0235  72 05
+	CALL	BUFPTR			;0237  E8 2C 00
+	MOV	AL,[BX]			;023A  8A 07
+RBRET:
+	RET				;023C  C3
+
+;------------------------------------------------------------------------------
+;  GETREC - count BUFCNT down; when empty refill RECBUF: BUFCNT := 0x80,
+;  C-function 51 Set DMA Base (DS), C-function 26 Set DMA Offset (&RECBUF),
+;  C-function 20 Read Sequential on FCB; AL<>0 -> CF=1 (EOF).
+;------------------------------------------------------------------------------
+GETREC:
+	MOV	BX,&BUFCNT		;023D  BB 0F 00
+	DEC	BYTE [BX]		;0240  FE 0F
+	JNE	GRFILL			;0242  75 1F
+	MOV	BYTE [BX],=0x80		;0244  C6 07 80
+	MOV	DX,DS			;0247  8C DA
+	MOV	CL,=0x33		;0249  B1 33
+	CALL	OCNTRY#			;024B  E8 00 00          C-function 51: Set DMA Base
+	MOV	DX,&RECBUF		;024E  BA 37 00
+	MOV	CL,=0x1A		;0251  B1 1A
+	CALL	OCNTRY#			;0253  E8 00 00          C-function 26: Set DMA Offset
+	MOV	DX,&FCB			;0256  BA 13 00
+	MOV	CL,=0x14		;0259  B1 14
+	CALL	OCNTRY#			;025B  E8 00 00          C-function 20: Read Sequential
+	TEST	AL,AL			;025E  84 C0
+	STC				;0260  F9
+	JNE	GRRET			;0261  75 02
+GRFILL:
+	OR	AL,AL			;0263  08 C0
+GRRET:
+	RET				;0265  C3
+
+;------------------------------------------------------------------------------
+;  BUFPTR - BX := &STKBOT - BUFCNT = address of the next unread byte in
+;  RECBUF.
+;------------------------------------------------------------------------------
+BUFPTR:
+	MOV	BX,&STKBOT		;0266  BB B7 00
+	MOV	DX,BUFCNT		;0269  8B 16 0F 00
+	SUB	BX,DX			;026D  29 D3
+	RET				;026F  C3
+
+;------------------------------------------------------------------------------
+;  OPENF - zero FCBREST (0x18 bytes), BUFCNT := 1, C-function 15 Open File on
+;  FCB. EXIT: ZF=1 opened (AL=0).
+;------------------------------------------------------------------------------
+OPENF:
+	XOR	AL,AL			;0270  30 C0
+	MOV	BX,&FCBREST		;0272  BB 1F 00
+	MOV	CX,=0x18		;0275  B9 18 00
+ZFCB:
+	MOV	[BX],AL			;0278  88 07
+	INC	BX			;027A  43
+	LOOP	ZFCB			;027B  E2 FB
+	INC	AL			;027D  FE C0
+	MOV	BUFCNT,AL		;027F  A2 0F 00
+	MOV	DX,&FCB			;0282  BA 13 00
+	MOV	CL,=0x0F		;0285  B1 0F
+	CALL	OCNTRY#			;0287  E8 00 00          C-function 15: Open File
+	TEST	AL,AL			;028A  84 C0
+	RET				;028C  C3
+
+;------------------------------------------------------------------------------
+;  CLOSEF - C-function 16 Close File on FCB.
+;------------------------------------------------------------------------------
+CLOSEF:
+	MOV	DX,&FCB			;028D  BA 13 00
+	MOV	CL,=0x10		;0290  B1 10
+	CALL	OCNTRY#			;0292  E8 00 00          C-function 16: Close File
+	RET				;0295  C3
+
+;------------------------------------------------------------------------------
+;  SHOWFN - print the file spec: drive letter (FCB drive-1, or C-function 25
+;  current disk) and ':' then SHOWNM (0x02AC): the 8 name chars, '.', 3 type
+;  chars (bit 7 stripped, blanks/controls skipped, via PNAMLP).
+;------------------------------------------------------------------------------
+SHOWFN:
+	MOV	AL,FCB			;0296  A0 13 00
+	DEC	AL			;0299  FE C8
+	JNS	SFNDRV			;029B  79 05
+	MOV	CL,=0x19		;029D  B1 19
+	CALL	OCNTRY#			;029F  E8 00 00          C-function 25: Return Current Disk
+SFNDRV:
+	ADD	AL,=0x41		;02A2  04 41
+	CALL	PUTCHR			;02A4  E8 B0 00
+	CALL	LDRDMS			;02A7  E8 7F 00
+	BYTE	0x3A,0			;02AA
+SHOWNM:
+	MOV	BX,&FCBNAME		;02AC  BB 14 00
+	MOV	CX,=8			;02AF  B9 08 00
+	CALL	PNAMLP			;02B2  E8 08 00
+	CALL	LDRDMS			;02B5  E8 71 00
+	BYTE	0x2E,0			;02B8
+	MOV	CX,=3			;02BA  B9 03 00
+PNAMLP:
+	MOV	AL,[BX]			;02BD  8A 07
+	INC	BX			;02BF  43
+	AND	AL,=0x7F		;02C0  24 7F
+	CMP	AL,=0x21		;02C2  3C 21
+	JB	PNAMNX			;02C4  72 03
+	CALL	PUTCHR			;02C6  E8 8E 00
+PNAMNX:
+	LOOP	PNAMLP			;02C9  E2 F2
+	RET				;02CB  C3
+
+;------------------------------------------------------------------------------
+;  DECOUT - print BX in decimal without leading zeros (divisors
+;  10000,1000,100,10,1 via DIGIT; last digit always printed) through PUTCHR.
+;------------------------------------------------------------------------------
+DECOUT:
+	MOV	CH,=0			;02CC  B5 00
+	MOV	DX,=0x2710		;02CE  BA 10 27
+	CALL	DIGIT			;02D1  E8 17 00
+	MOV	DX,=0x3E8		;02D4  BA E8 03
+	CALL	DIGIT			;02D7  E8 11 00
+	MOV	DX,=0x64		;02DA  BA 64 00
+	CALL	DIGIT			;02DD  E8 0B 00
+	MOV	DX,=0xA			;02E0  BA 0A 00
+	CALL	DIGIT			;02E3  E8 05 00
+	INC	CH			;02E6  FE C5
+	MOV	DX,=1			;02E8  BA 01 00
+DIGIT:
+	MOV	CL,=0xFF		;02EB  B1 FF
+L02ED:
+	INC	CL			;02ED  FE C1
+	SUB	BX,DX			;02EF  29 D3
+	JAE	L02ED			;02F1  73 FA
+	ADD	BX,DX			;02F3  01 D3
+	MOV	AL,CL			;02F5  88 C8
+	TEST	AL,AL			;02F7  84 C0
+	JNE	L02FF			;02F9  75 04
+	TEST	CH,CH			;02FB  84 ED
+	JE	L0306			;02FD  74 07
+L02FF:
+	ADD	AL,=0x30		;02FF  04 30
+	CALL	PUTCHR			;0301  E8 53 00
+	INC	CH			;0304  FE C5
+L0306:
+	RET				;0306  C3
+
+;------------------------------------------------------------------------------
+;  HEXWORD - print BX as 4 hex digits; HEXBYTE (0x30E) prints AL as 2 hex
+;  digits; HEXNIB (0x31B) prints the low nibble.
+;------------------------------------------------------------------------------
+HEXWORD:
+	MOV	AL,BH			;0307  88 F8
+	CALL	HEXBYTE			;0309  E8 02 00
+	MOV	AL,BL			;030C  88 D8
+HEXBYTE:
+	PUSH	AX			;030E  50
+	ROR	AL,=1			;030F  D0 C8
+	ROR	AL,=1			;0311  D0 C8
+	ROR	AL,=1			;0313  D0 C8
+	ROR	AL,=1			;0315  D0 C8
+	CALL	HEXNIB			;0317  E8 01 00
+	POP	AX			;031A  58
+HEXNIB:
+	AND	AL,=0x0F		;031B  24 0F
+	CMP	AL,=0x0A		;031D  3C 0A
+	JB	L0323			;031F  72 02
+	ADD	AL,=7			;0321  04 07
+L0323:
+	ADD	AL,=0x30		;0323  04 30
+	CALL	PUTCHR			;0325  E8 2F 00
+	RET				;0328  C3
+
+;------------------------------------------------------------------------------
+;  LDRDMS - print the NUL-terminated text that follows the CALL (inline
+;  message). The return address on the stack is advanced past the NUL.
+;  Pushes/pops flags and AX, so registers/flags are preserved.
+;  ENTRY: return address -> text.  EXIT: returns after the NUL.
+;  CALLS: DMSLOOP / PUTCHR.  CALLERS: all LDRMSG routines and the decoded
+;  loader code above.
+;------------------------------------------------------------------------------
+LDRDMS::
+	PUSH	BX			;0329  53                BX := return address -> text
+	MOV	BP,SP			;032A  89 E5
+	MOV	BX,2[BP]		;032C  8B 5E 02
+	PUSH	BP			;032F  55
+	CALL	DMSLOOP			;0330  E8 06 00          print it; BX ends after the NUL
+	POP	BP			;0333  5D
+	MOV	2[BP],BX		;0334  89 5E 02          patch the return address on the stack
+	POP	BX			;0337  5B
+	RET				;0338  C3
+DMSLOOP:
+	PUSHF				;0339  9C                print loop for inline messages
+	PUSH	AX			;033A  50
+L033B:
+	CS MOV	AL,[BX]			;033B  2E 8A 07          fetch text byte (CS-relative)
+	INC	BX			;033E  43
+	TEST	AL,AL			;033F  84 C0             NUL ends the text
+	JE	L0348			;0341  74 05
+	CALL	PUTCHR			;0343  E8 11 00          PUTCHR
+	JMPS	L033B			;0346  EB F3
+L0348:
+	POP	AX			;0348  58
+	POPF				;0349  9D
+	RET				;034A  C3
+
+;------------------------------------------------------------------------------
+;  GETKEY - read a console key with C-function 3 Raw Console Input (BX, CX,
+;  DX saved); AL = key.
+;------------------------------------------------------------------------------
+GETKEY:
+	PUSH	BX			;034B  53
+	PUSH	CX			;034C  51
+	PUSH	DX			;034D  52
+	MOV	CL,=3			;034E  B1 03             C-function 3: wait for a console key
+	CALL	OCNTRY#			;0350  E8 00 00          C-function 3: Raw Console Input
+	POP	DX			;0353  5A
+	POP	CX			;0354  59
+	POP	BX			;0355  5B
+	RET				;0356  C3
+
+;------------------------------------------------------------------------------
+;  PUTCHR - console character output: AL (bit 7 cleared) -> DL, C-function 4
+;  Raw Console Output. Registers preserved.
+;------------------------------------------------------------------------------
+PUTCHR:
+	PUSH	AX			;0357  50
+	PUSH	BX			;0358  53
+	PUSH	CX			;0359  51
+	PUSH	DX			;035A  52
+	AND	AL,=0x7F		;035B  24 7F             strip bit 7
+	MOV	DL,AL			;035D  88 C2
+	MOV	CL,=4			;035F  B1 04
+	CALL	OCNTRY#			;0361  E8 00 00          C-function 4: output DL
+	POP	DX			;0364  5A
+	POP	CX			;0365  59
+	POP	BX			;0366  5B
+	POP	AX			;0367  58
+	RET				;0368  C3
+
+;------------------------------------------------------------------------------
+;  INITLDR - loader initialisation: FREEPTR := &EndData#; HDWNIT (hardware
+;  init, NITIPC etc.); CRPROC with entry MAINPRC (creates the loader's single
+;  process); DSKNIT (disk manager init); BMINIT (buffer manager init).
+;  Returns to START.
+;------------------------------------------------------------------------------
+INITLDR:
+	MOV	AX,&EndData#		;0369  B8 00 00          free memory starts after the data segment
+	MOV	FREEPTR,AX		;036C  A3 11 00
+	CALL	HDWNIT#			;036F  E8 00 00          hardware initialisation (HDWNIT)
+	MOV	DX,&MAINPRC		;0372  BA 55 00
+	CALL	CRPROC#			;0375  E8 00 00          create the main process (entry MAINPRC)
+	CALL	DSKNIT#			;0378  E8 00 00          disk manager init
+	CALL	BMINIT#			;037B  E8 00 00          buffer manager init
+	RET				;037E  C3
+
+;------------------------------------------------------------------------------
+;  ALLOC - bump allocator: BX=bytes -> BX=old FREEPTR (block start), FREEPTR
+;  += size, AL=0. DEALOC (next) is a stub: AL=0, RET.
+;------------------------------------------------------------------------------
+ALLOC::
+	MOV	AX,FREEPTR		;037F  A1 11 00          AX = old free pointer
+	ADD	BX,AX			;0382  01 C3             BX = new free pointer
+	MOV	FREEPTR,BX		;0384  89 1E 11 00
+	MOV	BX,AX			;0388  89 C3             return block address in BX
+DEALOC::
+	XOR	AL,AL			;038A  30 C0             AL = 0: success (nothing freed)
+	RET				;038C  C3
+
+	END	START

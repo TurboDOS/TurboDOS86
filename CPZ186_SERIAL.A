@@ -1,0 +1,138 @@
+;##############################################################################
+;  MEMBER CPZ186_SERIAL   (source file CPZ186.O, module SERIAL)
+;##############################################################################
+;==============================================================================
+;  MODULE SERIAL - Serial channel multiplexer (COMDRV / SERIAL dispatcher for up to four serial-driver modules)
+;------------------------------------------------------------------------------
+;  Each CPS/CPZ serial driver module (SPICPS1, SERCPS1, ...) exports a
+;  per-module entry pair SERIN_ (initialisation) and SERIO_ (I/O). The
+;  trailing underscore is a template: TLINK/the .GEN file gives every
+;  instance a letter, so this module refers to SERINA#..SERIND# and
+;  SERIOA#..SERIOD# (inferred from the external names; unresolved ones
+;  default to UndCode#, i.e. XOR AL,AL / RET). This module owns the table
+;  that maps a channel number onto the right driver and the first channel
+;  inside that driver.
+;  SPINIT calls each SERINx in turn; a driver returns AL = number of channels
+;  it provides (SPICPS1 returns 2), AL=0 means module absent. The count is
+;  stored in the first byte of the 3-byte table entry (count, SERIOx
+;  address). SERIAL/COMDRV subtracts the counts of preceding drivers from the
+;  channel number in CH until the channel falls inside a driver, then jumps
+;  to that driver with CH = channel index relative to the driver and DL =
+;  function code unchanged. SERIAL is the comm-channel driver COMDRV (Impl.
+;  Guide p5-13: DL=0 status, 1 input, 2 output, 3 set baud, 4 get baud, 5 set
+;  modem controls, 6 get modem status) and is also called for console/printer
+;  serial devices (LSTSER, xref).
+;
+;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
+;  Segments      : Code# 0x0042 bytes, Data# 0x000C bytes
+;
+;  PUBLIC SYMBOLS
+;    SPINIT   Code+0000  Initialise all serial drivers: calls
+;                           SERINA#..SERIND# and records the number of channels
+;                           each returns in SERTAB. Called from HDWNIT
+;                           (NITCPS1/NITCPS2). Destroys AX,BX.
+;    SERIAL   Code+0028  Serial I/O entry (same address as COMDRV): CH =
+;                           channel, DL = function (0..6, 10), other registers
+;                           as for the comm driver; dispatches to
+;                           SERIOA#..SERIOD#.
+;    COMDRV   Code+0028  Communications channel driver entry (Impl. Guide
+;                           p5-13), CH = channel, DL = operation 0..6; same
+;                           routine as SERIAL.
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    SERINA#  Driver A init: returns AL = number of channels (0 =
+;              absent); template name of SERIN_ in a CPS/CPZ serial
+;              module
+;    SERINB#  Driver B init (see SERINA)
+;    SERINC#  Driver C init (see SERINA)
+;    SERIND#  Driver D init (see SERINA)
+;    SERIOA#  Driver A I/O entry: CH = channel within driver, DL =
+;              function (template name of SERIO_)
+;    SERIOB#  Driver B I/O entry
+;    SERIOC#  Driver C I/O entry
+;    SERIOD#  Driver D I/O entry
+;==============================================================================
+	MODULE	"SERIAL"
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  SERTAB - driver table: four 3-byte entries {BYTE number of channels (0 =
+;  driver absent, filled by SPINIT); WORD address of the driver I/O entry
+;  SERIOA#..SERIOD#}. Order = channel numbering order.
+;------------------------------------------------------------------------------
+SERTAB:
+	BYTE	0			;0000 driver A: channel count (set by SPINIT)
+	WORD	SERIOA#			;0001  driver A I/O entry SERIOA#
+D0003:
+	BYTE	0			;0003 driver B channel count
+	WORD	SERIOB#			;0004  driver B I/O entry SERIOB#
+D0006:
+	BYTE	0			;0006 driver C channel count
+	WORD	SERIOC#			;0007  driver C I/O entry SERIOC#
+D0009:
+	BYTE	0			;0009 driver D channel count
+	WORD	SERIOD#			;000A  driver D I/O entry SERIOD#
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  SPINIT - initialise the four serial driver modules.
+;  EXIT: SERTAB counts filled in. Each SERINx returns AL = channels (0 =
+;  none).
+;  CALLS: SERINA#..SERIND# (e.g. SERIN_ in SPICPS1/SERCPS1), SETCNT.
+;------------------------------------------------------------------------------
+SPINIT::
+	CALL	SERINA#			;0000  E8 00 00          init driver A (returns AL = #channels)
+	MOV	BX,&SERTAB		;0003  BB 00 00          BX = &entry A
+	CALL	SETCNT			;0006  E8 18 00          store its count
+	CALL	SERINB#			;0009  E8 00 00          driver B
+	MOV	BX,&D0003		;000C  BB 03 00
+	CALL	SETCNT			;000F  E8 0F 00
+	CALL	SERINC#			;0012  E8 00 00          driver C
+	MOV	BX,&D0006		;0015  BB 06 00
+	CALL	SETCNT			;0018  E8 06 00
+	CALL	SERIND#			;001B  E8 00 00          driver D
+	MOV	BX,&D0009		;001E  BB 09 00          BX = &entry D, falls into SETCNT
+
+;------------------------------------------------------------------------------
+;  SETCNT - store channel count: AL=count, BX=&table entry. Skips the store
+;  when AL=0 so an absent driver keeps count 0.
+;------------------------------------------------------------------------------
+SETCNT:
+	TEST	AL,AL			;0021  84 C0             count = 0 (driver absent)?
+	JE	L0027			;0023  74 02
+	MOV	[BX],AL			;0025  88 07             record number of channels
+L0027:
+	RET				;0027  C3
+
+;------------------------------------------------------------------------------
+;  SERIAL / COMDRV - serial channel dispatcher.
+;  ENTRY: CH = channel number (0-based over all serial drivers), DL =
+;  function, CL = argument, as defined for the comm driver.
+;  EXIT: whatever the selected driver returns; if CH is beyond all drivers
+;  returns immediately (AL = remaining index).
+;  NOTES: CH is reduced by the channel count of each driver passed over, so
+;  every SERIOx sees CH = 0..count-1. Preserves CL,DL. Callers: LSTSER, CONDR
+;  (console), COMMGR via COMDRV.
+;------------------------------------------------------------------------------
+SERIAL::
+COMDRV::
+	MOV	BX,&SERTAB		;0028  BB 00 00          BX = &SERTAB
+	MOV	AH,=4			;002B  B4 04             AH = 4 drivers to examine
+NXTDRV:
+	MOV	AL,CH			;002D  88 E8             AL = CH - channels of this driver
+	SUB	AL,[BX]			;002F  2A 07
+	JB	GODRV			;0031  72 0A             borrow: channel belongs to this driver
+	MOV	CH,AL			;0033  88 C5             CH = channel index relative to next driver
+	INC	BX			;0035  43                next table entry (3 bytes)
+	INC	BX			;0036  43
+	INC	BX			;0037  43
+	DEC	AH			;0038  FE CC
+	JNE	NXTDRV			;003A  75 F1
+	RET				;003C  C3                channel not found: return
+GODRV:
+	MOV	BX,1[BX]		;003D  8B 5F 01          BX = driver I/O entry SERIOx#
+	JMPI	BX			;0040  FF E3             jump into driver (CH relative, DL = function)
+
+	END
