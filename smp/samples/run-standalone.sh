@@ -23,14 +23,14 @@ ARGS=(
     -device "virtio-blk-pci,drive=hd0,disable-modern=on"
     -netdev "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$NET_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$TDFSD_ETHER"
     -device "virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:00:09:01"
-    -serial "tcp:$BIND:$((BASE + 1)),server,nowait"
+    -serial "telnet:$BIND:$((BASE + 1)),server=on,wait=off"
 )
 
 if [ "$APS" -ge 1 ]; then
     ARGS+=(-device "virtio-serial-pci,id=vs0,disable-modern=on,max_ports=8")
     for p in $(seq 1 "$APS"); do
         ARGS+=(
-            -chardev "socket,id=ap$p,host=$BIND,port=$((BASE + 1 + p)),server=on,wait=off"
+            -chardev "socket,id=ap$p,host=$BIND,port=$((BASE + 1 + p)),server=on,wait=off,telnet=on"
             -device "virtserialport,bus=vs0.0,nr=$p,chardev=ap$p,name=ap$p"
         )
     done
