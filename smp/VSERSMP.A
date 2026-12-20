@@ -1,0 +1,745 @@
+;==============================================================================
+;  VSERSMP.A - Above-1 MB unreal-mode legacy virtio-serial-pci multiport driver.
+;
+;  Bridges QEMU virtio-serial-pci ports 1..7 (1AF4:1003, disable-modern=on)
+;  directly to each AP's CONSMP virtual console rings in shared IPC memory
+;  (0x8000:7400 + (k-1)*0x100).  Uses ZERO conventional RAM below 1 MB for
+;  virtqueues or buffers: all queues live at physical 0x00150000+ using the
+;  flat 4 GB unreal-mode ES descriptor established by SMPMAIN.A.
+;
+;  Memory layout (above 1 MB, physical):
+;    0x00150000 + q*0x8000   queue q (0..17, 32 KB each, supports QSIZE<=1024)
+;      q = 2: control RX (c_ivq)
+;      q = 3: control TX (c_ovq)
+;      q = 2*(p+1):   port p (1..7) RX
+;      q = 2*(p+1)+1: port p (1..7) TX
+;    0x001E0000 + i*16       control RX buffers (4 x 8 B)
+;    0x001E0100              control TX buffer (8 B)
+;    0x001E0200 + p*64       port p RX buffer (64 B)
+;    0x001E0600 + p*64       port p TX buffer (64 B)
+;
+;  Assembles purely with TurboDOS TASM.CMD (all symbols <= 6 chars).
+;==============================================================================
+	MODULE	"VSERSMP"
+
+VFEAT	==	0x00
+VGFEAT	==	0x04
+VQPFN	==	0x08
+VQSIZE	==	0x0C
+VQSEL	==	0x0E
+VQNOTE	==	0x10
+VSTAT	==	0x12
+
+IPCSEG	==	0x8000
+CONOFF	==	0x7400
+RINGMK	==	63
+MAXP	==	7
+
+; Control events (virtio_console_control)
+E_DRDY	==	0			; DEVICE_READY (guest -> device)
+E_PADD	==	0			; PORT_ADD (device -> guest)
+E_PRDY	==	1			; PORT_READY (guest -> device)
+E_POPN	==	6			; PORT_OPEN (both directions)
+
+	LOC	Data#
+
+VBASE:	WORD	0			; BAR0 I/O base (0 = absent)
+APCNT:	WORD	0			; online AP count (<= 7)
+POLND:	WORD	0,0,&VPOLL		; dispatcher poll node (1.43 format)
+
+; Per-queue metadata (index 0..17)
+QMSK:	RES	36			; 18 x WORD (QSIZE - 1)
+QAVO:	RES	36			; 18 x WORD (avail offset)
+QUSO:	RES	36			; 18 x WORD (used offset)
+QAVI:	RES	36			; 18 x WORD (next avail idx)
+QUSI:	RES	36			; 18 x WORD (last seen used idx)
+TXBSY:	RES	8			; per-port TX in-flight flag (0..7)
+VBUSY:	BYTE	0			; re-entrancy guard for VPOLL
+PTEMP:	BYTE	0			; scratch port index (1..7)
+TXLEN:	WORD	0			; scratch TX byte count
+CTMP:	WORD	0,0,0,0			; 8-byte control msg scratch
+BTMP:	RES	64			; 64-byte data bounce scratch
+
+	LOC	Code#
+
+VSERIN::
+	PUSH	ES
+	CLD
+	; Read AP count from IPC header (0x8000:0006)
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	BYTE	0x26,0x8B,0x06,0x06,0x00
+	CMP	AX,=MAXP
+	JBE	__APC
+	MOV	AX,=MAXP
+__APC:	MOV	APCNT,AX
+	TEST	AX,AX
+	JNZ	__FND
+	JMP	__NO
+
+__FND:	; Find legacy virtio-serial-pci (1AF4:1003)
+	MOV	AX,=0xB102
+	MOV	CX,=0x1003
+	MOV	DX,=0x1AF4
+	XOR	SI,SI
+	INT	=0x1A
+	JNC	__PCI
+	JMP	__NO
+__PCI:	PUSH	BX
+	MOV	AX,=0xB109		; BAR0 I/O
+	MOV	DI,=0x10
+	INT	=0x1A
+	AND	CX,=0xFFFC
+	MOV	VBASE,CX
+	POP	BX
+	PUSH	BX
+	MOV	AX,=0xB109		; enable I/O + bus master
+	MOV	DI,=0x04
+	INT	=0x1A
+	OR	CX,=0x0005
+	POP	BX
+	MOV	AX,=0xB10C
+	MOV	DI,=0x04
+	INT	=0x1A
+
+	; Reset, ACK, DRIVER
+	MOV	AL,=0
+	CALL	VSTATW
+	MOV	AL,=1
+	CALL	VSTATW
+	MOV	AL,=3
+	CALL	VSTATW
+
+	; Negotiate VIRTIO_CONSOLE_F_MULTIPORT (bit 1 = 0x0002)
+	MOV	DX,VBASE
+	ADD	DX,=VFEAT
+	IN	AX,DX
+	AND	AX,=0x0002
+	JNZ	__MP
+	JMP	__BAD
+__MP:	MOV	DX,VBASE
+	ADD	DX,=VGFEAT
+	OUT	DX,AX
+	ADD	DX,=2
+	XOR	AX,AX
+	OUT	DX,AX
+
+	; Flat unreal-mode ES (seg=0, shadow limit=4 GB)
+	XOR	AX,AX
+	MOV	ES,AX
+
+	; Setup control RX (q=2) and control TX (q=3)
+	MOV	BX,=2
+	CALL	QSET
+	JC	__BAD
+	MOV	BX,=3
+	CALL	QSET
+	JC	__BAD
+
+	; Setup per-port RX/TX queues for p = 1..APCNT
+	MOV	CX,=1
+__QS:	CMP	CX,APCNT
+	JA	__QOK
+	PUSH	CX
+	MOV	BX,CX
+	INC	BX
+	SHL	BX,=1			; q = 2*(p+1)
+	CALL	QSET
+	JC	__QBD
+	INC	BX			; q = 2*(p+1)+1
+	CALL	QSET
+	JC	__QBD
+	POP	CX
+	INC	CX
+	JMPS	__QS
+
+__QBD:	POP	CX
+__BAD:	MOV	AL,=0x80
+	CALL	VSTATW
+	MOV	VBASE,=0
+	JMP	__NO
+
+__QOK:	; Post 4 control RX buffers (desc 0..3 -> 0x00198000 + i*16)
+	XOR	CX,CX
+__CRB:	PUSH	CX
+	; buf phys = 0x00198000 + CX*16
+	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
+	MOV	AX,CX
+	BYTE	0x66,0xC1,0xE0,0x04		; SHL EAX, 4
+	BYTE	0x66,0x05,0x00,0x00,0x1E,0x00	; ADD EAX, 0x00198000
+	MOV	BX,=2
+	MOV	DX,=8				; len = 8
+	MOV	SI,=2				; flags = WRITE
+	CALL	PUTDS				; desc index = CX
+	MOV	BX,=2
+	CALL	AVPUB				; publish desc CX
+	POP	CX
+	INC	CX
+	CMP	CX,=4
+	JB	__CRB
+
+	; Post 1 RX buffer per port p = 1..APCNT (desc 0 -> 0x00198200 + p*64)
+	MOV	CX,=1
+__PRB:	CMP	CX,APCNT
+	JA	__PROK
+	PUSH	CX
+	MOV	PTEMP,CL
+	CALL	POPRX
+	POP	CX
+	INC	CX
+	JMPS	__PRB
+
+__PROK:	; DRIVER_OK
+	MOV	AL,=7
+	CALL	VSTATW
+
+	; Notify control RX queue (q=2) and all port RX queues
+	MOV	AX,=2
+	CALL	VNOTE
+	MOV	CX,=1
+__NRX:	CMP	CX,APCNT
+	JA	__SNDR
+	MOV	AX,CX
+	INC	AX
+	SHL	AX,=1
+	CALL	VNOTE
+	INC	CX
+	JMPS	__NRX
+
+__SNDR:	; Send DEVICE_READY (id=0, event=0, value=1) on control TX (q=3)
+	XOR	AX,AX
+	MOV	CTMP,AX
+	MOV	CTMP+2,AX
+	MOV	CTMP+4,AX
+	MOV	WORD CTMP+6,=1
+	CALL	SNDCTL
+
+	; Send PORT_READY (1) and PORT_OPEN (6) for each AP port p = 1..APCNT
+	MOV	CX,=1
+__OPN:	CMP	CX,APCNT
+	JA	__OPND
+	MOV	CTMP,CX
+	MOV	WORD CTMP+2,=0
+	MOV	WORD CTMP+4,=E_PRDY
+	MOV	WORD CTMP+6,=1
+	CALL	SNDCTL
+	MOV	WORD CTMP+4,=E_POPN
+	MOV	WORD CTMP+6,=1
+	CALL	SNDCTL
+	INC	CX
+	JMPS	__OPN
+__OPND:
+	; Register poll node with dispatcher
+	MOV	DX,&POLND
+	CALL	LNKPOL#
+__NO:	POP	ES
+	RET
+
+VSTATW:	MOV	DX,VBASE
+	ADD	DX,=VSTAT
+	OUT	DX,AL
+	RET
+
+VNOTE:	MOV	DX,VBASE
+	ADD	DX,=VQNOTE
+	OUT	DX,AX
+	RET
+
+;------------------------------------------------------------------------------
+;  QBASE - compute EAX = 0x00150000 + BX * 0x8000
+;------------------------------------------------------------------------------
+QBASE:	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
+	MOV	AX,BX
+	BYTE	0x66,0xC1,0xE0,0x0F		; SHL EAX, 15 (* 0x8000)
+	BYTE	0x66,0x05,0x00,0x00,0x15,0x00	; ADD EAX, 0x00150000
+	RET
+
+;------------------------------------------------------------------------------
+;  QSET - setup queue BX above 1 MB (flat ES=0 assumed)
+;  Returns CF=1 on invalid QSIZE
+;------------------------------------------------------------------------------
+QSET:	PUSH	AX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DI
+	PUSH	BX
+
+	; Zero 16 KB at QBASE(BX) using 32-bit STOSD
+	CALL	QBASE
+	BYTE	0x66,0x89,0xC7			; MOV EDI, EAX
+	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
+	MOV	CX,=0x2000			; 8192 dwords = 32 KB
+__QZ:	BYTE	0x67,0x26,0x66,0x89,0x07	; MOV ES:[EDI], EAX
+	BYTE	0x66,0x83,0xC7,0x04		; ADD EDI, 4
+	LOOP	__QZ
+
+	; Select queue and read QSIZE
+	MOV	DX,VBASE
+	ADD	DX,=VQSEL
+	MOV	AX,BX
+	OUT	DX,AX
+	MOV	DX,VBASE
+	ADD	DX,=VQSIZE
+	IN	AX,DX
+	MOV	CX,AX
+	DEC	CX
+	CMP	CX,=1023
+	JA	__QBAD
+	TEST	CX,AX
+	JNZ	__QBAD
+
+	MOV	SI,BX
+	SHL	SI,=1
+	MOV	QMSK[SI],CX
+	; avail = N * 16, used = (avail + 6 + N*2 + 4095) & ~4095
+	MOV	DI,AX
+	SHL	AX,=1
+	SHL	AX,=1
+	SHL	AX,=1
+	SHL	AX,=1
+	MOV	QAVO[SI],AX
+	ADD	AX,=6
+	ADD	AX,DI
+	ADD	AX,DI
+	ADD	AX,=0x0FFF
+	AND	AX,=0xF000
+	MOV	QUSO[SI],AX
+	MOV	WORD QAVI[SI],=0
+	MOV	WORD QUSI[SI],=0
+
+	; Program PFN = 0x0150 + BX * 8
+	MOV	AX,BX
+	SHL	AX,=1
+	SHL	AX,=1
+	SHL	AX,=1
+	ADD	AX,=0x0150
+	MOV	DX,VBASE
+	ADD	DX,=VQPFN
+	OUT	DX,AX
+	ADD	DX,=2
+	XOR	AX,AX
+	OUT	DX,AX
+
+	POP	BX
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	AX
+	CLC
+	RET
+
+__QBAD:	POP	BX
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	AX
+	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  PUTDS - write descriptor CX in queue BX (flat ES=0 assumed)
+;    EAX = 32-bit phys addr, DX = len, SI = flags (next = 0)
+;------------------------------------------------------------------------------
+PUTDS:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DI
+	BYTE	0x66,0x50			; PUSH EAX (buf phys)
+	CALL	QBASE				; EAX = qbase
+	BYTE	0x66,0x89,0xC7			; MOV EDI, EAX
+	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
+	MOV	AX,CX
+	BYTE	0x66,0xC1,0xE0,0x04		; desc * 16
+	BYTE	0x66,0x01,0xC7			; EDI = desc addr
+	BYTE	0x66,0x58			; POP EAX (buf phys)
+	BYTE	0x67,0x26,0x66,0x89,0x07	; [EDI+0] = addr lo
+	BYTE	0x66,0x31,0xC0
+	BYTE	0x67,0x26,0x66,0x89,0x47,0x04	; [EDI+4] = addr hi
+	MOV	AX,DX
+	BYTE	0x67,0x26,0x66,0x89,0x47,0x08	; [EDI+8] = len
+	BYTE	0x67,0x26,0x89,0x77,0x0C	; [EDI+12] = flags
+	XOR	AX,AX
+	BYTE	0x67,0x26,0x89,0x47,0x0E	; [EDI+14] = next
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	RET
+
+;------------------------------------------------------------------------------
+;  AVPUB - publish descriptor CX to avail ring of queue BX (flat ES=0)
+;------------------------------------------------------------------------------
+AVPUB:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DI
+	CALL	QBASE				; EAX = qbase
+	MOV	SI,BX
+	SHL	SI,=1
+	BYTE	0x66,0x31,0xD2
+	MOV	DX,QAVO[SI]
+	BYTE	0x66,0x01,0xD0			; EAX = avail ring base
+	BYTE	0x66,0x89,0xC7			; EDI = avail base
+	MOV	AX,QAVI[SI]
+	MOV	DX,QMSK[SI]
+	AND	DX,AX				; slot = idx & mask
+	SHL	DX,=1
+	BYTE	0x66,0x31,0xDB
+	MOV	BX,DX
+	BYTE	0x66,0x01,0xFB			; EBX = avail + slot*2
+	BYTE	0x67,0x26,0x89,0x4B,0x04	; avail.ring[slot] = CX
+	INC	AX
+	MOV	QAVI[SI],AX
+	BYTE	0x67,0x26,0x89,0x47,0x02	; avail.idx = AX
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	RET
+
+;------------------------------------------------------------------------------
+;  POPUS - check used ring of queue BX; if new entry, return CF=0, CX=id, DX=len
+;------------------------------------------------------------------------------
+POPUS:	PUSH	AX
+	PUSH	BX
+	PUSH	SI
+	PUSH	DI
+	CALL	QBASE
+	MOV	SI,BX
+	SHL	SI,=1
+	BYTE	0x66,0x31,0xD2
+	MOV	DX,QUSO[SI]
+	BYTE	0x66,0x01,0xD0
+	BYTE	0x66,0x89,0xC7			; EDI = used base
+	MOV	AX,QUSI[SI]
+	BYTE	0x67,0x26,0x3B,0x47,0x02	; CMP AX, used.idx
+	JZ	__PUN
+	MOV	DX,QMSK[SI]
+	AND	DX,AX
+	SHL	DX,=1
+	SHL	DX,=1
+	SHL	DX,=1				; slot * 8
+	INC	AX
+	MOV	QUSI[SI],AX
+	BYTE	0x66,0x31,0xDB
+	MOV	BX,DX
+	BYTE	0x66,0x01,0xFB			; EBX = used + slot*8
+	BYTE	0x67,0x26,0x8B,0x4B,0x04	; CX = used.ring[slot].id
+	BYTE	0x67,0x26,0x8B,0x53,0x08	; DX = used.ring[slot].len
+	POP	DI
+	POP	SI
+	POP	BX
+	POP	AX
+	CLC
+	RET
+__PUN:	POP	DI
+	POP	SI
+	POP	BX
+	POP	AX
+	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  SNDCTL - send 8-byte control msg in CTMP on q=3 (flat ES=0 assumed)
+;------------------------------------------------------------------------------
+SNDCTL:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DI
+	; Copy CTMP (8 bytes) -> 0x001E0100
+	BYTE	0x66,0xBF,0x00,0x01,0x1E,0x00
+	MOV	SI,&CTMP
+	MOV	CX,=4
+__SC:	MOV	AX,[SI]
+	BYTE	0x67,0x26,0x89,0x07
+	ADD	SI,=2
+	BYTE	0x66,0x83,0xC7,0x02
+	LOOP	__SC
+	; Post desc 0 on q=3 and notify
+	BYTE	0x66,0xB8,0x00,0x01,0x1E,0x00
+	MOV	BX,=3
+	XOR	CX,CX
+	MOV	DX,=8
+	XOR	SI,SI
+	CALL	PUTDS
+	CALL	AVPUB
+	MOV	AX,=3
+	CALL	VNOTE
+	; Wait for completion on q=3
+__SWC:	MOV	BX,=3
+	CALL	POPUS
+	JC	__SWC
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	RET
+
+;------------------------------------------------------------------------------
+;  POPRX - post 64-byte RX buffer for port PTEMP (1..7)
+;------------------------------------------------------------------------------
+POPRX:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	BYTE	0x66,0x31,0xC0
+	MOV	AL,PTEMP
+	BYTE	0x66,0xC1,0xE0,0x06		; p * 64
+	BYTE	0x66,0x05,0x00,0x02,0x1E,0x00	; 0x00198200 + p*64
+	XOR	BH,BH
+	MOV	BL,PTEMP
+	INC	BX
+	SHL	BX,=1				; q = 2*(p+1)
+	XOR	CX,CX				; desc 0
+	MOV	DX,=64
+	MOV	SI,=2				; WRITE
+	CALL	PUTDS
+	CALL	AVPUB
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	RET
+
+;------------------------------------------------------------------------------
+;  VPOLL - dispatcher poll: handle control RX, port RX->CONSMP, CONSMP->port TX
+;------------------------------------------------------------------------------
+VPOLL:	MOV	AX,VBASE
+	TEST	AX,AX
+	JNZ	__VP0
+	RET
+__VP0:	MOV	AL,VBUSY
+	TEST	AL,AL
+	JZ	__VP1
+	RET
+__VP1:	MOV	BYTE VBUSY,=1
+	PUSH	ES
+	PUSH	SI
+	PUSH	DI
+	XOR	AX,AX
+	MOV	ES,AX				; flat unreal-mode ES=0
+
+	; 1. Drain control RX (q=2)
+__CTL:	MOV	BX,=2
+	CALL	POPUS
+	JC	__PRX
+	; Read 8-byte control msg from 0x00198000 + CX*16 into CTMP
+	BYTE	0x66,0x31,0xC0
+	MOV	AX,CX
+	BYTE	0x66,0xC1,0xE0,0x04
+	BYTE	0x66,0x05,0x00,0x00,0x1E,0x00
+	BYTE	0x66,0x89,0xC6			; ESI = ctrl buf
+	BYTE	0x67,0x26,0x8B,0x06		; AX = id lo
+	MOV	CTMP,AX
+	BYTE	0x67,0x26,0x8B,0x56,0x04	; DX = event (ModRM 0x56 = DX)
+	; Re-post control RX buffer CX
+	PUSH	AX
+	PUSH	DX
+	BYTE	0x66,0x89,0xF0			; EAX = ESI
+	MOV	BX,=2
+	MOV	DX,=8
+	MOV	SI,=2
+	CALL	PUTDS
+	CALL	AVPUB
+	MOV	AX,=2
+	CALL	VNOTE
+	POP	DX
+	POP	AX
+	; If event == PORT_ADD (0) and 1 <= id <= APCNT, reply PORT_READY + PORT_OPEN
+	TEST	DX,DX
+	JNZ	__CTL
+	TEST	AX,AX
+	JZ	__CTL
+	CMP	AX,APCNT
+	JA	__CTL
+	MOV	CTMP,AX
+	MOV	WORD CTMP+2,=0
+	MOV	WORD CTMP+4,=E_PRDY
+	MOV	WORD CTMP+6,=1
+	CALL	SNDCTL
+	MOV	WORD CTMP+4,=E_POPN
+	MOV	WORD CTMP+6,=1
+	CALL	SNDCTL
+	JMPS	__CTL
+
+	; 2. Poll each AP port p = 1..APCNT
+__PRX:	MOV	BYTE PTEMP,=1
+__PLP:	MOV	AL,PTEMP
+	XOR	AH,AH
+	CMP	AX,APCNT
+	JBE	__POK
+	JMP	__VPX
+__POK:	; 2a. Check TX completion on q = 2*(p+1)+1
+	MOV	BX,AX
+	MOV	SI,AX
+	CMP	BYTE TXBSY[SI],=0
+	JZ	__CHK_R
+	INC	BX
+	SHL	BX,=1
+	INC	BX
+	CALL	POPUS
+	JC	__CHK_R
+	MOV	SI,AX
+	MOV	BYTE TXBSY[SI],=0
+
+__CHK_R:; 2b. Check RX completion on q = 2*(p+1)
+	XOR	BH,BH
+	MOV	BL,PTEMP
+	INC	BX
+	SHL	BX,=1
+	CALL	POPUS
+	JNC	__RXHIT
+	JMP	__CHK_T
+__RXHIT:
+	; Copy DX bytes from 0x00198200 + p*64 into BTMP
+	CMP	DX,=64
+	JBE	__RLOK
+	MOV	DX,=64
+__RLOK:	MOV	TXLEN,DX
+	TEST	DX,DX
+	JZ	__RRE
+	BYTE	0x66,0x31,0xC0
+	MOV	AL,PTEMP
+	BYTE	0x66,0xC1,0xE0,0x06
+	BYTE	0x66,0x05,0x00,0x02,0x1E,0x00
+	BYTE	0x66,0x89,0xC6			; ESI = RX buf
+	MOV	DI,&BTMP
+	MOV	CX,DX
+__RC1:	BYTE	0x67,0x26,0x8A,0x06		; AL = ES:[ESI]
+	MOV	[DI],AL
+	BYTE	0x66,0x46			; INC ESI
+	INC	DI
+	LOOP	__RC1
+
+	; Push BTMP[0..TXLEN-1] into AP p's CONSMP IN ring (0x8000:0x7400+(p-1)*0x100)
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	XOR	AX,AX
+	MOV	AL,PTEMP
+	DEC	AX
+	BYTE	0xC1,0xE0,0x08
+	ADD	AX,=CONOFF
+	MOV	BX,AX				; BX = IN ring base
+	MOV	SI,&BTMP
+	MOV	CX,TXLEN
+__RP1:	BYTE	0x26,0x8B,0x07			; AX = head
+	MOV	DX,AX
+	INC	AX
+	AND	AX,=RINGMK
+	BYTE	0x26,0x3B,0x47,0x02		; full?
+	JZ	__RP2
+	MOV	DI,BX
+	ADD	DI,=4
+	ADD	DI,DX
+	PUSH	AX
+	MOV	AL,[SI]
+	BYTE	0x26,0x88,0x05			; buf[head] = AL
+	POP	AX
+	BYTE	0x26,0x89,0x07			; head = next_head
+	INC	SI
+	LOOP	__RP1
+__RP2:	XOR	AX,AX
+	MOV	ES,AX				; restore flat ES=0
+__RRE:	CALL	POPRX
+	XOR	AX,AX
+	MOV	AL,PTEMP
+	INC	AX
+	SHL	AX,=1
+	CALL	VNOTE
+
+__CHK_T:; 2c. Drain AP p's CONSMP OUT ring -> virtio-serial TX if not busy
+	XOR	BH,BH
+	MOV	BL,PTEMP
+	CMP	BYTE TXBSY[BX],=0
+	JZ	__TGO
+	JMP	__PNXT
+__TGO:	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	XOR	AX,AX
+	MOV	AL,PTEMP
+	DEC	AX
+	BYTE	0xC1,0xE0,0x08
+	ADD	AX,=CONOFF+0x80
+	MOV	BX,AX				; BX = OUT ring base
+	MOV	DI,&BTMP
+	XOR	CX,CX
+	BYTE	0x26,0x8B,0x07			; AX = head (snapshot once)
+	BYTE	0x26,0x8B,0x57,0x02		; DX = tail
+__TP1:	CMP	AX,DX
+	JZ	__TP2
+	MOV	SI,BX
+	ADD	SI,=4
+	ADD	SI,DX
+	PUSH	AX
+	BYTE	0x26,0x8A,0x04			; AL = buf[tail]
+	MOV	[DI],AL
+	POP	AX
+	INC	DI
+	INC	DX
+	AND	DX,=RINGMK
+	INC	CX
+	CMP	CX,=64
+	JB	__TP1
+__TP2:	TEST	CX,CX
+	JZ	__TP3
+	BYTE	0x26,0x89,0x57,0x02		; publish tail once after drain
+__TP3:	XOR	AX,AX
+	MOV	ES,AX				; restore flat ES=0
+	TEST	CX,CX
+	JZ	__PNXT
+	; Copy BTMP[0..CX-1] -> 0x00198600 + p*64
+	MOV	TXLEN,CX
+	BYTE	0x66,0x31,0xC0
+	MOV	AL,PTEMP
+	BYTE	0x66,0xC1,0xE0,0x06
+	BYTE	0x66,0x05,0x00,0x06,0x1E,0x00
+	BYTE	0x66,0x89,0xC7			; EDI = TX buf
+	BYTE	0x66,0x57			; save EDI
+	MOV	SI,&BTMP
+__TC1:	MOV	AL,[SI]
+	BYTE	0x67,0x26,0x88,0x07		; ES:[EDI] = AL
+	INC	SI
+	BYTE	0x66,0x47			; INC EDI
+	LOOP	__TC1
+	BYTE	0x66,0x58			; EAX = TX buf phys
+	XOR	BH,BH
+	MOV	BL,PTEMP
+	MOV	BYTE TXBSY[BX],=1
+	INC	BX
+	SHL	BX,=1
+	INC	BX				; q = 2*(p+1)+1
+	XOR	CX,CX				; desc 0
+	MOV	DX,TXLEN
+	XOR	SI,SI				; device reads it
+	CALL	PUTDS
+	CALL	AVPUB
+	MOV	AX,BX
+	CALL	VNOTE
+
+__PNXT:	INC	BYTE PTEMP
+	JMP	__PLP
+
+__VPX:	POP	DI
+	POP	SI
+	POP	ES
+	MOV	BYTE VBUSY,=0
+	RET
+
+	END

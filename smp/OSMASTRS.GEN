@@ -1,0 +1,19 @@
+; OSMASTRS.GEN - TurboDOS 86 SMP/V86 BSP master
+;   circuit 01 (CKTDRA): CKTVIO  -> virtio-net -> tdfsd (drives A:-J:)
+;   circuit 02 (CKTDRB): CKTSMPM -> shared-memory SPSC rings -> AP 1..7 slaves
+STDMASTR	; standard master package (with DSPCHRID)
+NETREQ		; network requester (so BSP and NETFWD can reach tdfsd drives A:-J:)
+NETLOD		; remote program loader (T15 Load File over network)
+MSGFMT		; CP1FMT / TDXFMT message format tables (required by NETREQ in a master!)
+CPMSUP		; CP/M support functions
+CKTVIO		; CKTDRA: virtio-net link to tdfsd (rings at 0x88000-0x9E7FF)
+CKTSMPM		; CKTDRB: shared-memory SPSC ring driver to AP slaves
+DSKVIO		; DSKDRA: virtio-blk RomWBW hd1k slices K:-N: (0x77000-0x7FFFF)
+VSERSMP		; above-1MB unreal-mode virtio-serial multiport -> AP CONSMP rings
+CONPC		; CONDRA: console on COM1
+NITSMM		; HDWNIT (calls CKTINA# + CKTINB#), 50 Hz PIT channel 0 tick
+IDLEPC		; STI; HLT idle routine
+MSTSMM		; memory table (0x0050 - 0x8000 = ~510 KB)
+NETFWD		; explicit forwarding: AP slaves A:-J: -> BSP -> tdfsd
+USRSUP		; T-function 41 dispatcher
+PATCH		; patch space

@@ -1,0 +1,241 @@
+;==============================================================================
+;  SMPLIST.A - Display live TurboDOS 86 SMP/V86 AP status table.
+;
+;  Works from BOTH the BSP master (IPC at 0x8000:0000) and any AP slave
+;  (IPC aliased to 0xF000:0000).  Assembles with TASM.CMD / TLINK.CMD.
+;==============================================================================
+	MODULE	"SMPLIST"
+
+	LOC	Data#
+
+HDR:	BYTE	"AP  STATE  NODE  COM   TICKS  AP_RX  AP_TX  BSP_TX  BSP_RX",13,10
+	BYTE	"--  -----  ----  ----  -----  -----  -----  ------  ------",13,10,"$"
+NOIPC:	BYTE	"SMP IPC block (TDOS) not found.",13,10,"$"
+UPSTR:	BYTE	"UP   $"
+DNSTR:	BYTE	"DOWN $"
+CRLF:	BYTE	13,10,"$"
+IPCSEG:	WORD	0
+APCNT:	WORD	0
+
+	LOC	Code#
+
+START::
+	; Try BSP IPC segment 0x8000, then AP IPC segment 0xF000
+	MOV	AX,=0x8000
+	CALL	CHKTD
+	JZ	__FND
+	MOV	AX,=0xF000
+	CALL	CHKTD
+	JZ	__FND
+	MOV	DX,&NOIPC
+	CALL	PRSTR
+	JMP	__EXIT
+
+__FND:	MOV	IPCSEG,AX
+	PUSH	ES
+	MOV	ES,AX
+	BYTE	0x26,0x8B,0x06,0x06,0x00	; AX = ap_count
+	POP	ES
+	MOV	APCNT,AX
+
+	MOV	DX,&HDR
+	CALL	PRSTR
+
+	MOV	CX,APCNT
+	TEST	CX,CX
+	JNZ	__OKLP
+	JMP	__EXIT
+__OKLP:	MOV	BX,=0x0240			; status table base
+	MOV	SI,=1				; AP slot 1..ap_count
+
+__LP:	PUSH	CX
+	PUSH	BX
+	PUSH	SI
+
+	; AP number (2 chars)
+	MOV	AX,SI
+	CALL	PRHEX1
+	CALL	PRSP
+	CALL	PRSP
+	CALL	PRSP
+
+	PUSH	ES
+	MOV	ES,IPCSEG
+
+	; STATE
+	BYTE	0x26,0x8B,0x07			; state
+	POP	ES
+	TEST	AX,AX
+	JZ	__DN
+	MOV	DX,&UPSTR
+	JMPS	__PS
+__DN:	MOV	DX,&DNSTR
+__PS:	CALL	PRSTR
+	CALL	PRSP
+	CALL	PRSP
+
+	PUSH	ES
+	MOV	ES,IPCSEG
+	; NODE (hex4)
+	BYTE	0x26,0x8B,0x47,0x02
+	POP	ES
+	CALL	PRHEX4
+	CALL	PRSP
+	CALL	PRSP
+
+	PUSH	ES
+	MOV	ES,IPCSEG
+	; COM (hex4)
+	BYTE	0x26,0x8B,0x47,0x04
+	POP	ES
+	CALL	PRHEX4
+	CALL	PRSP
+	CALL	PRSP
+
+	PUSH	ES
+	MOV	ES,IPCSEG
+	; TICKS (dec5)
+	BYTE	0x26,0x8B,0x47,0x06
+	POP	ES
+	CALL	PRDEC5
+	CALL	PRSP
+	CALL	PRSP
+
+	PUSH	ES
+	MOV	ES,IPCSEG
+	; AP_RX (dec5)
+	BYTE	0x26,0x8B,0x47,0x08
+	POP	ES
+	CALL	PRDEC5
+	CALL	PRSP
+	CALL	PRSP
+
+	PUSH	ES
+	MOV	ES,IPCSEG
+	; AP_TX (dec5)
+	BYTE	0x26,0x8B,0x47,0x0A
+	POP	ES
+	CALL	PRDEC5
+	CALL	PRSP
+	CALL	PRSP
+	CALL	PRSP
+
+	PUSH	ES
+	MOV	ES,IPCSEG
+	; BSP_TX (dec5)
+	BYTE	0x26,0x8B,0x47,0x0C
+	POP	ES
+	CALL	PRDEC5
+	CALL	PRSP
+	CALL	PRSP
+	CALL	PRSP
+
+	PUSH	ES
+	MOV	ES,IPCSEG
+	; BSP_RX (dec5)
+	BYTE	0x26,0x8B,0x47,0x0E
+	POP	ES
+	CALL	PRDEC5
+
+	MOV	DX,&CRLF
+	CALL	PRSTR
+
+	POP	SI
+	POP	BX
+	POP	CX
+	ADD	BX,=16
+	INC	SI
+	DEC	CX
+	JZ	__EXIT
+	JMP	__LP
+
+__EXIT:	XOR	CL,CL
+	XOR	DL,DL
+	INT	0xE0
+
+; Check "TDOS" signature at AX:0000; sets ZF=1 if match
+CHKTD:	PUSH	ES
+	MOV	ES,AX
+	BYTE	0x26,0x81,0x3E,0x00,0x00,0x54,0x44	; "TD"
+	JNZ	__CN
+	BYTE	0x26,0x81,0x3E,0x02,0x00,0x4F,0x53	; "OS"
+__CN:	POP	ES
+	RET
+
+PRSTR:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	MOV	CL,=9
+	INT	0xE0
+	POP	CX
+	POP	BX
+	POP	AX
+	RET
+
+PRCH:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	MOV	DL,AL
+	MOV	CL,=2
+	INT	0xE0
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	RET
+
+PRSP:	MOV	AL,=' '
+	JMP	PRCH
+
+PRHEX1:	AND	AL,=0x0F
+	ADD	AL,='0'
+	CMP	AL,='9'
+	JBE	__H1
+	ADD	AL,=7
+__H1:	JMP	PRCH
+
+PRHEX4:	PUSH	AX
+	MOV	AL,AH
+	BYTE	0xC0,0xE8,0x04
+	CALL	PRHEX1
+	POP	AX
+	PUSH	AX
+	MOV	AL,AH
+	CALL	PRHEX1
+	POP	AX
+	PUSH	AX
+	BYTE	0xC0,0xE8,0x04
+	CALL	PRHEX1
+	POP	AX
+	JMP	PRHEX1
+
+; Print unsigned 16-bit AX as 5-digit right-aligned decimal
+PRDEC5:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	MOV	BX,=10
+	MOV	CX,=5
+__D1:	XOR	DX,DX
+	DIV	BX
+	PUSH	DX
+	LOOP	__D1
+	MOV	CX,=5
+	MOV	BL,=0			; seen non-zero
+__D2:	POP	AX
+	CMP	CL,=1
+	JZ	__D3
+	OR	BL,AL
+	JNZ	__D3
+	MOV	AL,=' '
+	CALL	PRCH
+	JMPS	__D4
+__D3:	ADD	AL,='0'
+	CALL	PRCH
+__D4:	LOOP	__D2
+	POP	DX
+	POP	CX
+	POP	BX
+	RET
+
+	END

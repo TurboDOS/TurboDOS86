@@ -1,0 +1,22 @@
+# Sample tdfsd configuration for TurboDOS 86 SMP / V86
+#
+# Usage:
+#   tdfsd -c smp/samples/tdfsd.conf.example
+#
+# Adjust the drive paths below to match your local Linux directories.
+node     = 0x0101
+listen   = 127.0.0.1:7010
+ether    = udp:127.0.0.1:7011
+sysdir   = ./drives/A
+sysdrive = A
+drive A  = ./drives/A
+drive B  = ./drives/B
+drive C  = ./drives/C
+drive D  = ./drives/D
+drive E  = ./drives/E
+drive F  = ./drives/F
+drive G  = ./drives/G
+drive H  = ./drives/H
+drive I  = ./drives/I
+drive J  = ./drives/J
+spooldir = ./drives/spool
