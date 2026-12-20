@@ -1,0 +1,136 @@
+# AGENTS.md: working on TurboDOS86
+
+The TurboDOS 8086 1.43 operating-system modules as TASM source (`*.A`),
+disassembled and verified against the shipped `.O` files (serial origin 21,
+unit 1118). Every documented OS module assembles with TurboDOS `TASM.CMD` and
+matches the shipped object in code, data, symbols and fixups; with the
+layout-only `exact` stage the six standard packages come out byte-identical.
+Read README.md and build/REPORT.md before changing a module.
+
+The sources are also the reference for the other projects: tdfsd takes its
+message offsets and served functions from the comments in NETREQ.A,
+NETSVC.A and NETMGR.A, and tdfsd's printing follows DSPOOL.A.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `*.A` | module sources. Lines changed by the verification fixes are tagged `[fixed]` |
+| `CPS16X_*.A`, `CPS186_*.A`, `CPZ186*_*.A`, `CTVI925_*`, ... | board and device drivers, named `BOARD_MODULE.A`. Included as found, **not verified** |
+| `pkg/STD*.PKG` | PACKAGE lists for the six standard packages, in shipped order. Slave packages use `DSKTBLS` and `LSTTBLS` |
+| `build/build-stdmastr.sh` | rebuild the 38 STDMASTR modules in three stages and compare |
+| `build/build-modules.sh OUTDIR "MODS"` | the same for any list of modules |
+| `build/build-packages.sh` | package all six STDxxxx and compare (needs the two above first) |
+| `build/tools/` | `tobj.py` (.O parser), `compare.py`, `serialize.py` (stamp origin/unit), `fix_sources.py`, `joinlabels.py`, `addloc.py` |
+| `build/REPORT.md` | results, the defect list, and the `.O` format |
+
+## Build and verify
+
+Needs emu2 (from emu2-cpm86-TurboDOS), `TASM.CMD` and `PACKAGE.CMD`, and
+the shipped `.O` files. None of these are in the repository. The scripts
+default to paths on John's machine; override them:
+
+| Variable | Default | Is |
+|---|---|---|
+| `EMU` | `/home/jrl/src/emu2-cpm86/emu2` | the emulator |
+| `TOOLS` | `/home/jrl/src/turbodos86` | folder with TASM.CMD and PACKAGE.CMD |
+| `SHIP` | `/home/jrl/16bit/turbodos/STDMASTR.O` | shipped STDMASTR package |
+| `SHIPDIR` | `/home/jrl/16bit/turbodos` | shipped loose .O files |
+
+`build-packages.sh` also copies PACKAGE.CMD from a fixed path
+(`/home/jrl/src/turbodos86`); change that line when running elsewhere.
+
+```bash
+build/build-stdmastr.sh "$PWD/build/stdmastr"
+build/build-modules.sh "$PWD/build/others" "CONREM CPMSUP DSPSGL LDRMSG MPMSUP MSGFMT NETFWD NETLOD NETREQ OSLOAD PATCH QUEMGR RTCNUL SGLUSR SUBMIT OSBOOT USRSUP CMDHDR TPCSUP"
+build/build-modules.sh "$PWD/build/tables" "DSKTBLS LSTTBLS DSKTBLML LSTTBLM"
+build/build-packages.sh
+```
+
+Each stage prints a line only for a module that fails to assemble or
+differs. After changing a module, all three stages must still assemble it
+with no errors, and its code, data, symbols and fixups must still match the
+shipped object unless the change is a deliberate fix (then tag it
+`[fixed]` and list it in build/REPORT.md).
+
+The stages: `asis` (sources as they are), `fixed` (plus
+`tools/fix_sources.py`), `exact` (plus label joins and LOC records that only
+change record layout, never bytes). The `exact` changes are not applied to
+the real sources, on purpose.
+
+## Rules and gotchas
+
+* **Serial numbers.** Modules are stamped with origin 21 / unit 1118
+  (0x15 / 0x45E) to compare with the shipped set. TLINK checks the origin
+  of every module against its own and says "Serial number violation" on a
+  mismatch; tdfsd's sysgen uses a set re-serialized to origin 0x18.
+* **TASM syntax** (the same as tdfsd's drivers):
+  * Immediates take `=` (`MOV AL,=0x80`), addresses `&` (`MOV SI,&RBUF`).
+  * A segment override is a prefix: `ES MOV WORD 8[DI],=x`.
+  * Local labels are `__X`, scoped between global labels.
+  * Public names that end in `_` become instance names (`CKTIN_` is
+    `CKTINA`).
+* **TASM traps:** an apostrophe in a comment is an error; conditional jumps
+  reach only ±127 bytes; TASM reports only an error count, so find a bad
+  line by bisecting. Run TASM under `script` or with `</dev/null`: emu2
+  wants a tty.
+* `TASM module -C` is what the scripts use; `-1` allows 80186 instructions
+  (needed by the 186 board drivers).
+* **Don't reformat.** The verification compares record layout as well as
+  bytes; moving labels or splitting lines can change the `.O` layout even
+  when the code is the same. Keep edits minimal and re-run the build.
+* NETTBL.A here is the 16-circuit variant, which suggests some files come
+  from a different build than the shipped set.
+
+## Conventions
+
+* Commit messages: a subject line, then a short body on what changed and
+  why.
+* Never commit `.O`, `.CMD`, listings or build outputs (see `.gitignore`):
+  the shipped binaries are not ours to publish.
+* Record new defects and results in build/REPORT.md.
+
+## Related repositories
+
+All in the TurboDOS GitHub organisation:
+
+| Repository | What it is |
+|---|---|
+| [tdfsd](https://github.com/TurboDOS/tdfsd) | Linux file server: node 0x0101, the link protocol, the 8086 drivers (CKTSER, CKTNE2, CKTVIO) and boot loaders |
+| [RomWBW](https://github.com/TurboDOS/RomWBW) | Z80 TurboDOS 1.43 drivers for RomWBW boards (M80), incl. CKTWBW (serial) and CKTW55 (W5500) to tdfsd |
+| [tpcnet](https://github.com/TurboDOS/tpcnet) | DOS clients of tdfsd over a packet driver: TPCRDR (INT 2Fh redirector) and TURBOPC.DRV |
+| [emu2-cpm86-TurboDOS](https://github.com/TurboDOS/emu2-cpm86-TurboDOS) | CP/M-86 emulator with TurboDOS T-functions; runs TASM, TLINK, PACKAGE, and Z80 tools (M80, GEN) under TZ80.CMD |
+| [TurboDOS86](https://github.com/TurboDOS/TurboDOS86) | TurboDOS 8086 1.43 OS module sources (.A), verified against the shipped .O files |
+
+How they depend on each other:
+
+* The link protocol lives in tdfsd `docs/link-protocol.md`. A change to it
+  goes into `src/link.c`, the three 8086 drivers, CKTWBW and CKTW55 in
+  RomWBW, and `src/link.inc` in tpcnet (which still speaks version 1).
+* All TurboDOS system builds (8086 sysgen, Z80 M80/GEN) run under emu2 from
+  emu2-cpm86-TurboDOS. Use a build from its default branch `local/cpm86`:
+  older emus lack fixes the builds need (C-152 parse leaves DX at the end of
+  the name, needed for GEN options under TZ80).
+* The TurboDOS distribution itself (.O, .REL, .CMD, .COM, STDSLAVE.PKG) is
+  not in any of these repositories and must not be committed: it is not ours
+  to publish.
+
+## The lab (John's machine)
+
+`~/src/turbodos-lab` on nexus2 runs everything together: one tdfsd, three
+8086 slaves in QEMU (serial, NE2000, virtio-net), three Z80 RomWBW masters
+in SIMH, an SC126 (Z180, W5500) in EmulatorKit, and MS-DOS and FreeDOS PCs
+with TPCRDR or TurboDOS/PC. Its README.md is the reference.
+
+* `./lab up` / `./lab down` start and stop it, `./lab test` checks that
+  every machine answers and sees the shared drive, `./lab status`,
+  `./lab restart NAME`, `./lab log NAME`, `./lab build x86|z80|sc126|rom|tools`.
+  Settings are in `lab.conf`; `./lab down; ./lab up` after a change.
+* Its `tdfsd/`, `RomWBW/` and `emu2-cpm86-TurboDOS/` are clones of these
+  repositories, and `./lab build` builds from them. tpcnet is in `~/src/tpcnet`.
+* The lab machine cannot push to GitHub. Work done there comes back as a
+  git bundle (plus a PR description) in the project files; a cloud session
+  fetches the bundle, pushes the branch and opens the PR. Don't expect
+  `git push` to work on nexus2.
+* Consoles are telnet ports 2301-2303 (8086), 2311-2313 (Z80), 2321
+  (SC126), 2331 (dos-1); fdos-1 is VNC only.
