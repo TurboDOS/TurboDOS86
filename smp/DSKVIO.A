@@ -1,0 +1,453 @@
+;==============================================================================
+;  DSKVIO.A - Legacy virtio-blk-pci disk driver for TurboDOS 86 BSP master.
+;
+;  Exposes RomWBW wbw_hd1k slices (8 MB each, 1 MB prefix = 2048 sectors):
+;    slice d (0..3) starts at LBA 2048 + 16384 * d
+;    512 B/sector, 16 sectors/track, 1024 tracks/slice, 4 KB blocks, 1024 dir
+;
+;  Memory layout (36 KB below shared IPC, physical 0x77000-0x7FFFF):
+;    0x77000  virtqueue 0 descriptors + avail + used (up to 32 KB, QSIZE <= 1024)
+;    0x7F000  virtio_blk_outhdr (16 bytes)
+;    0x7F010  512-byte sector bounce buffer
+;    0x7F210  1-byte status result (0 = OK)
+;
+;  Assembles purely with TurboDOS TASM.CMD (all symbols <= 6 chars).
+;==============================================================================
+	MODULE	"DSKVIO"
+
+VFEAT	==	0x00			; device features
+VGFEAT	==	0x04			; guest features
+VQPFN	==	0x08			; queue PFN (phys >> 12)
+VQSIZE	==	0x0C			; queue size
+VQSEL	==	0x0E			; queue select
+VQNOTE	==	0x10			; queue notify
+VSTAT	==	0x12			; device status
+
+VQSEG	==	0x7700			; queue base phys 0x77000 (32 KB)
+BFSEG	==	0x7F00			; hdr/buf/status phys 0x7F000
+HDROFF	==	0x0000			; 16-byte virtio_blk_outhdr
+BUFOFF	==	0x0010			; 512-byte sector buffer
+STSOFF	==	0x0210			; 1-byte status
+
+	LOC	Data#
+
+VBASE:	WORD	0			; BAR0 I/O base (0 = not found)
+QMSK:	WORD	0			; QSIZE - 1
+AVOFF:	WORD	0			; avail ring offset in VQSEG
+USOFF:	WORD	0			; used ring offset in VQSEG
+AVIDX:	WORD	0			; next avail idx
+USIDX:	WORD	0			; last seen used idx
+OPCOD:	BYTE	0			; current request opcode (0=read, 1=write)
+DRVSEM:	WORD	1			; mutex semaphore
+	WORD	DRVSEM+2
+	WORD	DRVSEM+2
+
+; 11-byte TurboDOS DST for RomWBW wbw_hd1k slice:
+;   4K blocks (5), 2044 blocks ((1024-2)*16*512/4096), 8 dir blocks (1024 entries),
+;   512B sectors (2), 16 sec/trk, 1024 trk/slice, 2 boot tracks
+HDDST:	BYTE	5			; BLKSIZ (4 KB)
+	WORD	2044			; NMBLKS
+	BYTE	8			; NMBDIR (1024 dir entries)
+	BYTE	2			; SECSIZ (512 B)
+	WORD	16			; SECTRK
+	WORD	1024			; MTRKDSK
+	WORD	2			; RESTRK
+
+	LOC	Code#
+
+DSKIN_::
+	PUSH	ES
+	CLD
+	; Find legacy virtio-blk-pci (vendor 0x1AF4, device 0x1001)
+	MOV	AX,=0xB102
+	MOV	CX,=0x1001
+	MOV	DX,=0x1AF4
+	XOR	SI,SI
+	INT	=0x1A
+	JNC	__FND
+	JMP	__NO
+__FND:	PUSH	BX
+	MOV	AX,=0xB109		; BAR0 I/O base
+	MOV	DI,=0x10
+	INT	=0x1A
+	AND	CX,=0xFFFC
+	MOV	VBASE,CX
+	POP	BX
+	PUSH	BX
+	MOV	AX,=0xB109		; enable I/O space + bus master
+	MOV	DI,=0x04
+	INT	=0x1A
+	OR	CX,=0x0005
+	POP	BX
+	MOV	AX,=0xB10C
+	MOV	DI,=0x04
+	INT	=0x1A
+
+	; Reset, ACK, DRIVER
+	MOV	AL,=0
+	CALL	VSTATW
+	MOV	AL,=1
+	CALL	VSTATW
+	MOV	AL,=3
+	CALL	VSTATW
+
+	; Accept no optional features
+	MOV	DX,VBASE
+	ADD	DX,=VGFEAT
+	XOR	AX,AX
+	OUT	DX,AX
+	ADD	DX,=2
+	OUT	DX,AX
+
+	; Zero 32 KB queue region (0x77000-0x7EFFF)
+	MOV	AX,=VQSEG
+	MOV	ES,AX
+	XOR	DI,DI
+	MOV	CX,=0x4000		; 16384 words = 32 KB
+	XOR	AX,AX
+	REP	STOS	WORD
+
+	; Select queue 0 and read size N
+	MOV	DX,VBASE
+	ADD	DX,=VQSEL
+	XOR	AX,AX
+	OUT	DX,AX
+	MOV	DX,VBASE
+	ADD	DX,=VQSIZE
+	IN	AX,DX
+	MOV	CX,AX
+	DEC	CX
+	CMP	CX,=1023
+	JA	__BAD
+	TEST	CX,AX
+	JNZ	__BAD
+	MOV	QMSK,CX
+
+	; Compute legacy avail and used ring offsets:
+	;   avail = N * 16
+	;   used  = (avail + 6 + N*2 + 4095) & ~4095
+	MOV	BX,AX			; BX = N
+	BYTE	0xC1,0xE0,0x04		; AX = N * 16
+	MOV	AVOFF,AX
+	ADD	AX,=6
+	ADD	AX,BX
+	ADD	AX,BX
+	ADD	AX,=0x0FFF
+	AND	AX,=0xF000
+	MOV	USOFF,AX
+
+	; Give device queue PFN = 0x77000 >> 12 = 0x0077
+	MOV	DX,VBASE
+	ADD	DX,=VQPFN
+	MOV	AX,=0x0077
+	OUT	DX,AX
+	ADD	DX,=2
+	XOR	AX,AX
+	OUT	DX,AX
+
+	; DRIVER_OK
+	MOV	AL,=7
+	CALL	VSTATW
+	JMPS	__NO
+
+__BAD:	MOV	AL,=0x80
+	CALL	VSTATW
+	MOV	VBASE,=0
+__NO:	POP	ES
+	RET
+
+VSTATW:	MOV	DX,VBASE
+	ADD	DX,=VSTAT
+	OUT	DX,AL
+	RET
+
+;------------------------------------------------------------------------------
+;  DSKDR_ - TurboDOS disk driver entry (SI = PDR packet)
+;    [SI+0] opcode: 0=read, 1=write, 2=select/DST, 3=ready, 4=format
+;    [SI+1] drive (slice 0..3)
+;    [SI+2] track (word)
+;    [SI+4] sector (word, 512B)
+;    [SI+6] seccnt (word)
+;    [SI+10] dmaoff (word)
+;    [SI+12] dmabas (word, segment)
+;    [SI+14] dstadr (word, returned on opcode 2)
+;------------------------------------------------------------------------------
+DSKDR_::
+	MOV	AL,[SI]
+	CMP	AL,=2
+	JZ	__SEL
+	CMP	AL,=3
+	JZ	__RDY
+	CMP	AL,=4
+	JZ	__FMT
+	CMP	AL,=1
+	JBE	__RW
+	MOV	AL,=0xFF
+	RET
+
+__SEL:	MOV	AX,VBASE
+	TEST	AX,AX
+	JZ	__NRDY
+	MOV	WORD 14[SI],&HDDST
+	MOV	AL,=0xFF
+	RET
+
+__RDY:	MOV	AX,VBASE
+	TEST	AX,AX
+	JZ	__NRDY
+	MOV	AL,=0xFF
+	RET
+
+__NRDY:	XOR	AL,AL
+	RET
+
+__FMT:	XOR	AL,AL
+	RET
+
+__RW:	MOV	AX,VBASE
+	TEST	AX,AX
+	JNZ	__RWOK
+	JMP	__ERR
+__RWOK:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	DI
+	PUSH	ES
+	PUSH	SI
+
+	MOV	BX,&DRVSEM
+	CALL	WAIT#
+
+	; Compute starting LBA in DX:AX = 2048 + slice*16384 + track*16 + sector
+	MOV	AL,1[SI]		; drive / slice
+	AND	AX,=0x0003
+	XOR	DX,DX
+	MOV	CX,=14
+__SL:	SHL	AX,=1
+	RCL	DX,=1
+	LOOP	__SL
+	ADD	AX,=2048		; 1 MB prefix
+	ADC	DX,=0
+	MOV	BX,2[SI]		; track
+	XOR	CX,CX
+	PUSH	AX
+	PUSH	DX
+	MOV	AX,BX
+	BYTE	0xC1,0xE0,0x04		; track * 16 (low)
+	BYTE	0xC1,0xEB,0x0C		; track * 16 (high)
+	MOV	CX,AX
+	POP	DX
+	POP	AX
+	ADD	AX,CX
+	ADC	DX,BX
+	ADD	AX,4[SI]		; + sector
+	ADC	DX,=0
+
+	; Save LBA (DX:AX), sector count, DMA seg:off, opcode
+	MOV	BL,[SI]
+	MOV	OPCOD,BL
+	MOV	CX,6[SI]		; seccnt
+	TEST	CX,CX
+	JZ	__OK
+	MOV	DI,10[SI]		; dmaoff
+	PUSH	12[SI]			; dmabas
+
+__LOOP:	PUSH	CX
+	PUSH	AX			; LBA lo
+	PUSH	DX			; LBA hi
+	PUSH	DI			; dmaoff
+
+	MOV	BP,SP
+	MOV	BX,8[BP]		; dmabas
+
+	CALL	DOSEC			; DX:AX=LBA, BX:DI=buf, OPCOD=0/1
+	TEST	AL,AL
+	JNZ	__FAIL
+
+	POP	DI
+	POP	DX
+	POP	AX
+	POP	CX
+	ADD	AX,=1
+	ADC	DX,=0
+	ADD	DI,=512
+	LOOP	__LOOP
+
+	ADD	SP,=2			; discard dmabas
+__OK:	MOV	BX,&DRVSEM
+	CALL	SIGNAL#
+	POP	SI
+	POP	ES
+	POP	DI
+	POP	DX
+	POP	CX
+	POP	BX
+	XOR	AL,AL
+	RET
+
+__FAIL:	ADD	SP,=10			; discard saved regs + dmabas
+	MOV	BX,&DRVSEM
+	CALL	SIGNAL#
+	POP	SI
+	POP	ES
+	POP	DI
+	POP	DX
+	POP	CX
+	POP	BX
+__ERR:	MOV	AL,=0xFF
+	RET
+
+;------------------------------------------------------------------------------
+;  DOSEC - execute one 512-byte read (AL=0) or write (AL=1)
+;    DX:AX = LBA, BX:DI = caller buffer
+;    Returns AL = 0 ok, 0xFF error
+;------------------------------------------------------------------------------
+DOSEC:	PUSH	SI
+	PUSH	DI
+	PUSH	BX
+	PUSH	ES
+	PUSH	AX
+	PUSH	DX
+
+	; Fill virtio_blk_outhdr at BFSEG:0000
+	MOV	CX,=BFSEG
+	MOV	ES,CX
+	XOR	CH,CH
+	MOV	CL,OPCOD		; type: 0=IN (read), 1=OUT (write)
+	BYTE	0x26,0x89,0x0E,0x00,0x00	; type lo
+	XOR	AX,AX
+	BYTE	0x26,0xA3,0x02,0x00		; type hi
+	BYTE	0x26,0xA3,0x04,0x00		; ioprio
+	BYTE	0x26,0xA3,0x06,0x00
+	POP	DX			; LBA hi
+	POP	AX			; LBA lo
+	BYTE	0x26,0xA3,0x08,0x00		; sector[0..1]
+	BYTE	0x26,0x89,0x16,0x0A,0x00	; sector[2..3]
+	XOR	AX,AX
+	BYTE	0x26,0xA3,0x0C,0x00		; sector[4..5]
+	BYTE	0x26,0xA3,0x0E,0x00		; sector[6..7]
+	BYTE	0x26,0xC6,0x06,0x10,0x02,0xFF	; status = 0xFF
+
+	; If write (OPCOD=1), copy caller BX:DI -> bounce BFSEG:BUFOFF
+	MOV	AL,OPCOD
+	TEST	AL,AL
+	JZ	__DESC
+	PUSH	DS
+	MOV	DS,BX
+	MOV	SI,DI
+	MOV	DI,=BUFOFF
+	MOV	CX,=256
+	CLD
+	REP	MOVS	WORD
+	POP	DS
+
+__DESC:	; Build 3-descriptor chain in VQSEG (desc 0=hdr, 1=512B buf, 2=status)
+	MOV	AX,=VQSEG
+	MOV	ES,AX
+	; Desc 0: phys 0x0007F000, len 16, flags NEXT (1), next 1
+	BYTE	0x26,0xC7,0x06,0x00,0x00,0x00,0xF0
+	BYTE	0x26,0xC7,0x06,0x02,0x00,0x07,0x00
+	BYTE	0x26,0xC7,0x06,0x04,0x00,0x00,0x00
+	BYTE	0x26,0xC7,0x06,0x06,0x00,0x00,0x00
+	BYTE	0x26,0xC7,0x06,0x08,0x00,0x10,0x00
+	BYTE	0x26,0xC7,0x06,0x0A,0x00,0x00,0x00
+	BYTE	0x26,0xC7,0x06,0x0C,0x00,0x01,0x00
+	BYTE	0x26,0xC7,0x06,0x0E,0x00,0x01,0x00
+
+	; Desc 1: phys 0x0007F010, len 512, flags NEXT|(WRITE if read), next 2
+	MOV	AL,OPCOD
+	MOV	CX,=0x0001		; NEXT
+	TEST	AL,AL
+	JNZ	__D1F
+	OR	CX,=0x0002		; WRITE (device writes buf on read)
+__D1F:	BYTE	0x26,0xC7,0x06,0x10,0x00,0x10,0xF0
+	BYTE	0x26,0xC7,0x06,0x12,0x00,0x07,0x00
+	BYTE	0x26,0xC7,0x06,0x14,0x00,0x00,0x00
+	BYTE	0x26,0xC7,0x06,0x16,0x00,0x00,0x00
+	BYTE	0x26,0xC7,0x06,0x18,0x00,0x00,0x02
+	BYTE	0x26,0xC7,0x06,0x1A,0x00,0x00,0x00
+	BYTE	0x26,0x89,0x0E,0x1C,0x00
+	BYTE	0x26,0xC7,0x06,0x1E,0x00,0x02,0x00
+
+	; Desc 2: phys 0x0007F210, len 1, flags WRITE (2), next 0
+	BYTE	0x26,0xC7,0x06,0x20,0x00,0x10,0xF2
+	BYTE	0x26,0xC7,0x06,0x22,0x00,0x07,0x00
+	BYTE	0x26,0xC7,0x06,0x24,0x00,0x00,0x00
+	BYTE	0x26,0xC7,0x06,0x26,0x00,0x00,0x00
+	BYTE	0x26,0xC7,0x06,0x28,0x00,0x01,0x00
+	BYTE	0x26,0xC7,0x06,0x2A,0x00,0x00,0x00
+	BYTE	0x26,0xC7,0x06,0x2C,0x00,0x02,0x00
+	BYTE	0x26,0xC7,0x06,0x2E,0x00,0x00,0x00
+
+	; Publish desc 0 in avail ring
+	MOV	BX,AVOFF
+	MOV	AX,AVIDX
+	MOV	CX,QMSK
+	AND	CX,AX
+	SHL	CX,=1
+	ADD	CX,BX
+	ADD	CX,=4
+	MOV	SI,CX
+	BYTE	0x26,0xC7,0x04,0x00,0x00	; avail.ring[slot] = 0
+	INC	AX
+	MOV	AVIDX,AX
+	BYTE	0x26,0x89,0x47,0x02		; avail.idx = AVIDX
+
+	; Notify queue 0
+	MOV	DX,VBASE
+	ADD	DX,=VQNOTE
+	XOR	AX,AX
+	OUT	DX,AX
+
+	; Poll used.idx != USIDX
+	MOV	BX,USOFF
+	MOV	CX,USIDX
+__WAIT:	BYTE	0x26,0x3B,0x4F,0x02		; CMP CX, ES:[BX+2]
+	JZ	__WAIT
+	INC	CX
+	MOV	USIDX,CX
+
+	; Check status byte at BFSEG:STSOFF
+	MOV	AX,=BFSEG
+	MOV	ES,AX
+	BYTE	0x26,0x8A,0x06,0x10,0x02	; AL = status
+	MOV	CL,OPCOD			; opcode
+	TEST	AL,AL
+	JNZ	__DERR
+
+	; If read (CL=0), copy bounce BFSEG:BUFOFF -> caller BX:DI
+	TEST	CL,CL
+	JNZ	__DOK
+	POP	ES				; caller ES
+	POP	BX				; caller BX (dmabas)
+	POP	DI				; caller DI (dmaoff)
+	POP	SI
+	PUSH	DS
+	PUSH	ES
+	MOV	ES,BX
+	MOV	AX,=BFSEG
+	MOV	DS,AX
+	MOV	SI,=BUFOFF
+	MOV	CX,=256
+	CLD
+	REP	MOVS	WORD
+	POP	ES
+	POP	DS
+	XOR	AL,AL
+	RET
+
+__DOK:	POP	ES
+	POP	BX
+	POP	DI
+	POP	SI
+	XOR	AL,AL
+	RET
+
+__DERR:	POP	ES
+	POP	BX
+	POP	DI
+	POP	SI
+	MOV	AL,=0xFF
+	RET
+
+	END

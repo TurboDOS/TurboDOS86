@@ -1,0 +1,248 @@
+;==============================================================================
+;  CKTSMP.A - Shared-memory SPSC ring circuit driver for V86 SMP AP slaves.
+;
+;  The V86 monitor maps the shared IPC region (phys 0x00080000) to linear
+;  0xF000:0000 in every AP.  Each AP's slot index k (1..7) is stamped into
+;  its private RAM at 0x0000:04F0 by the BSP before boot.
+;
+;  Ring layout per AP k (base = 0x0400 + (k-1)*0x1000 in seg 0xF000):
+;    RX ring (BSP -> AP): base + 0x0000  (2 KB)
+;    TX ring (AP -> BSP): base + 0x0800  (2 KB)
+;  Each ring:
+;    +0x00  WORD  head (0..7, written by producer)
+;    +0x02  WORD  tail (0..7, written by consumer)
+;    +0x04  8 slots x 192 bytes (slot[i] holds raw MSGLEN..body, <=188 bytes)
+;==============================================================================
+	MODULE	"CKTSMP"
+
+IPCSEG	==	0xF000
+SLTOFF	==	0x04F0			; private 0000:04F0 holds AP slot k
+NRINGS	==	8			; 8 slots per ring
+SLOTSZ	==	192			; bytes per slot (aligned >= 188)
+
+	LOC	Data#
+
+APSLOT:	WORD	1			; slot index k (1..7)
+RXBASE:	WORD	0x0400			; offset of RX ring in IPCSEG
+TXBASE:	WORD	0x0C00			; offset of TX ring in IPCSEG
+STBASE:	WORD	0x0240			; offset of status entry in IPCSEG
+
+RXSPH:	WORD	0			; message-received semaphore
+	WORD	RXSPH+2
+	WORD	RXSPH+2
+TXMX:	WORD	1			; one sender at a time
+	WORD	TXMX+2
+	WORD	TXMX+2
+POLND:	WORD	0,0,&POLL		; dispatcher poll node (1.43 format)
+
+	LOC	Code#
+
+CKTIN_::
+	; Read AP slot index k from private 0000:04F0
+	PUSH	ES
+	XOR	AX,AX
+	MOV	ES,AX
+	BYTE	0x26,0xA1,0xF0,0x04	; MOV AX, ES:[0x04F0]
+	POP	ES
+	TEST	AX,AX
+	JNZ	__OKK
+	MOV	AX,=1
+__OKK:	MOV	APSLOT,AX
+	; Set this AP's unique TurboDOS node address in CKTAST: 0x0200 + k
+	MOV	BX,AX
+	OR	BX,=0x0200
+	MOV	WORD CKTAST#,BX
+	; RXBASE = 0x0400 + (k - 1) * 0x1000
+	DEC	AX
+	PUSH	AX
+	BYTE	0xC1,0xE0,0x0C		; SHL AX, 12 (* 0x1000)
+	ADD	AX,=0x0400
+	MOV	RXBASE,AX
+	ADD	AX,=0x0800
+	MOV	TXBASE,AX
+	; STBASE = 0x0240 + (k - 1) * 16; mark state=1, node=0x0200+k
+	POP	AX
+	BYTE	0xC1,0xE0,0x04		; SHL AX, 4 (* 16)
+	ADD	AX,=0x0240
+	MOV	STBASE,AX
+	PUSH	ES
+	MOV	CX,=IPCSEG
+	MOV	ES,CX
+	MOV	DI,AX
+	BYTE	0x26,0xC7,0x05,0x01,0x00	; state = 1 (UP)
+	BYTE	0x26,0x89,0x5D,0x02		; node = BX (0x0200+k)
+	POP	ES
+
+	; Register poll node with DSPCHRID
+	MOV	DX,&POLND
+	CALL	LNKPOL#
+	RET
+
+;------------------------------------------------------------------------------
+;  CKTDR_ - circuit driver entry: CL=0 receive into DX, CL=1 send from DX
+;------------------------------------------------------------------------------
+CKTDR_::
+	OR	CL,CL
+	JZ	RECV
+	DEC	CL
+	JZ	SEND
+	XOR	AL,AL
+	RET
+
+;------------------------------------------------------------------------------
+;  RECV - wait for a message in RX ring, copy into buffer at DS:DX
+;------------------------------------------------------------------------------
+RECV:
+	PUSH	SI
+	PUSH	DI
+	PUSH	ES
+__RW:	PUSH	DX
+	MOV	BX,&RXSPH
+	CALL	WAIT#
+	POP	DX
+	; Check head != tail in RX ring (seg IPCSEG, off RXBASE)
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	BX,RXBASE
+	BYTE	0x26,0x8B,0x07		; MOV AX, ES:[BX]   (head)
+	BYTE	0x26,0x8B,0x4F,0x02	; MOV CX, ES:[BX+2] (tail)
+	CMP	AX,CX
+	JZ	__RW			; spurious wake
+
+	; Source slot = RXBASE + 4 + tail * 192
+	MOV	AX,CX			; tail
+	MOV	CX,=SLOTSZ
+	PUSH	DX
+	MUL	CX			; AX = tail * 192
+	POP	DX
+	ADD	AX,BX
+	ADD	AX,=4
+	MOV	SI,AX			; ES:SI = ring slot
+
+	; Dest = DS:DX+4 (skip 4-byte linkage), max length at [DI]
+	MOV	DI,DX
+	ADD	DI,=4
+	BYTE	0x26,0x8A,0x0C		; MOV CL, ES:[SI] (msg MSGLEN)
+	MOV	AL,[DI]			; preset max
+	CMP	CL,AL
+	JBE	__RL
+	MOV	CL,AL
+__RL:	XOR	CH,CH
+	INC	CX			; include MSGLEN byte? No: MSGLEN is +0, copy CL+1?
+	; TurboDOS buffer has MSGLEN at +0, header+body = MSGLEN bytes after +0
+	; Wait: CKTSER copies CL bytes (let's copy CL+1 to preserve MSGLEN!)
+	; Safe check: cap at 188 bytes.
+	CMP	CX,=188
+	JBE	__RC
+	MOV	CX,=188
+__RC:	CLD
+__CP:	BYTE	0x26,0x8A,0x04		; MOV AL, ES:[SI]
+	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__CP
+
+	; Advance tail = (tail + 1) & 7
+	BYTE	0x26,0x8B,0x47,0x02	; MOV AX, ES:[BX+2]
+	INC	AX
+	AND	AX,=NRINGS-1
+	BYTE	0x26,0x89,0x47,0x02	; MOV ES:[BX+2], AX
+	; Status rx_cnt++ at STBASE + 0x08
+	MOV	BX,STBASE
+	BYTE	0x26,0xFF,0x47,0x08	; INC WORD ES:[BX+8]
+
+	POP	ES
+	POP	DI
+	POP	SI
+	XOR	AL,AL			; AL = 0 ok
+	RET
+
+;------------------------------------------------------------------------------
+;  SEND - copy message at DS:DX into TX ring, advance head
+;------------------------------------------------------------------------------
+SEND:
+	PUSH	SI
+	PUSH	DI
+	PUSH	ES
+	PUSH	DX
+	MOV	BX,&TXMX
+	CALL	WAIT#
+	POP	DX
+__SW:	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	BX,TXBASE
+	BYTE	0x26,0x8B,0x07		; MOV AX, ES:[BX]   (head)
+	MOV	CX,AX
+	INC	AX
+	AND	AX,=NRINGS-1		; next_head
+	BYTE	0x26,0x3B,0x47,0x02	; CMP AX, ES:[BX+2] (tail)
+	JNZ	__SF
+	; Ring full: yield and retry
+	PUSH	BX
+	PUSH	DX
+	XOR	BX,BX
+	CALL	DELAY#
+	POP	DX
+	POP	BX
+	JMPS	__SW
+
+__SF:	; Dest slot = TXBASE + 4 + head * 192
+	PUSH	AX			; save next_head
+	MOV	AX,CX			; head
+	MOV	CX,=SLOTSZ
+	PUSH	DX
+	MUL	CX
+	POP	DX
+	ADD	AX,BX
+	ADD	AX,=4
+	MOV	DI,AX			; ES:DI = ring slot
+	MOV	SI,DX
+	ADD	SI,=4			; skip 4-byte linkage
+	MOV	CL,[SI]			; MSGLEN
+	XOR	CH,CH
+	INC	CX
+	CMP	CX,=188
+	JBE	__SC
+	MOV	CX,=188
+__SC:	CLD
+__SP:	LODS	BYTE
+	BYTE	0x26,0x88,0x05		; MOV ES:[DI], AL
+	INC	DI
+	LOOP	__SP
+
+	; Publish new head
+	POP	AX			; next_head
+	BYTE	0x26,0x89,0x07		; MOV ES:[BX], AX
+	; Status tx_cnt++ at STBASE + 0x0A
+	MOV	BX,STBASE
+	BYTE	0x26,0xFF,0x47,0x0A	; INC WORD ES:[BX+10]
+
+	MOV	BX,&TXMX
+	CALL	SIGNAL#
+	POP	ES
+	POP	DI
+	POP	SI
+	XOR	AL,AL
+	RET
+
+;------------------------------------------------------------------------------
+;  POLL - called by dispatcher; signals RXSPH whenever RX ring is non-empty
+;------------------------------------------------------------------------------
+POLL:
+	PUSH	ES
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	BX,RXBASE
+	BYTE	0x26,0x8B,0x07		; head
+	BYTE	0x26,0x3B,0x47,0x02	; CMP AX, tail
+	POP	ES
+	JZ	__PN
+	MOV	AL,BYTE RXSPH		; avoid wrapping 8-bit semaphore!
+	TEST	AL,AL
+	JLE	__PS1
+	RET
+__PS1:	MOV	BX,&RXSPH
+	CALL	SIGNAL#
+__PN:	RET
+
+	END
