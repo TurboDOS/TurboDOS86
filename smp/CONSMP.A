@@ -26,6 +26,7 @@ INBASE:	WORD	0x7400			; IN ring offset in IPCSEG
 OUBASE:	WORD	0x7480			; OUT ring offset in IPCSEG
 LOOKC:	BYTE	0			; one-byte lookahead char
 LOOKF:	BYTE	0			; 0xFF if LOOKC valid
+LASTCR:	BYTE	0			; 1 if previous input byte was CR (0x0D)
 RXSPH:	WORD	0			; input-ready semaphore
 	WORD	RXSPH+2
 	WORD	RXSPH+2
@@ -59,8 +60,9 @@ CONDR_::
 	JNZ	__D1
 	JMP	COUT
 __D1:	CMP	DL,=1
-	JZ	CIN
-	CMP	DL,=10
+	JNZ	__D1B
+	JMP	CIN
+__D1B:	CMP	DL,=10
 	JNZ	__D2
 	JMP	CCOUT
 __D2:	CMP	DL,=8
@@ -88,7 +90,7 @@ PEEK:	MOV	AL,LOOKF
 	MOV	AX,=IPCSEG
 	MOV	ES,AX
 	MOV	BX,INBASE
-	BYTE	0x26,0x8B,0x07		; AX = head
+__PKLP:	BYTE	0x26,0x8B,0x07		; AX = head
 	BYTE	0x26,0x8B,0x4F,0x02	; CX = tail
 	CMP	AX,CX
 	JZ	__PN
@@ -96,11 +98,22 @@ PEEK:	MOV	AL,LOOKF
 	ADD	SI,=4
 	ADD	SI,CX
 	BYTE	0x26,0x8A,0x04		; AL = buf[tail]
-	MOV	LOOKC,AL
-	MOV	LOOKF,=0xFF
 	INC	CX
 	AND	CX,=RINGMK
 	BYTE	0x26,0x89,0x4F,0x02	; tail = (tail + 1) & 63
+	; Ignore LF (0x0A) immediately following CR (0x0D) from telnet CRLF
+	CMP	AL,=0x0A
+	JNZ	__PKNC
+	CMP	BYTE LASTCR,=0
+	JZ	__PKNC
+	MOV	BYTE LASTCR,=0
+	JMPS	__PKLP
+__PKNC:	MOV	BYTE LASTCR,=0
+	CMP	AL,=0x0D
+	JNZ	__PKSV
+	MOV	BYTE LASTCR,=1
+__PKSV:	MOV	LOOKC,AL
+	MOV	LOOKF,=0xFF
 	POP	SI
 	POP	CX
 	POP	BX
