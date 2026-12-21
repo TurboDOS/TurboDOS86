@@ -13,8 +13,10 @@
 ;  the directories (E5) of the CP/M partitions marked for it, so TurboDOS
 ;  (DSKBIO) sees empty drives.
 ;
-;  BIOS INT 13h is only reachable on the BSP, so the program checks for the
-;  SMP IPC block at 7000:0000 ("TDOS") and refuses to run on an AP console.
+;  BIOS INT 13h is not available inside a V86 AP slave, so the program
+;  checks for the AP IPC alias at F000:0000 ("TDOS") and refuses to run
+;  on an AP console (Alt-F1..F11), while allowing both the PC SMP master
+;  (Alt-F12) and single-CPU PC slaves (e.g. bootund.0).
 ;  Assembles with TurboDOS TASM.CMD, links with TLINK.CMD.
 ;==============================================================================
 	MODULE	"TDFDISK"
@@ -126,9 +128,9 @@ STKTP:	BYTE	0
 	LOC	Code#
 
 START::
-	MOV	AX,=0x7000		; only the BSP has the IPC block here
+	MOV	AX,=0xF000		; AP slaves have the IPC block aliased here
 	CALL	CHKTD
-	JZ	__M
+	JNZ	__M
 	MOV	DX,&NOTMST
 	CALL	PRSTR
 	JMP	EXIT
