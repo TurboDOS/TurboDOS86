@@ -1,0 +1,404 @@
+;##############################################################################
+;  MEMBER TPCSUP   (source file TPCSUP.O, module TPCSUP)
+;##############################################################################
+;==============================================================================
+;  MODULE TPCSUP - TPCSUP - T-functions 44-49: byte-exact file length and byte-range locks for the TPC (PC-DOS) emulator
+;------------------------------------------------------------------------------
+;  Optional module that supplies the kernel handlers behind T-functions 44 to
+;  49 (the entries TOFFCN, TMFFCN, TLRFCN, TFRFCN, SFLFCN, RFLFCN of the
+;  T-function table in OSNTRY; these numbers are not described in the 1.4
+;  manuals (pgmr T-function list ends at 42), the interpretation below is
+;  inferred from the code and from the TPC emulator chapter (pgmr appendix D:
+;  TPC.CMD emulates PC-DOS, which has byte-exact file lengths and, in later
+;  versions, byte-range lock/unlock calls). Names by the OSNTRY table: 44
+;  TOFFCN (Open File with length), 45 TMFFCN (Make File with length), 46
+;  TLRFCN (Lock Region), 47 TFRFCN (Free Region), 48 SFLFCN (Set File
+;  Length), 49 RFLFCN (Read File Length); and CHKTFF, a hook called by FILMGR
+;  when a file is closed.
+;  Model: CP/M style files only record a length in 128-byte records; TPCSUP
+;  stores, for every open-file entry of the file system (FILLOK entry, the
+;  4-byte 'T area' addressed by GETTFL = entry+0x35; the entry flag 0x20
+;  'created/opened by a T-function' is tested with GETTFF) a 32-bit byte
+;  length (little endian). All calls work on the caller's FCB (SELFCB, RESFCB
+;  from FILSUP/FILLOK select drive/FCB and restore the FCB from the process's
+;  open entry). In the open/make calls user BL is the request flag and user
+;  CH the open mode byte (passed to OPNFIL/MAKFIL in AL); the 4 bytes of
+;  length travel in FCB bytes 32-35 (CR, R0, R1, R2) when returned by open,
+;  or in the first bytes of the caller's DMA record for SFLFCN/RFLFCN.
+;  Locks: TLRFCN/TFRFCN use the byte-range lock list of FILLOK: the caller's
+;  DMA record holds 8 bytes = 32-bit offset (LOKOFF) + 32-bit length (LOKLEN)
+;  (L0186 copies them; length 0 means nothing to do). TLRFCN checks conflicts
+;  (CKLCOM) and creates the lock (MAKLOK); TFRFCN finds an identical lock
+;  (FNDLOK = FF) and releases it (FRELEP), else returns AL = -1.
+;  Misc: the process-area flag byte 0x8A[SI] bit 1 is set by CHKTFF to tell
+;  FILMGR that a T-function length is to be stored; 0x99[SI] receives the
+;  byte count of the last 128-byte record.
+;
+;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
+;  Segments      : Code# 0x019F bytes
+;
+;  PUBLIC SYMBOLS
+;    TOFFCN   Code+0000  T-function 44 (Open File with length (inferred)):
+;                           SELFCB; if user BL <> 0 FCB.CR := 0xFF; FCB.S1 := 0;
+;                           OPNFIL(AL = user CH). On error AL -> 0x4F[SI]. If BL
+;                           = 0xFF also returns the T-length in FCB bytes 32-35:
+;                           from an entry of the same file that already has a
+;                           length (TFF) or, if none, computed from the file
+;                           size (default (records-1)*128+127 (?))
+;    TMFFCN   Code+00B3  T-function 45 (Make File with length (inferred)):
+;                           SELFCB; FCB.S1 := 0; MAKFIL(AL = user CH); on
+;                           success clears the entry's 4-byte T-length (length
+;                           0); error AL -> 0x4F[SI]
+;    TLRFCN   Code+00D8  T-function 46 (Lock Region (inferred)): lock the
+;                           byte range (offset, length at the caller's DMA
+;                           address); AL = 0 ok / error or conflict code in
+;                           0x4F[SI]; a zero length does nothing
+;    TFRFCN   Code+00F5  T-function 47 (Free Region (inferred)): release the
+;                           identical byte-range lock; AL = -1 (0x4F[SI]) if no
+;                           such lock
+;    SFLFCN   Code+0114  T-function 48 (Set File Length (inferred)): copy 4
+;                           bytes from the caller's DMA address into the
+;                           T-length of every open entry of the file
+;    RFLFCN   Code+0148  T-function 49 (Read File Length (inferred)): copy
+;                           the 4-byte T-length of the file's entry to the
+;                           caller's DMA address
+;    CHKTFF   Code+0168  Hook called by FILMGR CLSFIL at close: AL = 0 if the
+;                           open entry has no T-function flag; else sets
+;                           0x8A[SI] bit 1, 0x99[SI] := T-length low byte & 0x7F
+;                           (0x80 if that is 0) and AL = 0xFF
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    CFSFIL#  Compute File Size (C-function 35 core): FCB.R0-R2 :=
+;              records
+;    CKLCOM#  FILLOK: conflict test for LOKOFF/LOKLEN; AL=0 no
+;              conflict
+;    FND1FP#  FILLOK: find first other entry for the same file; AL=FF
+;              found (0x75[SI] = entry), 0 none
+;    FNDLOK#  FILLOK: search own lock list for a lock overlapping
+;              LOKOFF/LOKLEN; AL=FF identical, BX = lock node
+;    FNDNXT#  FILLOK: find next other entry of the same file
+;    FREFIL#  FILLOK: release the file interlock
+;    FRELEP#  FILLOK: release lock node BX
+;    GETCRA#  FILCOM: ES:BX = &FCB.CR (FCB+32)
+;    GETS1A#  FILCOM: ES:BX = &FCB.S1 (FCB+13)
+;    GETTFF#  FILLOK: ZF=0 if the current entry has the T-function
+;              flag
+;    GETTFL#  FILLOK: BX = entry+0x35, the entry's 4-byte T area
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LOKFIL#  FILLOK: acquire the file interlock of the entry
+;    LOKLEN#  FILLOK: 32-bit length of the lock range
+;    LOKOFF#  FILLOK: 32-bit offset of the lock range (followed by
+;              LOKLEN, 32-bit length)
+;    MAKFIL#  FILMGR: make (create) file, AL = open mode byte; AL=0 ok
+;    MAKLOK#  FILLOK: create a byte-range lock node
+;    OPNFIL#  FILMGR: open file, AL = open mode byte; AL=0 ok on
+;              return
+;    RESFCB#  FILLOK: restore the caller's FCB from this process's
+;              open entry; AL = 0 ok
+;    SELFCB#  FILSUP: select drive of the FCB and set access flags
+;              (AL<>0 error)
+;==============================================================================
+	MODULE	"TPCSUP"
+Origin::	EQU	0x15
+Unit::	EQU	0x45E
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  TOFFCN - T-function 44 (see public description).
+;  ENTRY: SI = process area; user BL (0x51[SI]) = request: 0 = plain open;
+;  non-zero = FCB.CR := 0xFF as marker; 0xFF = also return the length; user
+;  CH (0x54[SI]) = open mode; DS:DX FCB (via SELFCB).
+;  EXIT: AL in 0x4F[SI] (0 ok; error code from OPNFIL otherwise); with BL =
+;  0xFF the 32-bit length in FCB.CR,R0,R1,R2.
+;  FLOW: OPNFIL; if BL = 0xFF: FND1FP/FNDNXT loop over other entries of the
+;  same file looking for one with GETTFF set; if found (TOFHAVE): copy its
+;  4-byte T area into the FCB (CR..R2) and store it into the own entry
+;  (PUTTFL). If none found (TOFCALC): LOKFIL; CFSFIL (Compute File Size ->
+;  FCB.R0-R2 = records); FREFIL; CR &= 0x7F; subtract 1 from the record count
+;  if CR<>0; shift the 24-bit count right by 1 into the 32-bit value CR(bit
+;  7),R0..R2: value = (records-1)*128 + 0x7F (?) and store it into the own
+;  entry's T area (PUTTFL).
+;  CALLS: SELFCB, GETCRA, GETS1A, OPNFIL, FND1FP, FNDNXT, GETTFF, GETTFL,
+;  LOKFIL, CFSFIL, FREFIL, LDIR.
+;------------------------------------------------------------------------------
+TOFFCN::
+	CALL	FATTOF#
+	TEST	AL,AL
+	JNZ	__NFAT44
+	RET
+__NFAT44:
+	CALL	SELFCB#			;0000  E8 00 00          select the caller's FCB
+	CMP	BYTE 0x51[SI],=0	;0003  80 7C 51 00       user BL = request flag
+	JE	TOFS1			;0007  74 07
+	CALL	GETCRA#			;0009  E8 00 00          address of FCB.CR
+	ES MOV	BYTE [BX],=0xFF		;000C  26 C6 07 FF       CR := 0xFF marker
+TOFS1:
+	CALL	GETS1A#			;0010  E8 00 00          address of FCB.S1
+	ES MOV	BYTE [BX],=0		;0013  26 C6 07 00       S1 := 0
+	MOV	AL,0x54[SI]		;0017  8A 44 54          AL = open mode (user CH)
+	CALL	OPNFIL#			;001A  E8 00 00          open the file
+	TEST	AL,AL			;001D  84 C0             error?
+	JNE	TOFERR			;001F  75 36
+	CMP	BYTE 0x51[SI],=0xFF	;0021  80 7C 51 FF       BL = 0xFF: return length?
+	JNE	TOFRET			;0025  75 33
+	MOV	BX,0x75[SI]		;0027  8B 5C 75          BX = current open entry
+	PUSH	BX			;002A  53                keep it
+	CALL	FND1FP#			;002B  E8 00 00          find first other entry for this file
+TOFLP:
+	TEST	AL,AL			;002E  84 C0             none left?
+	JE	TOFCALC			;0030  74 29
+	CALL	GETTFF#			;0032  E8 00 00          entry opened by a T-function?
+	JNE	TOFHAVE			;0035  75 05
+	CALL	FNDNXT#			;0037  E8 00 00          no: next entry
+	JMPS	TOFLP			;003A  EB F2
+TOFHAVE:
+	CALL	GETCRA#			;003C  E8 00 00          BX = FCB.CR address
+	MOV	DX,BX			;003F  89 DA             DX = destination
+	CALL	GETTFL#			;0041  E8 00 00          BX = entry's T area
+	MOV	AX,DS			;0044  8C D8
+	MOV	BP,ES			;0046  8C C5
+	MOV	CX,=4			;0048  B9 04 00          4 bytes: CR,R0,R1,R2
+	CALL	LDIR#			;004B  E8 00 00          T area -> FCB
+	POP	BX			;004E  5B                restore current entry pointer
+	MOV	0x75[SI],BX		;004F  89 5C 75          0x75[SI] = own entry
+	CALL	GETCRA#			;0052  E8 00 00          BX = FCB.CR again
+	JMPS	PUTTFL			;0055  EB 4A             store it in own T area
+TOFERR:
+	MOV	0x4F[SI],AL		;0057  88 44 4F          return error code
+TOFRET:
+	RET				;005A  C3
+TOFCALC:
+	POP	BX			;005B  5B                no length known: compute from file size
+	PUSH	BX			;005C  53                own entry again
+	MOV	0x75[SI],BX		;005D  89 5C 75          restore current entry pointer
+	CALL	LOKFIL#			;0060  E8 00 00          lock the file entry
+	CALL	CFSFIL#			;0063  E8 00 00          Compute File Size -> FCB.R0-R2
+	POP	BX			;0066  5B
+	MOV	0x75[SI],BX		;0067  89 5C 75
+	CALL	FREFIL#			;006A  E8 00 00          unlock
+	TEST	AL,AL			;006D  84 C0
+	JNE	TOFERR			;006F  75 E6
+	CALL	GETCRA#			;0071  E8 00 00          BX = FCB.CR
+	ES AND	BYTE [BX],=0x7F		;0074  26 80 27 7F       CR := CR & 0x7F
+	ES MOV	CL,[BX]			;0078  26 8A 0F          CL = CR
+	TEST	CL,CL			;007B  84 C9
+	JE	TOFSUB			;007D  74 02
+	MOV	CL,=1			;007F  B1 01             CL = 1 if CR <> 0
+TOFSUB:
+	INC	BX			;0081  43                BX -> R0
+	ES SUB	[BX],CL			;0082  26 28 0F          R0 -= CL (records - 1)
+	INC	BX			;0085  43
+	ES SBB	BYTE [BX],=0		;0086  26 80 1F 00       R1 -= borrow
+	INC	BX			;008A  43
+	ES SBB	BYTE [BX],=0		;008B  26 80 1F 00       R2 -= borrow
+	ES RCR	BYTE [BX],=1		;008F  26 D0 1F          24 bit shift right R2:R1:R0 (records-1)/2
+	DEC	BX			;0092  4B
+	ES RCR	BYTE [BX],=1		;0093  26 D0 1F
+	DEC	BX			;0096  4B
+	ES RCR	BYTE [BX],=1		;0097  26 D0 1F
+	DEC	BX			;009A  4B
+	JAE	PUTTFL			;009B  73 04             carry = old low bit of R0
+	ES OR	BYTE [BX],=0x80		;009D  26 80 0F 80       CR bit 7 := that bit
+
+;------------------------------------------------------------------------------
+;  PUTTFL - copy the 4 bytes at ES:BX (FCB CR..R2) into the entry's T area
+;  (GETTFL), via LDIR.
+;------------------------------------------------------------------------------
+PUTTFL:
+	MOV	DX,BX			;00A1  89 DA             DX = FCB.CR address
+	CALL	GETTFL#			;00A3  E8 00 00          BX = T area
+	XCHG	BX,DX			;00A6  87 DA             BX = source (FCB), DX = T area
+	MOV	AX,ES			;00A8  8C C0
+	MOV	BP,DS			;00AA  8C DD
+	MOV	CX,=4			;00AC  B9 04 00          4 bytes
+	CALL	LDIR#			;00AF  E8 00 00          FCB length -> T area
+	RET				;00B2  C3
+
+;------------------------------------------------------------------------------
+;  TMFFCN - T-function 45: SELFCB; FCB.S1 := 0; MAKFIL(user CH); if AL = 0
+;  clear the entry's 4-byte T area (length 0), else AL -> 0x4F[SI].
+;------------------------------------------------------------------------------
+TMFFCN::
+	CALL	FATTMF#
+	TEST	AL,AL
+	JNZ	__NFAT45
+	RET
+__NFAT45:
+	CALL	SELFCB#			;00B3  E8 00 00          select the caller's FCB
+	CALL	GETS1A#			;00B6  E8 00 00          FCB.S1
+	ES MOV	BYTE [BX],=0		;00B9  26 C6 07 00       S1 := 0
+	MOV	AL,0x54[SI]		;00BD  8A 44 54          AL = open mode
+	CALL	MAKFIL#			;00C0  E8 00 00          make the file
+	TEST	AL,AL			;00C3  84 C0
+	JNE	TMFERR			;00C5  75 0D
+	CALL	GETTFL#			;00C7  E8 00 00          BX = T area
+	MOV	CX,=4			;00CA  B9 04 00
+L00CD:
+	MOV	BYTE [BX],=0		;00CD  C6 07 00          clear the 4 length bytes
+	INC	BX			;00D0  43
+	LOOP	L00CD			;00D1  E2 FA
+	RET				;00D3  C3
+TMFERR:
+	MOV	0x4F[SI],AL		;00D4  88 44 4F
+	RET				;00D7  C3
+
+;------------------------------------------------------------------------------
+;  TLRFCN - T-function 46: SELFCB; RESFCB (restore FCB from the process's
+;  open entry; AL<>0 = error); GETLOK (8 bytes from the DMA record to
+;  LOKOFF/LOKLEN; ZF=1 if length 0 -> return); CKLCOM (conflicting lock by
+;  another process? AL<>0 -> error); MAKLOK (create the lock). AL -> 0x4F[SI]
+;  on error.
+;------------------------------------------------------------------------------
+TLRFCN::
+	CALL	FATTLR#
+	TEST	AL,AL
+	JNZ	__NFAT46
+	RET
+__NFAT46:
+	CALL	SELFCB#			;00D8  E8 00 00          select FCB
+	CALL	RESFCB#			;00DB  E8 00 00          restore FCB from the open entry
+	TEST	AL,AL			;00DE  84 C0
+	JNE	TLRERR			;00E0  75 0F
+	CALL	GETLOK			;00E2  E8 A1 00          load lock offset/length from DMA record
+	JE	TLRRET			;00E5  74 0D             zero length: nothing to do
+	CALL	CKLCOM#			;00E7  E8 00 00          conflicting lock of another process?
+	TEST	AL,AL			;00EA  84 C0
+	JNE	TLRERR			;00EC  75 03
+	CALL	MAKLOK#			;00EE  E8 00 00          no conflict: create the lock
+TLRERR:
+	MOV	0x4F[SI],AL		;00F1  88 44 4F
+TLRRET:
+	RET				;00F4  C3
+
+;------------------------------------------------------------------------------
+;  TFRFCN - T-function 47: SELFCB; RESFCB; GETLOK (zero length: return);
+;  FNDLOK in the entry's own lock list: AL = 0xFF (identical range) -> FRELEP
+;  (release the lock node BX) else AL := 0xFF as error result (0x4F[SI]).
+;------------------------------------------------------------------------------
+TFRFCN::
+	CALL	FATTFR#
+	TEST	AL,AL
+	JNZ	__NFAT47
+	RET
+__NFAT47:
+	CALL	SELFCB#			;00F5  E8 00 00          select FCB
+	CALL	RESFCB#			;00F8  E8 00 00          restore FCB
+	TEST	AL,AL			;00FB  84 C0
+	JNE	TFRERR			;00FD  75 11
+	CALL	GETLOK			;00FF  E8 84 00          load lock range
+	JE	TFRRET			;0102  74 0F
+	CALL	FNDLOK#			;0104  E8 00 00          find identical lock
+	INC	AL			;0107  FE C0             AL = -1 -> 0 if found
+	JNE	TFRNF			;0109  75 03
+	JMP	FRELEP#			;010B  E9 00 00          release the lock
+TFRNF:
+	MOV	AL,=0xFF		;010E  B0 FF             not found: error -1
+TFRERR:
+	MOV	0x4F[SI],AL		;0110  88 44 4F
+TFRRET:
+	RET				;0113  C3
+
+;------------------------------------------------------------------------------
+;  SFLFCN - T-function 48: SELFCB; RESFCB; SETTFL for the own entry, then
+;  FND1FP/FNDNXT over all other entries of the same file with SETTFL for each
+;  (the length is shared by all openers). Error AL -> 0x4F[SI].
+;  SETTFL (Code:0x0130): copy 4 bytes from the caller's DMA address
+;  (0x6A/0x6C[SI]) into the T area of the current entry (GETTFL, LDIR).
+;------------------------------------------------------------------------------
+SFLFCN::
+	CALL	FATSFL#
+	TEST	AL,AL
+	JNZ	__NFAT48
+	RET
+__NFAT48:
+	CALL	SELFCB#			;0114  E8 00 00          select FCB
+	CALL	RESFCB#			;0117  E8 00 00          restore FCB
+	TEST	AL,AL			;011A  84 C0
+	JNE	SFLERR			;011C  75 26
+	CALL	SETTFL			;011E  E8 0F 00          set length of own entry
+	CALL	FND1FP#			;0121  E8 00 00          first other entry of the file
+SFLLP:
+	TEST	AL,AL			;0124  84 C0
+	JE	SFLRET			;0126  74 1F
+	CALL	SETTFL			;0128  E8 05 00          set its length too
+	CALL	FNDNXT#			;012B  E8 00 00          next other entry
+	JMPS	SFLLP			;012E  EB F4
+SETTFL:
+	CALL	GETTFL#			;0130  E8 00 00          BX = T area of current entry
+	MOV	DX,BX			;0133  89 DA
+	MOV	BX,0x6A[SI]		;0135  8B 5C 6A          caller DMA offset
+	MOV	AX,0x6C[SI]		;0138  8B 44 6C          caller DMA segment
+	MOV	BP,DS			;013B  8C DD
+	MOV	CX,=4			;013D  B9 04 00
+	CALL	LDIR#			;0140  E8 00 00          Block move AX:BX -> BP:DX, CX bytes
+	RET				;0143  C3
+SFLERR:
+	MOV	0x4F[SI],AL		;0144  88 44 4F
+SFLRET:
+	RET				;0147  C3
+
+;------------------------------------------------------------------------------
+;  RFLFCN - T-function 49: SELFCB; RESFCB; copy the entry's 4-byte T area to
+;  the caller's DMA address (BP:DX = 0x6C:0x6A). Error AL -> 0x4F[SI].
+;------------------------------------------------------------------------------
+RFLFCN::
+	CALL	FATRFL#
+	TEST	AL,AL
+	JNZ	__NFAT49
+	RET
+__NFAT49:
+	CALL	SELFCB#			;0148  E8 00 00          select FCB
+	CALL	RESFCB#			;014B  E8 00 00          restore FCB
+	TEST	AL,AL			;014E  84 C0
+	JNE	RFLERR			;0150  75 12
+	MOV	DX,0x6A[SI]		;0152  8B 54 6A          caller DMA offset (destination)
+	MOV	BP,0x6C[SI]		;0155  8B 6C 6C          caller DMA segment
+	CALL	GETTFL#			;0158  E8 00 00          BX = T area (source)
+	MOV	AX,DS			;015B  8C D8             AX = DS = source segment
+	MOV	CX,=4			;015D  B9 04 00
+	CALL	LDIR#			;0160  E8 00 00          copy length to the caller
+	RET				;0163  C3
+RFLERR:
+	MOV	0x4F[SI],AL		;0164  88 44 4F
+	RET				;0167  C3
+
+;------------------------------------------------------------------------------
+;  CHKTFF - close hook (called by FILMGR CLSFIL after CLSEXT): AL := 0 and
+;  return if the open entry was not created by a T-function (GETTFF ZF=1);
+;  otherwise 0x8A[SI] |= 2, AL := (T area byte 0) & 0x7F (0x80 if zero)
+;  stored in 0x99[SI] (bytes used in the last record?), AL := 0xFF.
+;------------------------------------------------------------------------------
+CHKTFF::
+	CALL	GETTFF#			;0168  E8 00 00          entry created by a T-function?
+	MOV	AL,=0			;016B  B0 00             AL = 0
+	JE	CHKRET			;016D  74 16             no: nothing to do
+	OR	BYTE 0x8A[SI],=2	;016F  80 8C 8A 00 02    tell FILMGR a T length is in force
+	CALL	GETTFL#			;0174  E8 00 00          BX = T area
+	MOV	AL,[BX]			;0177  8A 07             low byte of the length
+	AND	AL,=0x7F		;0179  24 7F             bytes in last record (0 = full)
+	JNE	CHKSET			;017B  75 02
+	MOV	AL,=0x80		;017D  B0 80             full record = 0x80
+CHKSET:
+	MOV	0x99[SI],AL		;017F  88 84 99 00       save it
+	MOV	AL,=0xFF		;0183  B0 FF             AL = -1
+CHKRET:
+	RET				;0185  C3
+
+;------------------------------------------------------------------------------
+;  GETLOK - load a lock request: copy 8 bytes from the caller's DMA address
+;  (0x6A/0x6C[SI]) to LOKOFF (offset, 4 bytes) and LOKLEN (length, 4 bytes)
+;  in FILLOK; EXIT: ZF=1 if LOKLEN = 0.
+;------------------------------------------------------------------------------
+GETLOK:
+	MOV	BX,0x6A[SI]		;0186  8B 5C 6A          caller DMA offset
+	MOV	DX,&LOKOFF#		;0189  BA 00 00          destination LOKOFF (8 bytes: offset, length)
+	MOV	CX,=8			;018C  B9 08 00          8 bytes
+	MOV	AX,0x6C[SI]		;018F  8B 44 6C          caller DMA segment
+	MOV	BP,DS			;0192  8C DD
+	CALL	LDIR#			;0194  E8 00 00          Block move AX:BX -> BP:DX, CX bytes
+	MOV	AX,LOKLEN#		;0197  A1 00 00          LOKLEN low word
+	OR	AX,LOKLEN#+2		;019A  0B 06 02 00       | high word: ZF = 1 if length is 0
+	RET				;019E  C3
+
+	END

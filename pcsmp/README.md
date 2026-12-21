@@ -68,9 +68,18 @@ On a real PC (needs ≥ 16 MB RAM for 11 APs), press **F8** at `pxe01`'s PXE pro
   - Uses TurboDOS T-function 41 module `"FATDIR  "` so each AP console and the BSP have independent current directories per FAT drive.
   - Note: TurboDOS `CMDINT` treats `\` as a multi-command separator on command lines, so use `/` for multi-component paths (e.g. `CD O:/SUBDIR/DEEP`, `CD O:..`, `CD O:/`).
 
-## FAT12/FAT16 Filesystem Support (`FATMGR.A`)
+## FAT12/FAT16 Filesystem Support (`FATMGR.A` + `TPCSUP.A`)
 
-`FATMGR.A` hooks `FILMGR.A` on the BSP master so both the BSP and AP slaves can access FAT12/FAT16 MBR partitions (`O:` and `P:`) with Concurrent DOS semantics:
+`FATMGR.A` hooks `FILMGR.A` and `TPCSUP.A` (`T-44..T-49`) on the BSP master so both local AP slaves and remote `TPCRDR` DOS clients can access FAT12/FAT16 MBR partitions (`O:` and `P:`):
 - **User 0**: all FAT files belong to user `0` (searches with `?` match regardless of user; open/make/delete/rename require user `0`).
 - **Attributes**: FAT Read-Only (`0x01`) ↔ `F1'`, Hidden|System (`0x06`) ↔ `F2'`, Archive (`0x20`) ↔ `F3'`.
-- **128-byte CP/M records**: mapped directly to exact FAT byte sizes (`0x1A` `^Z` padded on partial final record reads; FAT file size extended on writes).
+- **128-byte CP/M records & byte-exact `TPCSUP`**: mapped directly to exact FAT byte sizes (`0x1A` `^Z` padded on partial final record reads; `T-44..T-49` `TOFFCN`/`TMFFCN`/`SFLFCN`/`RFLFCN` expose exact 32-bit byte lengths). Open-file handles store `0xFA71, WDIRCL, WDIRIX` in `FCB+16..21` so `FINDOF`/`REOPENF` stay consistent across `NMBSVC=11` server processes.
+- **Native DOS/directory operations (`T-41` `"FATDIR  "`)**:
+  - `BL=0`: `CHDIR` (per-node/console working directory cluster)
+  - `BL=1`: `GETCWD` (ASCIIZ path)
+  - `BL=2`: probe FAT drive (`AL=0` if FAT12/FAT16)
+  - `BL=3`: `MKDIR` (`DOMKD`)
+  - `BL=4`: `RMDIR` (`DORMD`)
+  - `BL=5`: `FINDFIRST`/`FINDNEXT` (`DOFIND`, stateless via `dir_cl` in `M_REC+22..23`)
+  - `BL=6`: `GETATTR`/`SETATTR` (`DOATTR`, raw FAT attributes + DOS time/date/size)
+  - `BL=7`: cross-directory `RENAME` (`DOMVRN`)
