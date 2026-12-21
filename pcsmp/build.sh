@@ -35,16 +35,16 @@ cp "$DIST86"/DSKTBLS.O "$WORK"/DSKTBL.O
 cp "$DIST86"/LSTTBLS.O "$WORK"/LSTTBL.O
 cp "$LAB/src86/DSPCHRID.A" "$LAB/src86/IDLEPC.A" "$LAB/tdfsd/turbodos/CKTUND.A" "$WORK"/
 cp "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$WORK"/
-"$LAB/tools/bin/reserial16.py" 18 "$WORK"/*.O > /dev/null
 
 cd "$WORK"
-for m in DSPCHRID IDLEPC CKTUND CKTSMPM DSKBIO CONVC NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP SMPMAIN SMPLIST SMPRESET TDFDISK; do
+for m in DSPCHRID IDLEPC CKTUND CKTSMPM DSKBIO FATMGR FILMGR CONVC NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP SMPMAIN SMPLIST SMPRESET TDFDISK CD; do
     out=$(emu TASM.CMD $m.A)
     echo "$out" | grep -q "No errors" || { echo "TASM FAILED on $m.A"; echo "$out" | grep -B2 -A1 "\^" | head -n 40; echo "$out" | tail -n 5; exit 1; }
     o=$(ls | grep -i "^${m}\.o$" | head -n 1)
     [ "$o" = "$m.O" ] || mv "$o" "$m.O"
 done
 echo "TASM: all modules assembled"
+"$LAB/tools/bin/reserial16.py" 18 "$WORK"/*.O > /dev/null
 
 for p in STDSLAVE STDMASTR; do
     tr -d '\r' < $p.PKG | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/' > pkg && mv pkg $p.PKG
@@ -60,7 +60,7 @@ for s in SMPMAIN OSSLAVES OSMASTRS; do
     [ -n "$sf" ] || { echo "TLINK FAILED on $s.SYS"; echo "$tout"; exit 1; }
     [ "$sf" = "$s.SYS" ] || mv "$sf" "$s.SYS"
 done
-for u in SMPLIST SMPRESET TDFDISK; do
+for u in SMPLIST SMPRESET TDFDISK CD; do
     echo "$u" > $u.GEN
     tout=$(emu TLINK.CMD $u.CMD)
     uc=$(ls | grep -i "^${u}\.cmd$" | head -n 1)

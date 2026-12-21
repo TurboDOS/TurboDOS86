@@ -2,18 +2,17 @@
 ;	DSKBIO.A - BIOS INT 13h disk driver for the PC SMP master.
 ;
 ;	Reads the MBR partition table of BIOS drives 0x80-0x83 and uses
-;	ONLY the partitions tagged for CP/M:
+;	ONLY the partitions tagged for CP/M or FAT12/FAT16:
 ;
-;	  0x2E  RomWBW hd1k (CP/M-80)     0x52  CP/M-80
-;	  0xD8  CP/M-86                   0xDB  CP/M / Concurrent CP/M-86
+;	  CP/M (units 0x00-0x0F, 8 MB slices):
+;	    0x2E  RomWBW hd1k (CP/M-80)     0x52  CP/M-80
+;	    0xD8  CP/M-86                   0xDB  CP/M / Concurrent CP/M-86
 ;
-;	Each such partition is cut into whole 8 MB slices (16384 sectors,
-;	RomWBW hd1k format); the slices of all CP/M partitions, in disk
-;	and table order, are numbered 0..15 and DSKAST drive byte d picks
-;	slice d. Every transfer is checked to lie inside its slice, so
-;	nothing outside a CP/M partition is ever read or written; the MBR
-;	itself is only read. With no CP/M partition the drives report
-;	"not ready".
+;	  FAT12/FAT16 (units 0x10-0x13, raw 512 B sectors, SECTRK = 256):
+;	    0x01  FAT12                     0x04  FAT16 < 32 MB
+;	    0x06  FAT16 >= 32 MB            0x0E  FAT16 LBA
+;
+;	Every transfer is checked to lie inside its slice or partition.
 ;
 ;	  512 B sectors, 16 sectors/track, 1024 tracks/slice, 4 KB blocks
 ;
@@ -24,14 +23,16 @@
 ;
 	MODULE	"DSKBIO"
 ;
-MAXSL	==	16			; slices kept
+MAXSL	==	16			; CP/M slices kept
+MAXFT	==	4			; FAT partitions kept (units 0x10..0x13)
 SLSIZ	==	16384			; sectors per slice
 ;
 	LOC	Data#
 ;
 STATE:	BYTE	0			; 0 = not probed, 1 = found, 2 = none
 BDRV:	BYTE	0			; BIOS drive of the current transfer
-NSLC:	WORD	0			; slices found
+NSLC:	WORD	0			; CP/M slices found
+NFAT:	WORD	0			; FAT partitions found
 OPCOD:	BYTE	0			; 0 = read, 1 = write
 TRIES:	BYTE	0
 XCNT:	WORD	0
@@ -50,6 +51,7 @@ DAPLO:	WORD	0
 DAPHI:	WORD	0
 	WORD	0,0
 SLTAB:	RES	MAXSL*6			; per slice: BIOS drive, 0, start LBA
+FATTAB:	RES	MAXFT*10		; per FAT: drive, 0, start(4), size(4)
 ;
 ;	DST for a RomWBW hd1k slice (as DSKVIO)
 ;
@@ -60,6 +62,16 @@ HDDST:	BYTE	5			; BLKSIZ (4 KB)
 	WORD	16			; SECTRK
 	WORD	1024			; MTRKDSK
 	WORD	2			; RESTRK
+;
+;	DST for FAT12/FAT16 partitions (raw 512B sectors, SECTRK = 256)
+;
+FATDST:	BYTE	5			; BLKSIZ (4 KB)
+	WORD	2044			; NMBLKS (placeholder; FATMGR uses BPB)
+	BYTE	8			; NMBDIR
+	BYTE	2			; SECSIZ (512 B)
+	WORD	256			; SECTRK
+	WORD	1024			; MTRKDSK
+	WORD	0			; RESTRK
 ;
 SECBUF:	RES	512			; MBR buffer
 DSTK:	RES	2048			; private stack for INT 13h
@@ -100,7 +112,11 @@ __D:	MOV	AL,[SI]
 	MOV	AL,[SI]
 	CMP	AL,=2
 	JNZ	__OK
-	MOV	WORD 14[SI],&HDDST
+	MOV	AX,&HDDST
+	CMP	BYTE 1[SI],=0x10
+	JB	__DST
+	MOV	AX,&FATDST
+__DST:	MOV	14[SI],AX
 __OK:	MOV	AL,=0xFF
 	RET
 __NR:	XOR	AL,AL
@@ -142,7 +158,14 @@ __C1:	CMP	STATE,=1
 	JNZ	__CN
 	XOR	AH,AH
 	MOV	AL,1[SI]
+	CMP	AL,=0x10
+	JAE	__CF
 	CMP	AX,NSLC
+	JAE	__CN
+	CLC
+	RET
+__CF:	SUB	AX,=0x10
+	CMP	AX,NFAT
 	JAE	__CN
 	CLC
 	RET
@@ -153,6 +176,7 @@ __CN:	STC
 ;
 PROBE:	MOV	STATE,=2
 	MOV	NSLC,=0
+	MOV	NFAT,=0
 	MOV	DL,=0x80
 __P1:	PUSH	DX
 	MOV	AH,=0x41		; EDD present?
@@ -182,15 +206,20 @@ __P1:	PUSH	DX
 	MOV	CH,=4
 __P2:	MOV	AL,4[BX]
 	CALL	ISCPM
-	JNZ	__P3
+	JNZ	__P2F
 	CALL	ADDPT
+	JMPS	__P3
+__P2F:	CALL	ISFAT
+	JNZ	__P3
+	CALL	ADDFAT
 __P3:	ADD	BX,=16
 	DEC	CH
 	JNZ	__P2
 __PN:	INC	DL
 	CMP	DL,=0x84
 	JB	__P1
-	CMP	NSLC,=0
+	MOV	AX,NSLC
+	OR	AX,NFAT
 	JZ	__PX
 	MOV	STATE,=1
 __PX:	RET
@@ -205,6 +234,39 @@ ISCPM:	CMP	AL,=0x2E		; RomWBW hd1k
 	JZ	__Y
 	CMP	AL,=0xDB		; CP/M, Concurrent CP/M-86
 __Y:	RET
+ISFAT:	CMP	AL,=0x01		; FAT12
+	JZ	__YF
+	CMP	AL,=0x04		; FAT16 < 32 MB
+	JZ	__YF
+	CMP	AL,=0x06		; FAT16 >= 32 MB
+	JZ	__YF
+	CMP	AL,=0x0E		; FAT16 LBA
+__YF:	RET
+;
+;	ADDFAT - add a FAT12/FAT16 partition entry BX (drive BDRV)
+;
+ADDFAT:	MOV	SI,NFAT
+	CMP	SI,=MAXFT
+	JAE	__FX
+	INC	NFAT
+	MOV	DI,SI			; SI = FATTAB + n * 10
+	SHL	SI,=1
+	SHL	SI,=1
+	ADD	SI,DI
+	SHL	SI,=1
+	ADD	SI,&FATTAB
+	MOV	AL,BDRV
+	MOV	[SI],AL
+	MOV	BYTE 1[SI],=0
+	MOV	AX,8[BX]		; start LBA
+	MOV	2[SI],AX
+	MOV	AX,10[BX]
+	MOV	4[SI],AX
+	MOV	AX,12[BX]		; sector count
+	MOV	6[SI],AX
+	MOV	AX,14[BX]
+	MOV	8[SI],AX
+__FX:	RET
 ;
 ;	ADDPT - add the whole slices of MBR entry BX (drive BDRV)
 ;
@@ -248,6 +310,8 @@ __AX:	POP	DX
 ;
 DORW:	MOV	AL,[SI]
 	MOV	OPCOD,AL
+	CMP	BYTE 1[SI],=0x10
+	JAE	DORWF
 	MOV	AX,2[SI]		; offset in slice = track * 16 + sector
 	MOV	CX,=16
 	MUL	CX
@@ -273,7 +337,46 @@ __IN:	MOV	BL,1[SI]		; BX = SLTAB + slice * 6
 	XOR	DX,DX
 	ADD	AX,2[BX]		; + slice start
 	ADC	DX,4[BX]
-	MOV	LBALO,AX
+	JMPS	DORGOB
+;
+;	DORWF - FAT partition read/write (offset = track*256 + sector)
+;
+DORWF:	MOV	AX,2[SI]		; DX:AX = track * 256
+	XOR	DX,DX
+	MOV	DL,AH
+	MOV	AH,AL
+	XOR	AL,AL
+	ADD	AX,4[SI]		; + sector
+	ADC	DX,=0
+	MOV	BL,1[SI]
+	SUB	BL,=0x10
+	XOR	BH,BH
+	MOV	DI,BX
+	SHL	BX,=1
+	SHL	BX,=1
+	ADD	BX,DI
+	SHL	BX,=1
+	ADD	BX,&FATTAB		; BX = FATTAB + idx * 10
+	PUSH	AX
+	PUSH	DX
+	ADD	AX,6[SI]		; end = offset + count
+	ADC	DX,=0
+	JC	__FBAD
+	CMP	DX,8[BX]		; end <= partition size?
+	JA	__FBAD
+	JB	__FOK
+	CMP	AX,6[BX]
+	JBE	__FOK
+__FBAD:	ADD	SP,=4
+	STC
+	RET
+__FOK:	POP	DX
+	POP	AX
+	MOV	CL,[BX]
+	MOV	BDRV,CL
+	ADD	AX,2[BX]		; + partition start
+	ADC	DX,4[BX]
+DORGOB:	MOV	LBALO,AX
 	MOV	LBAHI,DX
 	MOV	CX,6[SI]
 	MOV	DI,10[SI]

@@ -5,7 +5,7 @@ Runs TurboDOS 86 1.43 across all cores of a real x86 PC booted over PXE (`bootsm
 - **BSP (CPU 0)** runs `OSMASTRS.SYS` (TurboDOS master, `~396 KB` RAM):
   - **Circuit 01 (`CKTDRA`)**: `CKTUND` — PXE UNDI link to `tdfsd` (drives `A:`–`J:`).
   - **Circuit 02 (`CKTDRB`)**: `CKTSMPM` — shared-memory SPSC rings to AP `1..11`.
-  - **Local disk (`DSKDRA`)**: `DSKBIO` — BIOS `INT 13h` EDD driver for CP/M partitions (`0x2E`, `0xD8`, `0x52`, `0xDB`), exposing 8 MB slices as `K:`–`N:`.
+  - **Local disk (`DSKDRA`)**: `DSKBIO` — BIOS `INT 13h` EDD driver for CP/M partitions (`0x2E`, `0xD8`, `0x52`, `0xDB`), exposing 8 MB slices as `K:`–`N:`, plus FAT12/FAT16 partitions (`0x01`, `0x04`, `0x06`, `0x0E`) as `O:`–`P:` via `FATMGR`.
   - **Virtual consoles (`CONDRA`)**: `CONVC` — VGA text mode + ANSI emulation with 12 consoles switched by `Alt-F1`..`Alt-F11` (AP `1..11`) and `Alt-F12` (BSP master), plus a row-25 status bar (`*` marks consoles with new output).
   - **Server processes**: `NMBSVC = 11` (one per AP slave).
 - **APs (CPU `1..N`, capped at 11)** run `OSSLAVEP.SYS` → `OSSLAVES.SYS` in **Virtual 8086 mode (`VM=1`, `IOPL=3`, `CR4.VME=1`)** with per-CPU paging (`CR3`), blocked TSS IOPB (`0xFF`), `CONSMP` IPC console rings, and **`~958 KB` private RAM** each.
@@ -24,7 +24,7 @@ Outputs:
   - `+0x2000`: `OSSLAVES.SYS` (≤ 24 KB, copied to `0x001E8000` and each AP slice `+0x0500`)
   - `+0x8000`: `OSMASTRS.SYS` (≤ 60 KB, moved to `0050:0000` for the BSP)
 - `images/bootsmp.0` — PXE NBP (`tdfsd/boot/bootser.asm -DUNDI -DSUFX="'P'"`)
-- `drives/A/PCSLIST.CMD`, `PCSRESET.CMD`, `TDFDISK.CMD`
+- `drives/A/PCSLIST.CMD`, `PCSRESET.CMD`, `TDFDISK.CMD`, `CD.CMD`
 
 On a real PC (needs ≥ 16 MB RAM for 11 APs), press **F8** at `pxe01`'s PXE prompt and choose **"TurboDOS 86 SMP: master + one slave per CPU (Alt-F1..F11, Alt-F12)"**.
 
@@ -64,3 +64,13 @@ On a real PC (needs ≥ 16 MB RAM for 11 APs), press **F8** at `pxe01`'s PXE pro
 - **`TDFDISK.CMD`** (runs on BSP `Alt-F12` only): interactive MBR partitioning utility for BIOS drives `0x80`–`0x83`.
   - Directly manages CP/M partitions (`0x2E` RomWBW hd1k, `0xD8` CP/M-86, `0x52` CP/M-80, `0xDB` CP/M / CCP/M-86) in 2048-sector-aligned whole 8 MB slices (up to 16 slices per partition).
   - Also allows creating (`5) Hex`), retyping (`T`), and deleting (`D`) non-CP/M partitions with explicit warnings; `C)lear` (directory wipe with `0xE5`) is restricted to CP/M partitions. Refuses GPT (`0xEE`) disks.
+- **`CD.CMD`** (runs on BSP or any AP): changes or displays the per-console/node working directory on FAT12/FAT16 drives (`O:`–`P:`).
+  - Uses TurboDOS T-function 41 module `"FATDIR  "` so each AP console and the BSP have independent current directories per FAT drive.
+  - Note: TurboDOS `CMDINT` treats `\` as a multi-command separator on command lines, so use `/` for multi-component paths (e.g. `CD O:/SUBDIR/DEEP`, `CD O:..`, `CD O:/`).
+
+## FAT12/FAT16 Filesystem Support (`FATMGR.A`)
+
+`FATMGR.A` hooks `FILMGR.A` on the BSP master so both the BSP and AP slaves can access FAT12/FAT16 MBR partitions (`O:` and `P:`) with Concurrent DOS semantics:
+- **User 0**: all FAT files belong to user `0` (searches with `?` match regardless of user; open/make/delete/rename require user `0`).
+- **Attributes**: FAT Read-Only (`0x01`) ↔ `F1'`, Hidden|System (`0x06`) ↔ `F2'`, Archive (`0x20`) ↔ `F3'`.
+- **128-byte CP/M records**: mapped directly to exact FAT byte sizes (`0x1A` `^Z` padded on partial final record reads; FAT file size extended on writes).
