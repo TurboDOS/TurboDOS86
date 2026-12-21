@@ -27,20 +27,21 @@ emu() { EMU2_CPM_LIST=- script -qec "$EMU $*" /dev/null < /dev/null | tr -d '\r'
 cp "$DIST86"/*.O "$DIST86"/TASM.CMD "$DIST86"/TLINK.CMD "$DIST86"/PACKAGE.CMD "$PKGSLV" "$PKGMST" "$WORK"/
 cp "$DIST86"/DSKTBLS.O "$WORK"/DSKTBL.O
 cp "$DIST86"/LSTTBLS.O "$WORK"/LSTTBL.O
-for f in DSPCHRID.A IDLEPC.A CONPC.A NITPC.A CKTVIO.A; do
+for f in DSPCHRID.A IDLEPC.A CONPC.A NITPC.A CKTVIO.A NETREQ.A; do
     if [ -f "$SMP/$f" ]; then cp "$SMP/$f" "$WORK/"
+    elif [ -f "$REPO/$f" ]; then cp "$REPO/$f" "$WORK/"
+    elif [ -f "$HOME/src/TurboDOS86/$f" ]; then cp "$HOME/src/TurboDOS86/$f" "$WORK/"
     elif [ -f "$LAB/src86/$f" ]; then cp "$LAB/src86/$f" "$WORK/"
     elif [ -f "$LAB/tdfsd/turbodos/$f" ]; then cp "$LAB/tdfsd/turbodos/$f" "$WORK/"
     else echo "Missing required source: $f" >&2; exit 1
     fi
 done
 cp "$SMP"/*.A "$SMP"/*.GEN "$SMP"/*.PAR "$WORK"/
-python3 "$RESERIAL" 18 "$WORK"/*.O > /dev/null
 
 cd "$WORK"
 
 # Assemble all TurboDOS 86 modules with TASM.CMD
-for m in DSPCHRID IDLEPC CONPC CONBSM CONSMP NITPC NITSMM CKTVIO DSKVIO VSERSMP MSTSMP NITSMP CKTSMP MSTSMM CKTSMPM BOOTSEC SMPMAIN SMPLIST SMPRESET; do
+for m in DSPCHRID IDLEPC CONPC CONBSM CONSMP NITPC NITSMM CKTVIO NETREQ DSKVIO VSERSMP MSTSMP NITSMP CKTSMP MSTSMM CKTSMPM BOOTSEC SMPMAIN SMPLIST SMPRESET; do
     echo "=== TASM $m.A ==="
     out=$(emu TASM.CMD $m.A)
     echo "$out" | grep -E "End of|error|\^" || true
@@ -48,6 +49,7 @@ for m in DSPCHRID IDLEPC CONPC CONBSM CONSMP NITPC NITSMM CKTVIO DSKVIO VSERSMP 
     o=$(ls | grep -i "^${m}\.o$" | head -n 1)
     [ "$o" = "$m.O" ] || mv "$o" "$m.O"
 done
+python3 "$RESERIAL" 18 "$WORK"/*.O > /dev/null
 
 # Package STDSLAVE and STDMASTR with DSPCHRID replacing DSPCHR
 for p in STDSLAVE STDMASTR; do
