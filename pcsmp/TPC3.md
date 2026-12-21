@@ -2,22 +2,25 @@
 
 `TPC3.CMD` is a clean-room MS-DOS 3.30 (`INT 21h AH=30h` → `3.30`) emulator and `.COM` / `MZ` `.EXE` program loader for TurboDOS 86 (`pcsmp`), replacing the legacy PC-DOS 1.10-only `TPC2.CMD`.
 
-It consists of two TurboDOS `TASM.CMD` modules linked via `TLINK.CMD`:
-- [`TPC3.A`](TPC3.A) — transient arena & MCB manager, `.COM`/`MZ` `.EXE` loader, interrupt vector hooking, and `INT 20h`/`21h`/`2Fh` dispatch
-- [`TPC3FS.A`](TPC3FS.A) — DOS 2.x/3.x handle table, path/directory/file/find/rename/attribute layer backed by `FATDIR` (`T-41`) and `TPCSUP` (`T-44`/`T-48`)
+It consists of three TurboDOS `TASM.CMD` modules linked via `TLINK.CMD`:
+- [`TPC3.A`](TPC3.A) — transient arena & MCB manager, `.COM`/`MZ` `.EXE` loader, `INT 21h AH=4Bh` EXEC, interrupt vector hooking, and `INT 20h`/`21h`/`2Fh` dispatch
+- [`TPC3FS.A`](TPC3FS.A) — DOS 2.x/3.x handle table, path/directory/file/find/rename/attribute layer backed by `FATDIR` (`T-41`) and `TPCSUP` (`T-44`/`T-48`), with automatic fallback for stock TurboDOS 86 1.43
+- [`TPC3SH.A`](TPC3SH.A) — `COMMAND.COM`-like interactive shell, environment/PROMPT/PATH, internal commands, I/O redirection (`<`, `>`, `>>`), `.BAT` batch processor, and stock 1.43 detection/warning
 
 ---
 
 ## Command Summary
 
 ```text
-TPC3 <prog> [args]      Load and run a DOS .COM or .EXE program, then exit to TurboDOS
-TPC3                    Start interactive DOS shell (']' prompt; type EXIT to quit)
+TPC3 <cmd> [args]       Run an internal command, .COM/.EXE program, or .BAT file, then exit
+TPC3                    Start interactive COMMAND.COM-style shell (A:\> prompt; EXIT to quit)
 ```
 
-- Searches `<prog>`, `<prog>.COM`, then `<prog>.EXE` in the current drive/directory.
+- Searches the current directory and `PATH` for `.COM`, `.EXE`, then `.BAT` (or exact filename if an extension is given).
+- Internal commands: `DIR [/W] [/P]`, `TYPE`, `COPY`, `DEL`/`ERASE`, `REN`/`RENAME`, `CD`/`CHDIR`, `MD`/`MKDIR`, `RD`/`RMDIR`, `CLS`, `VER`, `VOL`, `DATE`, `TIME`, `MEM`, `ECHO [ON|OFF|text]`, `REM`, `PAUSE`, `SET [VAR=VAL]`, `PATH`, `PROMPT` (`$P $G $L $B $N $D $T $V $_ $$`), `EXIT`, `HELP`/`?`, and drive switching (`A:`, `E:`, `F:`, ...).
+- Supports `<`, `>`, and `>>` I/O redirection, `%VAR%` expansion, and `.BAT` scripts (`@`, `%0`–`%9`, `:label`, `GOTO`, `IF [NOT] EXIST`, `IF [NOT] ERRORLEVEL`).
 - Forward slashes (`/`) in paths are normalized to backslashes (`\`) so paths can be passed safely from the TurboDOS `0A}` prompt (where `\` is a command separator).
-- Runs on both the BSP master (`Alt-F12`) and any AP V86 slave (`Alt-F1`..`Alt-F11`).
+- Runs on `pcsmp` (BSP `Alt-F12` and APs `Alt-F1`..`Alt-F11`) as well as **stock TurboDOS 86 1.43** (prints `Warning: stock TurboDOS 86 (no TPCSUP); 128B records, no subdirs/locks` and falls back to 128-byte `C-35` file sizes).
 
 ---
 
@@ -26,9 +29,9 @@ TPC3                    Start interactive DOS shell (']' prompt; type EXIT to qu
 ### 1. Memory & MCB Arena
 1. On startup, `TPC3.CMD` calls TurboDOS `C-53` (`MC_MAX`) to allocate the largest contiguous transient memory block (up to `0xA000` paragraphs / 640 KB; minimum `0x0800` paragraphs / 32 KB), and frees it on exit via `C-57` (`MC_FREE`).
 2. Before launching a program, `RUNCMD` builds standard DOS Memory Control Blocks (`'M'` / `'Z'`) inside the arena:
-   - `ARENA+0`: `'M'` MCB owning `ENVSEG` (16 paragraphs / 256 bytes, initialized with `PATH=A:\;O:\` and `COMSPEC=A:\TPC3.CMD`).
-   - `ARENA+17`: `'Z'` MCB owning `PSPSEG` (`ARENAL - 18` paragraphs).
-3. `INT 21h AH=48h` (allocate), `49h` (free), and `4Ah` (resize) walk, split, and coalesce these MCBs directly.
+   - `ARENA+0`: `'M'` MCB owning `ENVSEG` (32 paragraphs / 512 bytes, copied from the shell's persistent `ENVBUF`, initialized with `COMSPEC=A:\TPC3.CMD`, `PATH=A:\;O:\`, `PROMPT=$P$G`).
+   - `ARENA+33`: `'Z'` MCB owning `PSPSEG` (`ARENAL - 34` paragraphs).
+3. `INT 21h AH=48h` (allocate), `49h` (free + coalesce), and `4Ah` (resize) walk, split, and coalesce these MCBs directly, allowing child processes via `INT 21h AH=4Bh` (`EXEC`) once the parent shrinks its MCB.
 4. `PSPSEG` is initialized with `INT 20h` (`+00h`), memory-top segment (`+02h`), CP/M `CALL FAR` stub (`+05h`), `ENVSEG` (`+2Ch`), `INT 21h; RETF` (`+50h`), command tail (`+80h`), and default DTA (`PSPSEG:0080`).
 
 ### 2. `.COM` and `MZ` `.EXE` Loader
@@ -51,7 +54,7 @@ TPC3                    Start interactive DOS shell (']' prompt; type EXIT to qu
 
 | Group | Functions |
 |---|---|
-| Process / Exit | `00h`, `31h` (TSR exits cleanly), `4Ch`, `4Dh` (exit code) |
+| Process / Exit | `00h`, `31h` (TSR exits cleanly), `4Bh` (`EXEC`, `AL=0`), `4Ch`, `4Dh` (exit code) |
 | Console / Char I/O | `01h`, `02h`, `06h`, `07h`, `08h`, `09h`, `0Ah`, `0Bh`, `0Ch` |
 | System / Vectors / PSP | `25h`, `30h` (`3.30`), `33h`, `35h`, `50h`, `51h`, `54h`, `62h` |
 | Date / Time / Disk | `0Dh`, `0Eh`, `19h`, `2Ah`–`2Dh`, `36h` |
@@ -88,6 +91,12 @@ TPC3                    Start interactive DOS shell (']' prompt; type EXIT to qu
    - `\'` inside character literals escapes the quote; use `=0x5C` for backslash.
    - `TLINK.CMD` writes lowercase `tpc3.cmd`; `pcsmp/build.sh` renames it to `TPC3.CMD`.
 
+8. **Stock TurboDOS 86 1.43 unimplemented T-functions return `AL=0`.**
+   In `OSNTRY.A`, an unlinked optional T-function (such as `TPCSUP` `T-44` or `USRSUP` `T-41`) leaves `AX=0` rather than returning `0xFF`. `TPC3FS.A`'s `GETLEN` therefore pre-fills `FCB+32..35` with `0xFFFFFFFF` before calling `T-44` (`BL=0xFF`) and falls back to `C-35` if unchanged, while `TPC3SH.A`'s `SHINIT` probes `T-44` against a non-existent FCB (`$$$TPC3$$$$`): `TPCSUP` returns `AL=0xFF`, whereas stock 1.43 returns `AL=0` and triggers the compatibility warning.
+
+9. **Always load full 16-bit `CX` before `LOOP` instructions.**
+   In `SLOTREAD`/`SLWRITE`, setting only `MOV CL,=7` before `LOOP __SHR` when `CH` held the upper byte of a `>= 256`-byte read/write count shifted `DX:AX` right `CH*256 + 7` times, resetting the record number to `0` on every large I/O. Use `MOV CX,=7`.
+
 ---
 
 ## Building & Verification
@@ -96,8 +105,11 @@ TPC3                    Start interactive DOS shell (']' prompt; type EXIT to qu
 ./lab build pcsmp
 ```
 
-Builds `TPC3.CMD` (`11,008` bytes) and stages it to `drives/A/TPC3.CMD` (`user.turbodos.attr = 0x10`).
+Builds `TPC3.CMD` (`~19 KB`) and stages it to `drives/A/TPC3.CMD` (`user.turbodos.attr = 0x10`).
 
-Verified under QEMU on both BSP (`Alt-F12`) and AP1 (`Alt-F1`):
-- `.COM` + DOS 3.30 + FAT16 (`DOSTEST.COM`): `VER:OK MCB:OK DIR:OK IO:OK ALL_PASS` (`30h`, `48h`/`49h`/`4Ah`, `39h`–`42h`, `47h`, `4Eh`, `56h`), plus interactive `]` → `EXIT` back to `0A}`.
-- `MZ` `.EXE` relocation (`EXETEST.EXE`): `1172:1172 EXE_RELOC:OK` on BSP and `4D7A:4D7A EXE_RELOC:OK` on AP1.
+Verified under QEMU on `pcsmp` (`Alt-F1` / `Alt-F12`):
+- **DOS apps & compilers**:
+  - **A86 v4.02** (`A86.COM`): assembled `HELLO.8` → `HELLO.COM` + `HELLO.SYM` and ran `HELLO.COM` (`Hello from A86 under TPC3!`).
+  - **DeSmet Personal C Compiler v1.2c** (`PCC.EXE` → `PC2.EXE` → `PCCA.EXE` → `PCCL.EXE`): compiled `HELLO.C` → `HELLO.O` (95 B), linked against `PCCS.S` → `HELLO.EXE` (1,536 B), and ran `HELLO.EXE` (`Hello from DeSmet PCC under TPC3!`).
+- **Shell & batch**: `$P$G` prompt, `VER`, `MEM`, `DIR /W`, drive switch (`F:`), `TEST.BAT` (`@ECHO OFF`, `%1`, `IF EXIST`, `>` redirection, `TYPE`, `DEL`, `GOTO`).
+- **Core DOS 3.30 / FAT16 / `MZ` relocations**: `DOSTEST.COM` (`VER:OK MCB:OK DIR:OK IO:OK ALL_PASS`) and `EXETEST.EXE` (`EXE_RELOC:OK`) on both BSP and AP1.

@@ -1,0 +1,2105 @@
+;==============================================================================
+;  TPC3SH.A - COMMAND.COM-compatible Shell for TPC3.CMD
+;
+;  Provides:
+;    - Customizable PROMPT ($P$G default, $P $G $L $B $N $D $T $V $_ $$)
+;    - Persistent environment (SET, PATH, PROMPT, %VAR% expansion)
+;    - Drive switching (A:, E:, ...) and PATH search (.COM, .EXE, .BAT)
+;    - Internal commands: DIR (/W /P), TYPE, COPY, DEL/ERASE, REN/RENAME,
+;      CD/CHDIR, MD/MKDIR, RD/RMDIR, CLS, VER, VOL, DATE, TIME, MEM,
+;      ECHO, REM, PAUSE, SET, PATH, PROMPT, EXIT, HELP/?
+;    - I/O redirection (<, >, >>) via DOS handles 0 and 1
+;    - Batch file (.BAT) execution (@, ECHO, REM, PAUSE, GOTO, IF, %0-%9)
+;    - Stock TurboDOS 86 1.43 detection & compatibility warning
+;==============================================================================
+	MODULE	"TPC3SH"
+
+	LOC	Data#
+
+ENVMAX	==	512
+ENVBUF::RES	ENVMAX
+DEFENV0:BYTE	"COMSPEC=A:",0x5C,"TPC3.CMD",0
+	BYTE	"PATH=A:",0x5C,";O:",0x5C,0
+	BYTE	"PROMPT=$P$G",0,0
+DEFEND:
+
+STK143:	BYTE	0			; 1 if stock TurboDOS 1.43 (no TPCSUP)
+SHEXIT:	BYTE	0
+BATECH:	BYTE	1			; batch echo flag
+REDIR0:	WORD	0xFFFF			; saved STDIN handle if < redirected
+REDIR1:	WORD	0xFFFF			; saved STDOUT handle if > redirected
+
+; Buffers
+SHBUF:	RES	160			; expanded command line
+SHARG:	RES	160			; unquoted/stripped command line
+REDFIL:	RES	80
+DTA:	RES	48			; 43-byte FindFirst/FindNext DTA
+WRK1:	RES	128
+WRK2:	RES	128
+WRK3:	RES	128
+CPBUF:	RES	512
+SHVNM:	RES	40
+SHDIRB:	RES	80
+
+; DIR state
+DIRWID:	BYTE	0
+DIRPAG:	BYTE	0
+DIRLN:	BYTE	0
+DIRCOL:	BYTE	0
+DIRCNT:	WORD	0
+DIRTOT:	WORD	0,0			; 32-bit total bytes
+DIRDRV:	BYTE	0
+
+; Batch state
+INBAT:	BYTE	0
+BATHND:	WORD	0xFFFF
+BATLN:	RES	160
+BATARGS:WORD	0,0,0,0,0,0,0,0,0,0	; pointers to %0..%9 in BATARG
+BATARG:	RES	128
+IFNOT:	BYTE	0
+ARGS_PTR:WORD	0
+STRECHO:BYTE	"ECHO",0
+STR_ON:	BYTE	"ON",0
+STR_OFF:BYTE	"OFF",0
+STR_GOTO:BYTE	"GOTO",0
+STR_IF:	BYTE	"IF",0
+STR_NOT:BYTE	"NOT",0
+STR_EXS:BYTE	"EXIST",0
+STR_ERR:BYTE	"ERRORLEVEL",0
+
+; Strings
+MSG143:	BYTE	"Warning: stock TurboDOS 86 (no TPCSUP); 128B records, no subdirs/locks",13,10,"$"
+MSGVER:	BYTE	"MS-DOS Version 3.30 (TPC3 on TurboDOS 86)",13,10,"$"
+MSGCLS:	BYTE	27,"[2J",27,"[H$"
+MSGPAU:	BYTE	"Strike a key when ready . . .",13,10,"$"
+MSGBDR:	BYTE	"Invalid drive specification",13,10,"$"
+MSGNOP:	BYTE	"No Path",13,10,"$"
+MSGVOL1:BYTE	" Volume in drive $"
+MSGVOL2:BYTE	" has no label",13,10,"$"
+MSGDIR1:BYTE	" Directory of $"
+MSGDIRF:BYTE	" File(s)$"
+MSGDNF:	BYTE	"File not found",13,10,"$"
+MSGERR:	BYTE	"Error executing command",13,10,"$"
+MSGCPY:	BYTE	" File(s) copied",13,10,"$"
+MSGMOR:	BYTE	"Press any key to continue . . .$"
+MSGMEM1:BYTE	"Memory Type        Total       Used       Free",13,10
+	BYTE	"----------------  --------   --------   --------",13,10
+	BYTE	"Conventional      $"
+MSGMEM2:BYTE	"Largest executable block: $"
+MSGBYT:	BYTE	" bytes",13,10,"$"
+MSGFRE:	BYTE	" bytes free",13,10,"$"
+MSGKB:	BYTE	"K",13,10,"$"
+MSGDAT:	BYTE	"Current date is $"
+MSGTIM:	BYTE	"Current time is $"
+MSGCOL:	BYTE	":$"
+MSGCRLF:BYTE	13,10,"$"
+MSGSPC:	BYTE	" $"
+MSGDOTD:BYTE	" <DIR>    $"
+MSGDEF:	BYTE	"$P$G",0
+MSGPRM:	BYTE	"PROMPT",0
+MSGPTH:	BYTE	"PATH",0
+MSGALL:	BYTE	"*.*",0
+MSGBAT:	BYTE	".BAT",0
+MSGCOM:	BYTE	".COM",0
+MSGEXE:	BYTE	".EXE",0
+PRBFCB:	BYTE	"$$$TPC3$$$$"
+
+MSGHELP:BYTE	"Internal commands:",13,10
+	BYTE	"  DIR [/W][/P]  TYPE      COPY      DEL/ERASE REN/RENAME",13,10
+	BYTE	"  CD/CHDIR      MD/MKDIR  RD/RMDIR  CLS       VER",13,10
+	BYTE	"  VOL           DATE      TIME      MEM       ECHO",13,10
+	BYTE	"  REM           PAUSE     SET       PATH      PROMPT",13,10
+	BYTE	"  EXIT          HELP/?    <drv>:    <, >, >>  .BAT files",13,10,"$"
+
+; Command table: 0-terminated name, word handler
+CMDTAB:
+	BYTE	"EXIT",0
+	WORD	&C_EXIT
+	BYTE	"CLS",0
+	WORD	&C_CLS
+	BYTE	"VER",0
+	WORD	&C_VER
+	BYTE	"VOL",0
+	WORD	&C_VOL
+	BYTE	"DATE",0
+	WORD	&C_DATE
+	BYTE	"TIME",0
+	WORD	&C_TIME
+	BYTE	"ECHO",0
+	WORD	&C_ECHO
+	BYTE	"REM",0
+	WORD	&C_REM
+	BYTE	"PAUSE",0
+	WORD	&C_PAUSE
+	BYTE	"SET",0
+	WORD	&C_SET
+	BYTE	"PATH",0
+	WORD	&C_PATH
+	BYTE	"PROMPT",0
+	WORD	&C_PROMPT
+	BYTE	"CD",0
+	WORD	&C_CD
+	BYTE	"CHDIR",0
+	WORD	&C_CD
+	BYTE	"MD",0
+	WORD	&C_MD
+	BYTE	"MKDIR",0
+	WORD	&C_MD
+	BYTE	"RD",0
+	WORD	&C_RD
+	BYTE	"RMDIR",0
+	WORD	&C_RD
+	BYTE	"DIR",0
+	WORD	&C_DIR
+	BYTE	"TYPE",0
+	WORD	&C_TYPE
+	BYTE	"COPY",0
+	WORD	&C_COPY
+	BYTE	"DEL",0
+	WORD	&C_DEL
+	BYTE	"ERASE",0
+	WORD	&C_DEL
+	BYTE	"REN",0
+	WORD	&C_REN
+	BYTE	"RENAME",0
+	WORD	&C_REN
+	BYTE	"MEM",0
+	WORD	&C_MEM
+	BYTE	"HELP",0
+	WORD	&C_HELP
+	BYTE	"?",0
+	WORD	&C_HELP
+	BYTE	0
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  SHINIT - Initialize environment and probe TPCSUP (stock 1.43 check)
+;------------------------------------------------------------------------------
+SHINIT::
+	PUSH	DS
+	POP	ES
+	MOV	DI,&ENVBUF
+	XOR	AL,AL
+	MOV	CX,=ENVMAX
+	CLD
+	REP	STOS	BYTE
+	MOV	SI,&DEFENV0
+	MOV	DI,&ENVBUF
+	MOV	CX,=DEFEND-DEFENV0
+	REP	MOVS	BYTE
+
+	; Probe T-44 (TPCSUP) with non-existent FCB "$$$TPC3$.$$$":
+	;   TPCSUP present -> OPNFIL fails with AL=0xFF (non-zero)
+	;   Stock 1.43 (no TPCSUP) -> OSNTRY returns AL=0 without touching FCB
+	MOV	STK143,=0
+	MOV	DI,&WRK1
+	XOR	AL,AL
+	MOV	CX,=36
+	REP	STOS	BYTE
+	MOV	SI,&PRBFCB
+	MOV	DI,&WRK1+1
+	MOV	CX,=11
+	REP	MOVS	BYTE
+	MOV	DX,&WRK1
+	MOV	CL,=44
+	MOV	BL,=0xFF
+	XOR	CH,CH
+	INT	0xDF
+	TEST	AL,AL
+	JNZ	__OK
+	MOV	STK143,=1
+__OK:	RET
+
+SHWARN::
+	CMP	STK143,=0
+	JZ	__W0
+	MOV	DX,&MSG143
+	MOV	CL,=9
+	INT	0xE0
+__W0:	RET
+
+;------------------------------------------------------------------------------
+;  SHLOOP - Interactive COMMAND.COM loop
+;------------------------------------------------------------------------------
+SHLOOP::
+	MOV	SHEXIT,=0
+	MOV	DX,&BANNER#
+	MOV	CL,=9
+	INT	0xE0
+	CMP	STK143,=0
+	JZ	__LP
+	MOV	DX,&MSG143
+	MOV	CL,=9
+	INT	0xE0
+__LP:	CMP	SHEXIT,=0
+	JNZ	__DN
+	CALL	SHPROMPT
+	MOV	BYTE KBDLIN#,=125
+	MOV	BYTE KBDLIN#+1,=0
+	MOV	DX,&KBDLIN#
+	MOV	CL,=10
+	INT	0xE0
+	MOV	DL,=10
+	MOV	CL,=2
+	INT	0xE0
+	MOV	BL,KBDLIN#+1
+	XOR	BH,BH
+	MOV	BYTE KBDLIN#+2[BX],=0
+	MOV	SI,&KBDLIN#+2
+	CALL	SHLINE
+	JMPS	__LP
+__DN:	RET
+
+;------------------------------------------------------------------------------
+;  Print helpers via DOS INT 21h (respects > and >> redirection!)
+;------------------------------------------------------------------------------
+PRCH:	; AL = char
+	PUSH	AX
+	PUSH	DX
+	MOV	DL,AL
+	MOV	AH,=0x02
+	INT	0x21
+	POP	DX
+	POP	AX
+	RET
+
+PRSTR:	; DS:DX = '$'-terminated string
+	PUSH	AX
+	MOV	AH,=0x09
+	INT	0x21
+	POP	AX
+	RET
+
+PRSZ:	; DS:SI = NUL-terminated string
+	PUSH	AX
+	PUSH	SI
+__L:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__D
+	CALL	PRCH
+	JMPS	__L
+__D:	POP	SI
+	POP	AX
+	RET
+
+PRCRLF:	PUSH	DX
+	MOV	DX,&MSGCRLF
+	CALL	PRSTR
+	POP	DX
+	RET
+
+; Print unsigned 16-bit AX in decimal
+PRDEC16:
+	XOR	DX,DX
+; Print unsigned 32-bit DX:AX in decimal
+PRDEC32:
+	PUSH	BX
+	PUSH	CX
+	PUSH	SI
+	XOR	CX,CX
+	MOV	BX,=10
+__D1:	; Divide DX:AX by 10
+	PUSH	AX
+	MOV	AX,DX
+	XOR	DX,DX
+	DIV	BX
+	MOV	SI,AX			; high quotient
+	POP	AX
+	DIV	BX			; AX=low quotient, DX=rem
+	PUSH	DX
+	INC	CX
+	MOV	DX,SI
+	MOV	SI,AX
+	OR	SI,DX
+	JNZ	__D1
+__D2:	POP	AX
+	ADD	AL,='0'
+	CALL	PRCH
+	LOOP	__D2
+	POP	SI
+	POP	CX
+	POP	BX
+	RET
+
+; Print 2-digit zero-padded AL
+PRDEC2:	PUSH	AX
+	XOR	AH,AH
+	MOV	BL,=10
+	DIV	BL
+	ADD	AL,='0'
+	CALL	PRCH
+	MOV	AL,AH
+	ADD	AL,='0'
+	CALL	PRCH
+	POP	AX
+	RET
+
+;------------------------------------------------------------------------------
+;  SHPROMPT - Expand PROMPT env var (default $P$G)
+;------------------------------------------------------------------------------
+SHPROMPT:
+	MOV	SI,&MSGPRM
+	CALL	FINDENV
+	JNC	__GO
+	MOV	SI,&MSGDEF
+__GO:	LODS	BYTE
+	TEST	AL,AL
+	JNZ	__1
+	RET
+__1:	CMP	AL,='$'
+	JZ	__ESC
+	CALL	PRCH
+	JMPS	__GO
+__ESC:	LODS	BYTE
+	TEST	AL,AL
+	JNZ	__E0
+	RET
+__E0:	CMP	AL,='a'
+	JB	__U
+	CMP	AL,='z'
+	JA	__U
+	SUB	AL,=0x20
+__U:	CMP	AL,='P'
+	JNZ	__NP
+	; Current drive + ':' + '\' + current dir
+	PUSH	SI
+	MOV	AH,=0x19
+	INT	0x21
+	PUSH	AX
+	ADD	AL,='A'
+	CALL	PRCH
+	MOV	AL,=':'
+	CALL	PRCH
+	MOV	AL,=0x5C
+	CALL	PRCH
+	POP	AX
+	INC	AL			; 1-based drive
+	MOV	DL,AL
+	MOV	SI,&SHDIRB
+	MOV	BYTE [SI],=0
+	MOV	AH,=0x47
+	INT	0x21
+	MOV	SI,&SHDIRB
+	CALL	PRSZ
+	POP	SI
+	JMP	__GO
+__NP:	CMP	AL,='G'
+	JNZ	__NG
+	MOV	AL,='>'
+	CALL	PRCH
+	JMP	__GO
+__NG:	CMP	AL,='L'
+	JNZ	__NL
+	MOV	AL,='<'
+	CALL	PRCH
+	JMP	__GO
+__NL:	CMP	AL,='B'
+	JNZ	__NB
+	MOV	AL,='|'
+	CALL	PRCH
+	JMP	__GO
+__NB:	CMP	AL,='N'
+	JNZ	__NN
+	MOV	AH,=0x19
+	INT	0x21
+	ADD	AL,='A'
+	CALL	PRCH
+	JMP	__GO
+__NN:	CMP	AL,='_'
+	JNZ	__N_
+	CALL	PRCRLF
+	JMP	__GO
+__N_:	CMP	AL,='$'
+	JNZ	__NV
+	MOV	AL,='$'
+	CALL	PRCH
+	JMP	__GO
+__NV:	CMP	AL,='V'
+	JNZ	__ND
+	MOV	DX,&MSGVER
+	CALL	PRSTR
+	JMP	__GO
+__ND:	CMP	AL,='D'
+	JNZ	__NT
+	CALL	PRDATE
+	JMP	__GO
+__NT:	CMP	AL,='T'
+	JZ	__DT
+	JMP	__GO
+__DT:	CALL	PRTIME
+	JMP	__GO
+
+;------------------------------------------------------------------------------
+;  Environment helpers: FINDENV(SI=name)->SI=val,CF=0 | CF=1; SETENV(SI=name,DI=val)
+;------------------------------------------------------------------------------
+FINDENV:
+	; SI = NUL-terminated uppercase/mixed name -> returns SI = value (after '=')
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	MOV	BX,&ENVBUF
+__LP:	CMP	BYTE [BX],=0
+	JZ	__NF
+	PUSH	SI
+	PUSH	BX
+__CM:	MOV	AL,[SI]
+	MOV	AH,[BX]
+	CMP	AL,='a'
+	JB	__U1
+	CMP	AL,='z'
+	JA	__U1
+	SUB	AL,=0x20
+__U1:	CMP	AH,='a'
+	JB	__U2
+	CMP	AH,='z'
+	JA	__U2
+	SUB	AH,=0x20
+__U2:	TEST	AL,AL
+	JZ	__ENDN
+	CMP	AL,AH
+	JNZ	__NX
+	INC	SI
+	INC	BX
+	JMPS	__CM
+__ENDN:	CMP	AH,='='
+	JNZ	__NX
+	INC	BX
+	MOV	SI,BX
+	POP	AX			; discard old BX
+	POP	AX			; discard old SI
+	POP	DX
+	POP	CX
+	POP	BX
+	CLC
+	RET
+__NX:	POP	BX
+	POP	SI
+__SK:	CMP	BYTE [BX],=0
+	JZ	__SK1
+	INC	BX
+	JMPS	__SK
+__SK1:	INC	BX
+	JMPS	__LP
+__NF:	POP	DX
+	POP	CX
+	POP	BX
+	STC
+	RET
+
+; DELENV: remove var named DS:SI if present
+DELENV:
+	CALL	FINDENV
+	JNC	__RM
+	RET
+__RM:	; Back up to start of entry (before '=')
+__BK:	DEC	SI
+	CMP	SI,&ENVBUF
+	JZ	__AT0
+	CMP	BYTE -1[SI],=0
+	JNZ	__BK
+__AT0:	; Find end of this entry
+	MOV	DI,SI
+__FE:	LODS	BYTE
+	TEST	AL,AL
+	JNZ	__FE
+	; Shift remaining ENVBUF down from SI to DI until double-NUL
+	PUSH	DS
+	POP	ES
+	CLD
+__MV:	MOV	AL,[SI]
+	STOS	BYTE
+	INC	SI
+	TEST	AL,AL
+	JNZ	__MV
+	CMP	BYTE [SI],=0
+	JNZ	__MV
+	STOS	BYTE
+	RET
+
+; SETENV: SI = name, DI = value (empty = delete)
+SETENV:
+	PUSH	SI
+	PUSH	DI
+	CALL	DELENV
+	POP	DI
+	POP	SI
+	CMP	BYTE [DI],=0
+	JZ	__DN
+	; Find double-NUL end of ENVBUF
+	MOV	BX,&ENVBUF
+__F0:	CMP	BYTE [BX],=0
+	JZ	__AT
+__F1:	INC	BX
+	CMP	BYTE [BX],=0
+	JNZ	__F1
+	INC	BX
+	JMPS	__F0
+__AT:	; Check space
+	MOV	DX,BX
+	SUB	DX,&ENVBUF
+	CMP	DX,=ENVMAX-80
+	JAE	__DN
+	; Copy uppercase name + '=' + value + \0\0
+	PUSH	DS
+	POP	ES
+	XCHG	BX,DI			; DI = dest, BX = val
+__CN:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__CE
+	CMP	AL,='a'
+	JB	__CU
+	CMP	AL,='z'
+	JA	__CU
+	SUB	AL,=0x20
+__CU:	STOS	BYTE
+	JMPS	__CN
+__CE:	MOV	AL,='='
+	STOS	BYTE
+	MOV	SI,BX
+__CV:	LODS	BYTE
+	STOS	BYTE
+	TEST	AL,AL
+	JNZ	__CV
+	XOR	AL,AL
+	STOS	BYTE
+__DN:	RET
+
+;------------------------------------------------------------------------------
+;  SHLINE - Expand %VAR% / %0-%9, parse redirection, dispatch command
+;  Entry: DS:SI = NUL-terminated command line
+;------------------------------------------------------------------------------
+SHLINE::
+	CALL	SKIPSP#
+	TEST	AL,AL
+	JNZ	__G0
+	RET
+__G0:	CMP	AL,=':'			; batch label
+	JNZ	__G1
+	RET
+__G1:	; Expand %VAR% and %0..%9 from DS:SI -> SHBUF
+	MOV	DI,&SHBUF
+	MOV	CX,=155
+	PUSH	DS
+	POP	ES
+	CLD
+__EXL:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__EXE
+	CMP	AL,='%'
+	JNZ	__EXS
+	MOV	AL,[SI]
+	CMP	AL,='%'
+	JNZ	__EX1
+	INC	SI
+	JMPS	__EXS
+__EX1:	CMP	INBAT,=0
+	JZ	__EXV
+	CMP	AL,='0'
+	JB	__EXV
+	CMP	AL,='9'
+	JA	__EXV
+	; Expand %0..%9
+	INC	SI
+	SUB	AL,='0'
+	XOR	AH,AH
+	SHL	AX,=1
+	MOV	BX,AX
+	MOV	BX,BATARGS[BX]
+	TEST	BX,BX
+	JZ	__EXL
+__EB:	MOV	AL,[BX]
+	TEST	AL,AL
+	JZ	__EXL
+	JCXZ	__EXE
+	STOS	BYTE
+	DEC	CX
+	INC	BX
+	JMPS	__EB
+__EXV:	; Collect var name until '%' or NUL
+	PUSH	SI
+	MOV	BX,&SHVNM
+	MOV	DX,=38
+__EV1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__EVN
+	CMP	AL,='%'
+	JZ	__EVF
+	TEST	DX,DX
+	JZ	__EV1
+	MOV	[BX],AL
+	INC	BX
+	DEC	DX
+	JMPS	__EV1
+__EVN:	; Unterminated %: copy literally
+	POP	SI
+	MOV	AL,='%'
+	JMPS	__EXS
+__EVF:	MOV	BYTE [BX],=0
+	POP	AX			; discard saved SI
+	PUSH	SI			; save position after closing %
+	MOV	SI,&SHVNM
+	CALL	FINDENV
+	JC	__EVD
+__EVC:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__EVD
+	JCXZ	__EVD
+	STOS	BYTE
+	DEC	CX
+	JMPS	__EVC
+__EVD:	POP	SI
+	JMPS	__EXL
+__EXS:	JCXZ	__EXE
+	STOS	BYTE
+	DEC	CX
+	JMPS	__EXL
+__EXE:	MOV	BYTE [DI],=0
+
+	; Parse I/O redirection (<, >, >>) from SHBUF -> SHARG
+	MOV	REDIR0,=0xFFFF
+	MOV	REDIR1,=0xFFFF
+	MOV	SI,&SHBUF
+	MOV	DI,&SHARG
+__RDL:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__RDE
+	CMP	AL,='<'
+	JZ	__RDIN
+	CMP	AL,='>'
+	JZ	__RDOU
+	STOS	BYTE
+	JMPS	__RDL
+__RDIN:	CALL	SKIPSP#
+	CALL	GETWORD
+	PUSH	SI
+	PUSH	DI
+	CALL	SETIN
+	POP	DI
+	POP	SI
+	JMPS	__RDL
+__RDOU:	XOR	BL,BL			; BL=0 truncate, 1 append
+	CMP	BYTE [SI],='>'
+	JNZ	__RDO1
+	INC	SI
+	MOV	BL,=1
+__RDO1:	CALL	SKIPSP#
+	CALL	GETWORD
+	PUSH	SI
+	PUSH	DI
+	CALL	SETOUT
+	POP	DI
+	POP	SI
+	JMPS	__RDL
+__RDE:	MOV	BYTE [DI],=0
+
+	; Trim trailing spaces in SHARG
+__TRM:	CMP	DI,&SHARG
+	JZ	__DIS
+	CMP	BYTE -1[DI],=' '
+	JNZ	__DIS
+	DEC	DI
+	MOV	BYTE [DI],=0
+	JMPS	__TRM
+
+__DIS:	MOV	SI,&SHARG
+	CALL	SKIPSP#
+	TEST	AL,AL
+	JNZ	__D1
+	JMP	RSTRED
+__D1:	; Check drive switch "X:"
+	CMP	BYTE 1[SI],=':'
+	JNZ	__D2
+	CMP	BYTE 2[SI],=0
+	JNZ	__D2
+	MOV	AL,[SI]
+	CMP	AL,='a'
+	JB	__DU
+	CMP	AL,='z'
+	JA	__DU
+	SUB	AL,=0x20
+__DU:	SUB	AL,='A'
+	CMP	AL,=16
+	JAE	__BDR
+	MOV	DL,AL
+	MOV	AH,=0x0E
+	INT	0x21
+	MOV	AH,=0x19
+	INT	0x21
+	CMP	AL,DL
+	JZ	__DRET
+__BDR:	MOV	DX,&MSGBDR
+	CALL	PRSTR
+__DRET:	JMP	RSTRED
+
+__D2:	; Extract first token (command) into WRK1, SI -> args
+	MOV	DI,&WRK1
+	PUSH	DS
+	POP	ES
+__TK:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__TKE
+	CMP	AL,=' '
+	JZ	__TKE
+	CMP	AL,=9
+	JZ	__TKE
+	CMP	AL,='.'			; handle ECHO.
+	JZ	__TKD
+	STOS	BYTE
+	JMPS	__TK
+__TKD:	; If WRK1 is "ECHO", keep args starting at '.'
+	MOV	BYTE [DI],=0
+	PUSH	SI
+	MOV	SI,&WRK1
+	MOV	DI,&STRECHO
+	CALL	STRICMP#
+	POP	SI
+	JZ	__TKE2
+	MOV	AL,='.'
+	; Recompute DI at end of WRK1
+	PUSH	SI
+	MOV	DI,&WRK1
+__FEW:	CMP	BYTE [DI],=0
+	JZ	__FEW2
+	INC	DI
+	JMPS	__FEW
+__FEW2:	POP	SI
+	STOS	BYTE
+	JMPS	__TK
+__TKE2:	DEC	SI
+	JMPS	__DIS2
+__TKE:	MOV	BYTE [DI],=0
+	DEC	SI
+	CALL	SKIPSP#
+__DIS2:	; Check internal command table
+	MOV	BX,&CMDTAB
+__CL:	CMP	BYTE [BX],=0
+	JZ	__EXT
+	PUSH	SI
+	MOV	SI,&WRK1
+	MOV	DI,BX
+	CALL	STRICMP#
+	POP	SI
+	JZ	__HIT
+	; Advance BX past name + handler word
+__SKN:	CMP	BYTE [BX],=0
+	JZ	__SKN2
+	INC	BX
+	JMPS	__SKN
+__SKN2:	ADD	BX,=3
+	JMPS	__CL
+__HIT:	; Advance BX to handler word
+__SKH:	CMP	BYTE [BX],=0
+	JZ	__SKH2
+	INC	BX
+	JMPS	__SKH
+__SKH2:	INC	BX
+	CALLI	[BX]
+	JMP	RSTRED
+
+__EXT:	; External command (.COM, .EXE, .BAT) via PATH search
+	CALL	RUNEXT
+	JMP	RSTRED
+
+;------------------------------------------------------------------------------
+;  Redirection helpers
+;------------------------------------------------------------------------------
+GETWORD:
+	PUSH	DI
+	MOV	DI,&REDFIL
+	MOV	CX,=78
+__GW1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__GW2
+	CMP	AL,=' '
+	JZ	__GW2
+	CMP	AL,='<'
+	JZ	__GW2
+	CMP	AL,='>'
+	JZ	__GW2
+	JCXZ	__GW1
+	STOS	BYTE
+	DEC	CX
+	JMPS	__GW1
+__GW2:	DEC	SI
+	MOV	BYTE [DI],=0
+	POP	DI
+	RET
+
+SETIN:
+	MOV	DX,&REDFIL
+	XOR	AL,AL			; read-only
+	MOV	AH,=0x3D
+	INT	0x21
+	JC	__X
+	PUSH	AX
+	CMP	REDIR0,=0xFFFF
+	JNZ	__S1
+	XOR	BX,BX
+	MOV	AH,=0x45
+	INT	0x21
+	JC	__S0
+	MOV	REDIR0,AX
+__S0:
+__S1:	POP	BX
+	XOR	CX,CX
+	MOV	AH,=0x46
+	INT	0x21
+	MOV	AH,=0x3E
+	INT	0x21
+__X:	RET
+
+SETOUT:
+	PUSH	BX
+	CMP	BL,=0
+	JZ	__CRT
+	MOV	DX,&REDFIL
+	MOV	AL,=2			; R/W
+	MOV	AH,=0x3D
+	INT	0x21
+	JNC	__SKP
+__CRT:	MOV	DX,&REDFIL
+	XOR	CX,CX
+	MOV	AH,=0x3C
+	INT	0x21
+	POP	BX
+	JC	__X
+	JMPS	__SET
+__SKP:	POP	BX
+	PUSH	AX
+	MOV	BX,AX
+	XOR	CX,CX
+	XOR	DX,DX
+	MOV	AX,=0x4202		; seek EOF
+	INT	0x21
+	POP	AX
+__SET:	PUSH	AX
+	CMP	REDIR1,=0xFFFF
+	JNZ	__S1
+	MOV	BX,=1
+	MOV	AH,=0x45
+	INT	0x21
+	JC	__S0
+	MOV	REDIR1,AX
+__S0:
+__S1:	POP	BX
+	MOV	CX,=1
+	MOV	AH,=0x46
+	INT	0x21
+	MOV	AH,=0x3E
+	INT	0x21
+__X:	RET
+
+RSTRED:
+	MOV	BX,REDIR0
+	CMP	BX,=0xFFFF
+	JZ	__R1
+	XOR	CX,CX
+	MOV	AH,=0x46
+	INT	0x21
+	MOV	AH,=0x3E
+	INT	0x21
+	MOV	REDIR0,=0xFFFF
+__R1:	MOV	BX,REDIR1
+	CMP	BX,=0xFFFF
+	JZ	__RX
+	MOV	CX,=1
+	MOV	AH,=0x46
+	INT	0x21
+	MOV	AH,=0x3E
+	INT	0x21
+	MOV	REDIR1,=0xFFFF
+__RX:	RET
+
+;------------------------------------------------------------------------------
+;  Internal Commands
+;------------------------------------------------------------------------------
+C_EXIT:	MOV	SHEXIT,=1
+	RET
+
+C_CLS:	MOV	DX,&MSGCLS
+	JMP	PRSTR
+
+C_VER:	MOV	DX,&MSGVER
+	JMP	PRSTR
+
+C_HELP:	MOV	DX,&MSGHELP
+	JMP	PRSTR
+
+C_REM:	RET
+
+C_PAUSE:
+	CMP	BYTE [SI],=0
+	JZ	__D
+	CALL	PRSZ
+	CALL	PRCRLF
+	RET
+__D:	MOV	DX,&MSGPAU
+	CALL	PRSTR
+	MOV	AH,=0x08
+	INT	0x21
+	RET
+
+C_ECHO:	CMP	BYTE [SI],='.'
+	JNZ	__1
+	CALL	PRCRLF
+	RET
+__1:	CMP	BYTE [SI],=0
+	JNZ	__2
+	; Print ECHO is on/off
+	CALL	PRCRLF
+	RET
+__2:	PUSH	SI
+	MOV	DI,&STR_ON
+	CALL	STRICMP#
+	POP	SI
+	JNZ	__3
+	MOV	BATECH,=1
+	RET
+__3:	PUSH	SI
+	MOV	DI,&STR_OFF
+	CALL	STRICMP#
+	POP	SI
+	JNZ	__4
+	MOV	BATECH,=0
+	RET
+__4:	CALL	PRSZ
+	CALL	PRCRLF
+	RET
+
+C_VOL:	MOV	DX,&MSGVOL1
+	CALL	PRSTR
+	MOV	AL,[SI]
+	TEST	AL,AL
+	JNZ	__1
+	MOV	AH,=0x19
+	INT	0x21
+	ADD	AL,='A'
+	JMPS	__2
+__1:	CMP	AL,='a'
+	JB	__2
+	CMP	AL,='z'
+	JA	__2
+	SUB	AL,=0x20
+__2:	CALL	PRCH
+	MOV	DX,&MSGVOL2
+	JMP	PRSTR
+
+C_DATE:	MOV	DX,&MSGDAT
+	CALL	PRSTR
+	CALL	PRDATE
+	JMP	PRCRLF
+PRDATE:
+	MOV	AH,=0x2A
+	INT	0x21
+	PUSH	CX
+	PUSH	DX
+	MOV	AL,DH
+	CALL	PRDEC2
+	MOV	AL,='-'
+	CALL	PRCH
+	POP	DX
+	MOV	AL,DL
+	CALL	PRDEC2
+	MOV	AL,='-'
+	CALL	PRCH
+	POP	AX
+	JMP	PRDEC16
+
+C_TIME:	MOV	DX,&MSGTIM
+	CALL	PRSTR
+	CALL	PRTIME
+	JMP	PRCRLF
+PRTIME:
+	MOV	AH,=0x2C
+	INT	0x21
+	PUSH	DX
+	PUSH	CX
+	MOV	AL,CH
+	CALL	PRDEC2
+	MOV	AL,=':'
+	CALL	PRCH
+	POP	CX
+	MOV	AL,CL
+	CALL	PRDEC2
+	MOV	AL,=':'
+	CALL	PRCH
+	POP	DX
+	MOV	AL,DH
+	JMP	PRDEC2
+
+C_SET:	CMP	BYTE [SI],=0
+	JNZ	__S1
+	; List all env vars
+	MOV	SI,&ENVBUF
+__SL:	CMP	BYTE [SI],=0
+	JZ	__SD
+	CALL	PRSZ
+	CALL	PRCRLF
+__SN:	LODS	BYTE
+	TEST	AL,AL
+	JNZ	__SN
+	JMPS	__SL
+__SD:	RET
+__S1:	; Parse NAME=VAL
+	MOV	DI,&WRK2
+	PUSH	DS
+	POP	ES
+__SP:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__BAD
+	CMP	AL,='='
+	JZ	__SEQ
+	STOS	BYTE
+	JMPS	__SP
+__SEQ:	MOV	BYTE [DI],=0
+	MOV	DI,SI			; DI = val
+	MOV	SI,&WRK2		; SI = name
+	JMP	SETENV
+__BAD:	RET
+
+C_PATH:	CMP	BYTE [SI],=0
+	JNZ	__P1
+	MOV	SI,&MSGPTH
+	CALL	FINDENV
+	JNC	__P0
+	MOV	DX,&MSGNOP
+	JMP	PRSTR
+__P0:	MOV	DX,&MSGPTH
+	PUSH	SI
+	MOV	SI,DX
+	CALL	PRSZ
+	MOV	AL,='='
+	CALL	PRCH
+	POP	SI
+	CALL	PRSZ
+	JMP	PRCRLF
+__P1:	CMP	BYTE [SI],=';'
+	JNZ	__P2
+	CMP	BYTE 1[SI],=0
+	JNZ	__P2
+	MOV	SI,&MSGPTH
+	JMP	DELENV
+__P2:	MOV	DI,SI
+	MOV	SI,&MSGPTH
+	JMP	SETENV
+
+C_PROMPT:
+	CMP	BYTE [SI],=0
+	JNZ	__PR1
+	MOV	DI,&MSGDEF
+	MOV	SI,&MSGPRM
+	JMP	SETENV
+__PR1:	MOV	DI,SI
+	MOV	SI,&MSGPRM
+	JMP	SETENV
+
+C_CD:	CMP	BYTE [SI],=0
+	JNZ	__C1
+	MOV	AH,=0x19
+	INT	0x21
+	PUSH	AX
+	ADD	AL,='A'
+	CALL	PRCH
+	MOV	AL,=':'
+	CALL	PRCH
+	MOV	AL,=0x5C
+	CALL	PRCH
+	POP	AX
+	INC	AL
+	MOV	DL,AL
+	MOV	SI,&SHDIRB
+	MOV	BYTE [SI],=0
+	MOV	AH,=0x47
+	INT	0x21
+	MOV	SI,&SHDIRB
+	CALL	PRSZ
+	JMP	PRCRLF
+__C1:	MOV	DX,SI
+	MOV	AH,=0x3B
+	INT	0x21
+	JNC	__CD
+	MOV	DX,&MSGDNF
+	CALL	PRSTR
+__CD:	RET
+
+C_MD:	MOV	DX,SI
+	MOV	AH,=0x39
+	INT	0x21
+	JNC	__X
+	MOV	DX,&MSGERR
+	CALL	PRSTR
+__X:	RET
+
+C_RD:	MOV	DX,SI
+	MOV	AH,=0x3A
+	INT	0x21
+	JNC	__X
+	MOV	DX,&MSGERR
+	CALL	PRSTR
+__X:	RET
+
+C_DEL:	MOV	DX,SI
+	MOV	AH,=0x41
+	INT	0x21
+	JNC	__X
+	; Try wildcard FindFirst/FindNext delete
+	PUSH	DS
+	POP	ES
+	MOV	DX,&DTA
+	MOV	AH,=0x1A
+	INT	0x21
+	MOV	DX,SI
+	MOV	CX,=0x27
+	MOV	AH,=0x4E
+	INT	0x21
+	JC	__NF
+__DL:	MOV	DX,&DTA+30
+	MOV	AH,=0x41
+	INT	0x21
+	MOV	AH,=0x4F
+	INT	0x21
+	JNC	__DL
+	RET
+__NF:	MOV	DX,&MSGDNF
+	CALL	PRSTR
+__X:	RET
+
+C_REN:	; Split SI into WRK2 (old) and DI (new)
+	MOV	DI,&WRK2
+	PUSH	DS
+	POP	ES
+__R1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__RB
+	CMP	AL,=' '
+	JZ	__R2
+	STOS	BYTE
+	JMPS	__R1
+__R2:	MOV	BYTE [DI],=0
+	CALL	SKIPSP#
+	TEST	AL,AL
+	JZ	__RB
+	MOV	DX,&WRK2
+	MOV	DI,SI
+	MOV	AH,=0x56
+	INT	0x21
+	JNC	__RX
+__RB:	MOV	DX,&MSGERR
+	CALL	PRSTR
+__RX:	RET
+
+C_TYPE:	MOV	DX,SI
+	XOR	AL,AL
+	MOV	AH,=0x3D
+	INT	0x21
+	JNC	__OK
+	MOV	DX,&MSGDNF
+	JMP	PRSTR
+__OK:	MOV	BX,AX
+__LP:	PUSH	BX
+	MOV	DX,&CPBUF
+	MOV	CX,=512
+	MOV	AH,=0x3F
+	INT	0x21
+	POP	BX
+	JC	__CL
+	TEST	AX,AX
+	JZ	__CL
+	MOV	CX,AX
+	MOV	SI,&CPBUF
+__CH:	LODS	BYTE
+	CMP	AL,=26			; ^Z EOF
+	JZ	__CL
+	CALL	PRCH
+	LOOP	__CH
+	JMPS	__LP
+__CL:	MOV	AH,=0x3E
+	INT	0x21
+	JMP	PRCRLF
+
+C_COPY:	; Split SI -> WRK2 (src) and WRK3 (dst)
+	MOV	DI,&WRK2
+	PUSH	DS
+	POP	ES
+__C1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__C2
+	CMP	AL,=' '
+	JZ	__C2
+	STOS	BYTE
+	JMPS	__C1
+__C2:	MOV	BYTE [DI],=0
+	CALL	SKIPSP#
+	MOV	DI,&WRK3
+__C3:	LODS	BYTE
+	STOS	BYTE
+	TEST	AL,AL
+	JNZ	__C3
+	; If WRK3 is empty or ends with ':' or '\', append basename of WRK2
+	CMP	BYTE WRK3,=0
+	JZ	__APP
+	MOV	BX,&WRK3
+__FE:	CMP	BYTE [BX],=0
+	JZ	__FE2
+	INC	BX
+	JMPS	__FE
+__FE2:	CMP	BYTE -1[BX],=':'
+	JZ	__APP
+	CMP	BYTE -1[BX],=0x5C
+	JZ	__APP
+	JMPS	__OP
+__APP:	; Find basename of WRK2
+	MOV	SI,&WRK2
+	MOV	DX,SI
+__FB:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__FB2
+	CMP	AL,=':'
+	JZ	__FBS
+	CMP	AL,=0x5C
+	JZ	__FBS
+	JMPS	__FB
+__FBS:	MOV	DX,SI
+	JMPS	__FB
+__FB2:	MOV	SI,DX
+	MOV	DI,&WRK3
+__FE3:	CMP	BYTE [DI],=0
+	JZ	__AP2
+	INC	DI
+	JMPS	__FE3
+__AP2:	LODS	BYTE
+	STOS	BYTE
+	TEST	AL,AL
+	JNZ	__AP2
+__OP:	MOV	DX,&WRK2
+	XOR	AL,AL
+	MOV	AH,=0x3D
+	INT	0x21
+	JNC	__OP2
+	MOV	DX,&MSGDNF
+	JMP	PRSTR
+__OP2:	PUSH	AX			; src handle
+	MOV	DX,&WRK3
+	XOR	CX,CX
+	MOV	AH,=0x3C
+	INT	0x21
+	JNC	__LP
+	POP	BX
+	MOV	AH,=0x3E
+	INT	0x21
+	MOV	DX,&MSGERR
+	JMP	PRSTR
+__LP:	PUSH	AX			; dst handle
+__RD:	POP	DI			; dst
+	POP	BX			; src
+	PUSH	BX
+	PUSH	DI
+	MOV	DX,&CPBUF
+	MOV	CX,=512
+	MOV	AH,=0x3F
+	INT	0x21
+	JC	__DN
+	TEST	AX,AX
+	JZ	__DN
+	POP	BX			; dst
+	PUSH	BX
+	MOV	CX,AX
+	MOV	DX,&CPBUF
+	MOV	AH,=0x40
+	INT	0x21
+	JNC	__RD
+__DN:	POP	BX			; dst
+	MOV	AH,=0x3E
+	INT	0x21
+	POP	BX			; src
+	MOV	AH,=0x3E
+	INT	0x21
+	MOV	AX,=1
+	CALL	PRDEC16
+	MOV	DX,&MSGCPY
+	JMP	PRSTR
+
+C_MEM:	; Walk ARENA# MCB chain -> total, used, free, largest (in bytes)
+	XOR	AX,AX
+	MOV	DIRCNT,AX		; max free paras
+	MOV	DIRTOT,AX		; total paras
+	MOV	DIRTOT+2,AX		; free paras
+	MOV	AX,ARENA#
+__ML:	MOV	ES,AX
+	XOR	DI,DI
+	ES MOV	CX,3[DI]
+	ADD	DIRTOT,CX
+	ES CMP	WORD 1[DI],=0
+	JNZ	__MU
+	ADD	DIRTOT+2,CX
+	CMP	CX,DIRCNT
+	JBE	__MU
+	MOV	DIRCNT,CX
+__MU:	ES CMP	BYTE [DI],='Z'
+	JZ	__MD
+	ADD	AX,CX
+	INC	AX
+	JMPS	__ML
+__MD:	MOV	DX,&MSGMEM1
+	CALL	PRSTR
+	; Total KB
+	MOV	AX,DIRTOT
+	MOV	CL,=6
+	SHR	AX,CL
+	CALL	PRDEC16
+	MOV	AL,='K'
+	CALL	PRCH
+	MOV	AL,=9
+	CALL	PRCH
+	; Used KB
+	MOV	AX,DIRTOT
+	SUB	AX,DIRTOT+2
+	MOV	CL,=6
+	SHR	AX,CL
+	CALL	PRDEC16
+	MOV	AL,='K'
+	CALL	PRCH
+	MOV	AL,=9
+	CALL	PRCH
+	; Free KB
+	MOV	AX,DIRTOT+2
+	MOV	CL,=6
+	SHR	AX,CL
+	CALL	PRDEC16
+	MOV	DX,&MSGKB
+	CALL	PRSTR
+	MOV	DX,&MSGMEM2
+	CALL	PRSTR
+	MOV	AX,DIRCNT
+	MOV	CL,=4
+	SHL	AX,CL
+	MOV	DX,DIRCNT
+	MOV	CL,=12
+	SHR	DX,CL
+	CALL	PRDEC32
+	MOV	DX,&MSGBYT
+	JMP	PRSTR
+
+;------------------------------------------------------------------------------
+;  C_DIR - DIR [filespec] [/W] [/P]
+;------------------------------------------------------------------------------
+C_DIR:	MOV	DIRWID,=0
+	MOV	DIRPAG,=0
+	MOV	DIRLN,=3
+	MOV	DIRCOL,=0
+	MOV	DIRCNT,=0
+	MOV	WORD DIRTOT,=0
+	MOV	WORD DIRTOT+2,=0
+	MOV	DI,&WRK2
+	PUSH	DS
+	POP	ES
+	MOV	BYTE [DI],=0
+__PA:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__PE
+	CMP	AL,='/'
+	JZ	__SW
+	CMP	AL,=' '
+	JZ	__PA
+	STOS	BYTE
+	JMPS	__PA
+__SW:	LODS	BYTE
+	CMP	AL,='a'
+	JB	__SU
+	CMP	AL,='z'
+	JA	__SU
+	SUB	AL,=0x20
+__SU:	CMP	AL,='W'
+	JNZ	__SWP
+	MOV	DIRWID,=1
+	JMPS	__PA
+__SWP:	CMP	AL,='P'
+	JNZ	__PA
+	MOV	DIRPAG,=1
+	JMPS	__PA
+__PE:	MOV	BYTE [DI],=0
+	; Default spec = "*.*" if empty
+	CMP	BYTE WRK2,=0
+	JNZ	__SP1
+	MOV	SI,&MSGALL
+	MOV	DI,&WRK2
+__CA:	LODS	BYTE
+	STOS	BYTE
+	TEST	AL,AL
+	JNZ	__CA
+__SP1:	; Determine drive letter for header/free space
+	MOV	AH,=0x19
+	INT	0x21
+	INC	AL
+	CMP	BYTE WRK2+1,= ':'
+	JNZ	__SD1
+	MOV	AL,WRK2
+	CMP	AL,='a'
+	JB	__SDU
+	CMP	AL,='z'
+	JA	__SDU
+	SUB	AL,=0x20
+__SDU:	SUB	AL,='A'-1
+__SD1:	MOV	DIRDRV,AL
+	MOV	DX,&MSGVOL1
+	CALL	PRSTR
+	MOV	AL,DIRDRV
+	ADD	AL,='A'-1
+	CALL	PRCH
+	MOV	DX,&MSGVOL2
+	CALL	PRSTR
+	MOV	DX,&MSGDIR1
+	CALL	PRSTR
+	MOV	SI,&WRK2
+	CALL	PRSZ
+	CALL	PRCRLF
+	CALL	PRCRLF
+
+	MOV	DX,&DTA
+	MOV	AH,=0x1A
+	INT	0x21
+	MOV	DX,&WRK2
+	MOV	CX,=0x17
+	MOV	AH,=0x4E
+	INT	0x21
+	JNC	__LP
+	MOV	DX,&MSGDNF
+	JMP	PRSTR
+
+__LP:	INC	WORD DIRCNT
+	TEST	BYTE DTA+21,=0x10	; subdir?
+	JNZ	__NSZ
+	MOV	AX,DTA+26
+	ADD	DIRTOT,AX
+	MOV	AX,DTA+28
+	ADC	DIRTOT+2,AX
+__NSZ:	CMP	DIRWID,=0
+	JZ	__LONG
+	; Wide format: 15 chars per column, 5 columns
+	CALL	PR_DTA_W
+	INC	BYTE DIRCOL
+	CMP	DIRCOL,=5
+	JB	__NX
+	MOV	DIRCOL,=0
+	CALL	PRCRLF
+	CALL	DIRPG
+	JMPS	__NX
+__LONG:	CALL	PR_DTA_L
+	CALL	DIRPG
+__NX:	MOV	AH,=0x4F
+	INT	0x21
+	JNC	__LP
+
+	CMP	DIRWID,=0
+	JZ	__SM
+	CMP	DIRCOL,=0
+	JZ	__SM
+	CALL	PRCRLF
+__SM:	MOV	AL,=' '
+	CALL	PRCH
+	MOV	AX,DIRCNT
+	CALL	PRDEC16
+	MOV	DX,&MSGDIRF
+	CALL	PRSTR
+	MOV	AL,=' '
+	CALL	PRCH
+	MOV	AX,DIRTOT
+	MOV	DX,DIRTOT+2
+	CALL	PRDEC32
+	MOV	DX,&MSGBYT
+	CALL	PRSTR
+	; Free space via 36h
+	MOV	DL,DIRDRV
+	MOV	AH,=0x36
+	INT	0x21
+	CMP	AX,=0xFFFF
+	JZ	__DN
+	; free bytes = AX * CX * BX (AX*CX is cluster_bytes, * BX)
+	MUL	CX			; AX = bytes per cluster (<= 16384)
+	MUL	BX			; DX:AX = free bytes
+	MOV	CX,=9
+__SP9:	MOV	AL,=' '
+	CALL	PRCH
+	LOOP	__SP9
+	CALL	PRDEC32
+	MOV	DX,&MSGFRE
+	CALL	PRSTR
+__DN:	RET
+
+DIRPG:
+	CMP	DIRPAG,=0
+	JZ	__X
+	INC	BYTE DIRLN
+	CMP	DIRLN,=23
+	JB	__X
+	MOV	DIRLN,=0
+	MOV	DX,&MSGMOR
+	CALL	PRSTR
+	MOV	AH,=0x08
+	INT	0x21
+	CALL	PRCRLF
+__X:	RET
+
+PR_DTA_W:
+	MOV	SI,&DTA+30
+	XOR	CX,CX
+__L:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__P
+	CALL	PRCH
+	INC	CX
+	JMPS	__L
+__P:	CMP	CX,=15
+	JAE	__D
+	MOV	AL,=' '
+	CALL	PRCH
+	INC	CX
+	JMPS	__P
+__D:	RET
+
+PR_DTA_L:
+	; Print 8.3 padded to 13 chars
+	MOV	SI,&DTA+30
+	XOR	CX,CX
+__N:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__PN
+	CMP	AL,='.'
+	JZ	__DOT
+	CALL	PRCH
+	INC	CX
+	JMPS	__N
+__DOT:	CMP	CX,=9
+	JAE	__D1
+	MOV	AL,=' '
+	CALL	PRCH
+	INC	CX
+	JMPS	__DOT
+__D1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__PE
+	CALL	PRCH
+	INC	CX
+	JMPS	__D1
+__PN:	CMP	CX,=13
+	JAE	__SZ
+	MOV	AL,=' '
+	CALL	PRCH
+	INC	CX
+	JMPS	__PN
+__PE:	JMPS	__PN
+__SZ:	TEST	BYTE DTA+21,=0x10
+	JZ	__F
+	MOV	DX,&MSGDOTD
+	CALL	PRSTR
+	JMPS	__DT
+__F:	MOV	AL,=' '
+	CALL	PRCH
+	MOV	AX,DTA+26
+	MOV	DX,DTA+28
+	CALL	PRDEC32
+	MOV	AL,=' '
+	CALL	PRCH
+__DT:	; Date at DTA+24: bits 0..4=day, 5..8=mon, 9..15=yr-1980
+	MOV	AX,DTA+24
+	TEST	AX,AX
+	JZ	__NL
+	PUSH	AX
+	MOV	CL,=5
+	SHR	AX,CL
+	AND	AL,=0x0F
+	CALL	PRDEC2
+	MOV	AL,='-'
+	CALL	PRCH
+	POP	AX
+	PUSH	AX
+	AND	AL,=0x1F
+	CALL	PRDEC2
+	MOV	AL,='-'
+	CALL	PRCH
+	POP	AX
+	MOV	CL,=9
+	SHR	AX,CL
+	ADD	AX,=80
+	CMP	AX,=100
+	JB	__Y2
+	SUB	AX,=100
+__Y2:	CALL	PRDEC2
+__NL:	JMP	PRCRLF
+
+;------------------------------------------------------------------------------
+;  External Command & .BAT Search / Execution
+;------------------------------------------------------------------------------
+RUNEXT:
+	; SI = args, WRK1 = command name
+	MOV	ARGS_PTR,SI
+	; Check if WRK1 has '.' (exact extension) or ':' / '\' (explicit path)
+	MOV	BX,&WRK1
+	XOR	CX,CX			; CH=has_sep, CL=has_dot
+__SC:	MOV	AL,[BX]
+	TEST	AL,AL
+	JZ	__SCE
+	CMP	AL,=':'
+	JZ	__HS
+	CMP	AL,=0x5C
+	JZ	__HS
+	CMP	AL,='.'
+	JNZ	__SNX
+	MOV	CL,=1
+	JMPS	__SNX
+__HS:	MOV	CH,=1
+__SNX:	INC	BX
+	JMPS	__SC
+__SCE:	PUSH	SI			; save args
+	PUSH	CX
+	; Try current dir first: WRK3 = WRK1
+	MOV	SI,&WRK1
+	MOV	DI,&WRK3
+	CALL	STRCPY
+	POP	CX
+	PUSH	CX
+	CALL	TRYRUN
+	JNC	__OK
+	POP	CX
+	TEST	CH,CH
+	JNZ	__NF			; explicit path failed
+	; Search PATH env var
+	MOV	SI,&MSGPTH
+	CALL	FINDENV
+	JC	__NF
+__PLP:	CMP	BYTE [SI],=0
+	JZ	__NF
+	MOV	DI,&WRK3
+	PUSH	DS
+	POP	ES
+__PC:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__PCE
+	CMP	AL,=';'
+	JZ	__PCE
+	STOS	BYTE
+	JMPS	__PC
+__PCE:	DEC	SI
+	CMP	BYTE [SI],=';'
+	JNZ	__PCE2
+	INC	SI
+__PCE2:	CMP	DI,&WRK3
+	JZ	__PLP
+	CMP	BYTE -1[DI],=':'
+	JZ	__PNO
+	CMP	BYTE -1[DI],=0x5C
+	JZ	__PNO
+	MOV	AL,=0x5C
+	STOS	BYTE
+__PNO:	PUSH	SI
+	MOV	SI,&WRK1
+__PA2:	LODS	BYTE
+	STOS	BYTE
+	TEST	AL,AL
+	JNZ	__PA2
+	POP	SI
+	PUSH	SI
+	CALL	TRYRUN
+	POP	SI
+	JNC	__OK
+	JMPS	__PLP
+__OK:	POP	CX
+	POP	SI
+	RET
+__NF:	POP	CX
+	POP	SI
+	MOV	DX,&MSGNF#
+	JMP	PRSTR
+
+STRCPY:	PUSH	DS
+	POP	ES
+	CLD
+__L:	LODS	BYTE
+	STOS	BYTE
+	TEST	AL,AL
+	JNZ	__L
+	RET
+
+TRYRUN:
+	; Check exact if CL=1, else .COM, .EXE, .BAT
+	TEST	CL,CL
+	JZ	__EXTS
+	CALL	CHKFIL
+	JC	__FAIL
+	; Check if ends with .BAT
+	CALL	ISBAT
+	JNZ	__EXEC
+	JMP	RUNBAT
+__EXTS:	; Find end of WRK3
+	MOV	DI,&WRK3
+__FE:	CMP	BYTE [DI],=0
+	JZ	__FE2
+	INC	DI
+	JMPS	__FE
+__FE2:	; Try .COM
+	PUSH	DI
+	MOV	SI,&MSGCOM
+	CALL	APPSTR
+	CALL	CHKFIL
+	POP	DI
+	JNC	__EXEC
+	; Try .EXE
+	PUSH	DI
+	MOV	SI,&MSGEXE
+	CALL	APPSTR
+	CALL	CHKFIL
+	POP	DI
+	JNC	__EXEC
+	; Try .BAT
+	MOV	SI,&MSGBAT
+	CALL	APPSTR
+	CALL	CHKFIL
+	JC	__FAIL
+	JMP	RUNBAT
+__EXEC:	; Build full command line "WRK3 args" into WRK2 and call RUNCMD#
+	MOV	SI,&WRK3
+	MOV	DI,&WRK2
+	CALL	STRCPY
+	DEC	DI
+	MOV	SI,ARGS_PTR
+	TEST	SI,SI
+	JZ	__EX0
+	CMP	BYTE [SI],=0
+	JZ	__EX0
+	MOV	AL,=' '
+	STOS	BYTE
+__EXA:	LODS	BYTE
+	STOS	BYTE
+	TEST	AL,AL
+	JNZ	__EXA
+__EX0:	MOV	SI,&WRK2
+	CALL	RUNCMD#
+	CLC
+	RET
+__FAIL:	STC
+	RET
+
+APPSTR:	PUSH	DS
+	POP	ES
+	CLD
+__L:	LODS	BYTE
+	STOS	BYTE
+	TEST	AL,AL
+	JNZ	__L
+	RET
+
+CHKFIL:	MOV	DX,&WRK3
+	XOR	AL,AL
+	MOV	AH,=0x3D
+	INT	0x21
+	JC	__NO
+	MOV	BX,AX
+	MOV	AH,=0x3E
+	INT	0x21
+	CLC
+	RET
+__NO:	STC
+	RET
+
+ISBAT:	MOV	SI,&WRK3
+__L:	LODS	BYTE
+	TEST	AL,AL
+	JNZ	__L
+	SUB	SI,=5
+	CMP	SI,&WRK3
+	JB	__NO
+	MOV	DI,&MSGBAT
+	JMP	STRICMP#
+__NO:	MOV	AL,=1
+	OR	AL,AL
+	RET
+
+;------------------------------------------------------------------------------
+;  RUNBAT - Execute batch file WRK3 with ARGS_PTR
+;------------------------------------------------------------------------------
+RUNBAT:
+	; Populate BATARG and BATARGS (%0 = WRK3, %1..%9 from ARGS_PTR)
+	MOV	DI,&BATARG
+	MOV	SI,&WRK3
+	MOV	BATARGS,DI
+	CALL	STRCPY
+	MOV	CX,=1
+	MOV	SI,ARGS_PTR
+__BA:	CMP	CX,=10
+	JAE	__BA2
+	CALL	SKIPSP#
+	TEST	AL,AL
+	JZ	__BA2
+	MOV	BX,CX
+	SHL	BX,=1
+	MOV	BATARGS[BX],DI
+__BW:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__BW2
+	CMP	AL,=' '
+	JZ	__BW2
+	STOS	BYTE
+	JMPS	__BW
+__BW2:	MOV	BYTE [DI],=0
+	DEC	SI
+	INC	CX
+	JMPS	__BA
+__BA2:	CMP	CX,=10
+	JAE	__BA3
+	MOV	BX,CX
+	SHL	BX,=1
+	MOV	BATARGS[BX],=0
+	INC	CX
+	JMPS	__BA2
+__BA3:	MOV	DX,&WRK3
+	XOR	AL,AL
+	MOV	AH,=0x3D
+	INT	0x21
+	JC	__ERR
+	MOV	BATHND,AX
+	MOV	INBAT,=1
+	MOV	BATECH,=1
+__BLP:	CALL	BATRLN
+	JC	__BDN
+	MOV	SI,&BATLN
+	CALL	SKIPSP#
+	TEST	AL,AL
+	JZ	__BLP
+	XOR	BL,BL			; BL=1 if '@' prefix
+	CMP	AL,='@'
+	JNZ	__BNOAT
+	MOV	BL,=1
+	INC	SI
+	CALL	SKIPSP#
+__BNOAT:
+	CMP	BATECH,=0
+	JZ	__BNOE
+	TEST	BL,BL
+	JNZ	__BNOE
+	PUSH	SI
+	CALL	SHPROMPT
+	POP	SI
+	PUSH	SI
+	CALL	PRSZ
+	CALL	PRCRLF
+	POP	SI
+__BNOE:	; Check GOTO and IF
+	CALL	BAT_FLOW
+	JNC	__BLP			; handled by GOTO/IF
+	PUSH	BATHND
+	CALL	SHLINE
+	POP	BATHND
+	CMP	SHEXIT,=0
+	JZ	__BLP
+__BDN:	MOV	BX,BATHND
+	MOV	AH,=0x3E
+	INT	0x21
+	MOV	BATHND,=0xFFFF
+	MOV	INBAT,=0
+	CLC
+	RET
+__ERR:	STC
+	RET
+
+BATRLN:
+	MOV	DI,&BATLN
+	MOV	CX,=158
+__L:	PUSH	CX
+	PUSH	DI
+	MOV	BX,BATHND
+	MOV	DX,&TMPCH#
+	MOV	CX,=1
+	MOV	AH,=0x3F
+	INT	0x21
+	POP	DI
+	POP	CX
+	JC	__EOF
+	TEST	AX,AX
+	JZ	__EOF
+	MOV	AL,TMPCH#
+	CMP	AL,=26
+	JZ	__EOF
+	CMP	AL,=13
+	JZ	__L
+	CMP	AL,=10
+	JZ	__EOL
+	JCXZ	__L
+	MOV	[DI],AL
+	INC	DI
+	DEC	CX
+	JMPS	__L
+__EOL:	MOV	BYTE [DI],=0
+	CLC
+	RET
+__EOF:	CMP	DI,&BATLN
+	JZ	__E2
+	MOV	BYTE [DI],=0
+	CLC
+	RET
+__E2:	STC
+	RET
+
+BAT_FLOW:
+	; Return CF=0 if GOTO handled (skip normal SHLINE), CF=1 to execute SI normally
+	; Extract first word into WRK1
+	PUSH	SI
+	MOV	DI,&WRK1
+	PUSH	DS
+	POP	ES
+	CLD
+__BF1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__BF2
+	CMP	AL,=' '
+	JZ	__BF2
+	CMP	AL,=9
+	JZ	__BF2
+	STOS	BYTE
+	JMPS	__BF1
+__BF2:	MOV	BYTE [DI],=0
+	DEC	SI
+	CALL	SKIPSP#
+	PUSH	SI
+	MOV	SI,&WRK1
+	MOV	DI,&STR_GOTO
+	CALL	STRICMP#
+	POP	SI
+	JZ	__DGOTO
+	PUSH	SI
+	MOV	SI,&WRK1
+	MOV	DI,&STR_IF
+	CALL	STRICMP#
+	POP	SI
+	JZ	__DIF
+	POP	SI
+	STC
+	RET
+
+__DGOTO:
+	; SI = target label name (copy to WRK2, rewind BATHND, search ":label")
+	POP	AX			; discard saved SI
+	MOV	DI,&WRK2
+	PUSH	DS
+	POP	ES
+__GL1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__GL2
+	CMP	AL,=' '
+	JZ	__GL2
+	STOS	BYTE
+	JMPS	__GL1
+__GL2:	MOV	BYTE [DI],=0
+	MOV	BX,BATHND
+	XOR	CX,CX
+	XOR	DX,DX
+	MOV	AX,=0x4200		; seek start of batch file
+	INT	0x21
+__GLP:	CALL	BATRLN
+	JC	__GEND
+	MOV	SI,&BATLN
+	CALL	SKIPSP#
+	CMP	AL,=':'
+	JNZ	__GLP
+	INC	SI
+	MOV	DI,&WRK1
+__GL3:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__GL4
+	CMP	AL,=' '
+	JZ	__GL4
+	STOS	BYTE
+	JMPS	__GL3
+__GL4:	MOV	BYTE [DI],=0
+	MOV	SI,&WRK1
+	MOV	DI,&WRK2
+	CALL	STRICMP#
+	JNZ	__GLP
+__GEND:	CLC
+	RET
+
+__DIF:
+	; Support: IF [NOT] EXIST file cmd | IF [NOT] ERRORLEVEL n cmd
+	POP	AX			; discard saved SI
+	MOV	IFNOT,=0
+	CALL	__BFWORD		; WRK1 = next word
+	PUSH	SI
+	MOV	SI,&WRK1
+	MOV	DI,&STR_NOT
+	CALL	STRICMP#
+	POP	SI
+	JNZ	__IF1
+	MOV	IFNOT,=1
+	CALL	__BFWORD
+__IF1:	PUSH	SI
+	MOV	SI,&WRK1
+	MOV	DI,&STR_EXS
+	CALL	STRICMP#
+	POP	SI
+	JNZ	__IF2
+	; IF [NOT] EXIST <file> <cmd>
+	CALL	__BFWORD		; WRK1 = filename
+	PUSH	SI
+	MOV	SI,&WRK1
+	MOV	DI,&WRK3
+	CALL	STRCPY
+	CALL	CHKFIL
+	POP	SI
+	MOV	AL,=1
+	JNC	__IFEV
+	XOR	AL,AL
+	JMPS	__IFEV
+__IF2:	PUSH	SI
+	MOV	SI,&WRK1
+	MOV	DI,&STR_ERR
+	CALL	STRICMP#
+	POP	SI
+	JNZ	__IFNO
+	; IF [NOT] ERRORLEVEL <n> <cmd>
+	CALL	__BFWORD
+	; Parse decimal WRK1 -> AX
+	PUSH	SI
+	MOV	SI,&WRK1
+	XOR	AX,AX
+	MOV	BX,=10
+__IP:	MOV	CL,[SI]
+	SUB	CL,='0'
+	CMP	CL,=9
+	JA	__IPD
+	MUL	BX
+	XOR	CH,CH
+	ADD	AX,CX
+	INC	SI
+	JMPS	__IP
+__IPD:	POP	SI
+	CMP	LASTEC#,AX
+	MOV	AL,=0
+	JB	__IFEV
+	MOV	AL,=1
+__IFEV:	XOR	AL,IFNOT
+	TEST	AL,AL
+	JZ	__IFNO
+	; Condition true: execute remainder at SI (return CF=1 with updated SI!)
+	STC
+	RET
+__IFNO:	CLC
+	RET
+
+__BFWORD:
+	MOV	DI,&WRK1
+	PUSH	DS
+	POP	ES
+__BW1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__BW2
+	CMP	AL,=' '
+	JZ	__BW2
+	CMP	AL,=9
+	JZ	__BW2
+	STOS	BYTE
+	JMPS	__BW1
+__BW2:	MOV	BYTE [DI],=0
+	DEC	SI
+	JMP	SKIPSP#
+
+	END

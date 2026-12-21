@@ -59,7 +59,7 @@ done
 cp "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$WORK"/
 
 cd "$WORK"
-for m in DSPCHRID IDLEPC CKTUND CKTSMPM DSKBIO FATMGR FILMGR TPCSUP CONVC NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP SMPMAIN SMPLIST SMPRESET TDFDISK CD TPC3 TPC3FS; do
+for m in DSPCHRID IDLEPC CKTUND CKTSMPM DSKBIO FATMGR FILMGR TPCSUP CONVC NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP SMPMAIN SMPLIST SMPRESET TDFDISK CD TPC3 TPC3FS TPC3SH; do
     out=$(emu TASM.CMD $m.A)
     echo "$out" | grep -q "No errors" || { echo "TASM FAILED on $m.A"; echo "$out" | grep -B2 -A1 "\^" | head -n 40; echo "$out" | tail -n 5; exit 1; }
     o=$(ls | grep -i "^${m}\.o$" | head -n 1)
@@ -89,7 +89,7 @@ for u in SMPLIST SMPRESET TDFDISK CD; do
     [ -n "$uc" ] || { echo "TLINK FAILED on $u.CMD"; echo "$tout"; exit 1; }
     [ "$uc" = "$u.CMD" ] || mv "$uc" "$u.CMD"
 done
-echo "TPC3,TPC3FS" > TPC3.GEN
+echo "TPC3,TPC3FS,TPC3SH" > TPC3.GEN
 tout=$(emu TLINK.CMD TPC3.CMD)
 if echo "$tout" | grep -qiE "rror|undefined|violation"; then echo "$tout" | grep -iE "rror|undefined|violation|\^"; fi
 uc=$(ls | grep -i "^tpc3\.cmd$" | head -n 1)

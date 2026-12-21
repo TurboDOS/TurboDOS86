@@ -58,9 +58,9 @@ TDMCB:	WORD	0,0
 	BYTE	0
 
 ; Buffers
-CMDLINE:RES	128
-PROGSTR:RES	80
-TAILSTR:RES	128
+CMDLINE::RES	128
+PROGSTR::RES	80
+TAILSTR::RES	128
 RECBUF::RES	128
 PATHB::	RES	128
 PATHB2::RES	128
@@ -68,25 +68,26 @@ EXEHDR:	RES	28
 RELOCB:	RES	4
 FCB1:	RES	36
 FCB2:	RES	36
-KBDLIN:	BYTE	126,0
+KBDLIN::BYTE	126,0
 	RES	128
+EXECST:	BYTE	0			; >0 when inside child EXEC
+EXEPAR:	WORD	0,0,0			; EXEC param block: env, tail_off, tail_seg
+CHPSP:	WORD	0
+CHENV:	WORD	0
+CHSZ:	WORD	0
 
 ; Date/time buffer for T-9/T-10
 TDTBUF:	WORD	0
 	BYTE	0,0,0,0
 
 ; Strings
-BANNER:	BYTE	"TPC3 DOS 3.30 Emulator for TurboDOS 86",13,10,"$"
+BANNER::BYTE	"TPC3 DOS 3.30 Emulator for TurboDOS 86",13,10,"$"
 PROMPT:	BYTE	"]$"
-MSGNF:	BYTE	"Bad command or file name",13,10,"$"
-MSGNM:	BYTE	"Insufficient memory",13,10,"$"
-MSGLD:	BYTE	"Program load error",13,10,"$"
+MSGNF::	BYTE	"Bad command or file name",13,10,"$"
+MSGNM::	BYTE	"Insufficient memory",13,10,"$"
+MSGLD::	BYTE	"Program load error",13,10,"$"
 EXTCOM:	BYTE	".COM",0
 EXTEXE:	BYTE	".EXE",0
-CMDEX:	BYTE	"EXIT",0
-DEFENV:	BYTE	"PATH=A:",0x5C,";O:",0x5C,0
-	BYTE	"COMSPEC=A:",0x5C,"TPC3.CMD",0,0,1,0
-	BYTE	"A:",0x5C,"TPC3.CMD",0
 
 ; Dedicated stack for INT 21h / loader
 	RES	512
@@ -136,10 +137,19 @@ __ALOK:	MOV	AX,TDMCB
 	MOV	ARENA,AX
 	MOV	AX,TDMCB+2
 	MOV	ARENAL,AX
+	; Initialize ARENA with a single free MCB so MEM works immediately
+	MOV	ES,ARENA
+	XOR	BX,BX
+	ES MOV	BYTE [BX],='Z'
+	ES MOV	WORD 1[BX],=0
+	MOV	AX,ARENAL
+	DEC	AX
+	ES MOV	3[BX],AX
 
 	CALL	SAVEINT
 	CALL	INSTINT
 	CALL	FSINIT#
+	CALL	SHINIT#
 
 	; Check if command tail has a program name
 	MOV	SI,&CMDLINE
@@ -147,37 +157,12 @@ __ALOK:	MOV	AX,TDMCB
 	TEST	AL,AL
 	JZ	__INTR
 	MOV	INTER,=0
-	CALL	RUNCMD
+	CALL	SHWARN#
+	CALL	SHLINE#
 	JMPS	__QUIT
 
 __INTR:	MOV	INTER,=1
-	MOV	DX,&BANNER
-	MOV	CL,=9
-	INT	0xE0
-__LOOP:	MOV	DX,&PROMPT
-	MOV	CL,=9
-	INT	0xE0
-	MOV	BYTE KBDLIN,=125
-	MOV	BYTE KBDLIN+1,=0
-	MOV	DX,&KBDLIN
-	MOV	CL,=10			; C-10 read console buffer
-	INT	0xE0
-	MOV	DL,=10
-	MOV	CL,=2
-	INT	0xE0
-	MOV	BL,KBDLIN+1
-	XOR	BH,BH
-	MOV	BYTE KBDLIN+2[BX],=0
-	MOV	SI,&KBDLIN+2
-	CALL	SKIPSP
-	TEST	AL,AL
-	JZ	__LOOP
-	; Check "EXIT"
-	MOV	DI,&CMDEX
-	CALL	STRICMP
-	JZ	__QUIT
-	CALL	RUNCMD
-	JMPS	__LOOP
+	CALL	SHLOOP#
 
 __QUIT:	CALL	FSCLSALL#
 	CALL	RESTINT
@@ -196,7 +181,7 @@ __QUIT:	CALL	FSCLSALL#
 ;------------------------------------------------------------------------------
 ;  Helpers: SKIPSP, STRICMP
 ;------------------------------------------------------------------------------
-SKIPSP:	MOV	AL,[SI]
+SKIPSP::MOV	AL,[SI]
 	CMP	AL,=' '
 	JZ	__S
 	CMP	AL,=9
@@ -205,7 +190,7 @@ SKIPSP:	MOV	AL,[SI]
 __S:	INC	SI
 	JMPS	SKIPSP
 
-STRICMP:
+STRICMP::
 	PUSH	SI
 __L:	MOV	AL,[SI]
 	MOV	AH,[DI]
@@ -232,7 +217,7 @@ __NO:	POP	SI
 ;------------------------------------------------------------------------------
 ;  RUNCMD - Parse prog + tail at DS:SI, set up MCB/ENV/PSP, load & run
 ;------------------------------------------------------------------------------
-RUNCMD:
+RUNCMD::
 	; Extract program name into PROGSTR
 	MOV	DI,&PROGSTR
 	PUSH	DS
@@ -263,22 +248,22 @@ __TL:	LODS	BYTE
 __TE:	MOV	BYTE [DI],=0
 
 	; Initialize Arena:
-	;   ARENA+0..3   : ENV MCB ('M', owner=PSP, size=16 paras)
-	;   ARENA+1..16  : ENVSEG (256 bytes)
-	;   ARENA+17     : PROG MCB ('Z', owner=PSP, size=ARENAL-18)
-	;   ARENA+18     : PSPSEG
+	;   ARENA+0..3   : ENV MCB ('M', owner=PSP, size=32 paras = 512 bytes)
+	;   ARENA+1..32  : ENVSEG (512 bytes)
+	;   ARENA+33     : PROG MCB ('Z', owner=PSP, size=ARENAL-34)
+	;   ARENA+34     : PSPSEG
 	MOV	AX,ARENA
 	INC	AX
 	MOV	ENVSEG,AX
-	ADD	AX,=17
+	ADD	AX,=33
 	MOV	PSPSEG,AX
 	MOV	CURPSP,AX
 
-	; Copy DEFENV to ENVSEG:0
+	; Copy ENVBUF# to ENVSEG:0 (512 bytes)
 	MOV	ES,ENVSEG
 	XOR	DI,DI
-	MOV	SI,&DEFENV
-	MOV	CX,=64
+	MOV	SI,&ENVBUF#
+	MOV	CX,=512
 	CLD
 	REP	MOVS	BYTE
 
@@ -288,7 +273,7 @@ __TE:	MOV	BYTE [DI],=0
 	ES MOV	BYTE [BX],='M'
 	MOV	AX,PSPSEG
 	ES MOV	1[BX],AX
-	ES MOV	WORD 3[BX],=16
+	ES MOV	WORD 3[BX],=32
 
 	; Setup PROG MCB at PSPSEG-1:0
 	DEC	AX
@@ -297,7 +282,7 @@ __TE:	MOV	BYTE [DI],=0
 	MOV	AX,PSPSEG
 	ES MOV	1[BX],AX
 	MOV	AX,ARENAL
-	SUB	AX,=18
+	SUB	AX,=34
 	ES MOV	3[BX],AX
 
 	; Zero PSP (256 bytes)
@@ -358,9 +343,12 @@ __OPOK:
 	MOV	AX,DS
 	CALL	READPROG
 	JNC	__O1
-	JMP	__LDERR
+	JMP	LDERR
 __O1:	CMP	WORD EXEHDR,=0x5A4D	; 'MZ'?
-	JZ	__DOEXE
+	JZ	__DEXE
+	JMPS	__DOCOM
+__DEXE:	JMP	DOEXE
+__DOCOM:
 
 	; --- .COM Loader ---
 	; Rewind & read whole file at PSPSEG:0100
@@ -375,7 +363,7 @@ __CL:	PUSH	AX
 	POP	BX
 	POP	AX
 	JNC	__C3
-	JMP	__LDERR
+	JMP	LDERR
 __C3:	TEST	CX,CX
 	JZ	__CRUN
 	ADD	BX,CX
@@ -389,9 +377,9 @@ __CRUN:	CALL	CLSPROG
 	MOV	BX,AX
 	MOV	CX,=0x0100
 	MOV	DX,=0xFFFE
-	JMP	__LAUNCH
+	JMP	LAUNCH
 
-__DOEXE:
+DOEXE:
 	; --- .EXE (MZ) Loader ---
 	; Image size in paragraphs = (e_cp * 32) - e_cparhdr
 	MOV	AX,EXEHDR+4		; e_cp (512B pages)
@@ -431,7 +419,7 @@ __E2:	SUB	SI,CX
 	JC	__LDE1
 	ADD	DX,=8
 	JMPS	__EL
-__LDE1:	JMP	__LDERR
+__LDE1:	JMP	LDERR
 
 __EREL:	; Apply relocations
 	MOV	CX,EXEHDR+6		; e_crlc
@@ -448,7 +436,7 @@ __RL:	PUSH	CX
 	CALL	READPROG
 	POP	CX
 	JNC	__RL1
-	JMP	__LDERR
+	JMP	LDERR
 __RL1:	MOV	AX,RELOCB+2		; reloc seg
 	ADD	AX,BP			; + LOAD_SEG
 	MOV	ES,AX
@@ -468,19 +456,19 @@ __ERUN:	CALL	CLSPROG
 	MOV	AX,DX			; CS
 	MOV	BX,PSPSEG		; DS=ES=PSP
 	MOV	DX,DI			; SP
-	JMP	__LAUN2
+	JMP	LAUNCH2
 
-__LDERR:
+LDERR:
 	CALL	CLSPROG
 	MOV	DX,&MSGLD
 	MOV	CL,=9
 	INT	0xE0
 	RET
 
-; __LAUNCH: AX=CS, BX=DS/ES/SS, CX=IP, DX=SP
-__LAUNCH:
+; LAUNCH: AX=CS, BX=DS/ES/SS, CX=IP, DX=SP
+LAUNCH:
 	MOV	SI,BX			; SS
-__LAUN2:
+LAUNCH2:
 	; Save TPC3 SS:SP
 	MOV	SAVSS,SS
 	MOV	SAVSP,SP
@@ -512,9 +500,19 @@ PROGRET::
 	STI
 	PUSH	DS
 	POP	ES
+	CMP	EXECST,=0
+	JNZ	__PRX
 	MOV	INPROG,=0
 	CALL	FSCLSALL#
-	RET
+	; Reset ARENA to one free MCB for subsequent MEM / commands
+	MOV	ES,ARENA
+	XOR	BX,BX
+	ES MOV	BYTE [BX],='Z'
+	ES MOV	WORD 1[BX],=0
+	MOV	AX,ARENAL
+	DEC	AX
+	ES MOV	3[BX],AX
+__PRX:	RET
 
 ;------------------------------------------------------------------------------
 ;  Program file open/read/seek/close helpers (using FS layer)
@@ -845,7 +843,13 @@ __N31:	CMP	AH,=0x01
 	RET
 __N01:	CMP	AH,=0x02
 	JNZ	__N02
-	MOV	CL,=2
+	TEST	BYTE HNDTAB#+1,=0x80
+	JNZ	__02C
+	MOV	AL,BYTE RDX
+	MOV	TMPCH,AL
+	CALL	WRT1CH
+	RET
+__02C:	MOV	CL,=2
 	MOV	DX,RDX
 	INT	0xE0
 	RET
@@ -876,7 +880,24 @@ __RAW:	MOV	CL,=6
 	RET
 __N08:	CMP	AH,=0x09
 	JNZ	__N09
-	MOV	CL,=9
+	TEST	BYTE HNDTAB#+1,=0x80
+	JNZ	__09C
+	; Write '$'-terminated RDS:RDX to handle 1
+	PUSH	SI
+	MOV	SI,RDX
+__09L:	MOV	ES,RDS
+	ES MOV	AL,[SI]
+	CMP	AL,='$'
+	JZ	__09D
+	MOV	TMPCH,AL
+	PUSH	SI
+	CALL	WRT1CH
+	POP	SI
+	INC	SI
+	JMPS	__09L
+__09D:	POP	SI
+	RET
+__09C:	MOV	CL,=9
 	MOV	DX,RDX
 	PUSH	DS
 	MOV	DS,RDS
@@ -1061,7 +1082,10 @@ __N48:	CMP	AH,=0x49
 __N49:	CMP	AH,=0x4A
 	JNZ	__N4A
 	JMP	DO4AH
-__N4A:	; File / Dir / Find / Rename / FCB dispatch
+__N4A:	CMP	AH,=0x4B
+	JNZ	__N4B
+	JMP	DO4BH
+__N4B:	; File / Dir / Find / Rename / FCB dispatch
 	CMP	AH,=0x39
 	JNZ	__N39
 	JMP	DO39H#
@@ -1163,14 +1187,31 @@ __FCB:	; Set DMA to DTAOFF/DTASEG, forward CL=AH, DS:DX=RDS:RDX to INT E0h
 	MOV	BYTE RAX,AL
 	RET
 
-GETTDT:	MOV	CL,=0x1A
+WRT1CH:	PUSH	RAX
+	PUSH	RBX
+	PUSH	RCX
+	PUSH	RDX
+	PUSH	RDS
+	MOV	RBX,=1
+	MOV	RCX,=1
+	MOV	RDX,&TMPCH
+	MOV	RDS,DS
+	CALL	DO40H#
+	POP	RDS
+	POP	RDX
+	POP	RCX
+	POP	RBX
+	POP	RAX
+	RET
+
+GETTDT::MOV	CL,=0x1A
 	MOV	DX,&TDTBUF
 	INT	0xE0
 	MOV	CL,=10			; T-10 Get Date/Time
 	INT	0xDF
 	RET
 
-BCD2BIN:
+BCD2BIN::
 	MOV	AH,AL
 	AND	AL,=0x0F
 	MOV	CL,=4
@@ -1186,7 +1227,7 @@ BCD2BIN:
 ;------------------------------------------------------------------------------
 ;  DO36H - Get Free Space (DL=drive 0=def, 1=A..) -> AX=spc, BX=avail, CX=512, DX=tot
 ;------------------------------------------------------------------------------
-DO36H:	MOV	AL,BYTE RDX
+DO36H::	MOV	AL,BYTE RDX
 	TEST	AL,AL
 	JNZ	__D1
 	MOV	CL,=25
@@ -1197,31 +1238,33 @@ __D1:	DEC	AL
 	JB	__D2
 	MOV	RAX,=0xFFFF
 	RET
-__D2:	PUSH	AX
-	MOV	CL,=0x1A
-	MOV	DX,&RECBUF
-	INT	0xE0
-	POP	DX
+__D2:	MOV	DL,AL
 	XOR	DH,DH
 	MOV	CL,=19			; T-19 Return Alloc Info
 	INT	0xDF
-	; BL = blksiz (3=1K,4=2K,5=4K,6=8K,7=16K), RECBUF+0=total, +2=free
-	MOV	CL,BL
-	SUB	CL,=2
+	; AL & 0x0F = BSH (3=1K, 4=2K, 5=4K, 6=8K, 7=16K), BX=total, DX=free
+	AND	AL,=0x0F
+	CMP	AL,=2
+	JB	__D3
+	SUB	AL,=2
+	JMPS	__D4
+__D3:	XOR	AL,AL
+__D4:	MOV	CL,AL
 	MOV	AX,=1
-	SHL	AX,CL			; sectors per cluster (2..32)
+	SHL	AX,CL			; sectors per cluster
 	MOV	RAX,AX
 	MOV	RCX,=512
-	MOV	AX,RECBUF
-	MOV	RDX,AX
-	MOV	AX,RECBUF+2
-	MOV	RBX,AX
+	MOV	RDX,BX			; total clusters
+	CMP	DX,=0xFFFF
+	JNZ	__D5
+	XOR	DX,DX
+__D5:	MOV	RBX,DX			; available clusters
 	RET
 
 ;------------------------------------------------------------------------------
 ;  MCB Memory Allocator (48h, 49h, 4Ah)
 ;------------------------------------------------------------------------------
-DO48H:	; Allocate RBX paragraphs -> RAX=seg, or CF=1, RAX=8, RBX=max
+DO48H::	; Allocate RBX paragraphs -> RAX=seg, or CF=1, RAX=8, RBX=max
 	MOV	CX,RBX
 	XOR	DX,DX			; max free
 	MOV	AX,ARENA
@@ -1279,15 +1322,46 @@ __FAIL:	MOV	RAX,=8
 	MOV	RBX,DX
 	JMP	SETCF
 
-DO49H:	; Free RES segment
+DO49H::	; Free RES segment
 	MOV	AX,RES
 	DEC	AX
 	MOV	ES,AX
 	XOR	DI,DI
 	ES MOV	WORD 1[DI],=0
+	CALL	COALESCE
 	RET
 
-DO4AH:	; Resize RES segment to RBX paragraphs
+; Coalesce adjacent free MCBs in ARENA
+COALESCE::
+	MOV	AX,ARENA
+__CL0:	MOV	ES,AX
+	XOR	DI,DI
+	ES CMP	BYTE [DI],='Z'
+	JZ	__CLD
+	ES MOV	BX,3[DI]
+	MOV	SI,AX
+	ADD	SI,BX
+	INC	SI			; SI = next MCB
+	ES CMP	WORD 1[DI],=0
+	JNZ	__CLN
+	PUSH	ES
+	MOV	ES,SI
+	ES CMP	WORD 1[DI],=0
+	JNZ	__CLN2
+	ES MOV	DX,3[DI]
+	ES MOV	CL,[DI]			; 'M' or 'Z'
+	ADD	DX,BX
+	INC	DX
+	POP	ES
+	ES MOV	3[DI],DX
+	ES MOV	[DI],CL
+	JMPS	__CL0			; check again at same AX
+__CLN2:	POP	ES
+__CLN:	MOV	AX,SI
+	JMPS	__CL0
+__CLD:	RET
+
+DO4AH::	; Resize RES segment to RBX paragraphs
 	MOV	AX,RES
 	DEC	AX
 	MOV	ES,AX
@@ -1336,5 +1410,265 @@ __NOGO3:MOV	RAX,=8
 __NOGO:	MOV	RAX,=8
 	MOV	RBX,BX
 	JMP	SETCF
+
+;------------------------------------------------------------------------------
+;  DO4BH - EXEC (AL=0: Load and Execute DS:DX, ES:BX=param block)
+;------------------------------------------------------------------------------
+DO4BH:	CMP	BYTE RAX,=0
+	JZ	__4B0
+	MOV	RAX,=1
+	JMP	SETCF
+__4B0:	; Copy RDS:RDX -> PROGSTR
+	MOV	AX,RDS
+	MOV	ES,AX
+	MOV	SI,RDX
+	MOV	DI,&PROGSTR
+	XOR	CX,CX
+__4BCP:	ES MOV	AL,[SI]
+	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	INC	CX
+	TEST	AL,AL
+	JZ	__4B1
+	CMP	CX,=79
+	JB	__4BCP
+	MOV	BYTE [DI],=0
+__4B1:	; Copy ES:BX (6 bytes) -> EXEPAR
+	MOV	ES,RES
+	MOV	BX,RBX
+	ES MOV	AX,[BX]
+	MOV	EXEPAR,AX
+	ES MOV	AX,2[BX]
+	MOV	EXEPAR+2,AX
+	ES MOV	AX,4[BX]
+	MOV	EXEPAR+4,AX
+
+	; Save parent state on STKTOP
+	PUSH	RAX
+	PUSH	RBX
+	PUSH	RCX
+	PUSH	RDX
+	PUSH	RSI
+	PUSH	RDI
+	PUSH	RBP
+	PUSH	RDS
+	PUSH	RES
+	PUSH	RIP
+	PUSH	RCS
+	PUSH	RFL
+	PUSH	SAVSS
+	PUSH	SAVSP
+	PUSH	CURPSP
+	PUSH	PSPSEG
+	PUSH	ENVSEG
+	PUSH	DTAOFF
+	PUSH	DTASEG
+	MOV	AL,INPROG
+	MOV	AH,EXECST
+	PUSH	AX
+	PUSH	CHPSP
+	PUSH	CHENV
+	PUSH	CHSZ
+
+	; Allocate child ENVSEG (32 paras)
+	MOV	RBX,=32
+	AND	RFL,=0xFFFE
+	CALL	DO48H
+	TEST	RFL,=1
+	JZ	__4BA1
+	JMP	__4BF0
+__4BA1:	MOV	AX,RAX
+	MOV	CHENV,AX
+
+	; Query max free MCB block, then allocate it
+	MOV	RBX,=0xFFFF
+	AND	RFL,=0xFFFE
+	CALL	DO48H
+	MOV	AX,RBX
+	CMP	AX,=0x0100		; need at least 4KB
+	JAE	__4BA2
+	JMP	__4BF1
+__4BA2:	MOV	CHSZ,AX
+	AND	RFL,=0xFFFE
+	CALL	DO48H
+	TEST	RFL,=1
+	JZ	__4BA3
+	JMP	__4BF1
+__4BA3:	MOV	AX,RAX
+	MOV	CHPSP,AX
+
+	; Set MCB owners of CHENV-1 and CHPSP-1 to CHPSP
+	XOR	DI,DI
+	MOV	BX,CHENV
+	DEC	BX
+	MOV	ES,BX
+	ES MOV	1[DI],AX
+	DEC	AX
+	MOV	ES,AX
+	MOV	AX,CHPSP
+	ES MOV	1[DI],AX
+
+	; Copy environment (512 bytes) to CHENV:0
+	MOV	AX,EXEPAR
+	TEST	AX,AX
+	JNZ	__4BEV
+	MOV	AX,ENVSEG
+__4BEV:	MOV	ES,CHENV
+	XOR	DI,DI
+	XOR	SI,SI
+	MOV	CX,=512
+	PUSH	DS
+	MOV	DS,AX
+	CLD
+	REP	MOVS	BYTE
+	POP	DS
+
+	; Build child PSP at CHPSP:0
+	MOV	ES,CHPSP
+	XOR	DI,DI
+	XOR	AX,AX
+	MOV	CX,=128
+	REP	STOS	WORD
+	XOR	BX,BX
+	ES MOV	WORD [BX],=0x20CD
+	MOV	AX,CHPSP
+	ADD	AX,CHSZ
+	ES MOV	2[BX],AX
+	ES MOV	BYTE 5[BX],=0x9A
+	MOV	AX,CURPSP
+	ES MOV	0x16[BX],AX		; parent PSP
+	MOV	AX,CHENV
+	ES MOV	0x2C[BX],AX
+	ES MOV	WORD 0x50[BX],=0x21CD
+	ES MOV	BYTE 0x52[BX],=0xCB
+
+	; Copy command tail EXEPAR+4:EXEPAR+2 -> CHPSP:0080 (up to 128 bytes)
+	MOV	SI,EXEPAR+2
+	MOV	AX,EXEPAR+4
+	MOV	DI,=0x0080
+	MOV	CX,=128
+	PUSH	DS
+	MOV	DS,AX
+	CLD
+	REP	MOVS	BYTE
+	POP	DS
+
+	; Switch active PSP/DTA to child
+	MOV	AX,CHPSP
+	MOV	PSPSEG,AX
+	MOV	CURPSP,AX
+	MOV	DTASEG,AX
+	MOV	DTAOFF,=0x0080
+	MOV	AX,CHENV
+	MOV	ENVSEG,AX
+	INC	BYTE EXECST
+
+	; Open and run child
+	CALL	OPENPROG
+	JC	__4BNF
+	MOV	CX,=28
+	MOV	DX,&EXEHDR
+	MOV	AX,DS
+	CALL	READPROG
+	JC	__4BLD
+	CMP	WORD EXEHDR,=0x5A4D
+	JZ	__4BEX
+	; .COM child
+	CALL	REWPROG
+	MOV	BX,=0x0100
+	MOV	AX,PSPSEG
+__4BCL:	PUSH	AX
+	PUSH	BX
+	MOV	CX,=128
+	MOV	DX,BX
+	CALL	READPROG
+	POP	BX
+	POP	AX
+	JC	__4BLD
+	TEST	CX,CX
+	JZ	__4BCR
+	ADD	BX,CX
+	CMP	BX,=0xFE00
+	JB	__4BCL
+__4BCR:	CALL	CLSPROG
+	MOV	ES,PSPSEG
+	MOV	BX,=0xFFFE
+	ES MOV	WORD [BX],=0
+	MOV	AX,PSPSEG
+	MOV	BX,AX
+	MOV	CX,=0x0100
+	MOV	DX,=0xFFFE
+	CALL	LAUNCH
+	JMPS	__4BDN
+
+__4BEX:	; .EXE child (reuse DOEXE via CALL)
+	CALL	DOEXE
+	JMPS	__4BDN
+
+__4BLD:	CALL	CLSPROG
+__4BNF:	MOV	AX,=2
+	JMPS	__4BER
+
+__4BDN:	XOR	AX,AX
+__4BER:	PUSH	AX
+	; Free all MCBs owned by CHPSP
+	XOR	DI,DI
+	MOV	BX,CHPSP
+	MOV	AX,ARENA
+__4BFR:	MOV	ES,AX
+	ES CMP	1[DI],BX
+	JNZ	__4BFN
+	ES MOV	WORD 1[DI],=0
+__4BFN:	ES CMP	BYTE [DI],='Z'
+	JZ	__4BFC
+	ES ADD	AX,3[DI]
+	INC	AX
+	JMPS	__4BFR
+__4BFC:	CALL	COALESCE
+	POP	AX
+	JMPS	__4BRS
+
+__4BF1:	; Free CHENV
+	XOR	DI,DI
+	MOV	AX,CHENV
+	DEC	AX
+	MOV	ES,AX
+	ES MOV	WORD 1[DI],=0
+	CALL	COALESCE
+__4BF0:	MOV	AX,=8
+
+__4BRS:	POP	CHSZ
+	POP	CHENV
+	POP	CHPSP
+	POP	BX
+	MOV	INPROG,BL
+	MOV	EXECST,BH
+	POP	DTASEG
+	POP	DTAOFF
+	POP	ENVSEG
+	POP	PSPSEG
+	POP	CURPSP
+	POP	SAVSP
+	POP	SAVSS
+	POP	RFL
+	POP	RCS
+	POP	RIP
+	POP	RES
+	POP	RDS
+	POP	RBP
+	POP	RDI
+	POP	RSI
+	POP	RDX
+	POP	RCX
+	POP	RBX
+	POP	RAX
+	TEST	AX,AX
+	JZ	__4BOK
+	MOV	RAX,AX
+	JMP	SETCF
+__4BOK:	AND	RFL,=0xFFFE
+	MOV	RAX,=0
+	RET
 
 	END
