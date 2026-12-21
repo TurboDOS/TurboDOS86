@@ -8,3 +8,4 @@ build/originals-backup/
 *.o
 *.LST
 __pycache__/
+work/

@@ -13,27 +13,49 @@
 #   PCSLIST.CMD, PCSRESET.CMD  status / AP reset tools for this system
 set -euo pipefail
 PC=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
-LAB=$(cd "$PC/.." && pwd)
-EMU=$LAB/emu2-cpm86-TurboDOS/emu2
-NASM=$LAB/tools/bin/nasm
+REPO=$(cd "$PC/.." && pwd)
+if [ -x "$REPO/emu2-cpm86-TurboDOS/emu2" ]; then
+    LAB=$REPO
+else
+    LAB=${LAB:-$HOME/src/turbodos-lab}
+fi
+EMU=${EMU:-$(command -v emu2 2>/dev/null || echo "$LAB/emu2-cpm86-TurboDOS/emu2")}
+[ -x "$EMU" ] || EMU="$LAB/emu2-cpm86-TurboDOS/emu2"
+NASM=${NASM:-$(command -v nasm 2>/dev/null || echo "$LAB/tools/bin/nasm")}
+[ -x "$NASM" ] || NASM="$LAB/tools/bin/nasm"
 DIST86=${DIST86:-$HOME/src/turbodos86}
-PKGSLV=${PKGSLV:-$HOME/src/TurboDOS86/pkg/STDSLAVE.PKG}
-PKGMST=${PKGMST:-$HOME/src/TurboDOS86/pkg/STDMASTR.PKG}
-WORK=$LAB/work/pcsmpbuild
+PKGSLV=${PKGSLV:-$REPO/pkg/STDSLAVE.PKG}
+[ -f "$PKGSLV" ] || PKGSLV="$HOME/src/TurboDOS86/pkg/STDSLAVE.PKG"
+PKGMST=${PKGMST:-$REPO/pkg/STDMASTR.PKG}
+[ -f "$PKGMST" ] || PKGMST="$HOME/src/TurboDOS86/pkg/STDMASTR.PKG"
+RESERIAL=${RESERIAL:-$REPO/build/tools/reserial16.py}
+[ -f "$RESERIAL" ] || RESERIAL="$LAB/tools/bin/reserial16.py"
+WORK=$REPO/work/pcsmpbuild
 rm -rf "$WORK" && mkdir -p "$WORK"
 
 emu() { EMU2_CPM_LIST=- script -qec "$EMU $*" /dev/null < /dev/null | tr -d '\r'; }
 
 # Generated sources: SMPMAIN.A (from the QEMU SMPMAIN + blobs) and CONVC.A
 "$NASM" -f bin -o "$WORK/blobs.bin" -l "$WORK/blobs.lst" "$PC/blobs.asm"
-tr -d '\r' < "$LAB/smp/SMPMAIN.A" > "$WORK/SMPMAIN.qemu.A"
+SMP_MAIN_SRC="$REPO/smp/SMPMAIN.A"
+[ -f "$SMP_MAIN_SRC" ] || SMP_MAIN_SRC="$LAB/smp/SMPMAIN.A"
+tr -d '\r' < "$SMP_MAIN_SRC" > "$WORK/SMPMAIN.qemu.A"
 python3 "$PC/mksmpmain.py" "$WORK/SMPMAIN.qemu.A" "$WORK/blobs.bin" "$WORK/blobs.lst" "$PC/SMPMAIN.A"
-python3 "$PC/mkconvc.py" "$LAB/tdfsd/turbodos/CONANS.A" "$PC/CONVC.A" > /dev/null
+CONANS_SRC="$PC/CONANS.A"
+[ -f "$CONANS_SRC" ] || CONANS_SRC="$LAB/tdfsd/turbodos/CONANS.A"
+python3 "$PC/mkconvc.py" "$CONANS_SRC" "$PC/CONVC.A" > /dev/null
 
 cp "$DIST86"/*.O "$DIST86"/TASM.CMD "$DIST86"/TLINK.CMD "$DIST86"/PACKAGE.CMD "$PKGSLV" "$PKGMST" "$WORK"/
 cp "$DIST86"/DSKTBLS.O "$WORK"/DSKTBL.O
 cp "$DIST86"/LSTTBLS.O "$WORK"/LSTTBL.O
-cp "$LAB/src86/DSPCHRID.A" "$LAB/src86/IDLEPC.A" "$LAB/tdfsd/turbodos/CKTUND.A" "$WORK"/
+for f in DSPCHRID.A IDLEPC.A CKTUND.A; do
+    if [ -f "$PC/$f" ]; then cp "$PC/$f" "$WORK/"
+    elif [ -f "$REPO/smp/$f" ]; then cp "$REPO/smp/$f" "$WORK/"
+    elif [ -f "$LAB/src86/$f" ]; then cp "$LAB/src86/$f" "$WORK/"
+    elif [ -f "$LAB/tdfsd/turbodos/$f" ]; then cp "$LAB/tdfsd/turbodos/$f" "$WORK/"
+    else echo "Missing required source: $f" >&2; exit 1
+    fi
+done
 cp "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$WORK"/
 
 cd "$WORK"
@@ -44,7 +66,7 @@ for m in DSPCHRID IDLEPC CKTUND CKTSMPM DSKBIO FATMGR FILMGR TPCSUP CONVC NITSMU
     [ "$o" = "$m.O" ] || mv "$o" "$m.O"
 done
 echo "TASM: all modules assembled"
-"$LAB/tools/bin/reserial16.py" 18 "$WORK"/*.O > /dev/null
+python3 "$RESERIAL" 18 "$WORK"/*.O > /dev/null
 
 for p in STDSLAVE STDMASTR; do
     tr -d '\r' < $p.PKG | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/' > pkg && mv pkg $p.PKG
@@ -92,5 +114,9 @@ open("OSSLAVEP.SYS", "wb").write(img)
 print(f"OSSLAVEP.SYS: {len(img)} bytes")
 EOF
 
-(cd "$LAB/tdfsd" && "$NASM" -f bin -DUNDI -DSUFX="'P'" -o "$WORK/bootsmp.0" boot/bootser.asm)
-echo "bootsmp.0: $(stat -c %s bootsmp.0) bytes"
+if [ -f "$LAB/tdfsd/boot/bootser.asm" ]; then
+    (cd "$LAB/tdfsd" && "$NASM" -f bin -DUNDI -DSUFX="'P'" -o "$WORK/bootsmp.0" boot/bootser.asm)
+    echo "bootsmp.0: $(stat -c %s bootsmp.0) bytes"
+else
+    echo "bootsmp.0: skipped (tdfsd/boot/bootser.asm not found; set LAB=... if needed)"
+fi
