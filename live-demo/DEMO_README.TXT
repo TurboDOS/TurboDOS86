@@ -29,6 +29,8 @@ BUILD A PROGRAM NATIVELY INSIDE TURBODOS 86:
 FULL SELF-HOSTING SOURCE & OBJECT KIT:
   CD /BUILD                Contains all .O files, .PKG files, and PC SMP .A
                            sources. Example: TASM CD.A -X / TLINK CD.CMD
+  CD /SRC                  All 114 core TurboDOS 86 OS .A source files
+                           (plus board subdirs CPS16X..MTVI925 and SMP/)
 
 MS-DOS 3.30 EMULATOR & SHELL (TPC3):
   TPC3                     Start interactive COMMAND.COM-like DOS shell

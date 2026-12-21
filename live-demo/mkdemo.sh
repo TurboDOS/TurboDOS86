@@ -5,7 +5,8 @@
 # Contents on A: (shared FAT16 partition with FreeDOS C:):
 #   A:\           SYSLINUX boot menu, TDOSBOOT.BIN, OSSLAVEF.SYS (CKTANY),
 #                 all stock TurboDOS 86 .CMD utilities + PCSMP tools + FreeDOS
-#   A:\BUILD\     Full self-hosting build kit (reserialized .O, .PKG, .A/.GEN/.PAR)
+#   A:\BUILD\     Full self-hosting PC SMP build kit (.O, .PKG, .A/.GEN/.PAR)
+#   A:\SRC\       All 114 core TurboDOS 86 OS .A sources (+ board subdirs & SMP)
 #   A:\DEMO\      On-disk README.TXT, HELLO.A sample, TPC3 test/demo suite
 #   A:\FDOS\      FreeDOS 1.4 tools + NE2000Q.COM, TPCRDR.COM, TDFSD.BAT
 #
@@ -187,6 +188,40 @@ for f in "$TMP_STAGE/build"/*; do
     mcopy -o -i "$TMP_PART" "$f" "::/BUILD/$b"
 done
 
+# 6b. Populate A:\SRC\ (all 114 core TurboDOS 86 OS .A sources + board subdirs + SMP)
+mmd -i "$TMP_PART" "::/SRC"
+mkdir -p "$TMP_STAGE/src/SMP"
+for f in "$REPO"/*.A; do
+    [ -f "$f" ] || continue
+    b=$(basename "$f")
+    if echo "$b" | grep -qE '^[A-Za-z0-9_-]{1,8}\.[A-Za-z0-9]{1,3}$'; then
+        cp "$f" "$TMP_STAGE/src/$b"
+    elif echo "$b" | grep -q '_'; then
+        board="${b%%_*}"
+        rest="${b#*_}"
+        mkdir -p "$TMP_STAGE/src/$board"
+        cp "$f" "$TMP_STAGE/src/$board/$rest"
+    fi
+done
+for f in "$REPO/smp"/*.A "$REPO/smp"/*.GEN "$REPO/smp"/*.PAR; do
+    [ -f "$f" ] || continue
+    b=$(basename "$f")
+    if echo "$b" | grep -qE '^[A-Za-z0-9_-]{1,8}\.[A-Za-z0-9]{1,3}$'; then
+        cp "$f" "$TMP_STAGE/src/SMP/$b"
+    fi
+done
+for f in "$TMP_STAGE/src"/*.A; do
+    [ -f "$f" ] && mcopy -o -i "$TMP_PART" "$f" "::/SRC/$(basename "$f")"
+done
+for d in "$TMP_STAGE/src"/*/; do
+    [ -d "$d" ] || continue
+    dn=$(basename "$d")
+    mmd -i "$TMP_PART" "::/SRC/$dn"
+    for f in "$d"*; do
+        [ -f "$f" ] && mcopy -o -i "$TMP_PART" "$f" "::/SRC/$dn/$(basename "$f")"
+    done
+done
+
 # 7. Copy FreeDOS 1.4 files (if fd14.img is available)
 if [ -f "$FD14" ]; then
     mmd -i "$TMP_PART" "::/FDOS"
@@ -208,4 +243,4 @@ fi
 dd if="$TMP_PART" of="$OUT" bs=512 seek="$PART_START" conv=notrunc status=none
 
 echo "=== Built TurboDOS 86 SMP Live Demo HD/USB image: $OUT (${SIZE_MB} MB) ==="
-echo "Root files: $(mdir -b -i "$OUT@@$PART_OFF" ::/ | wc -l), BUILD files: $(mdir -b -i "$OUT@@$PART_OFF" ::/BUILD | wc -l), DEMO files: $(mdir -b -i "$OUT@@$PART_OFF" ::/DEMO | wc -l)"
+echo "Root files: $(mdir -b -i "$OUT@@$PART_OFF" ::/ | wc -l), BUILD files: $(mdir -b -i "$OUT@@$PART_OFF" ::/BUILD | wc -l), SRC entries: $(mdir -b -i "$OUT@@$PART_OFF" ::/SRC | wc -l), DEMO files: $(mdir -b -i "$OUT@@$PART_OFF" ::/DEMO | wc -l)"

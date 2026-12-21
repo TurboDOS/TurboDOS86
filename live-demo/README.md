@@ -12,8 +12,9 @@ A self-contained, self-hosting **TurboDOS 86 1.43 SMP** demo system that boots d
 - **Full TurboDOS 86 Utility Suite (`A:\`)**:
   - All 44 stock TurboDOS 86 `.CMD` utilities (`TASM`, `TLINK`, `PACKAGE`, `TBUG`, `OTOASM`, `TZ80`, `TPC2`, `DIR`, `COPY`, `TYPE`, `DELETE`, `RENAME`, `SET`, `SHOW`, `DATE`, `DRIVE`, `DUMP`, `BACKUP`, `PRINT`, `QUEUE`, etc.).
   - PC SMP & FAT16 utilities: **`PCSLIST`**, **`PCSRESET`**, **`TDFDISK`**, **`CD`**, **`MKDIR`**, **`RMDIR`**, **`TPC3`** (MS-DOS 3.30 emulator + `COMMAND.COM`-like shell), and **`TPA`**.
-- **Self-Hosting Build Kit (`A:\BUILD\`)**:
-  - All pre-serialized `.O` files, `STDMASTR.PKG`, `STDSLAVE.PKG`, and PC SMP `.A`/`.GEN`/`.PAR` sources so you can assemble and link TurboDOS 86 utilities or OS images natively inside TurboDOS 86.
+- **Self-Hosting Build Kit (`A:\BUILD\`) & Full OS Source Tree (`A:\SRC\`)**:
+  - `A:\BUILD\`: all pre-serialized `.O` files, `STDMASTR.PKG`, `STDSLAVE.PKG`, and PC SMP `.A`/`.GEN`/`.PAR` sources so you can assemble and link TurboDOS 86 utilities or OS images natively inside TurboDOS 86.
+  - `A:\SRC\`: all 114 reconstructed core TurboDOS 86 1.43 OS `.A` source files (`CMDINT.A`, `FILMGR.A`, `FILCOM.A`, `LCLUSR.A`, `NETSVC.A`, `NETFWD.A`, `OSLOAD.A`, `SYSNIT.A`, etc.), organized with board subdirectories (`CPS16X`, `CPS186`, `CPZ186`, `CPZ186B`, `CTVI925`, `MCDCPS`, `MTVI925`) and `SMP/`.
 - **On-Disk Demos (`A:\DEMO\`)**:
   - `README.TXT`, `HELLO.A` (native 8086 assembly example), and the `TPC3` DOS compatibility test suite (`TPC3TEST.COM`, `TPC3CHLD.EXE`, `TPC3TEST.BAT`).
 - **Dual-Boot FreeDOS 1.4 (`A:\FDOS\`)**:
