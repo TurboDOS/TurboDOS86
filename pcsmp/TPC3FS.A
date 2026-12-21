@@ -33,6 +33,7 @@ S_FLG	==	47			; bit0=dirty, bit1=FAT
 
 ; Handle table: 0xFF = free, 0x80..0x82 = CON/AUX/PRN, 0..14 = slot index
 HNDTAB::RES	MAXH
+HNDOWN:	RES	MAXH*2			; owner PSP per handle (0 = shell)
 SLOTS:	RES	MAXSLOT*SLOTSZ
 
 ; FATDIR T-41 base function per drive (0xFF=unprobed, 0=CP/M, >0=BASEFN)
@@ -82,6 +83,10 @@ FSINIT::
 	MOV	CX,=MAXH-5
 	MOV	AL,=0xFF
 	REP	STOS	BYTE
+	MOV	DI,&HNDOWN
+	MOV	CX,=MAXH
+	XOR	AX,AX
+	REP	STOS	WORD
 	MOV	DI,&SLOTS
 	MOV	CX,=MAXSLOT*SLOTSZ
 	XOR	AL,AL
@@ -97,6 +102,26 @@ __LP:	PUSH	BX
 	CMP	BX,=MAXH
 	JB	__LP
 	; Also close loader slot if open
+	MOV	AL,=LDRSLOT
+	CALL	RELSLOT
+	RET
+
+; Close only handles owned by CURPSP# (preserves shell BATHND / REDIR handles)
+FSCLSPSP::
+	MOV	BX,=5
+__PL:	MOV	SI,BX
+	SHL	SI,=1
+	MOV	AX,HNDOWN[SI]
+	TEST	AX,AX
+	JZ	__PN
+	CMP	AX,CURPSP#
+	JNZ	__PN
+	PUSH	BX
+	CALL	CLS_HND
+	POP	BX
+__PN:	INC	BX
+	CMP	BX,=MAXH
+	JB	__PL
 	MOV	AL,=LDRSLOT
 	CALL	RELSLOT
 	RET
@@ -186,7 +211,17 @@ __LP:	CMP	BYTE HNDTAB[BX],=0xFF
 	JB	__LP
 	STC
 	RET
-__OK:	CLC
+__OK:	; Record handle owner (0 when shell allocates, CURPSP# when in program)
+	PUSH	SI
+	MOV	SI,BX
+	SHL	SI,=1
+	XOR	AX,AX
+	CMP	BYTE INPROG#,=0
+	JZ	__O0
+	MOV	AX,CURPSP#
+__O0:	MOV	HNDOWN[SI],AX
+	POP	SI
+	CLC
 	RET
 
 RELSLOT:
@@ -481,7 +516,11 @@ GETLEN:	PUSH	SI
 	INT	0xE0
 	MOV	WORD S_FCB+32[SI],=0xFFFF
 	MOV	WORD S_FCB+34[SI],=0xFFFF
-	MOV	DX,SI
+	MOV	CH,=0x01		; ACC_R for read-only
+	CMP	BYTE S_MOD[SI],=0
+	JZ	__GM0
+	MOV	CH,=0x05		; ACC_R | ACC_W (shared) for W / RW
+__GM0:	MOV	DX,SI
 	MOV	CL,=44
 	MOV	BL,=0xFF
 	INT	0xDF
@@ -814,7 +853,10 @@ __FILL:	POP	BX			; off in rec
 	MOV	DX,SI
 	MOV	CL,=34			; C-34 Write Random
 	INT	0xE0
-	POP	AX
+	POP	BX			; chunk
+	TEST	AL,AL
+	JNZ	__UPD
+	MOV	AX,BX
 	ADD	-4[BP],AX
 	JNC	__NSEG
 	ADD	WORD -2[BP],=0x1000
@@ -1133,12 +1175,16 @@ __INITSL:
 	PUSH	DX
 	TEST	AL,AL
 	JZ	__GTSZ
-	; New/truncated file -> size 0 via T-48
+	; New/truncated file -> RW mode, size 0 via T-48
+	MOV	BYTE S_MOD[SI],=2
 	MOV	WORD S_SIZ[SI],=0
 	MOV	WORD S_SIZ+2[SI],=0
 	CALL	SETLEN
 	JMPS	__FIN
-__GTSZ:	CALL	GETLEN
+__GTSZ:	MOV	AL,BYTE RAX#
+	AND	AL,=3
+	MOV	S_MOD[SI],AL
+	CALL	GETLEN
 __FIN:	POP	DX
 	AND	DX,=0xFF
 	MOV	RAX#,DX
@@ -1961,7 +2007,7 @@ __CP:	LODS	BYTE
 PARSFN::
 	MOV	ES,RES#
 	MOV	DI,RDI#
-	; Zero 37-byte FCB & space-fill 11-byte name
+	; Zero 16-byte FCB prefix (drive + 11B name + 4 zero bytes)
 	PUSH	DI
 	XOR	AL,AL
 	ES STOS	BYTE
@@ -1969,11 +2015,11 @@ PARSFN::
 	MOV	AL,=' '
 	CLD
 	REP	STOS	BYTE
-	MOV	CX,=25
+	MOV	CX,=4
 	XOR	AL,AL
 	REP	STOS	BYTE
 	POP	DI
-	; Copy up to 32 chars into PATHB# from RDS:RSI#
+	; Copy up to 127 chars into PATHB# from RDS:RSI#
 	MOV	AX,RDS#
 	MOV	DX,RSI#
 	PUSH	DI
@@ -1994,10 +2040,16 @@ __SK:	MOV	AL,[SI]
 	JZ	__SK1
 	CMP	AL,=','
 	JZ	__SK1
+	CMP	AL,=';'
+	JZ	__SK1
+	CMP	AL,='='
+	JZ	__SK1
 	JMPS	__ND
 __SK1:	INC	SI
 	JMPS	__SK
-__ND:	CMP	BYTE 1[SI],=':'
+__ND:	CMP	BYTE [SI],=0
+	JZ	__END
+	CMP	BYTE 1[SI],=':'
 	JNZ	__NM
 	MOV	AL,[SI]
 	SUB	AL,='A'-1
@@ -2007,11 +2059,7 @@ __NM:	XOR	AH,AH			; wildcard flag
 	MOV	CX,=8
 	INC	DI
 __N1:	LODS	BYTE
-	TEST	AL,AL
-	JZ	__END
-	CMP	AL,=' '
-	JZ	__END
-	CMP	AL,=','
+	CALL	ISSEP
 	JZ	__END
 	CMP	AL,='.'
 	JZ	__EX
@@ -2033,11 +2081,9 @@ __EX:	MOV	DI,RDI#
 	ADD	DI,=9
 	MOV	CX,=3
 __E1:	LODS	BYTE
-	TEST	AL,AL
+	CALL	ISSEP
 	JZ	__END
-	CMP	AL,=' '
-	JZ	__END
-	CMP	AL,=','
+	CMP	AL,='.'
 	JZ	__END
 	CMP	AL,='*'
 	JNZ	__E2
@@ -2049,7 +2095,7 @@ __E2:	CMP	AL,='?'
 	JNZ	__E3
 	MOV	AH,=1
 __E3:	TEST	CX,CX
-	JZ	__END
+	JZ	__E1
 	ES STOS	BYTE
 	DEC	CX
 	JMPS	__E1
@@ -2057,6 +2103,41 @@ __END:	DEC	SI
 	SUB	SI,&PATHB#
 	ADD	RSI#,SI
 	MOV	BYTE RAX#,AH
+	RET
+
+; ZF=1 if AL is a DOS FCB filename separator/terminator
+ISSEP:	TEST	AL,AL
+	JZ	__Y
+	CMP	AL,=' '
+	JBE	__Y
+	CMP	AL,=0x5C		; '\'
+	JZ	__Y
+	CMP	AL,='/'
+	JZ	__Y
+	CMP	AL,=':'
+	JZ	__Y
+	CMP	AL,=','
+	JZ	__Y
+	CMP	AL,=';'
+	JZ	__Y
+	CMP	AL,='='
+	JZ	__Y
+	CMP	AL,='+'
+	JZ	__Y
+	CMP	AL,='<'
+	JZ	__Y
+	CMP	AL,='>'
+	JZ	__Y
+	CMP	AL,='|'
+	JZ	__Y
+	CMP	AL,='['
+	JZ	__Y
+	CMP	AL,=']'
+	JZ	__Y
+	CMP	AL,=0x22		; '"'
+	JZ	__Y
+	RET
+__Y:	XOR	AL,AL			; set ZF=1
 	RET
 
 	END

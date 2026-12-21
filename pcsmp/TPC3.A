@@ -75,6 +75,8 @@ EXEPAR:	WORD	0,0,0			; EXEC param block: env, tail_off, tail_seg
 CHPSP:	WORD	0
 CHENV:	WORD	0
 CHSZ:	WORD	0
+FCBSIZ:	WORD	0,0
+FCBHAS:	BYTE	0
 
 ; Date/time buffer for T-9/T-10
 TDTBUF:	WORD	0
@@ -89,8 +91,11 @@ MSGLD::	BYTE	"Program load error",13,10,"$"
 EXTCOM:	BYTE	".COM",0
 EXTEXE:	BYTE	".EXE",0
 
-; Dedicated stack for INT 21h / loader
-	RES	512
+; Month lengths table for 2Ah Julian-day conversion
+MONTAB:	BYTE	31,28,31,30,31,30,31,31,30,31,30,31
+
+; Dedicated re-entrant stack for INT 21h / loader / nested 4Bh EXEC (4 x 256B)
+	RES	1024
 STKTOP:
 
 	LOC	Code#
@@ -328,6 +333,9 @@ __NT:	ES MOV	BYTE [DI],=13
 	MOV	DTAOFF,=0x0080
 	MOV	AX,PSPSEG
 	MOV	DTASEG,AX
+	; Populate PSP:005Ch (FCB1) and PSP:006Ch (FCB2) from TAILSTR
+	MOV	SI,&TAILSTR
+	CALL	FILLFCB
 
 	; Open program file: try PROGSTR, PROGSTR+.COM, PROGSTR+.EXE
 	CALL	OPENPROG
@@ -503,7 +511,7 @@ PROGRET::
 	CMP	EXECST,=0
 	JNZ	__PRX
 	MOV	INPROG,=0
-	CALL	FSCLSALL#
+	CALL	FSCLSPSP#
 	; Reset ARENA to one free MCB for subsequent MEM / commands
 	MOV	ES,ARENA
 	XOR	BX,BX
@@ -776,10 +784,16 @@ INT21H:
 	POP	ES
 	MOV	AX,SS
 	MOV	BX,SP
+	; Compute re-entrant INT 21h stack: STKTOP - (EXECST * 256)
+	MOV	DL,EXECST
+	XOR	DH,DH
+	XCHG	DL,DH			; DX = EXECST * 256
+	MOV	CX,&STKTOP
+	SUB	CX,DX
 	CLI
-	MOV	CX,DS
-	MOV	SS,CX
-	MOV	SP,&STKTOP
+	MOV	DX,DS
+	MOV	SS,DX
+	MOV	SP,CX
 	STI
 	PUSH	AX			; caller SS
 	PUSH	BX			; caller SP
@@ -882,21 +896,28 @@ __N08:	CMP	AH,=0x09
 	JNZ	__N09
 	TEST	BYTE HNDTAB#+1,=0x80
 	JNZ	__09C
-	; Write '$'-terminated RDS:RDX to handle 1
+	; Write '$'-terminated RDS:RDX to handle 1 in one DO40H# call
 	PUSH	SI
 	MOV	SI,RDX
-__09L:	MOV	ES,RDS
-	ES MOV	AL,[SI]
-	CMP	AL,='$'
-	JZ	__09D
-	MOV	TMPCH,AL
-	PUSH	SI
-	CALL	WRT1CH
-	POP	SI
+	MOV	ES,RDS
+	XOR	CX,CX
+__09L:	ES CMP	BYTE [SI],='$'
+	JZ	__09W
 	INC	SI
+	INC	CX
 	JMPS	__09L
-__09D:	POP	SI
-	RET
+__09W:	POP	SI
+	JCXZ	__09D
+	PUSH	RAX
+	PUSH	RBX
+	PUSH	RCX
+	MOV	RBX,=1
+	MOV	RCX,CX
+	CALL	DO40H#
+	POP	RCX
+	POP	RBX
+	POP	RAX
+__09D:	RET
 __09C:	MOV	CL,=9
 	MOV	DX,RDX
 	PUSH	DS
@@ -1037,32 +1058,66 @@ __N51:	CMP	AH,=0x54
 	JNZ	__N54
 	MOV	BYTE RAX,=0
 	RET
-__N54:	CMP	AH,=0x2A		; Get Date
+__N54:	CMP	AH,=0x2A		; Get Date (from T-10 BX = days since 1947-12-31)
 	JNZ	__N2A
-	CALL	GETTDT
-	MOV	AL,TDTBUF+4		; BCD day
-	CALL	BCD2BIN
-	MOV	BYTE RDX,AL
-	MOV	AL,TDTBUF+3		; BCD month
-	CALL	BCD2BIN
-	MOV	BYTE RDX+1,AL
-	MOV	AX,TDTBUF		; binary days since 1978? wait: T-10 returns days in word0
-	MOV	RCX,=1986
-	MOV	BYTE RAX,=3
+	MOV	CL,=10
+	INT	0xDF
+	; BX = days since 1947-12-31 (1 = 1948-01-01; 0 or 0x8001 = unset)
+	TEST	BX,BX
+	JZ	__2AD
+	CMP	BX,=0x8001
+	JNZ	__2AG
+__2AD:	MOV	RCX,=1986
+	MOV	RDX,=0x0101		; Jan 1
+	MOV	BYTE RAX,=3		; Wed
 	RET
-__N2A:	CMP	AH,=0x2C		; Get Time
+__2AG:	; DOW = (BX + 3) % 7
+	MOV	AX,BX
+	ADD	AX,=3
+	XOR	DX,DX
+	MOV	CX,=7
+	DIV	CX
+	MOV	BYTE RAX,DL
+	; Convert BX (1-based days since 1947-12-31) to year/month/day
+	MOV	CX,=1948
+__2AY:	MOV	AX,=365
+	TEST	CL,=3
+	JNZ	__2AY1
+	INC	AX			; leap year (exact 1948..2099)
+__2AY1:	CMP	BX,AX
+	JBE	__2AM
+	SUB	BX,AX
+	INC	CX
+	JMPS	__2AY
+__2AM:	MOV	RCX,CX			; year
+	MOV	SI,&MONTAB
+	MOV	DH,=1			; month 1..12
+__2AM1:	MOV	AL,[SI]
+	CMP	DH,=2
+	JNZ	__2AM2
+	TEST	CL,=3
+	JNZ	__2AM2
+	INC	AL			; Feb = 29 in leap year
+__2AM2:	XOR	AH,AH
+	CMP	BX,AX
+	JBE	__2AF
+	SUB	BX,AX
+	INC	SI
+	INC	DH
+	CMP	DH,=12
+	JBE	__2AM1
+__2AF:	MOV	DL,BL			; day 1..31
+	MOV	RDX,DX
+	RET
+__N2A:	CMP	AH,=0x2C		; Get Time (from T-10 DH=hr, DL=min, CH=sec, CL=20ms)
 	JNZ	__N2C
-	CALL	GETTDT
-	MOV	AL,TDTBUF+2		; BCD hour
-	CALL	BCD2BIN
-	MOV	BYTE RCX+1,AL
-	MOV	AL,TDTBUF+3		; BCD min
-	CALL	BCD2BIN
-	MOV	BYTE RCX,AL
-	MOV	AL,TDTBUF+4		; BCD sec
-	CALL	BCD2BIN
-	MOV	BYTE RDX+1,AL
-	MOV	BYTE RDX,=0
+	MOV	CL,=10
+	INT	0xDF
+	MOV	BYTE RCX+1,DH		; hour
+	MOV	BYTE RCX,DL		; minute
+	MOV	BYTE RDX+1,CH		; second
+	SHL	CL,=1			; hundredths (0..98)
+	MOV	BYTE RDX,CL
 	RET
 __N2C:	CMP	AH,=0x2B
 	JZ	__OKZ
@@ -1172,20 +1227,131 @@ __UNSUP:
 	JMP	SETCF
 
 __FCB:	; Set DMA to DTAOFF/DTASEG, forward CL=AH, DS:DX=RDS:RDX to INT E0h
-	PUSH	DS
 	MOV	CL,=0x33		; C-51 Set DMA Base
 	MOV	DX,DTASEG
 	INT	0xE0
 	MOV	CL,=0x1A
 	MOV	DX,DTAOFF
 	INT	0xE0
+	CMP	BYTE RAX+1,=0x0F	; FCB Open?
+	JZ	__FOPN
+	CMP	BYTE RAX+1,=0x14	; FCB Seq Read?
+	JNZ	__FGEN
+	JMP	__FRDS
+__FGEN:	PUSH	DS
 	MOV	CL,BYTE RAX+1
 	MOV	DX,RDX
 	MOV	DS,RDS
 	INT	0xE0
 	POP	DS
+__FRST:	PUSH	AX
+	MOV	CL,=0x33		; Restore DMA Base = TPC3 DSEG
+	MOV	DX,DS
+	INT	0xE0
+	POP	AX
 	MOV	BYTE RAX,AL
 	RET
+
+__FOPN:	; FCB Open: try T-44 BL=0xFF CH=0x05 to get exact byte size for AH=14h
+	MOV	FCBHAS,=0
+	MOV	ES,RDS
+	MOV	DI,RDX
+	ES MOV	WORD 32[DI],=0xFFFF
+	ES MOV	WORD 34[DI],=0xFFFF
+	PUSH	DS
+	MOV	CL,=44
+	MOV	BL,=0xFF
+	MOV	CH,=0x05
+	MOV	DX,RDX
+	MOV	DS,RDS
+	INT	0xDF
+	POP	DS
+	TEST	AL,AL
+	JNZ	__FOP2
+	MOV	ES,RDS
+	MOV	DI,RDX
+	ES MOV	AX,32[DI]
+	ES MOV	DX,34[DI]
+	CMP	AX,=0xFFFF
+	JNZ	__FOPS
+	CMP	DX,=0xFFFF
+	JZ	__FOP2
+__FOPS:	MOV	FCBSIZ,AX
+	MOV	FCBSIZ+2,DX
+	MOV	FCBHAS,=1
+	ES MOV	BYTE 32[DI],=0		; CR = 0
+	XOR	AL,AL
+	JMPS	__FRST
+__FOP2:	; Fallback to C-15 Open
+	MOV	ES,RDS
+	MOV	DI,RDX
+	ES MOV	BYTE 32[DI],=0
+	PUSH	DS
+	MOV	CL,=15
+	MOV	DX,RDX
+	MOV	DS,RDS
+	INT	0xE0
+	POP	DS
+	JMP	__FRST
+
+__FRDS:	; FCB Seq Read: compute byte offset before C-20, return AL=3 on partial record
+	MOV	ES,RDS
+	MOV	DI,RDX
+	ES MOV	AL,12[DI]		; EX
+	AND	AL,=0x1F
+	XOR	AH,AH
+	MOV	CL,=7
+	SHL	AX,CL
+	ES MOV	BL,32[DI]		; CR
+	XOR	BH,BH
+	ADD	AX,BX			; record index (0..4095)
+	PUSH	AX
+	PUSH	DS
+	MOV	CL,=20
+	MOV	DX,RDX
+	MOV	DS,RDS
+	INT	0xE0
+	POP	DS
+	POP	BX			; BX = record index read
+	TEST	AL,AL
+	JZ	__FR2
+	JMP	__FRST
+__FR2:	CMP	FCBHAS,=0
+	JNZ	__FR3
+	JMP	__FRST
+__FR3:
+	; rec_end = (BX + 1) * 128 vs FCBSIZ
+	INC	BX
+	XOR	DX,DX
+	MOV	AX,BX
+	MOV	CX,=7
+__FSH:	SHL	AX,=1
+	RCL	DX,=1
+	LOOP	__FSH
+	; Compare DX:AX (rec_end) > FCBSIZ?
+	CMP	DX,FCBSIZ+2
+	JB	__FR0
+	JA	__FPAR
+	CMP	AX,FCBSIZ
+	JBE	__FR0
+__FPAR:	; Partial record: pad tail [valid..127] with 0 and return AL=3
+	SUB	AX,FCBSIZ		; AX = trailing pad bytes (1..128)
+	CMP	AX,=128
+	JAE	__FR1
+	MOV	CX,AX
+	MOV	DI,=128
+	SUB	DI,CX
+	ADD	DI,DTAOFF
+	MOV	ES,DTASEG
+	XOR	AL,AL
+	CLD
+	REP	STOS	BYTE
+	MOV	AL,=3
+	JMP	__FRST
+__FR1:	MOV	AL,=1			; past EOF
+	JMP	__FRST
+__FR0:	XOR	AL,AL
+	JMP	__FRST
 
 WRT1CH:	PUSH	RAX
 	PUSH	RBX
@@ -1613,6 +1779,7 @@ __4BNF:	MOV	AX,=2
 __4BDN:	XOR	AX,AX
 __4BER:	PUSH	AX
 	; Free all MCBs owned by CHPSP
+	CALL	FSCLSPSP#
 	XOR	DI,DI
 	MOV	BX,CHPSP
 	MOV	AX,ARENA
@@ -1669,6 +1836,40 @@ __4BRS:	POP	CHSZ
 	JMP	SETCF
 __4BOK:	AND	RFL,=0xFFFE
 	MOV	RAX,=0
+	RET
+
+;------------------------------------------------------------------------------
+;  FILLFCB - Parse first two args at DS:SI into PSPSEG:005Ch and PSPSEG:006Ch
+;------------------------------------------------------------------------------
+FILLFCB:
+	; Parse FCB1 at PSPSEG:005Ch
+	MOV	RDS,DS
+	MOV	RSI,SI
+	MOV	AX,PSPSEG
+	MOV	RES,AX
+	MOV	RDI,=0x005C
+	MOV	RAX,=1
+	CALL	PARSFN#
+	; Advance past rest of arg1 (e.g. \subdir\file) to whitespace
+	MOV	SI,RSI
+__F1:	MOV	AL,[SI]
+	TEST	AL,AL
+	JZ	__F2
+	CMP	AL,=' '
+	JZ	__F2
+	CMP	AL,=9
+	JZ	__F2
+	CMP	AL,=','
+	JZ	__F2
+	INC	SI
+	JMPS	__F1
+__F2:	MOV	RDS,DS
+	MOV	RSI,SI
+	MOV	AX,PSPSEG
+	MOV	RES,AX
+	MOV	RDI,=0x006C
+	MOV	RAX,=1
+	CALL	PARSFN#
 	RET
 
 	END

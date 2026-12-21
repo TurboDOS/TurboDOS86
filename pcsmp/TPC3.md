@@ -97,19 +97,28 @@ TPC3                    Start interactive COMMAND.COM-style shell (A:\> prompt; 
 9. **Always load full 16-bit `CX` before `LOOP` instructions.**
    In `SLOTREAD`/`SLWRITE`, setting only `MOV CL,=7` before `LOOP __SHR` when `CH` held the upper byte of a `>= 256`-byte read/write count shifted `DX:AX` right `CH*256 + 7` times, resetting the record number to `0` on every large I/O. Use `MOV CX,=7`.
 
+10. **Per-PSP handle ownership and `C-51` DMA Base restoration.**
+    - `FSCLSPSP` closes only handles owned by the exiting program (`HNDOWN[h] == CURPSP`) so shell handles (`BATHND`, `<`/`>`/`>>` redirection) stay open across external commands inside `.BAT` scripts.
+    - Legacy FCB calls (`__FCB`) switch TurboDOS's DMA Base (`C-51`) to `DTASEG` and **must restore `C-51` back to `TPC3`'s `DSEG`** before returning, or subsequent `T-48`/`C-33` calls read/write the caller's segment instead of `RECBUF`.
+    - `GETLEN` passes `CH=0x05` (`ACC_R | ACC_W` shared) to `T-44` for writable handles (and `CH=0x01` for read-only) so `tdfsd` does not downgrade `3Dh` R/W opens to read-only.
+    - `INT21H` offsets its stack by `EXECST * 256` (`4 × 256 B` re-entrant slots) so nested `INT 21h` calls from a `4Bh` child do not clobber the parent `DO4BH` frame.
+
 ---
 
 ## Building & Verification
 
 ```bash
 ./lab build pcsmp
+./pcsmp/tests/build.sh [out_dir]   # builds TPC3TEST.COM, TPC3CHLD.EXE, TPC3TEST.BAT
 ```
 
-Builds `TPC3.CMD` (`~19 KB`) and stages it to `drives/A/TPC3.CMD` (`user.turbodos.attr = 0x10`).
+Builds `TPC3.CMD` (`~21 KB`) and stages it to `drives/A/TPC3.CMD` (`user.turbodos.attr = 0x10`).
 
 Verified under QEMU on `pcsmp` (`Alt-F1` / `Alt-F12`):
-- **DOS apps & compilers**:
-  - **A86 v4.02** (`A86.COM`): assembled `HELLO.8` → `HELLO.COM` + `HELLO.SYM` and ran `HELLO.COM` (`Hello from A86 under TPC3!`).
-  - **DeSmet Personal C Compiler v1.2c** (`PCC.EXE` → `PC2.EXE` → `PCCA.EXE` → `PCCL.EXE`): compiled `HELLO.C` → `HELLO.O` (95 B), linked against `PCCS.S` → `HELLO.EXE` (1,536 B), and ran `HELLO.EXE` (`Hello from DeSmet PCC under TPC3!`).
-- **Shell & batch**: `$P$G` prompt, `VER`, `MEM`, `DIR /W`, drive switch (`F:`), `TEST.BAT` (`@ECHO OFF`, `%1`, `IF EXIST`, `>` redirection, `TYPE`, `DEL`, `GOTO`).
-- **Core DOS 3.30 / FAT16 / `MZ` relocations**: `DOSTEST.COM` (`VER:OK MCB:OK DIR:OK IO:OK ALL_PASS`) and `EXETEST.EXE` (`EXE_RELOC:OK`) on both BSP and AP1.
+- **Verbatim `dosemu2` `INT 21h` functional tests (`13/13 PASS`)**: `ds2_file_seek_read` (`SET`/`CUR`/`END`), `ds2_read_eof`, `ds2_read_alt_dta`, `fcb_read` (exact `AL=3` partial record), `ds2_rename` (ok / missing src / target exists), `ds2_delete` (ok / missing), and `command_com_psp_fcbs` (`PSP:005Ch` / `PSP:006Ch`).
+- **Built-in regression suite ([`pcsmp/tests/`](tests/))**:
+  - `E:` (`tdfsd` network drive): `SHELL_BUILTINS: PASS`, `TPC3TEST.COM` **`PASS=16 FAIL=0`** (including `T03` `T-10` date/time, `T08` 512 B R/W + EOF, `T09` seek/truncate, `T10` `DUP`, `T16` `4Bh` `EXEC` of `MZ`-relocated `TPC3CHLD.EXE` + `4Dh` exit code `42`).
+  - `O:` (local FAT16): `TPC3TEST.COM FAT` **`PASS=17 FAIL=0`** (including `T17` `MKDIR`/`CHDIR`/`GETCWD`/`RMDIR`).
+- **Real DOS compilers**:
+  - **A86 v4.02** (`A86.COM`): assembled `HELLO.8` → `HELLO.COM` + `HELLO.SYM`, ran `HELLO.COM`.
+  - **DeSmet Personal C Compiler v1.2c** (`PCC.EXE` → `PC2.EXE` → `PCCA.EXE` → `PCCL.EXE`): compiled `HELLO.C` → `HELLO.O`, linked with `PCCS.S` → `HELLO.EXE`, ran `HELLO.EXE`.
