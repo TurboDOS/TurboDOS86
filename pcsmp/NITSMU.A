@@ -1,0 +1,81 @@
+;
+;	NITSMU.A - hardware initialisation and clock tick for the PC SMP
+;	master (the BSP of a PC booted over PXE, bootsmp.0).
+;
+;	Like NITUND: the BIOS keeps the 8254 at 18.2 Hz and the 8259 masks
+;	it set, because the PXE UNDI stack times its work by the BIOS tick.
+;	TICISR chains to the BIOS IRQ0 handler, then does the TurboDOS
+;	tick (DLYTIC# every tick, RTCSEC# once a second, PCTICK for the
+;	drivers' timeouts) and leaves through ISRXIT#.
+;
+;	HDWNIT starts the virtual consoles (CONVC), the BIOS disk driver
+;	(DSKBIO, which probes lazily), circuit A (CKTUND, PXE UNDI to
+;	tdfsd) and circuit B (CKTSMPM, shared-memory rings to the APs).
+;
+	MODULE	"NITSMU"
+;
+PIC1M	==	0x21			; master 8259 mask
+;
+	LOC	Data#
+;
+PCTICK::WORD	0			; free-running 18.2 Hz tick counter
+OLD8:	WORD	0,0			; the BIOS's IRQ0 handler
+TICACC:	BYTE	0			; ticks since the last correction
+TICCTR:	BYTE	0			; ticks in this second
+;
+	LOC	Code#
+;
+HDWNIT::
+	PUSH	ES
+	XOR	AX,AX
+	MOV	ES,AX			; ES = 0: interrupt vectors
+	MOV	BX,=0x20		; vector 8 (IRQ0)
+	ES MOV	AX,[BX]
+	MOV	OLD8,AX
+	ES MOV	AX,2[BX]
+	MOV	OLD8+2,AX
+	MOV	AX,&TICISR
+	ES MOV	[BX],AX
+	MOV	AX,CS
+	ES MOV	2[BX],AX
+	POP	ES
+	IN	AL,=PIC1M		; timer and keyboard on
+	AND	AL,=0xFC
+	OUT	=PIC1M,AL
+;
+	CALL	CONNIT#			; virtual consoles (screen, keyboard)
+	CALL	DSKINA#			; BIOS disk (RomWBW hd1k partition)
+	CALL	CKTINA#			; circuit 01: PXE UNDI -> tdfsd
+	CALL	CKTINB#			; circuit 02: SMP rings -> AP slaves
+	RET
+;
+TICISR:
+	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	DS
+	CALL	GETSDS#			; DS = system data
+	PUSHF				; the BIOS handler: tick, INT 1Ch, EOI
+	BYTE	0xFF,0x1E		; CALL FAR [OLD8]
+	WORD	&OLD8
+	INC	PCTICK
+	INC	TICACC
+	CMP	TICACC,=87		; an extra tick accumulated?
+	JC	__1
+	MOV	TICACC,=0
+	DEC	TICCTR
+__1:	INC	TICCTR
+	CMP	TICCTR,=18		; one second?
+	JC	__2
+	MOV	TICCTR,=0
+	CALL	RTCSEC#			; (if RTCMGR is linked)
+__2:	CALL	DLYTIC#			; one dispatcher tick
+	POP	DS
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	JMP	ISRXIT#			; time slice
+;
+	END

@@ -1,0 +1,1127 @@
+;==============================================================================
+;  TDFDISK.A - partition a PC hard disk for TurboDOS (PC SMP master).
+;
+;  An fdisk-like utility for the MBR partition table of BIOS disks 0x80-0x83.
+;  Supports CP/M partitions directly:
+;
+;    0x2E RomWBW hd1k   0xD8 CP/M-86   0x52 CP/M-80   0xDB CP/M / CCP/M-86
+;
+;  and also allows creating, retyping, or deleting non-CP/M partitions with
+;  an explicit warning. New partitions are placed in free space (2048-sector
+;  aligned, whole 8 MB slices, up to 16). GPT disks (protective type 0xEE)
+;  are refused. Nothing is written until W; W writes the MBR and then clears
+;  the directories (E5) of the CP/M partitions marked for it, so TurboDOS
+;  (DSKBIO) sees empty drives.
+;
+;  BIOS INT 13h is only reachable on the BSP, so the program checks for the
+;  SMP IPC block at 7000:0000 ("TDOS") and refuses to run on an AP console.
+;  Assembles with TurboDOS TASM.CMD, links with TLINK.CMD.
+;==============================================================================
+	MODULE	"TDFDISK"
+
+SLSIZ	==	16384			; sectors per 8 MB slice
+MAXSL	==	16			; slices per partition (DSKBIO keeps 16)
+
+	LOC	Data#
+
+BANNER:	BYTE	"TDFDISK - partition a PC disk for TurboDOS",13,10
+	BYTE	"Do not use drives K:-N: from any console while TDFDISK runs.",13,10,13,10,"$"
+NOTMST:	BYTE	"TDFDISK must run on the PC SMP master console (Alt-F12).",13,10,"$"
+DLHDR:	BYTE	"BIOS hard disks:",13,10,"$"
+NODISK:	BYTE	"No BIOS hard disk with EDD (INT 13h extensions) found.",13,10,"$"
+PDISK:	BYTE	"Disk to partition (number): $"
+NODSK:	BYTE	"That disk is not present (or has no EDD support).",13,10,"$"
+NOMBR:	BYTE	"The disk has no partition table. Create a new empty one? (y/N) $"
+GPTMS:	BYTE	"This disk uses GPT (type EE); TDFDISK only handles MBR disks.",13,10,"$"
+RDERR:	BYTE	"Disk read error.",13,10,"$"
+WRERR:	BYTE	"Disk write error!",13,10,"$"
+DSKMS:	BYTE	13,10,"Disk $"
+MBCR:	BYTE	" MB",13,10,"$"
+MBSP:	BYTE	" MB$"
+COLSP:	BYTE	": $"
+THDR:	BYTE	" # Boot Type               Start LBA     Sectors   Size MB  Slices",13,10,"$"
+EMPTY:	BYTE	"      (empty)",13,10,"$"
+BOOTY:	BYTE	"  *   $"
+BOOTN:	BYTE	"      $"
+DASH:	BYTE	"       -$"
+PENDM:	BYTE	"  (clear dirs on W)$"
+MMENU:	BYTE	13,10,"N)ew D)elete T)ype C)lear P)rint W)rite S)elect disk Q)uit: $"
+PTYPE:	BYTE	"Type: 1) 2E RomWBW  2) D8 CP/M-86  3) 52 CP/M-80  4) DB CP/M  5) Hex [1]: $"
+PHEXTP:	BYTE	"MBR partition type in hex (01-FF, not EE): $"
+WNONCC:	BYTE	"WARNING: Non-CP/M type; TurboDOS will ignore this partition. Continue? (y/N) $"
+WNONCD:	BYTE	"WARNING: Not a CP/M partition! Another OS or data may be on it.",13,10,"$"
+PCHGTP:	BYTE	"Change its type anyway? (y/N) $"
+PSIZE:	BYTE	"Size in 8 MB slices (1-16, Enter = as many as fit): $"
+NOSLOT:	BYTE	"All 4 partition entries are in use.",13,10,"$"
+NOSPC:	BYTE	"Not enough free space (need whole 8 MB slices).",13,10,"$"
+NOSIZE:	BYTE	"The BIOS did not report the disk size.",13,10,"$"
+BADVAL:	BYTE	"Invalid answer.",13,10,"$"
+PFMTN:	BYTE	"Clear its directories (empty drives) when writing? (Y/n) $"
+CREATD:	BYTE	"Partition created (not written yet; W writes).",13,10,"$"
+PNUM:	BYTE	"Partition number (1-4): $"
+BADNUM:	BYTE	"No such partition.",13,10,"$"
+NOTCPM:	BYTE	"That is not a CP/M partition; only CP/M directories can be cleared.",13,10,"$"
+PDEL:	BYTE	"Delete it? Its files will be lost. (y/N) $"
+PFMT:	BYTE	"Erase ALL its files (clear its directories) when writing? (y/N) $"
+PWRT:	BYTE	"Write the changes to the disk now? (y/N) $"
+NOCHG:	BYTE	"No changes to write.",13,10,"$"
+FMTMS:	BYTE	"Clearing directories of partition $"
+WROK:	BYTE	13,10,"Partition table written. Restart TurboDOS (PXE boot again) to use it.",13,10,"$"
+PDISC:	BYTE	"Discard unsaved changes? (y/N) $"
+CRLF:	BYTE	13,10,"$"
+T2E:	BYTE	"RomWBW hd1k   $"
+T52:	BYTE	"CP/M-80       $"
+TD8:	BYTE	"CP/M-86       $"
+TDB:	BYTE	"CP/M, CCP/M   $"
+T07:	BYTE	"NTFS/exFAT    $"
+T0B:	BYTE	"FAT32         $"
+T06:	BYTE	"FAT16         $"
+T01:	BYTE	"FAT12         $"
+T05:	BYTE	"Extended      $"
+T83:	BYTE	"Linux         $"
+T82:	BYTE	"Linux swap    $"
+TOTH:	BYTE	"other         $"
+TYPTAB:	BYTE	0x2E,0xD8,0x52,0xDB
+
+DRV:	BYTE	0x80			; BIOS disk being edited
+DIRTY:	BYTE	0			; unsaved changes
+DSZLO:	WORD	0			; disk size in sectors (0 = unknown)
+DSZHI:	WORD	0
+SLOT:	BYTE	0
+NTYPE:	BYTE	0
+REQ:	WORD	0
+NSL:	WORD	0
+CANK:	BYTE	0
+CANLO:	WORD	0
+CANHI:	WORD	0
+LIMLO:	WORD	0
+LIMHI:	WORD	0
+ROWI:	BYTE	0
+CURE:	WORD	0
+FCNT:	WORD	0
+FSUB:	BYTE	0
+FLO:	WORD	0
+FHI:	WORD	0
+OPC:	BYTE	0
+TRIES:	BYTE	0
+XCNT:	WORD	0
+OLDSS:	WORD	0
+OLDSP:	WORD	0
+FMTPND:	BYTE	0,0,0,0			; clear directories on W
+DAP:	BYTE	16,0			; EDD disk address packet
+DAPCNT:	WORD	0
+DAPOFF:	WORD	0
+DAPSEG:	WORD	0
+DAPLO:	WORD	0
+DAPHI:	WORD	0
+	WORD	0,0
+INBUF:	BYTE	30,0
+	RES	32
+EDDBUF:	RES	32
+MBR:	RES	512
+E5BUF:	RES	8192			; 16 sectors of 0xE5
+STK:	RES	2048			; private stack for INT 13h
+STKTP:	BYTE	0
+
+	LOC	Code#
+
+START::
+	MOV	AX,=0x7000		; only the BSP has the IPC block here
+	CALL	CHKTD
+	JZ	__M
+	MOV	DX,&NOTMST
+	CALL	PRSTR
+	JMP	EXIT
+__M:	PUSH	DS
+	POP	ES
+	MOV	DI,&E5BUF
+	MOV	CX,=4096
+	MOV	AX,=0xE5E5
+	CLD
+	REP	STOS	WORD
+	MOV	DX,&BANNER
+	CALL	PRSTR
+	CALL	SELDRV
+	JNC	MENU
+	JMP	EXIT
+
+MENU:	CALL	SHOWPT
+MENU1:	MOV	DX,&MMENU
+	CALL	PRSTR
+	CALL	RDLINE
+	CALL	GETCH
+	CMP	AL,='P'
+	JZ	MENU
+	CMP	AL,='N'
+	JNZ	__1
+	CALL	NEWPT
+	JMP	MENU
+__1:	CMP	AL,='D'
+	JNZ	__2
+	CALL	DELPT
+	JMP	MENU
+__2:	CMP	AL,='T'
+	JNZ	__3
+	CALL	TYPPT
+	JMP	MENU
+__3:	CMP	AL,='C'
+	JNZ	__4
+	CALL	FMTPT
+	JMP	MENU
+__4:	CMP	AL,='W'
+	JNZ	__5
+	CALL	WRITE
+	JMP	MENU
+__5:	CMP	AL,='S'
+	JNZ	__6
+	CALL	DISCOK
+	JNZ	MENU1
+	CALL	SELDRV
+	JNC	MENU
+	JMP	EXIT
+__6:	CMP	AL,='Q'
+	JNZ	MENU1
+	CALL	DISCOK
+	JNZ	MENU1
+EXIT:	XOR	CL,CL
+	XOR	DL,DL
+	INT	0xE0
+
+;------------------------------------------------------------------------------
+;  DISCOK - ZF set if there are no unsaved changes or the user drops them
+;------------------------------------------------------------------------------
+DISCOK:	CMP	DIRTY,=0
+	JZ	__X
+	MOV	DX,&PDISC
+	CALL	ASKYN
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  SELDRV - list the disks, pick one, read its MBR; CF if none usable
+;------------------------------------------------------------------------------
+SELDRV:	MOV	DX,&DLHDR
+	CALL	PRSTR
+	MOV	CANK,=0			; disks found
+	MOV	DL,=0x80
+__L:	MOV	DRV,DL
+	CALL	EDDCHK
+	JC	__N
+	INC	CANK
+	MOV	AL,=' '
+	CALL	PRCH
+	CALL	PRCH
+	MOV	AL,DRV
+	SUB	AL,=0x80-'0'
+	CALL	PRCH
+	MOV	DX,&COLSP
+	CALL	PRSTR
+	MOV	AX,DSZLO
+	MOV	DX,DSZHI
+	MOV	CX,=11
+	CALL	SHR32
+	MOV	CL,=1
+	CALL	PRD32
+	MOV	DX,&MBCR
+	CALL	PRSTR
+__N:	MOV	DL,DRV
+	INC	DL
+	CMP	DL,=0x84
+	JB	__L
+	CMP	CANK,=0
+	JNZ	__A
+	MOV	DX,&NODISK
+	JMP	__FE
+__A:	MOV	DX,&PDISK
+	CALL	PRSTR
+	CALL	RDLINE
+	CALL	GETNUM
+	JC	__BAD
+	CMP	AX,=3
+	JA	__BAD
+	ADD	AL,=0x80
+	MOV	DRV,AL
+	CALL	EDDCHK
+	JNC	__R
+__BAD:	MOV	DX,&NODSK
+	JMP	__FE
+__R:	MOV	BYTE FMTPND,=0
+	MOV	BYTE FMTPND+1,=0
+	MOV	BYTE FMTPND+2,=0
+	MOV	BYTE FMTPND+3,=0
+	MOV	DIRTY,=0
+	XOR	AX,AX
+	XOR	DX,DX
+	MOV	CX,=1
+	MOV	DI,&MBR
+	MOV	BL,=0x42
+	CALL	DSKIO
+	JNC	__S
+	MOV	DX,&RDERR
+	JMPS	__FE
+__S:	CMP	WORD MBR+510,=0xAA55
+	JZ	__G
+	MOV	DX,&NOMBR
+	CALL	ASKYN
+	JNZ	__F
+	PUSH	DS
+	POP	ES
+	MOV	DI,&MBR+0x1BE
+	MOV	CX,=32
+	XOR	AX,AX
+	CLD
+	REP	STOS	WORD
+	MOV	WORD MBR+510,=0xAA55
+	MOV	DIRTY,=1
+__G:	XOR	AL,AL			; refuse GPT
+__GL:	PUSH	AX
+	CALL	ENTRY
+	POP	AX
+	CMP	BYTE 4[BX],=0xEE
+	JZ	__GPT
+	INC	AL
+	CMP	AL,=4
+	JB	__GL
+	CLC
+	RET
+__GPT:	MOV	DX,&GPTMS
+__FE:	CALL	PRSTR
+__F:	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  EDDCHK - disk DRV has EDD; DSZHI:DSZLO = size (0 if unknown); CF if not
+;------------------------------------------------------------------------------
+EDDCHK:	MOV	AH,=0x41
+	MOV	BX,=0x55AA
+	MOV	DL,DRV
+	CALL	BIOS13
+	JC	__X
+	CMP	BX,=0xAA55
+	JNZ	__NO
+	TEST	CL,=1
+	JZ	__NO
+	MOV	DSZLO,=0
+	MOV	DSZHI,=0
+	MOV	WORD EDDBUF,=0x1E
+	MOV	AH,=0x48
+	MOV	DL,DRV
+	MOV	SI,&EDDBUF
+	CALL	BIOS13
+	JC	__OK
+	MOV	AX,EDDBUF+0x10
+	MOV	DX,EDDBUF+0x12
+	MOV	BX,EDDBUF+0x14
+	OR	BX,EDDBUF+0x16
+	JZ	__S
+	MOV	AX,=0xFFFF		; over 2 TB: MBR limit
+	MOV	DX,AX
+__S:	MOV	DSZLO,AX
+	MOV	DSZHI,DX
+__OK:	CLC
+	RET
+__NO:	STC
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  SHOWPT - print the disk size and the partition table
+;------------------------------------------------------------------------------
+SHOWPT:	MOV	DX,&DSKMS
+	CALL	PRSTR
+	MOV	AL,DRV
+	SUB	AL,=0x80-'0'
+	CALL	PRCH
+	MOV	DX,&COLSP
+	CALL	PRSTR
+	MOV	AX,DSZLO
+	MOV	DX,DSZHI
+	MOV	CX,=11
+	CALL	SHR32
+	MOV	CL,=1
+	CALL	PRD32
+	MOV	DX,&MBCR
+	CALL	PRSTR
+	MOV	DX,&THDR
+	CALL	PRSTR
+	MOV	ROWI,=0
+__L:	MOV	AL,ROWI
+	CALL	ENTRY
+	MOV	CURE,BX
+	CALL	PRSP
+	MOV	AL,ROWI
+	ADD	AL,='1'
+	CALL	PRCH
+	MOV	BX,CURE
+	MOV	AL,4[BX]
+	TEST	AL,AL
+	JNZ	__U
+	MOV	DX,&EMPTY
+	CALL	PRSTR
+	JMP	__N
+__U:	MOV	DX,&BOOTN
+	CMP	BYTE [BX],=0x80
+	JNZ	__B
+	MOV	DX,&BOOTY
+__B:	CALL	PRSTR
+	MOV	BX,CURE
+	MOV	AL,4[BX]
+	CALL	PRHEX2
+	CALL	PRSP
+	MOV	BX,CURE
+	MOV	AL,4[BX]
+	CALL	TNAME
+	CALL	PRSTR
+	MOV	BX,CURE
+	MOV	AX,8[BX]
+	MOV	DX,10[BX]
+	MOV	CL,=10
+	CALL	PRD32
+	MOV	BX,CURE
+	MOV	AX,12[BX]
+	MOV	DX,14[BX]
+	MOV	CL,=12
+	CALL	PRD32
+	MOV	BX,CURE
+	MOV	AX,12[BX]
+	MOV	DX,14[BX]
+	MOV	CX,=11
+	CALL	SHR32
+	MOV	CL,=10
+	CALL	PRD32
+	MOV	BX,CURE
+	MOV	AL,4[BX]
+	CALL	ISCPM
+	JNZ	__NC
+	MOV	AX,12[BX]
+	MOV	DX,14[BX]
+	MOV	CX,=14
+	CALL	SHR32
+	MOV	CL,=8
+	CALL	PRD32
+	JMPS	__P
+__NC:	MOV	DX,&DASH
+	CALL	PRSTR
+__P:	XOR	BH,BH
+	MOV	BL,ROWI
+	CMP	BYTE FMTPND[BX],=0
+	JZ	__C
+	MOV	DX,&PENDM
+	CALL	PRSTR
+__C:	MOV	DX,&CRLF
+	CALL	PRSTR
+__N:	INC	ROWI
+	CMP	ROWI,=4
+	JAE	__X
+	JMP	__L
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  NEWPT - create a CP/M partition in free space
+;------------------------------------------------------------------------------
+NEWPT:	MOV	AX,DSZLO
+	OR	AX,DSZHI
+	JNZ	__Z
+	MOV	DX,&NOSIZE
+	JMP	PRSTR
+__Z:	XOR	AL,AL			; first free entry
+__S:	PUSH	AX
+	CALL	ENTRY
+	POP	AX
+	CMP	BYTE 4[BX],=0
+	JZ	__SF
+	INC	AL
+	CMP	AL,=4
+	JB	__S
+	MOV	DX,&NOSLOT
+	JMP	PRSTR
+__SF:	MOV	SLOT,AL
+	CALL	ASKTYP
+	JNC	__T
+	RET
+__T:	MOV	NTYPE,AL
+	MOV	DX,&PSIZE
+	CALL	PRSTR
+	CALL	RDLINE
+	CALL	SKIPSP
+	MOV	AX,=0			; Enter: as many as fit
+	JC	__Q
+	CALL	GETNUM
+	JC	__BV
+	TEST	AX,AX
+	JZ	__BV
+	CMP	AX,=MAXSL
+	JBE	__Q
+__BV:	MOV	DX,&BADVAL
+	JMP	PRSTR
+__Q:	MOV	REQ,AX
+	CALL	FINDLC
+	JNC	__OK
+	MOV	DX,&NOSPC
+	JMP	PRSTR
+__OK:	MOV	AL,SLOT
+	CALL	ENTRY
+	MOV	BYTE [BX],=0
+	MOV	BYTE 1[BX],=0xFE	; CHS fields: "use LBA"
+	MOV	WORD 2[BX],=0xFFFF
+	MOV	AL,NTYPE
+	MOV	4[BX],AL
+	MOV	BYTE 5[BX],=0xFE
+	MOV	WORD 6[BX],=0xFFFF
+	MOV	AX,CANLO
+	MOV	8[BX],AX
+	MOV	AX,CANHI
+	MOV	10[BX],AX
+	MOV	AX,NSL			; size = slices * 16384
+	MOV	DX,AX
+	MOV	CL,=14
+	SHL	AX,CL
+	SHR	DX,=1
+	SHR	DX,=1
+	MOV	12[BX],AX
+	MOV	14[BX],DX
+	MOV	DIRTY,=1
+	MOV	AL,NTYPE
+	CALL	ISCPM
+	JNZ	__NF
+	MOV	DX,&PFMTN
+	CALL	PRSTR
+	CALL	RDLINE
+	CALL	GETCH
+	CMP	AL,='N'
+	JZ	__NF
+	XOR	BH,BH
+	MOV	BL,SLOT
+	MOV	BYTE FMTPND[BX],=1
+__NF:	MOV	DX,&CREATD
+	JMP	PRSTR
+
+;------------------------------------------------------------------------------
+;  ASKTYP - ask for a partition type (CP/M or hex); AL = type, CF if invalid
+;------------------------------------------------------------------------------
+ASKTYP:	MOV	DX,&PTYPE
+	CALL	PRSTR
+	CALL	RDLINE
+	CALL	SKIPSP
+	MOV	AX,=1
+	JC	__T
+	CALL	GETNUM
+	JC	__B
+__T:	CMP	AX,=1
+	JB	__B
+	CMP	AX,=5
+	JZ	__HX
+	JA	__B
+	MOV	BX,AX
+	DEC	BX
+	MOV	AL,TYPTAB[BX]
+	CLC
+	RET
+__HX:	MOV	DX,&PHEXTP
+	CALL	PRSTR
+	CALL	RDLINE
+	CALL	GETHEX
+	JC	__B
+	TEST	AL,AL
+	JZ	__B
+	CMP	AL,=0xEE
+	JZ	__B
+	CALL	ISCPM
+	JZ	__OK
+	PUSH	AX
+	MOV	DX,&WNONCC
+	CALL	ASKYN
+	POP	AX
+	JNZ	__CN
+__OK:	CLC
+	RET
+__CN:	STC
+	RET
+__B:	MOV	DX,&BADVAL
+	CALL	PRSTR
+	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  FINDLC - first free place for REQ slices (0 = as many as fit, max 16):
+;  CANHI:CANLO = start, NSL = slices; CF if none. Candidates are LBA 2048
+;  and the 2048-aligned end of every partition (of any type).
+;------------------------------------------------------------------------------
+FINDLC:	MOV	CANK,=0
+NXTCAN:	CMP	CANK,=5
+	JB	__K
+	STC
+	RET
+__K:	MOV	AL,CANK
+	INC	CANK
+	TEST	AL,AL
+	JNZ	__KE
+	MOV	AX,=2048
+	XOR	DX,DX
+	JMPS	__KC
+__KE:	DEC	AL
+	CALL	ENTRY
+	CMP	BYTE 4[BX],=0
+	JZ	NXTCAN
+	MOV	AX,8[BX]
+	MOV	DX,10[BX]
+	ADD	AX,12[BX]
+	ADC	DX,14[BX]
+	JC	NXTCAN
+	ADD	AX,=2047
+	ADC	DX,=0
+	JC	NXTCAN
+	AND	AX,=0xF800
+__KC:	MOV	CANLO,AX
+	MOV	CANHI,DX
+	MOV	AX,DSZLO
+	MOV	LIMLO,AX
+	MOV	AX,DSZHI
+	MOV	LIMHI,AX
+	XOR	AL,AL
+CANCHK:	PUSH	AX
+	CALL	ENTRY
+	POP	AX
+	CMP	BYTE 4[BX],=0
+	JZ	__EN
+	MOV	CX,8[BX]		; DX:CX = partition start
+	MOV	DX,10[BX]
+	CMP	DX,CANHI
+	JA	__GT
+	JB	__LE
+	CMP	CX,CANLO
+	JA	__GT
+__LE:	ADD	CX,12[BX]		; starts at or before: must end by it
+	ADC	DX,14[BX]
+	CMP	DX,CANHI
+	JB	__EN
+	JA	__IN
+	CMP	CX,CANLO
+	JBE	__EN
+__IN:	JMP	NXTCAN			; candidate lies inside a partition
+__GT:	CMP	DX,LIMHI		; starts after: limits the room
+	JA	__EN
+	JB	__SL
+	CMP	CX,LIMLO
+	JAE	__EN
+__SL:	MOV	LIMLO,CX
+	MOV	LIMHI,DX
+__EN:	INC	AL
+	CMP	AL,=4
+	JB	CANCHK
+	MOV	AX,LIMLO		; room = limit - candidate
+	MOV	DX,LIMHI
+	SUB	AX,CANLO
+	SBB	DX,CANHI
+	JC	__IN
+	CMP	DX,=4			; >= 16 slices
+	JAE	__CAP
+	MOV	CL,=14
+	SHR	AX,CL
+	SHL	DX,=1
+	SHL	DX,=1
+	OR	AX,DX
+	CMP	AX,=MAXSL
+	JBE	__AV
+__CAP:	MOV	AX,=MAXSL
+__AV:	TEST	AX,AX
+	JZ	__IN
+	MOV	CX,REQ
+	JCXZ	__TK
+	CMP	AX,CX
+	JB	__IN
+	MOV	AX,CX
+__TK:	MOV	NSL,AX
+	CLC
+	RET
+
+;------------------------------------------------------------------------------
+;  ASKPT - ask for a partition number (1-4); BX = entry, SLOT; CF if empty/bad
+;------------------------------------------------------------------------------
+ASKPT:	MOV	DX,&PNUM
+	CALL	PRSTR
+	CALL	RDLINE
+	CALL	GETNUM
+	JC	__B
+	CMP	AX,=1
+	JB	__B
+	CMP	AX,=4
+	JA	__B
+	DEC	AL
+	MOV	SLOT,AL
+	CALL	ENTRY
+	MOV	AL,4[BX]
+	TEST	AL,AL
+	JZ	__B
+	CLC
+	RET
+__B:	MOV	DX,&BADNUM
+	CALL	PRSTR
+	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  ASKCPM - ask for a CP/M partition number; BX = entry, SLOT; CF if not CP/M
+;------------------------------------------------------------------------------
+ASKCPM:	CALL	ASKPT
+	JC	__E
+	MOV	AL,4[BX]
+	CALL	ISCPM
+	JNZ	__NC
+	CLC
+	RET
+__NC:	MOV	DX,&NOTCPM
+	CALL	PRSTR
+__E:	STC
+	RET
+
+DELPT:	CALL	ASKPT
+	JC	__X
+	MOV	AL,4[BX]
+	CALL	ISCPM
+	JZ	__OK
+	PUSH	BX
+	MOV	DX,&WNONCD
+	CALL	PRSTR
+	POP	BX
+__OK:	PUSH	BX
+	MOV	DX,&PDEL
+	CALL	ASKYN
+	POP	BX
+	JNZ	__X
+	MOV	CX,=8
+__Z:	MOV	WORD [BX],=0
+	ADD	BX,=2
+	LOOP	__Z
+	XOR	BH,BH
+	MOV	BL,SLOT
+	MOV	BYTE FMTPND[BX],=0
+	MOV	DIRTY,=1
+__X:	RET
+
+TYPPT:	CALL	ASKPT
+	JC	__X
+	MOV	AL,4[BX]
+	CALL	ISCPM
+	JZ	__OK
+	PUSH	BX
+	MOV	DX,&WNONCD
+	CALL	PRSTR
+	MOV	DX,&PCHGTP
+	CALL	ASKYN
+	POP	BX
+	JNZ	__X
+__OK:	PUSH	BX
+	CALL	ASKTYP
+	POP	BX
+	JC	__X
+	MOV	4[BX],AL
+	CALL	ISCPM
+	JZ	__S
+	PUSH	BX
+	XOR	BH,BH
+	MOV	BL,SLOT
+	MOV	BYTE FMTPND[BX],=0
+	POP	BX
+__S:	MOV	DIRTY,=1
+__X:	RET
+
+FMTPT:	CALL	ASKCPM
+	JC	__X
+	MOV	DX,&PFMT
+	CALL	ASKYN
+	JNZ	__X
+	XOR	BH,BH
+	MOV	BL,SLOT
+	MOV	BYTE FMTPND[BX],=1
+	MOV	DIRTY,=1
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  WRITE - write the MBR, then clear the directories marked for it
+;------------------------------------------------------------------------------
+WRITE:	CMP	DIRTY,=0
+	JNZ	__A
+	MOV	DX,&NOCHG
+	JMP	PRSTR
+__A:	MOV	DX,&PWRT
+	CALL	ASKYN
+	JZ	__W
+	RET
+__W:	XOR	AX,AX
+	XOR	DX,DX
+	MOV	CX,=1
+	MOV	DI,&MBR
+	MOV	BL,=0x43
+	CALL	DSKIO
+	JC	__E
+	MOV	DIRTY,=0
+	MOV	ROWI,=0
+__F:	XOR	BH,BH
+	MOV	BL,ROWI
+	CMP	BYTE FMTPND[BX],=0
+	JZ	__N
+	MOV	BYTE FMTPND[BX],=0
+	MOV	AL,ROWI
+	CALL	ENTRY
+	MOV	AL,4[BX]
+	CALL	ISCPM
+	JNZ	__N
+	PUSH	BX
+	MOV	DX,&FMTMS
+	CALL	PRSTR
+	MOV	AL,ROWI
+	ADD	AL,='1'
+	CALL	PRCH
+	CALL	PRSP
+	POP	BX
+	CALL	DOFMT
+	JC	__E
+	MOV	DX,&CRLF
+	CALL	PRSTR
+__N:	INC	ROWI
+	CMP	ROWI,=4
+	JB	__F
+	MOV	DX,&WROK
+	JMP	PRSTR
+__E:	MOV	DX,&WRERR
+	JMP	PRSTR
+
+;  DOFMT - fill the directory (sectors 32-95) of every slice of entry BX
+DOFMT:	MOV	AX,12[BX]
+	MOV	DX,14[BX]
+	MOV	CX,=14
+	CALL	SHR32
+	MOV	FCNT,AX
+	MOV	AX,8[BX]
+	MOV	DX,10[BX]
+	ADD	AX,=32			; after the 2 reserved tracks
+	ADC	DX,=0
+	MOV	FLO,AX
+	MOV	FHI,DX
+__S:	CMP	FCNT,=0
+	JZ	__X
+	MOV	FSUB,=4
+__W:	MOV	AX,FLO
+	MOV	DX,FHI
+	MOV	CX,=16
+	MOV	DI,&E5BUF
+	MOV	BL,=0x43
+	CALL	DSKIO
+	JC	__R
+	ADD	FLO,=16
+	ADC	FHI,=0
+	DEC	FSUB
+	JNZ	__W
+	ADD	FLO,=SLSIZ-64		; next slice
+	ADC	FHI,=0
+	MOV	AL,='.'
+	CALL	PRCH
+	DEC	FCNT
+	JMPS	__S
+__X:	CLC
+__R:	RET
+
+;------------------------------------------------------------------------------
+;  Helpers
+;------------------------------------------------------------------------------
+ENTRY:	XOR	AH,AH			; BX = MBR entry AL (0..3)
+	SHL	AX,=1
+	SHL	AX,=1
+	SHL	AX,=1
+	SHL	AX,=1
+	ADD	AX,&MBR+0x1BE
+	MOV	BX,AX
+	RET
+
+ISCPM:	CMP	AL,=0x2E		; ZF if AL is a CP/M partition type
+	JZ	__Y
+	CMP	AL,=0x52
+	JZ	__Y
+	CMP	AL,=0xD8
+	JZ	__Y
+	CMP	AL,=0xDB
+__Y:	RET
+
+TNAME:	MOV	DX,&T2E			; DX = name of type AL
+	CMP	AL,=0x2E
+	JZ	__R
+	MOV	DX,&T52
+	CMP	AL,=0x52
+	JZ	__R
+	MOV	DX,&TD8
+	CMP	AL,=0xD8
+	JZ	__R
+	MOV	DX,&TDB
+	CMP	AL,=0xDB
+	JZ	__R
+	MOV	DX,&T07
+	CMP	AL,=0x07
+	JZ	__R
+	MOV	DX,&T0B
+	CMP	AL,=0x0B
+	JZ	__R
+	CMP	AL,=0x0C
+	JZ	__R
+	MOV	DX,&T06
+	CMP	AL,=0x06
+	JZ	__R
+	CMP	AL,=0x04
+	JZ	__R
+	CMP	AL,=0x0E
+	JZ	__R
+	MOV	DX,&T01
+	CMP	AL,=0x01
+	JZ	__R
+	MOV	DX,&T05
+	CMP	AL,=0x05
+	JZ	__R
+	CMP	AL,=0x0F
+	JZ	__R
+	MOV	DX,&T83
+	CMP	AL,=0x83
+	JZ	__R
+	MOV	DX,&T82
+	CMP	AL,=0x82
+	JZ	__R
+	MOV	DX,&TOTH
+__R:	RET
+
+;  SHR32 - DX:AX >>= CX
+SHR32:	JCXZ	__X
+__L:	SHR	DX,=1
+	RCR	AX,=1
+	LOOP	__L
+__X:	RET
+
+;  PRD32 - print DX:AX in decimal, right-aligned in CL columns
+PRD32:	PUSH	SI
+	PUSH	DI
+	PUSH	BX
+	XOR	CH,CH
+	MOV	SI,=10
+__D:	MOV	BX,AX
+	MOV	AX,DX
+	XOR	DX,DX
+	DIV	SI
+	MOV	DI,AX
+	MOV	AX,BX
+	DIV	SI
+	PUSH	DX
+	INC	CH
+	MOV	DX,DI
+	MOV	BX,AX
+	OR	BX,DX
+	JNZ	__D
+__P:	CMP	CL,CH
+	JBE	__O
+	CALL	PRSP
+	DEC	CL
+	JMPS	__P
+__O:	POP	AX
+	ADD	AL,='0'
+	CALL	PRCH
+	DEC	CH
+	JNZ	__O
+	POP	BX
+	POP	DI
+	POP	SI
+	RET
+
+PRHEX2:	PUSH	AX
+	MOV	CL,=4
+	SHR	AL,CL
+	CALL	PRHEX1
+	POP	AX
+PRHEX1:	AND	AL,=0x0F
+	ADD	AL,='0'
+	CMP	AL,='9'
+	JBE	PRCH
+	ADD	AL,=7
+PRCH:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	MOV	DL,AL
+	MOV	CL,=2
+	INT	0xE0
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	RET
+
+PRSP:	PUSH	AX
+	MOV	AL,=' '
+	CALL	PRCH
+	POP	AX
+	RET
+
+PRSTR:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	MOV	CL,=9
+	INT	0xE0
+	POP	CX
+	POP	BX
+	POP	AX
+	RET
+
+;  ASKYN - print DX, read a line; ZF set if the answer starts with Y
+ASKYN:	CALL	PRSTR
+	CALL	RDLINE
+	CALL	GETCH
+	CMP	AL,='Y'
+	RET
+
+RDLINE:	MOV	DX,&INBUF
+	MOV	CL,=10
+	INT	0xE0
+	MOV	DX,&CRLF
+	JMP	PRSTR
+
+;  SKIPSP - SI = first non-blank of the input, CX = chars left; CF if none
+SKIPSP:	MOV	SI,&INBUF+2
+	MOV	CL,INBUF+1
+	XOR	CH,CH
+	JCXZ	__E
+__L:	CMP	BYTE [SI],=' '
+	JNZ	__F
+	INC	SI
+	LOOP	__L
+__E:	STC
+	RET
+__F:	CLC
+	RET
+
+;  GETCH - AL = first non-blank input character, upper case (0 if none)
+GETCH:	CALL	SKIPSP
+	JC	__N
+	MOV	AL,[SI]
+	CMP	AL,='a'
+	JB	__R
+	CMP	AL,='z'
+	JA	__R
+	SUB	AL,=0x20
+__R:	RET
+__N:	XOR	AL,AL
+	RET
+
+;  GETNUM - AX = decimal number from the input; CF if none or invalid
+GETNUM:	CALL	SKIPSP
+	JC	__E
+	XOR	AX,AX
+	XOR	BH,BH
+	MOV	BL,[SI]
+	CMP	BL,='0'
+	JB	__E
+	CMP	BL,='9'
+	JA	__E
+__L:	MOV	BL,[SI]
+	CMP	BL,='0'
+	JB	__D
+	CMP	BL,='9'
+	JA	__D
+	SUB	BL,='0'
+	MOV	DI,=10
+	MUL	DI
+	JC	__E
+	ADD	AX,BX
+	JC	__E
+	INC	SI
+	LOOP	__L
+__D:	CLC
+	RET
+__E:	STC
+	RET
+
+;  GETHEX - AL = 1-2 digit hex byte from input; CF if none or invalid
+GETHEX:	CALL	SKIPSP
+	JC	__E
+	XOR	AX,AX
+	XOR	DX,DX
+__L:	MOV	BL,[SI]
+	CMP	BL,=' '
+	JZ	__D
+	CMP	BL,='a'
+	JB	__U
+	CMP	BL,='f'
+	JA	__E
+	SUB	BL,=0x20
+__U:	CMP	BL,='0'
+	JB	__E
+	CMP	BL,='9'
+	JBE	__DG
+	CMP	BL,='A'
+	JB	__E
+	CMP	BL,='F'
+	JA	__E
+	SUB	BL,=7
+__DG:	SUB	BL,='0'
+	INC	DX
+	CMP	DX,=2
+	JA	__E
+	PUSH	CX
+	MOV	CL,=4
+	SHL	AL,CL
+	POP	CX
+	OR	AL,BL
+	INC	SI
+	LOOP	__L
+__D:	TEST	DX,DX
+	JZ	__E
+	CLC
+	RET
+__E:	STC
+	RET
+
+;  CHKTD - ZF if "TDOS" is at AX:0000
+CHKTD:	PUSH	ES
+	MOV	ES,AX
+	BYTE	0x26,0x81,0x3E,0x00,0x00,0x54,0x44	; CMP WORD ES:[0], "TD"
+	JNZ	__X
+	BYTE	0x26,0x81,0x3E,0x02,0x00,0x4F,0x53	; CMP WORD ES:[2], "OS"
+__X:	POP	ES
+	RET
+
+;  DSKIO - BL = 0x42 read / 0x43 write, DX:AX = LBA, CX = count,
+;  DS:DI = buffer; CF on error (3 tries)
+DSKIO:	MOV	DAPLO,AX
+	MOV	DAPHI,DX
+	MOV	XCNT,CX
+	MOV	DAPOFF,DI
+	MOV	DAPSEG,DS
+	MOV	OPC,BL
+	MOV	TRIES,=3
+__R:	MOV	AX,XCNT
+	MOV	DAPCNT,AX
+	MOV	AH,OPC
+	XOR	AL,AL
+	MOV	DL,DRV
+	MOV	SI,&DAP
+	CALL	BIOS13
+	JNC	__X
+	XOR	AH,AH
+	MOV	DL,DRV
+	CALL	BIOS13
+	DEC	TRIES
+	JNZ	__R
+	STC
+__X:	RET
+
+;  BIOS13 - INT 13h on the private stack
+BIOS13:	PUSH	BP
+	CLI
+	MOV	OLDSS,SS
+	MOV	OLDSP,SP
+	MOV	BP,DS
+	MOV	SS,BP
+	MOV	SP,&STKTP
+	STI
+	INT	0x13
+	CLI
+	MOV	SS,OLDSS
+	MOV	SP,OLDSP
+	STI
+	POP	BP
+	RET
+
+	END	START

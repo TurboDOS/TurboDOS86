@@ -1,0 +1,108 @@
+;==============================================================================
+;  NITSMP.A - Hardware init and clock tick for a V86 SMP TurboDOS AP slave.
+;
+;  Does NOT program the 8254 PIT or 8259 PICs: the V86 monitor owns the
+;  Local APIC timer and sends Local APIC EOI before reflecting vector 0x08
+;  into this AP's private V86 IVT (0x0000:0020).
+;
+;  Uses stock CONPC on COM2 (0x2F8) with CONIRQ=0xFF so AP 1 gets its own
+;  serial console without touching the 8259s.
+;==============================================================================
+	MODULE	"NITSMP"
+
+TICKHZ	==	50
+
+	LOC	Data#
+
+PCTICK::WORD	0			; free-running 50 Hz tick counter
+TICSEC:	BYTE	TICKHZ			; ticks left in this second
+
+	LOC	Code#
+
+HDWNIT::
+	; Install RTCISR at vector 0x08 (0x0000:0020) in this AP's private IVT
+	PUSH	DS
+	XOR	AX,AX
+	MOV	DS,AX
+	MOV	BX,=0x20
+	MOV	AX,&RTCISR
+	MOV	[BX],AX
+	MOV	AX,CS
+	MOV	2[BX],AX
+	POP	DS
+
+	; Select console UART by AP slot k at private 0000:04F0:
+	;   k=1 -> COM2 (0x2F8), k=2 -> COM3 (0x3E8), k=3 -> COM4 (0x2E8)
+	PUSH	ES
+	XOR	AX,AX
+	MOV	ES,AX
+	BYTE	0x26,0xA1,0xF0,0x04	; MOV AX, ES:[0x04F0]
+	POP	ES
+	MOV	BX,=0x2F8		; default COM2
+	CMP	AX,=2
+	JNZ	__C3
+	MOV	BX,=0x3E8		; COM3
+	JMPS	__SCOM
+__C3:	CMP	AX,=3
+	JNZ	__SCOM
+	MOV	BX,=0x2E8		; COM4
+__SCOM:	; Store COM base in per-AP IPC status table: 0xF000:0240 + (k-1)*16 + 0x04
+	TEST	AX,AX
+	JZ	__COK
+	PUSH	ES
+	MOV	CX,=0xF000
+	MOV	ES,CX
+	MOV	SI,AX
+	DEC	SI
+	BYTE	0xC1,0xE6,0x04		; SHL SI, 4 (* 16)
+	ADD	SI,=0x0344		; +0x0340 + 0x04 (com)
+	BYTE	0x26,0x89,0x1C		; MOV ES:[SI], BX
+	POP	ES
+__COK:	MOV	WORD CONBAS#,BX
+	MOV	BYTE CONIRQ#,=0xFF
+
+	CALL	CONNIT#			; console UART (COM2)
+	CALL	CKTINA#			; SMP shared-memory circuit driver A
+	RET
+
+RTCISR:
+	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	DS
+	CALL	GETSDS#			; DS = system data segment
+	INC	PCTICK
+	; Update heartbeat tick in per-AP IPC status table (0xF000:0240 + (k-1)*16 + 0x06)
+	PUSH	ES
+	XOR	AX,AX
+	MOV	ES,AX
+	BYTE	0x26,0xA1,0xF0,0x04	; AX = AP slot k
+	TEST	AX,AX
+	JZ	__NTK
+	DEC	AX
+	BYTE	0xC1,0xE0,0x04		; SHL AX, 4
+	ADD	AX,=0x0346		; +0x0340 + 0x06 (ticks)
+	MOV	BX,AX
+	MOV	AX,=0xF000
+	MOV	ES,AX
+	MOV	AX,PCTICK
+	BYTE	0x26,0x89,0x07		; MOV ES:[BX], AX
+__NTK:	POP	ES
+	CALL	DLYTIC#			; one dispatcher tick
+	DEC	TICSEC
+	JNZ	__X
+	MOV	TICSEC,=TICKHZ
+	CALL	RTCSEC#			; one second (if RTCMGR linked)
+__X:	POP	DS
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	JMP	ISRXIT#			; time slice (IRET inside ISRXIT#)
+
+;	WAKIRQ stub: V86 APs wake on Local APIC timer/IPI, not 8259 IRQs.
+WAKIRQ::
+	RET
+
+	END

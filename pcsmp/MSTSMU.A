@@ -1,0 +1,19 @@
+;
+;	MSTSMU.A - memory specification table for the PC SMP master.
+;
+;	The BSP's TurboDOS lives at paragraph 0x0050 and must end at 0x6380:
+;	the virtual console buffers (CONVC) take 0x63800-0x6EBFF, the AP
+;	start-up trampoline is at 0x6F000 and the IPC block shared with the
+;	APs is 0x70000-0x7FFFF. The PXE UNDI stack sits above 0x80000.
+;
+	MODULE	"MSTSMU"
+;
+	LOC	Data#
+;
+MEMTBL::BYTE	1			; one region
+	WORD	0x0050			; base (paragraph)
+	WORD	0x6380-0x0050		; length (paragraphs)
+;
+USRSOM::BYTE	0x0D,0x0A,"PC SMP master: Alt-F1..F11 = AP consoles, Alt-F12 = master$"
+;
+	END
