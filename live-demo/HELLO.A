@@ -1,0 +1,26 @@
+;==============================================================================
+;  HELLO.A - Sample native TurboDOS 86 8086 assembly program
+;
+;  Build natively inside TurboDOS 86:
+;    CD DEMO
+;    TASM HELLO.A -X
+;    TLINK HELLO.CMD
+;    HELLO
+;==============================================================================
+	MODULE	"HELLO"
+
+	LOC	Data#
+
+MSG:	BYTE	"Hello from native TurboDOS 86 SMP!",13,10,"$"
+
+	LOC	Code#
+
+START::
+	MOV	DX,&MSG
+	MOV	CL,=9			; C-function 9: Print String
+	INT	0xE0
+	MOV	CL,=0			; C-function 0: Program Terminate
+	INT	0xE0
+	RET
+
+	END

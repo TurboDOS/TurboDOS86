@@ -1,0 +1,160 @@
+# TurboDOS 86 1.43 SMP Live Demo (Bootable HD/USB Image & Live ISO)
+
+A self-contained, self-hosting **TurboDOS 86 1.43 SMP** demo system that boots directly from a FAT16 hard-disk/USB image or a bootable Live ISO—no PXE server or `tdfsd` required—and automatically connects to **`tdfsd`** if a supported network interface is present.
+
+## What's Included
+
+- **Multi-CPU TurboDOS 86 1.43 SMP** (BSP master + up to 11 AP Virtual-8086 slaves with ~958 KB private RAM each, switched via `Alt-F1..F11` and `Alt-F12`).
+- **Auto-detecting Network Driver (`CKTANY`)**:
+  1. Probes **PXE UNDI** first (`0040:00F0` / `INT 1Ah AX=5650h`) — works with any NIC when PXE/iPXE booted.
+  2. Falls back to **VirtIO-Net PCI** (`1AF4:1000`) — works out of the box in QEMU, KVM, Proxmox, and VirtualBox (with VirtIO-Net).
+  3. If neither is present, prints **`Network: unable to network (standalone mode)`** on the sign-on banner and continues normal standalone operation off the local FAT16 drive with zero delay.
+- **Full TurboDOS 86 Utility Suite (`A:\`)**:
+  - All 44 stock TurboDOS 86 `.CMD` utilities (`TASM`, `TLINK`, `PACKAGE`, `TBUG`, `OTOASM`, `TZ80`, `TPC2`, `DIR`, `COPY`, `TYPE`, `DELETE`, `RENAME`, `SET`, `SHOW`, `DATE`, `DRIVE`, `DUMP`, `BACKUP`, `PRINT`, `QUEUE`, etc.).
+  - PC SMP & FAT16 utilities: **`PCSLIST`**, **`PCSRESET`**, **`TDFDISK`**, **`CD`**, **`MKDIR`**, **`RMDIR`**, **`TPC3`** (MS-DOS 3.30 emulator + `COMMAND.COM`-like shell), and **`TPA`**.
+- **Self-Hosting Build Kit (`A:\BUILD\`)**:
+  - All pre-serialized `.O` files, `STDMASTR.PKG`, `STDSLAVE.PKG`, and PC SMP `.A`/`.GEN`/`.PAR` sources so you can assemble and link TurboDOS 86 utilities or OS images natively inside TurboDOS 86.
+- **On-Disk Demos (`A:\DEMO\`)**:
+  - `README.TXT`, `HELLO.A` (native 8086 assembly example), and the `TPC3` DOS compatibility test suite (`TPC3TEST.COM`, `TPC3CHLD.EXE`, `TPC3TEST.BAT`).
+- **Dual-Boot FreeDOS 1.4 (`A:\FDOS\`)**:
+  - Shares the exact same FAT16 partition (`C:` in FreeDOS = `A:` in TurboDOS) and includes `EDIT`, `MEM`, `MORE`, `ATTRIB`, `FC`, `XCOPY`, `DELTREE`, plus `NE2000Q.COM` / `TPCRDR.COM` (`TDFSD.BAT`).
+
+## Drive Map (Local Drives First)
+
+| Drive | Target | Notes |
+|---|---|---|
+| `A:`–`D:` | Local BIOS disk FAT12/FAT16 partitions `0..3` | `A:` is the boot disk (shared with FreeDOS `C:`) |
+| `E:`–`J:` | `tdfsd` drives `A:`–`F:` | Available automatically when connected to `tdfsd` |
+| `K:`–`N:` | Local RomWBW hd1k CP/M slices `0..3` | Optional CP/M partitions on local disks |
+| `O:`–`P:` | `tdfsd` drives `G:`–`H:` | Available automatically when connected to `tdfsd` |
+
+## Running the Demo
+
+### 1. QEMU (Fastest Way to Try)
+
+```bash
+# Boot standalone HD image (offline, zero network setup):
+./live-demo/run-qemu.sh img --snapshot
+
+# Boot Live ISO (RAM-backed writable 16 MB FAT16 disk):
+./live-demo/run-qemu.sh iso
+
+# Boot with tdfsd connected on UDP port 7011:
+./live-demo/run-qemu.sh img --tdfsd 7011
+```
+
+Manual QEMU command (standalone):
+
+```bash
+qemu-system-i386 -machine pc -smp 4 -m 64 \
+  -drive file=turbodos86-demo.img,format=raw,if=ide -net none
+```
+
+Manual QEMU command (Live ISO):
+
+```bash
+qemu-system-i386 -machine pc -smp 4 -m 64 \
+  -cdrom turbodos86-demo.iso -boot d -net none
+```
+
+### 2. Real PC (USB Flash Drive, Hard Disk, or Live CD)
+
+- **USB Flash Drive / Hard Disk (persistent read-write FAT16)**:
+  ```bash
+  sudo dd if=turbodos86-demo.img of=/dev/sdX bs=4M status=progress conv=fsync
+  ```
+  Boot via Legacy BIOS / CSM. Choose **1. TurboDOS 86 SMP** or **2. FreeDOS 1.4**.
+- **CD / Live ISO / Ventoy**:
+  Burn or boot `turbodos86-demo.iso` (Legacy BIOS / CSM, ≥ 64 MB RAM recommended). `memdisk` loads the 16 MB FAT16 image into RAM so you have a fully writable `A:` drive without modifying your host disk.
+
+### 3. VirtualBox / Proxmox / VMware
+
+- **VirtualBox**: convert raw image with `VBoxManage convertfromraw turbodos86-demo.img turbodos86-demo.vdi --format VDI` (or attach `turbodos86-demo.iso` directly). Set OS type to *Other/DOS*, Legacy BIOS, 2–8 CPUs, 64 MB RAM, and **VirtIO-Net** NIC if connecting to `tdfsd`.
+- **Proxmox VE**: create a SeaBIOS VM (4 CPUs, 64 MB RAM, IDE disk, VirtIO-Net NIC) and import the disk via `qm importdisk <vmid> turbodos86-demo.img <storage>` or boot `turbodos86-demo.iso` from CD-ROM.
+
+## First-Boot Walkthrough
+
+1. On boot, **BSP (`Alt-F12`)** shows the TurboDOS 86 sign-on banner and network status (`Network: virtio-net active`, `Network: PXE UNDI active`, or `Network: unable to network (standalone mode)`).
+2. Switch between CPUs using **`Alt-F1`..`Alt-F11`** (AP slaves) and **`Alt-F12`** (BSP master).
+3. Try native commands:
+   ```text
+   PCSLIST              ; view running AP CPUs and IPC ring counters
+   TPA                  ; view node ID and free TPA (~948 KB on APs)
+   TYPE DEMO/README.TXT ; read the on-disk cheat sheet
+   MKDIR TEST           ; create a directory on FAT16 A: (or tdfsd E:)
+   CD TEST              ; change directory (A:\ .CMD tools remain runnable!)
+   CD ..
+   RMDIR TEST
+   ```
+4. Assemble and run a program **natively inside TurboDOS 86**:
+   ```text
+   CD DEMO
+   TASM HELLO.A -X
+   TLINK HELLO.CMD
+   HELLO
+   ```
+   Or rebuild system utilities from `A:\BUILD\`:
+   ```text
+   CD /BUILD
+   DO BLDUTIL
+   ```
+5. Launch the **MS-DOS 3.30 shell (`TPC3`)**:
+   ```text
+   TPC3
+   A:\>CD \DEMO
+   A:\DEMO>TPC3TEST.BAT
+   A:\DEMO>EXIT
+   ```
+
+## Connecting the Demo to `tdfsd`
+
+If you run **`tdfsd`** (the Linux TurboDOS network file server), the Live Demo mounts `tdfsd` drives `A:`–`F:` as **`E:`–`J:`** and `G:`–`H:` as **`O:`–`P:`** (with full FAT-style Linux subdirectories via `CD`/`MKDIR`/`RMDIR` and `TPC3`!).
+
+### 1. Start `tdfsd` on Linux
+
+Copy [tdfsd.conf.example](tdfsd.conf.example), create the drive directories, and start `tdfsd`:
+
+```bash
+mkdir -p ~/tdfsd-demo/drives/{A,B,C,D,E,F,G,H,spool}
+cp live-demo/tdfsd.conf.example ~/tdfsd-demo/tdfsd.conf
+cd ~/tdfsd-demo
+/path/to/tdfsd -c tdfsd.conf -v
+```
+
+### 2. Attach Networking
+
+- **QEMU (local UDP bridge, no root needed)**:
+  ```bash
+  ./live-demo/run-qemu.sh img --tdfsd 7011
+  ```
+  `CKTANY` automatically detects the `virtio-net-pci` adapter (`Network: virtio-net active`) and connects to `tdfsd` on UDP port `7011`. Under FreeDOS (Menu entry 2), run `TDFSD` at `C:\>` to load `NE2000Q` + `TPCRDR` (`F:`–`M:` = `tdfsd A:`–`H:`).
+- **Real LAN / Proxmox Bridge (raw EtherType `0x88B5`)**:
+  1. Grant raw socket permission to `tdfsd`:
+     ```bash
+     sudo setcap cap_net_raw+ep /path/to/tdfsd
+     ```
+  2. Uncomment `ether = eth0` (using your actual LAN interface) in `tdfsd.conf` and restart `tdfsd`.
+  3. On Proxmox / KVM, attach a legacy **VirtIO-Net** NIC bridged to that LAN (`CKTANY` detects it automatically).
+  4. On a **physical PC** with an Intel/Realtek/Broadcom NIC, boot via **PXE** (e.g. `bootsmp.0` or iPXE) so the NIC's **UNDI** stack stays resident in RAM — `CKTANY` automatically detects UNDI (`Network: PXE UNDI active`) and talks directly to `tdfsd` over EtherType `0x88B5`.
+     *(Note: a standard BIOS only loads its UNDI stack when PXE-booting; booting directly from USB/CD without PXE leaves no BIOS UNDI stack in RAM, so `CKTANY` will report `unable to network (standalone mode)` unless VirtIO-Net is present or booted via PXE/iPXE.)*
+
+## Building the Images from Source
+
+Host dependencies (Debian/Ubuntu):
+
+```bash
+sudo apt install syslinux syslinux-common isolinux xorriso mtools dosfstools nasm
+```
+
+Build everything:
+
+```bash
+# 1. Assemble and link PC SMP binaries (OSSLAVEF.SYS, TDOSBOOT.BIN, utilities)
+bash pcsmp/build.sh
+
+# 2. Build 64 MB HD/USB FAT16 image -> work/turbodos86-demo.img
+bash live-demo/mkdemo.sh
+
+# 3. Build bootable Live ISO -> work/turbodos86-demo.iso
+bash live-demo/mkiso.sh
+```

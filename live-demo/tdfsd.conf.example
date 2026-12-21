@@ -1,0 +1,39 @@
+# tdfsd.conf.example - Sample tdfsd configuration for TurboDOS 86 SMP Live Demo
+#
+# Quick start:
+#   mkdir -p ~/tdfsd-drives/{A,B,C,D,E,F,G,H,spool}
+#   cp tdfsd.conf.example ~/tdfsd.conf   # edit paths below
+#   ./tdfsd -c ~/tdfsd.conf -v
+#
+# For QEMU / VM networking (default):
+#   Uncomment "ether = udp:0.0.0.0:7011" and launch QEMU with run-qemu.sh --tdfsd
+#
+# For real LAN PCs (raw EtherType 0x88B5):
+#   sudo setcap cap_net_raw+ep ./tdfsd
+#   Uncomment "ether = eth0" (replace eth0 with your LAN interface name)
+
+node       = 0x0101
+controller = yes
+probe      = 3
+
+# Serial/TCP link port (for serial slaves / SIMH Z80s)
+listen     = 127.0.0.1:7010
+
+# UDP Ethernet bridge for QEMU (-netdev dgram) and VMs
+ether      = udp:0.0.0.0:7011
+
+# Real LAN interface (uncomment and set your interface name; needs CAP_NET_RAW)
+# ether    = eth0
+
+# TurboDOS drives served by tdfsd (mapped to E:-J: and O:-P: on the Live Demo)
+sysdir     = ./drives/A
+sysdrive   = A
+drive A    = ./drives/A
+drive B    = ./drives/B
+drive C    = ./drives/C
+drive D    = ./drives/D
+drive E    = ./drives/E
+drive F    = ./drives/F
+drive G    = ./drives/G
+drive H    = ./drives/H
+spooldir   = ./drives/spool

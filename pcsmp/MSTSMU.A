@@ -14,6 +14,8 @@ MEMTBL::BYTE	1			; one region
 	WORD	0x0050			; base (paragraph)
 	WORD	0x6380-0x0050		; length (paragraphs)
 ;
-USRSOM::BYTE	0x0D,0x0A,"PC SMP master: Alt-F1..F11 = AP consoles, Alt-F12 = master$"
+USRSOM::BYTE	0x0D,0x0A,"PC SMP master: Alt-F1..F11 = AP consoles, Alt-F12 = master"
+NETMSG::BYTE	"$"
+	RES	63
 ;
 	END

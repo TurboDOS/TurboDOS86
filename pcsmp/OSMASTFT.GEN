@@ -1,12 +1,12 @@
 ; OSMASTFT.GEN - Standalone FAT16 PC SMP master (booted from FAT16 via SYSLINUX)
-;   circuit 01 (CKTDRA): CKTVIO  -> virtio-net -> tdfsd (E:-J:, O:-P:, optional)
+;   circuit 01 (CKTDRA): CKTANY  -> auto-detect PXE UNDI -> virtio-net -> offline
 ;   circuit 02 (CKTDRB): CKTSMPM -> shared-memory SPSC rings -> AP 1..11 slaves
 STDMASTR	; standard master package (with DSPCHRID)
-NETREQ		; network requester (reaches tdfsd E:-J:, O:-P: when virtio-net present)
+NETREQ		; network requester (reaches tdfsd E:-J:, O:-P: when NIC/UNDI present)
 NETLOD		; remote program loader
 MSGFMT		; message format tables (required by NETREQ in a master)
 CPMSUP		; CP/M support functions
-CKTVIO		; CKTDRA: virtio-net link to tdfsd (inert if no virtio-net PCI device)
+CKTANY		; CKTDRA: auto-detect PXE UNDI -> virtio-net -> standalone offline
 CKTSMPM		; CKTDRB: shared-memory ring driver to the AP slaves
 DSKBIO		; DSKDRA: BIOS INT 13h, FAT12/FAT16 (A:-D:) + RomWBW hd1k (K:-N:)
 CONVC		; CONDRA: PC screen + keyboard, virtual consoles Alt-F1..F12
