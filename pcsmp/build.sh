@@ -48,7 +48,7 @@ python3 "$PC/mkconvc.py" "$CONANS_SRC" "$PC/CONVC.A" > /dev/null
 cp "$DIST86"/*.O "$DIST86"/TASM.CMD "$DIST86"/TLINK.CMD "$DIST86"/PACKAGE.CMD "$PKGSLV" "$PKGMST" "$WORK"/
 cp "$DIST86"/DSKTBLS.O "$WORK"/DSKTBL.O
 cp "$DIST86"/LSTTBLS.O "$WORK"/LSTTBL.O
-for f in DSPCHRID.A IDLEPC.A CKTUND.A; do
+for f in DSPCHRID.A IDLEPC.A CKTUND.A CKTVIO.A; do
     if [ -f "$PC/$f" ]; then cp "$PC/$f" "$WORK/"
     elif [ -f "$REPO/smp/$f" ]; then cp "$REPO/smp/$f" "$WORK/"
     elif [ -f "$LAB/src86/$f" ]; then cp "$LAB/src86/$f" "$WORK/"
@@ -59,7 +59,7 @@ done
 cp "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$WORK"/
 
 cd "$WORK"
-for m in DSPCHRID IDLEPC CKTUND CKTSMPM DSKBIO FATMGR FILMGR TPCSUP CONVC NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP SMPMAIN SMPLIST SMPRESET TDFDISK CD TPC3 TPC3FS TPC3SH; do
+for m in DSPCHRID IDLEPC CKTUND CKTVIO CKTSMPM DSKBIO FATMGR FILMGR TPCSUP CONVC NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP SMPMAIN SMPLIST SMPRESET TDFDISK CD TPC3 TPC3FS TPC3SH; do
     out=$(emu TASM.CMD $m.A)
     echo "$out" | grep -q "No errors" || { echo "TASM FAILED on $m.A"; echo "$out" | grep -B2 -A1 "\^" | head -n 40; echo "$out" | tail -n 5; exit 1; }
     o=$(ls | grep -i "^${m}\.o$" | head -n 1)
@@ -75,7 +75,7 @@ for p in STDSLAVE STDMASTR; do
 done
 
 echo "SMPMAIN" > SMPMAIN.GEN
-for s in SMPMAIN OSSLAVES OSMASTRS; do
+for s in SMPMAIN OSSLAVES OSMASTRS OSMASTFT; do
     tout=$(emu TLINK.CMD $s.SYS)
     if echo "$tout" | grep -qiE "rror|undefined|violation"; then echo "$tout" | grep -iE "rror|undefined|violation|\^"; fi
     sf=$(ls | grep -i "^${s}\.sys$" | head -n 1)
@@ -102,17 +102,22 @@ chk() { local n; n=$(stat -c %s "$1"); [ "$n" -le "$2" ] || { echo "$1 is $n byt
 chk SMPMAIN.SYS 8192
 chk OSSLAVES.SYS 24576
 chk OSMASTRS.SYS 61440
+chk OSMASTFT.SYS 61440
 
 python3 - <<'EOF'
-img = bytearray(0x8000)
-for off, name in ((0, "SMPMAIN.SYS"), (0x2000, "OSSLAVES.SYS")):
-    d = open(name, "rb").read()
-    img[off:off + len(d)] = d
-img += open("OSMASTRS.SYS", "rb").read()
-img += bytes(-len(img) % 128)
-open("OSSLAVEP.SYS", "wb").write(img)
-print(f"OSSLAVEP.SYS: {len(img)} bytes")
+for outname, mst in (("OSSLAVEP.SYS", "OSMASTRS.SYS"), ("OSSLAVEF.SYS", "OSMASTFT.SYS")):
+    img = bytearray(0x8000)
+    for off, name in ((0, "SMPMAIN.SYS"), (0x2000, "OSSLAVES.SYS")):
+        d = open(name, "rb").read()
+        img[off:off + len(d)] = d
+    img += open(mst, "rb").read()
+    img += bytes(-len(img) % 128)
+    open(outname, "wb").write(img)
+    print(f"{outname}: {len(img)} bytes")
 EOF
+
+"$NASM" -f bin -o "$WORK/TDOSBOOT.BIN" "$PC/tdosboot.asm"
+echo "TDOSBOOT.BIN: $(stat -c %s "$WORK/TDOSBOOT.BIN") bytes"
 
 if [ -f "$LAB/tdfsd/boot/bootser.asm" ]; then
     (cd "$LAB/tdfsd" && "$NASM" -f bin -DUNDI -DSUFX="'P'" -o "$WORK/bootsmp.0" boot/bootser.asm)

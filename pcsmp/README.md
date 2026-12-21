@@ -24,9 +24,38 @@ Outputs:
   - `+0x2000`: `OSSLAVES.SYS` (≤ 24 KB, copied to `0x001E8000` and each AP slice `+0x0500`)
   - `+0x8000`: `OSMASTRS.SYS` (≤ 60 KB, moved to `0050:0000` for the BSP)
 - `images/bootsmp.0` — PXE NBP (`tdfsd/boot/bootser.asm -DUNDI -DSUFX="'P'"`)
+- `work/OSSLAVEF.SYS` & `work/TDOSBOOT.BIN` — standalone FAT16 SMP image (`OSMASTFT.SYS` + `OSSLAVES.SYS` + `SMPMAIN.SYS`) and SYSLINUX real-mode bzImage loader
 - `drives/A/PCSLIST.CMD`, `PCSRESET.CMD`, `TDFDISK.CMD`, `CD.CMD`, `TPC3.CMD`
 
 On a real PC (needs ≥ 16 MB RAM for 11 APs), press **F8** at `pxe01`'s PXE prompt and choose **"TurboDOS 86 SMP: master + one slave per CPU (Alt-F1..F11, Alt-F12)"**.
+
+## Standalone FAT16 & Dual-Boot (SYSLINUX + FreeDOS)
+
+TurboDOS 86 SMP can also boot directly from a local **FAT16** partition with no PXE server or `tdfsd` required, optionally sharing the same FAT16 partition with **FreeDOS** behind a **SYSLINUX** boot menu:
+
+```bash
+bash pcsmp/build.sh
+bash pcsmp/mkfatimg.sh [output.img] [size_mb]
+```
+
+Host requirements: `syslinux`, `syslinux-common`, `mtools`, `dosfstools`, `sfdisk`.
+
+### How it boots
+
+1. **SYSLINUX** boots from the active FAT16 LBA (`0x0E`) partition and presents `SYSLINUX.CFG` (`menu.c32`):
+   - **1. TurboDOS 86 SMP (Standalone FAT16)**: loads `TDOSBOOT.BIN` (Linux `bzImage` protocol 2.02 stub) with `INITRD OSSLAVEF.SYS`.
+   - **2. FreeDOS 1.4**: chainloads `KERNEL.SYS` directly via `chain.c32 freedos=/KERNEL.SYS`.
+2. **`TDOSBOOT.BIN`** (`pcsmp/tdosboot.asm`) relocates itself from `1000:0000` (SYSLINUX 6 setup load address) to `5000:0000`, enables Fast A20 and unreal mode, copies `OSSLAVEF.SYS` from `ramdisk_image` (`[0x0218]`, `ramdisk_size` `[0x021C]`) down to `0050:0000`, and jumps to `0050:0000`.
+3. **`SMPMAIN.SYS`** brings up all AP cores (`1..N`) with `OSSLAVES.SYS` and starts **`OSMASTFT.SYS`** (`OSMASTFT.GEN` / `OSMASTFT.PAR`) on the BSP:
+   - `NMBCKT = 2`, `CKTAST = (0x0100),(CKTDRA)` (`CKTVIO` virtio-net -> `tdfsd`) and `(0x0200),(CKTDRB)` (`CKTSMPM` -> AP slaves), `DEFDID = (0x0200)` (no boot stall when standalone without virtio-net or `tdfsd`).
+   - **Local drives first**: `A:`–`D:` map to BIOS disk FAT12/FAT16 partitions `0..3` (`0x10..0x13,(DSKDRA)`), so the shared FAT16 boot partition is `A:` on both the BSP and every AP slave. `E:`–`J:` map to `tdfsd` drives `A:`–`F:` (`0x80..0x85,(0x0101)`), `K:`–`N:` map to optional local RomWBW hd1k CP/M slices `0..3`, and `O:`–`P:` map to `tdfsd` drives `G:`–`H:`.
+   - Under FreeDOS (Entry 2), `C:` is the local FAT16 partition; running `TDFSD` loads `NE2000Q` + `TPCRDR` to mount `tdfsd` drives when an NE2000 NIC is attached.
+
+### Testing in QEMU
+
+```bash
+qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -net none
+```
 
 ## AP Discovery & Timer Calibration
 

@@ -238,6 +238,10 @@ __TB:	MOV	DI,BX
 	XOR	AX,AX			; tell the device about the buffers
 	CALL	VNOTE
 __NO:	POP	ES
+	CMP	VBASE,=0
+	JNZ	__HAS
+	RET
+__HAS:
 ;
 	XOR	AL,AL			; boot id: CMOS seconds and minutes,
 	OUT	=0x70,AL		; PIT channel 0 count
@@ -411,7 +415,10 @@ SEND:	PUSH	DI
 	POP	DI			; MSGLEN 0: TurboDOS says recovery
 	XOR	AL,AL			; is done; nothing to send
 	RET
-__G:	MOV	CX,=150			; wait up to 3 s for the peer
+__G:	CMP	VBASE,=0
+	JNZ	__G1
+	JMP	__F0
+__G1:	MOV	CX,=150			; wait up to 3 s for the peer
 __PU:	CMP	PEERUP,=0		; and for our node: NETREQ stamps
 	JZ	__PW			; it into every request
 	CMP	NODEOK,=0

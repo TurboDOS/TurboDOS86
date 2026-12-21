@@ -585,11 +585,11 @@ CHKSFF:	CALL	LOCKF
 	AND	AL,=0x7F
 	CMP	AL,='?'
 	JNZ	__D1
-	MOV	AL,0x64[SI]
+	MOV	AL,0x69[SI]
 	JMPS	CHKDAL
 __D1:	TEST	AL,AL
 	JNZ	__D2
-	MOV	AL,0x64[SI]
+	MOV	AL,0x69[SI]
 	JMPS	CHKDAL
 __D2:	DEC	AL
 	JMPS	CHKDAL
@@ -605,7 +605,7 @@ CHKFBX:	MOV	WFCBO,BX
 	AND	AL,=0x7F
 	TEST	AL,AL
 	JNZ	__D1
-	MOV	AL,0x64[SI]
+	MOV	AL,0x69[SI]
 	JMPS	CHKDAL
 __D1:	DEC	AL
 CHKDAL:	AND	AL,=0x0F
@@ -1590,17 +1590,19 @@ __NZ:	DEC	AX
 ;------------------------------------------------------------------------------
 ;  Open / Make / Close / Delete / Rename / SetAttr / ComputeFileSize
 ;------------------------------------------------------------------------------
-DOOPN:	MOV	BX,WPCB
-	CMP	BYTE 0x6E[BX],=0
-	JNZ	__NF
-	CALL	CPYNAM
+DOOPN:	CALL	CPYNAM
 	CALL	ISWILD
 	JZ	__NF
 	XOR	CX,CX
 	MOV	AL,=0
 	CALL	FINDNM
 	JC	__NF
-	CALL	ALLOCF
+	MOV	BX,WPCB
+	CMP	BYTE 0x6E[BX],=0
+	JZ	__UOK
+	TEST	BYTE WATTR,=0x04	; FAT SYS = global (accessible from any user)
+	JZ	__NF
+__UOK:	CALL	ALLOCF
 	; Fill FCB EX=0, S1=0, S2=0, RC=min(recs,128), DM+0..5 = FAT handle
 	MOV	ES,WFCBS
 	MOV	BX,WFCBO

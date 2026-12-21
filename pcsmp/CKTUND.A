@@ -271,9 +271,11 @@ __NO:	POP	ES
 	JMPS	__NI
 __CL:	MOV	NODEOK,=0xFF		; built with a node: claim it
 __NI:
+	CMP	HAVEPX,=0
+	JZ	__NPL
 	MOV	DX,&POLND
 	CALL	LNKPOL#
-	RET
+__NPL:	RET
 ;
 ;	USTEP: PXE call BL (OPEN: packet filter directed + broadcast); if it
 ;	fails show BH and the status on the screen.
