@@ -48,9 +48,11 @@ python3 "$PC/mkconvc.py" "$CONANS_SRC" "$PC/CONVC.A" > /dev/null
 cp "$DIST86"/*.O "$DIST86"/TASM.CMD "$DIST86"/TLINK.CMD "$DIST86"/PACKAGE.CMD "$PKGSLV" "$PKGMST" "$WORK"/
 cp "$DIST86"/DSKTBLS.O "$WORK"/DSKTBL.O
 cp "$DIST86"/LSTTBLS.O "$WORK"/LSTTBL.O
-for f in DSPCHRID.A IDLEPC.A CKTUND.A CKTVIO.A; do
+for f in DSPCHRID.A IDLEPC.A CKTUND.A CKTVIO.A NETREQ.A; do
     if [ -f "$PC/$f" ]; then cp "$PC/$f" "$WORK/"
+    elif [ -f "$REPO/$f" ]; then cp "$REPO/$f" "$WORK/"
     elif [ -f "$REPO/smp/$f" ]; then cp "$REPO/smp/$f" "$WORK/"
+    elif [ -f "$HOME/src/TurboDOS86/$f" ]; then cp "$HOME/src/TurboDOS86/$f" "$WORK/"
     elif [ -f "$LAB/src86/$f" ]; then cp "$LAB/src86/$f" "$WORK/"
     elif [ -f "$LAB/tdfsd/turbodos/$f" ]; then cp "$LAB/tdfsd/turbodos/$f" "$WORK/"
     else echo "Missing required source: $f" >&2; exit 1
@@ -59,7 +61,7 @@ done
 cp "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$WORK"/
 
 cd "$WORK"
-for m in DSPCHRID IDLEPC CKTUND CKTVIO CKTSMPM DSKBIO FATMGR FILMGR TPCSUP CONVC NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP SMPMAIN SMPLIST SMPRESET TDFDISK CD TPC3 TPC3FS TPC3SH; do
+for m in DSPCHRID IDLEPC CKTUND CKTVIO NETREQ CKTSMPM DSKBIO FATMGR FILMGR TPCSUP CONVC NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP SMPMAIN SMPLIST SMPRESET TDFDISK CD TPC3 TPC3FS TPC3SH; do
     out=$(emu TASM.CMD $m.A)
     echo "$out" | grep -q "No errors" || { echo "TASM FAILED on $m.A"; echo "$out" | grep -B2 -A1 "\^" | head -n 40; echo "$out" | tail -n 5; exit 1; }
     o=$(ls | grep -i "^${m}\.o$" | head -n 1)

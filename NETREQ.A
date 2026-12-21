@@ -941,7 +941,7 @@ LODRET:
 ;------------------------------------------------------------------------------
 DRVSTA:
 	MOV	WORD 0x51[SI],=0	;0465  C7 44 51 00 00    clear BX (BL ready, BH read-only)
-	JMPS	DRVDL			;046A  EB 75
+	JMP	DRVDL			;046A  EB 75
 
 ;------------------------------------------------------------------------------
 ;  RCNFCN - T-function 33 Remote Console I/O: local when this processor is
@@ -994,7 +994,13 @@ USRDEF0:
 USRTBL:
 	MOV	AL,0x54[SI]		;04B3  8A 44 54          AL = routing byte (low nibble = index)
 	CALL	ASTLKP			;04B6  E8 6F 00          table lookup
-	JAE	USRRET			;04B9  73 06
+	JC	USRBAD			; CF=1: invalid drive/printer/queue
+	TEST	AL,AL			; AL=0: local, AL=0xFF: remote (CL = remote index)
+	JE	USRRET
+	AND	BYTE 0x54[SI],=0xF0	; preserve routing nibble (0x10/0x20/0x30)
+	OR	0x54[SI],CL		; insert translated remote drive/printer/queue index
+	RET
+USRBAD:
 	MOV	BYTE 0x4F[SI],=0xFF	;04BB  C6 44 4F FF       invalid: -1
 	MOV	AL,=1			;04BF  B0 01
 USRRET:
