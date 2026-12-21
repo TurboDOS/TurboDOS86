@@ -1,0 +1,465 @@
+;
+;	DSKBIO.A - BIOS INT 13h disk driver for the PC SMP master.
+;
+;	Reads the MBR partition table of BIOS drives 0x80-0x83 and uses
+;	ONLY the partitions tagged for CP/M or FAT12/FAT16:
+;
+;	  CP/M (units 0x00-0x0F, 8 MB slices):
+;	    0x2E  RomWBW hd1k (CP/M-80)     0x52  CP/M-80
+;	    0xD8  CP/M-86                   0xDB  CP/M / Concurrent CP/M-86
+;
+;	  FAT12/FAT16 (units 0x10-0x13, raw 512 B sectors, SECTRK = 256):
+;	    0x01  FAT12                     0x04  FAT16 < 32 MB
+;	    0x06  FAT16 >= 32 MB            0x0E  FAT16 LBA
+;
+;	Every transfer is checked to lie inside its slice or partition.
+;
+;	  512 B sectors, 16 sectors/track, 1024 tracks/slice, 4 KB blocks
+;
+;	The drives are probed on first use (task time, interrupts on), not
+;	from HDWNIT. Transfers use the EDD packet calls (INT 13h AH=42h /
+;	43h) straight to the caller's buffer, on a private 2 KB stack since
+;	BIOS disk code can be stack hungry.
+;
+	MODULE	"DSKBIO"
+;
+MAXSL	==	16			; CP/M slices kept
+MAXFT	==	4			; FAT partitions kept (units 0x10..0x13)
+SLSIZ	==	16384			; sectors per slice
+;
+	LOC	Data#
+;
+STATE:	BYTE	0			; 0 = not probed, 1 = found, 2 = none
+BDRV:	BYTE	0			; BIOS drive of the current transfer
+NSLC:	WORD	0			; CP/M slices found
+NFAT:	WORD	0			; FAT partitions found
+OPCOD:	BYTE	0			; 0 = read, 1 = write
+TRIES:	BYTE	0
+XCNT:	WORD	0
+LBALO:	WORD	0
+LBAHI:	WORD	0
+OLDSS:	WORD	0
+OLDSP:	WORD	0
+DRVSEM:	WORD	1			; mutex semaphore
+	WORD	DRVSEM+2
+	WORD	DRVSEM+2
+DAP:	BYTE	16,0			; EDD disk address packet
+DAPCNT:	WORD	0
+DAPOFF:	WORD	0
+DAPSEG:	WORD	0
+DAPLO:	WORD	0
+DAPHI:	WORD	0
+	WORD	0,0
+SLTAB:	RES	MAXSL*6			; per slice: BIOS drive, 0, start LBA
+FATTAB:	RES	MAXFT*10		; per FAT: drive, 0, start(4), size(4)
+;
+;	DST for a RomWBW hd1k slice (as DSKVIO)
+;
+HDDST:	BYTE	5			; BLKSIZ (4 KB)
+	WORD	2044			; NMBLKS
+	BYTE	8			; NMBDIR (1024 dir entries)
+	BYTE	2			; SECSIZ (512 B)
+	WORD	16			; SECTRK
+	WORD	1024			; MTRKDSK
+	WORD	2			; RESTRK
+;
+;	DST for FAT12/FAT16 partitions (raw 512B sectors, SECTRK = 256)
+;
+FATDST:	BYTE	5			; BLKSIZ (4 KB)
+	WORD	2044			; NMBLKS (placeholder; FATMGR uses BPB)
+	BYTE	8			; NMBDIR
+	BYTE	2			; SECSIZ (512 B)
+	WORD	256			; SECTRK
+	WORD	1024			; MTRKDSK
+	WORD	0			; RESTRK
+;
+SECBUF:	RES	512			; MBR buffer
+DSTK:	RES	2048			; private stack for INT 13h
+DSTKTP:	BYTE	0
+;
+	LOC	Code#
+;
+DSKIN_::
+	RET				; probe on first use
+;
+;	DSKDR_ - driver entry, SI = packet:
+;	  [SI] op 0 read, 1 write, 2 select (DST at 14[SI]), 3 ready, 4 format
+;	  1[SI] drive (slice), 2[SI] track, 4[SI] sector, 6[SI] count,
+;	  10[SI] buffer offset, 12[SI] buffer segment
+;
+DSKDR_::
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	DI
+	PUSH	ES
+	PUSH	BP
+	CALL	__D
+	POP	BP
+	POP	ES
+	POP	DI
+	POP	DX
+	POP	CX
+	POP	BX
+	RET
+__D:	MOV	AL,[SI]
+	CMP	AL,=1
+	JBE	__RW
+	CMP	AL,=3
+	JA	__NR			; format: not supported
+	CALL	CHKSL
+	JC	__NR
+	MOV	AL,[SI]
+	CMP	AL,=2
+	JNZ	__OK
+	MOV	AX,&HDDST
+	CMP	BYTE 1[SI],=0x10
+	JB	__DST
+	MOV	AX,&FATDST
+__DST:	MOV	14[SI],AX
+__OK:	MOV	AL,=0xFF
+	RET
+__NR:	XOR	AL,AL
+	RET
+__RW:	CALL	CHKSL
+	JC	__ER
+	PUSH	SI
+	MOV	BX,&DRVSEM
+	CALL	WAIT#
+	POP	SI
+	PUSH	SI
+	CALL	DORW
+	MOV	AL,=0
+	JNC	__R1
+	MOV	AL,=0xFF
+__R1:	PUSH	AX
+	MOV	BX,&DRVSEM
+	CALL	SIGNAL#
+	POP	AX
+	POP	SI
+	RET
+__ER:	MOV	AL,=0xFF
+	RET
+;
+;	CHKSL - probe once, then CF clear if slice 1[SI] exists
+;
+CHKSL:	CMP	STATE,=0
+	JNZ	__C1
+	PUSH	SI
+	MOV	BX,&DRVSEM
+	CALL	WAIT#
+	CMP	STATE,=0
+	JNZ	__C0
+	CALL	PROBE
+__C0:	MOV	BX,&DRVSEM
+	CALL	SIGNAL#
+	POP	SI
+__C1:	CMP	STATE,=1
+	JNZ	__CN
+	XOR	AH,AH
+	MOV	AL,1[SI]
+	CMP	AL,=0x10
+	JAE	__CF
+	CMP	AX,NSLC
+	JAE	__CN
+	CLC
+	RET
+__CF:	SUB	AX,=0x10
+	CMP	AX,NFAT
+	JAE	__CN
+	CLC
+	RET
+__CN:	STC
+	RET
+;
+;	PROBE - list the slices of the CP/M partitions on drives 0x80-0x83
+;
+PROBE:	MOV	STATE,=2
+	MOV	NSLC,=0
+	MOV	NFAT,=0
+	MOV	DL,=0x80
+__P1:	PUSH	DX
+	MOV	AH,=0x41		; EDD present?
+	MOV	BX,=0x55AA
+	CALL	BIOS13
+	POP	DX
+	JC	__PN
+	CMP	BX,=0xAA55
+	JNZ	__PN
+	TEST	CL,=1			; packet calls supported?
+	JZ	__PN
+	MOV	BDRV,DL
+	MOV	OPCOD,=0
+	PUSH	DX
+	PUSH	DS
+	POP	ES
+	MOV	DI,&SECBUF
+	XOR	AX,AX
+	XOR	BX,BX
+	MOV	CX,=1
+	CALL	XFER			; read the MBR
+	POP	DX
+	JC	__PN
+	CMP	WORD SECBUF+510,=0xAA55
+	JNZ	__PN
+	MOV	BX,&SECBUF+0x1BE
+	MOV	CH,=4
+__P2:	MOV	AL,4[BX]
+	CALL	ISCPM
+	JNZ	__P2F
+	CALL	ADDPT
+	JMPS	__P3
+__P2F:	CALL	ISFAT
+	JNZ	__P3
+	CALL	ADDFAT
+__P3:	ADD	BX,=16
+	DEC	CH
+	JNZ	__P2
+__PN:	INC	DL
+	CMP	DL,=0x84
+	JB	__P1
+	MOV	AX,NSLC
+	OR	AX,NFAT
+	JZ	__PX
+	MOV	STATE,=1
+__PX:	RET
+;
+;	ISCPM - ZF set if partition type AL is a CP/M type
+;
+ISCPM:	CMP	AL,=0x2E		; RomWBW hd1k
+	JZ	__Y
+	CMP	AL,=0x52		; CP/M-80
+	JZ	__Y
+	CMP	AL,=0xD8		; CP/M-86
+	JZ	__Y
+	CMP	AL,=0xDB		; CP/M, Concurrent CP/M-86
+__Y:	RET
+ISFAT:	CMP	AL,=0x01		; FAT12
+	JZ	__YF
+	CMP	AL,=0x04		; FAT16 < 32 MB
+	JZ	__YF
+	CMP	AL,=0x06		; FAT16 >= 32 MB
+	JZ	__YF
+	CMP	AL,=0x0E		; FAT16 LBA
+__YF:	RET
+;
+;	ADDFAT - add a FAT12/FAT16 partition entry BX (drive BDRV)
+;
+ADDFAT:	MOV	SI,NFAT
+	CMP	SI,=MAXFT
+	JAE	__FX
+	INC	NFAT
+	MOV	DI,SI			; SI = FATTAB + n * 10
+	SHL	SI,=1
+	SHL	SI,=1
+	ADD	SI,DI
+	SHL	SI,=1
+	ADD	SI,&FATTAB
+	MOV	AL,BDRV
+	MOV	[SI],AL
+	MOV	BYTE 1[SI],=0
+	MOV	AX,8[BX]		; start LBA
+	MOV	2[SI],AX
+	MOV	AX,10[BX]
+	MOV	4[SI],AX
+	MOV	AX,12[BX]		; sector count
+	MOV	6[SI],AX
+	MOV	AX,14[BX]
+	MOV	8[SI],AX
+__FX:	RET
+;
+;	ADDPT - add the whole slices of MBR entry BX (drive BDRV)
+;
+ADDPT:	PUSH	CX
+	PUSH	DX
+	MOV	AX,12[BX]		; size >> 14 = whole slices
+	MOV	DX,14[BX]
+	MOV	CL,=14
+	SHR	AX,CL
+	SHL	DX,=1
+	SHL	DX,=1
+	OR	AX,DX
+	MOV	CX,AX
+	MOV	AX,8[BX]		; DX:AX = partition start
+	MOV	DX,10[BX]
+	JCXZ	__AX
+__A1:	MOV	SI,NSLC
+	CMP	SI,=MAXSL
+	JAE	__AX
+	INC	NSLC
+	MOV	DI,SI			; SI = SLTAB + n * 6
+	SHL	SI,=1
+	ADD	SI,DI
+	SHL	SI,=1
+	ADD	SI,&SLTAB
+	MOV	DI,AX
+	MOV	AL,BDRV
+	MOV	[SI],AL
+	MOV	BYTE 1[SI],=0
+	MOV	AX,DI
+	MOV	2[SI],AX
+	MOV	4[SI],DX
+	ADD	AX,=SLSIZ
+	ADC	DX,=0
+	LOOP	__A1
+__AX:	POP	DX
+	POP	CX
+	RET
+;
+;	DORW - read/write per packet SI (semaphore held); CF on error
+;
+DORW:	MOV	AL,[SI]
+	MOV	OPCOD,AL
+	CMP	BYTE 1[SI],=0x10
+	JAE	DORWF
+	MOV	AX,2[SI]		; offset in slice = track * 16 + sector
+	MOV	CX,=16
+	MUL	CX
+	ADD	AX,4[SI]
+	ADC	DX,=0
+	JNZ	__BAD
+	MOV	BX,AX			; offset + count must stay in the slice
+	ADD	BX,6[SI]
+	JC	__BAD
+	CMP	BX,=SLSIZ
+	JBE	__IN
+__BAD:	STC				; outside the slice: refuse
+	RET
+__IN:	MOV	BL,1[SI]		; BX = SLTAB + slice * 6
+	XOR	BH,BH
+	MOV	DI,BX
+	SHL	BX,=1
+	ADD	BX,DI
+	SHL	BX,=1
+	ADD	BX,&SLTAB
+	MOV	DL,[BX]
+	MOV	BDRV,DL
+	XOR	DX,DX
+	ADD	AX,2[BX]		; + slice start
+	ADC	DX,4[BX]
+	JMPS	DORGOB
+;
+;	DORWF - FAT partition read/write (offset = track*256 + sector)
+;
+DORWF:	MOV	AX,2[SI]		; DX:AX = track * 256
+	XOR	DX,DX
+	MOV	DL,AH
+	MOV	AH,AL
+	XOR	AL,AL
+	ADD	AX,4[SI]		; + sector
+	ADC	DX,=0
+	MOV	BL,1[SI]
+	SUB	BL,=0x10
+	XOR	BH,BH
+	MOV	DI,BX
+	SHL	BX,=1
+	SHL	BX,=1
+	ADD	BX,DI
+	SHL	BX,=1
+	ADD	BX,&FATTAB		; BX = FATTAB + idx * 10
+	PUSH	AX
+	PUSH	DX
+	ADD	AX,6[SI]		; end = offset + count
+	ADC	DX,=0
+	JC	__FBAD
+	CMP	DX,8[BX]		; end <= partition size?
+	JA	__FBAD
+	JB	__FOK
+	CMP	AX,6[BX]
+	JBE	__FOK
+__FBAD:	ADD	SP,=4
+	STC
+	RET
+__FOK:	POP	DX
+	POP	AX
+	MOV	CL,[BX]
+	MOV	BDRV,CL
+	ADD	AX,2[BX]		; + partition start
+	ADC	DX,4[BX]
+DORGOB:	MOV	LBALO,AX
+	MOV	LBAHI,DX
+	MOV	CX,6[SI]
+	MOV	DI,10[SI]
+	MOV	AX,12[SI]
+	MOV	ES,AX
+__L:	TEST	CX,CX
+	JZ	__X
+	PUSH	CX			; normalise ES:DI
+	MOV	AX,DI
+	MOV	CL,=4
+	SHR	AX,CL
+	MOV	DX,ES
+	ADD	DX,AX
+	MOV	ES,DX
+	AND	DI,=0x000F
+	POP	CX
+	MOV	BP,CX			; up to 64 sectors a call
+	CMP	BP,=64
+	JBE	__C
+	MOV	BP,=64
+__C:	PUSH	CX
+	PUSH	BP
+	MOV	CX,BP
+	MOV	AX,LBALO
+	MOV	BX,LBAHI
+	CALL	XFER
+	POP	BP
+	POP	CX
+	JC	__X
+	ADD	LBALO,BP
+	ADC	LBAHI,=0
+	SUB	CX,BP
+	MOV	AX,BP
+	PUSH	CX
+	MOV	CL,=9
+	SHL	AX,CL
+	POP	CX
+	ADD	DI,AX
+	JMPS	__L
+__X:	RET
+;
+;	XFER - BX:AX = LBA, CX = count, ES:DI = buffer, OPCOD; CF on error
+;
+XFER:	MOV	DAPLO,AX
+	MOV	DAPHI,BX
+	MOV	XCNT,CX
+	MOV	DAPOFF,DI
+	MOV	DAPSEG,ES
+	MOV	TRIES,=3
+__X1:	MOV	AX,XCNT
+	MOV	DAPCNT,AX
+	MOV	AH,=0x42
+	ADD	AH,OPCOD		; 0x42 read, 0x43 write
+	XOR	AL,AL
+	MOV	DL,BDRV
+	MOV	SI,&DAP
+	CALL	BIOS13
+	JNC	__XX
+	XOR	AH,AH			; reset and retry
+	MOV	DL,BDRV
+	CALL	BIOS13
+	DEC	TRIES
+	JNZ	__X1
+	STC
+__XX:	RET
+;
+;	BIOS13 - INT 13h on the private stack (flags and registers as
+;	the BIOS returns them; BP kept)
+;
+BIOS13:	PUSH	BP
+	CLI
+	MOV	OLDSS,SS
+	MOV	OLDSP,SP
+	MOV	BP,DS
+	MOV	SS,BP
+	MOV	SP,&DSTKTP
+	STI
+	INT	0x13
+	CLI
+	MOV	SS,OLDSS
+	MOV	SP,OLDSP
+	STI
+	POP	BP
+	RET
+;
+	END

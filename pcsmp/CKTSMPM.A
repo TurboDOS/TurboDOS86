@@ -1,0 +1,269 @@
+;==============================================================================
+;  CKTSMPM.A - Master-side shared-memory SPSC ring circuit driver (BSP).
+;
+;  BSP accesses the shared IPC region directly at segment 0x8000:0000
+;  (linear 0x00080000, below CKTVIO's 0x88000-0x9E7FF rings/buffers),
+;  aliased to 0xF000:0000 inside every AP.
+;
+;  Per AP k (1..7):
+;    AP's RX ring (BSP -> AP): 0x0400 + (k-1)*0x1000  (BSP writes here)
+;    AP's TX ring (AP -> BSP): 0x0C00 + (k-1)*0x1000  (BSP reads here)
+;
+;  Message counters at 0x8000:0018 (tx_cnt word) and 0x8000:001A (rx_cnt word)
+;  for easy verification in QEMU monitor / diagnostics.
+;==============================================================================
+	MODULE	"CKTSMPM"
+
+IPCSEG	==	0x7000			; PC SMP: IPC at phys 0x70000 (64 KB)
+NRINGS	==	8
+SLOTSZ	==	192
+
+	LOC	Data#
+
+RXSPH:	WORD	0			; message-received semaphore
+	WORD	RXSPH+2
+	WORD	RXSPH+2
+TXMX:	WORD	1			; one sender at a time
+	WORD	TXMX+2
+	WORD	TXMX+2
+POLND:	WORD	0,0,&POLL		; dispatcher poll node (1.43 format)
+RRIDX:	WORD	1			; round-robin AP index (1..ap_count)
+
+	LOC	Code#
+
+CKTINB::
+	MOV	DX,&POLND
+	CALL	LNKPOL#
+	RET
+
+CKTDRB::
+	OR	CL,CL
+	JZ	RECV
+	DEC	CL
+	JNZ	__NXT
+	JMP	SEND
+__NXT:	XOR	AL,AL
+	RET
+
+;------------------------------------------------------------------------------
+;  RECV - round-robin dequeue from any AP's TX ring into DS:DX
+;------------------------------------------------------------------------------
+RECV:
+	PUSH	SI
+	PUSH	DI
+	PUSH	ES
+__RW:	PUSH	DX
+	MOV	BX,&RXSPH
+	CALL	WAIT#
+	POP	DX
+
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	BYTE	0x26,0x8B,0x0E,0x06,0x00	; CX = ap_count
+	TEST	CX,CX
+	JZ	__RW
+	MOV	BX,RRIDX
+	PUSH	CX				; attempts remaining
+__RL:	CMP	BX,CX
+	JBE	__R1
+	MOV	BX,=1
+__R1:	; AP k = BX -> TX ring base = 0x0C00 + (k-1)*0x1000
+	MOV	AX,BX
+	DEC	AX
+	BYTE	0xC1,0xE0,0x0C			; SHL AX, 12
+	ADD	AX,=0x0C00
+	MOV	SI,AX				; SI = ring base
+	BYTE	0x26,0x8B,0x04			; AX = head
+	BYTE	0x26,0x3B,0x44,0x02		; CMP AX, tail
+	JNZ	__RHIT
+	INC	BX
+	POP	AX				; attempts remaining
+	DEC	AX
+	JZ	__RW				; none ready: wait again
+	PUSH	AX
+	BYTE	0x26,0x8B,0x0E,0x06,0x00	; reload ap_count
+	JMPS	__RL
+
+__RHIT:	POP	AX				; discard attempts
+	; Save next round-robin index
+	INC	BX
+	MOV	RRIDX,BX
+
+	; Source slot = SI + 4 + tail * 192
+	BYTE	0x26,0x8B,0x44,0x02		; AX = tail
+	PUSH	SI				; save ring base
+	PUSH	DX				; save dest buf
+	MOV	CX,=SLOTSZ
+	MUL	CX
+	POP	DX
+	POP	BX				; BX = ring base
+	ADD	AX,BX
+	ADD	AX,=4
+	MOV	SI,AX				; ES:SI = ring slot
+
+	; Dest = DS:DX+4
+	MOV	DI,DX
+	ADD	DI,=4
+	BYTE	0x26,0x8A,0x0C			; CL = MSGLEN
+	MOV	AL,[DI]
+	CMP	CL,AL
+	JBE	__RCL
+	MOV	CL,AL
+__RCL:	XOR	CH,CH
+	INC	CX
+	CMP	CX,=188
+	JBE	__RC
+	MOV	CX,=188
+__RC:	CLD
+__CP:	BYTE	0x26,0x8A,0x04			; MOV AL, ES:[SI]
+	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__CP
+
+	; Advance tail = (tail + 1) & 7
+	BYTE	0x26,0x8B,0x47,0x02
+	INC	AX
+	AND	AX,=NRINGS-1
+	BYTE	0x26,0x89,0x47,0x02
+	; rx_cnt++ at 0x8000:001A
+	BYTE	0x26,0xFF,0x06,0x1A,0x00
+	; Per-AP bsp_rx++ at 0x8000:0240 + (k-1)*16 + 0x0E
+	; Derive k from ring base BX (0x0C00 + (k-1)*0x1000)
+	SUB	BX,=0x0C00
+	BYTE	0xC1,0xEB,0x08		; SHR BX, 8 -> (k-1)*16
+	ADD	BX,=0x0340
+	BYTE	0x26,0xFF,0x47,0x0E	; INC WORD ES:[BX+14]
+
+	POP	ES
+	POP	DI
+	POP	SI
+	XOR	AL,AL
+	RET
+
+;------------------------------------------------------------------------------
+;  SEND - send DS:DX to destination AP (k = MSGDID low byte)
+;------------------------------------------------------------------------------
+SEND:
+	PUSH	SI
+	PUSH	DI
+	PUSH	ES
+	PUSH	DX
+	MOV	BX,&TXMX
+	CALL	WAIT#
+	POP	DX
+
+	; Extract destination AP k from MSGDID (DX+5 = MSGDID lo byte)
+	MOV	BX,DX
+	MOV	AL,5[BX]		; MSGDID low byte = AP slot k
+	XOR	AH,AH
+	TEST	AX,AX
+	JNZ	__S1
+	JMP	__SBAD
+__S1:	MOV	CX,AX			; CX = k
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	BYTE	0x26,0x3B,0x0E,0x06,0x00	; k <= ap_count?
+	JBE	__S2
+	JMP	__SBAD
+__S2:
+
+	; AP k RX ring base = 0x0400 + (k-1)*0x1000
+	MOV	AX,CX
+	DEC	AX
+	BYTE	0xC1,0xE0,0x0C
+	ADD	AX,=0x0400
+	MOV	BX,AX			; BX = ring base
+
+__SW:	BYTE	0x26,0x8B,0x07		; AX = head
+	MOV	CX,AX
+	INC	AX
+	AND	AX,=NRINGS-1		; next_head
+	BYTE	0x26,0x3B,0x47,0x02	; CMP next_head, tail
+	JNZ	__SF
+	PUSH	BX
+	PUSH	DX
+	XOR	BX,BX
+	CALL	DELAY#
+	POP	DX
+	POP	BX
+	JMPS	__SW
+
+__SF:	PUSH	AX			; save next_head
+	MOV	AX,CX			; head
+	PUSH	DX
+	MOV	CX,=SLOTSZ
+	MUL	CX
+	POP	DX
+	ADD	AX,BX
+	ADD	AX,=4
+	MOV	DI,AX			; ES:DI = ring slot
+	MOV	SI,DX
+	ADD	SI,=4
+	MOV	CL,[SI]			; MSGLEN
+	XOR	CH,CH
+	INC	CX
+	CMP	CX,=188
+	JBE	__SC
+	MOV	CX,=188
+__SC:	CLD
+__SP:	LODS	BYTE
+	BYTE	0x26,0x88,0x05		; MOV ES:[DI], AL
+	INC	DI
+	LOOP	__SP
+
+	; Publish new head + tx_cnt++ at 0x8000:0018
+	POP	AX
+	BYTE	0x26,0x89,0x07
+	BYTE	0x26,0xFF,0x06,0x18,0x00
+	; Per-AP bsp_tx++ at 0x8000:0240 + (k-1)*16 + 0x0C
+	; Derive k from ring base BX (0x0400 + (k-1)*0x1000)
+	SUB	BX,=0x0400
+	BYTE	0xC1,0xEB,0x08		; SHR BX, 8 -> (k-1)*16
+	ADD	BX,=0x0340
+	BYTE	0x26,0xFF,0x47,0x0C	; INC WORD ES:[BX+12]
+
+	MOV	BX,&TXMX
+	CALL	SIGNAL#
+	POP	ES
+	POP	DI
+	POP	SI
+	XOR	AL,AL
+	RET
+
+__SBAD:	MOV	BX,&TXMX
+	CALL	SIGNAL#
+	POP	ES
+	POP	DI
+	POP	SI
+	MOV	AL,=0xFF
+	RET
+
+;------------------------------------------------------------------------------
+;  POLL - signal RXSPH if any AP's TX ring is non-empty
+;------------------------------------------------------------------------------
+POLL:
+	PUSH	ES
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	BYTE	0x26,0x8B,0x0E,0x06,0x00	; CX = ap_count
+	TEST	CX,CX
+	JZ	__PN
+	MOV	BX,=0x0C00			; AP 1 TX ring base
+__PL:	BYTE	0x26,0x8B,0x07			; head
+	BYTE	0x26,0x3B,0x47,0x02		; CMP AX, tail
+	JNZ	__PSIG
+	ADD	BX,=0x1000
+	LOOP	__PL
+__PN:	POP	ES
+	RET
+__PSIG:	POP	ES
+	MOV	AL,BYTE RXSPH		; avoid wrapping 8-bit semaphore!
+	TEST	AL,AL
+	JLE	__PS1
+	RET
+__PS1:	MOV	BX,&RXSPH
+	CALL	SIGNAL#
+	RET
+
+	END

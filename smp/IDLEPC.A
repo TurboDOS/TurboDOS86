@@ -1,0 +1,19 @@
+;
+;	IDLEPC.A - idle routine for the dispatcher (DSPCHRID): halt the
+;	CPU until the next interrupt.  Use it on a board whose devices
+;	can wake the CPU.  In the lab only the 50 Hz clock (IRQ0) does, so
+;	the polled drivers run once per tick while the slave is idle.
+;
+;	DSPCHRID calls IDLE with interrupts disabled.  STI takes effect
+;	after the next instruction, so no interrupt can come between STI
+;	and HLT: an interrupt that is already pending ends the HLT at once.
+;
+	MODULE	"IDLEPC"
+;
+	LOC	Code#
+;
+IDLE::	STI
+	HLT
+	RET
+;
+	END

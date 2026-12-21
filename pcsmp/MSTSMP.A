@@ -1,0 +1,22 @@
+;==============================================================================
+;  MSTSMP.A - Memory specification table for a 1 MB V86 SMP TurboDOS slave.
+;
+;  Each AP runs in Virtual 8086 mode with its own CR3 page table mapping:
+;    0x00000 - 0xEFFFF  private 1 MB backing slice (960 KB)
+;    0xF0000 - 0xF7FFF  shared IPC window (phys 0x00090000)
+;    0xF8000 - 0xFFFFF  private backing slice (+0xF8000)
+;
+;  OSSLAVES.SYS loads at paragraph 0x0050, so TPA + OS run to 0xF000
+;  (981,760 bytes = ~958 KB contiguous private RAM per CPU!).
+;==============================================================================
+	MODULE	"MSTSMP"
+
+	LOC	Data#
+
+MEMTBL::BYTE	1			; one contiguous region
+	WORD	0x0050			; base paragraph
+	WORD	0xF000-0x0050		; length (0xEFB0 = 981,760 bytes)
+
+USRSOM::BYTE	0x0D,0x0A,"SMP/V86 slave, 958KB private RAM, circuit 02$"
+
+	END

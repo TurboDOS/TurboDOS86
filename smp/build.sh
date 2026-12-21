@@ -3,12 +3,22 @@
 # Uses ONLY TurboDOS TASM.CMD, PACKAGE.CMD, and TLINK.CMD under emu2.
 set -euo pipefail
 SMP=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
-LAB=$(cd "$SMP/.." && pwd)
-EMU=$LAB/emu2-cpm86-TurboDOS/emu2
+REPO=$(cd "$SMP/.." && pwd)
+if [ -x "$REPO/emu2-cpm86-TurboDOS/emu2" ]; then
+    LAB=$REPO
+else
+    LAB=${LAB:-$HOME/src/turbodos-lab}
+fi
+EMU=${EMU:-$(command -v emu2 2>/dev/null || echo "$LAB/emu2-cpm86-TurboDOS/emu2")}
+[ -x "$EMU" ] || EMU="$LAB/emu2-cpm86-TurboDOS/emu2"
 DIST86=${DIST86:-$HOME/src/turbodos86}
-PKGSLV=${PKGSLV:-$HOME/src/TurboDOS86/pkg/STDSLAVE.PKG}
-PKGMST=${PKGMST:-$HOME/src/TurboDOS86/pkg/STDMASTR.PKG}
-WORK=$LAB/work/smpbuild
+PKGSLV=${PKGSLV:-$REPO/pkg/STDSLAVE.PKG}
+[ -f "$PKGSLV" ] || PKGSLV="$HOME/src/TurboDOS86/pkg/STDSLAVE.PKG"
+PKGMST=${PKGMST:-$REPO/pkg/STDMASTR.PKG}
+[ -f "$PKGMST" ] || PKGMST="$HOME/src/TurboDOS86/pkg/STDMASTR.PKG"
+RESERIAL=${RESERIAL:-$REPO/build/tools/reserial16.py}
+[ -f "$RESERIAL" ] || RESERIAL="$LAB/tools/bin/reserial16.py"
+WORK=$REPO/work/smpbuild
 rm -rf "$WORK" && mkdir -p "$WORK"
 
 emu() { EMU2_CPM_LIST=- script -qec "$EMU $*" /dev/null < /dev/null | tr -d '\r'; }
@@ -17,14 +27,20 @@ emu() { EMU2_CPM_LIST=- script -qec "$EMU $*" /dev/null < /dev/null | tr -d '\r'
 cp "$DIST86"/*.O "$DIST86"/TASM.CMD "$DIST86"/TLINK.CMD "$DIST86"/PACKAGE.CMD "$PKGSLV" "$PKGMST" "$WORK"/
 cp "$DIST86"/DSKTBLS.O "$WORK"/DSKTBL.O
 cp "$DIST86"/LSTTBLS.O "$WORK"/LSTTBL.O
-cp "$LAB/src86/DSPCHRID.A" "$LAB/src86/IDLEPC.A" "$LAB/tdfsd/turbodos/CONPC.A" "$LAB/tdfsd/turbodos/NITPC.A" "$LAB/tdfsd/turbodos/CKTVIO.A" "$WORK"/
+for f in DSPCHRID.A IDLEPC.A CONPC.A NITPC.A CKTVIO.A; do
+    if [ -f "$SMP/$f" ]; then cp "$SMP/$f" "$WORK/"
+    elif [ -f "$LAB/src86/$f" ]; then cp "$LAB/src86/$f" "$WORK/"
+    elif [ -f "$LAB/tdfsd/turbodos/$f" ]; then cp "$LAB/tdfsd/turbodos/$f" "$WORK/"
+    else echo "Missing required source: $f" >&2; exit 1
+    fi
+done
 cp "$SMP"/*.A "$SMP"/*.GEN "$SMP"/*.PAR "$WORK"/
-"$LAB/tools/bin/reserial16.py" 18 "$WORK"/*.O > /dev/null
+python3 "$RESERIAL" 18 "$WORK"/*.O > /dev/null
 
 cd "$WORK"
 
 # Assemble all TurboDOS 86 modules with TASM.CMD
-for m in DSPCHRID IDLEPC CONPC CONSMP NITPC NITSMM CKTVIO DSKVIO VSERSMP MSTSMP NITSMP CKTSMP MSTSMM CKTSMPM BOOTSEC SMPMAIN SMPLIST SMPRESET; do
+for m in DSPCHRID IDLEPC CONPC CONBSM CONSMP NITPC NITSMM CKTVIO DSKVIO VSERSMP MSTSMP NITSMP CKTSMP MSTSMM CKTSMPM BOOTSEC SMPMAIN SMPLIST SMPRESET; do
     echo "=== TASM $m.A ==="
     out=$(emu TASM.CMD $m.A)
     echo "$out" | grep -E "End of|error|\^" || true

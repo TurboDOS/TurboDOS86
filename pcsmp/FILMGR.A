@@ -1,0 +1,1979 @@
+;==============================================================================
+;  MODULE FILMGR - File manager
+;------------------------------------------------------------------------------
+;  Responsible for all requests involving local files: open, close, search,
+;  delete, rename, make, sequential and random read/write, record lock calls.
+;  Calls FILSUP (directory/ALV/extent services), FILLOK (open-file list,
+;  interlocks), FFOMGR (FIFO files) and BUFMGR (via GETDEN/WRITDE).
+;  All handlers run on behalf of the calling process (SI = process area).
+;  Arguments come from the saved register frame: 0x55[SI] = caller DX = FCB
+;  offset, 0x5D[SI] = caller DS = FCB segment, 0x6A/0x6C[SI] = DMA
+;  offset/segment, 0x8B[SI] = multi-sector count-1 (C-function 44). The
+;  error/return code is stored in 0x4F[SI] (AL). FCB layout: see FILCOM notes
+;  (FCB+0 drive, 1-8 name, 9-11 type, 12 EX, 13 S1, 14 S2, 15 RC, 16-31 map,
+;  32 CR, 33-35 random record R0-R2; byte 7 of the high bit of names are
+;  attributes: f1 FIFO, f5/f6 open mode, t1 read-only, t2 global, t3
+;  archived).
+;  Common machinery (all in other modules, named here by their role):
+;  OSMCOM/SELFCB = per-call prologue (decode FCB drive, select drive via
+;  SELDRV, 0x27[SI] = drive, set 0x8A bits 0/1 from attributes f5/f6, zero
+;  FCB S1/S2); SRHNIT = copy user number + FCB bytes 1-15 into the 32-byte
+;  directory-entry search TEMPLATE at 0x9C[SI]; FNDDE/FNDNDE/FNDDEC = search
+;  directory for next entry equal to the template (0x6F[SI] = current
+;  directory entry number, 0x71[SI] = entries left to scan, 0x73[SI] = first
+;  free (0xE5) entry seen, -1 if none); GETDEN = copy directory entry
+;  0x6F[SI] from the disk buffer into the entry image at 0xBD[SI] (BX =
+;  &image), WRITDE = write the image back; OPNEXT = locate the directory
+;  entry for the FCB's extent and load the FCB from it (AL=0 ok); MAKEXT =
+;  create a new extent entry; CLSEXT = write the FCB extent back to the
+;  directory; RDREC/WRREC = read/write one 128-byte record (CR) at the DMA
+;  address; SAVFCB/RESCUR = copy the user FCB (bytes 1-31) to/from the
+;  kernel's saved image in the open-file node (FILLOK) so users cannot
+;  corrupt open files; RESFCB = restore the FCB from that image and re-open
+;  the right extent; CRFCBP/DAFCBP = create/delete the open-file node ('FCB
+;  pointer', FP; 0x75[SI] = current FP, 0x77/0x78 = count/list);
+;  LOKFIL/FREFIL = take/release the file-system interlock (a per-FP semaphore
+;  protocol); VALOPN = validate open-mode compatibility with other openers;
+;  CKDRO = drive read-only test (ROVECT).
+;  Process-area work variables used: 0x8A bits (0 = f5 attribute, 1 = f6
+;  attribute, others = compatibility flags COMPAT), 0x8C open-mode code, 0x89
+;  bit 0x04 = delete in progress, bit 0x20 = logged on; 0x97/0x98/0x99 =
+;  saved S2/EX/CR of the FCB (restored by CKLERR/RSTEXT after a failing
+;  extent change), 0x7A/0x7C/0x7E = Search-First state saved for Search-Next
+;  (FCB address, directory entry number, entries left), 0x9C..0xBB search
+;  template, 0xA8 (template EX, 0x3F = any extent), 0xAA (template S2),
+;  0xBD..0xDC directory-entry image.
+;  Return codes (CP/M compatible): 0 ok, 1 end of file / unwritten data, 2
+;  disk full on write, 3 cannot close extent, 4 seek to unwritten extent, 5
+;  no directory space for new extent, 6 random record number out of range,
+;  0xFF file not found / error.
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x0A35 bytes, Data# 0x0002 bytes
+;
+;  PUBLIC SYMBOLS
+;    OFFCN    Code+0000  Handler for C-function 15 (Open File) (dispatched by
+;                           OSNTRY)
+;    OPNFIL   Code+000D  Open file, AL=open mode code (0x8C), FCB at
+;                           0x55[SI]; AL=0 ok / 0xFF
+;    CFFCN    Code+0095  Handler for C-function 16 (Close File) (dispatched
+;                           by OSNTRY)
+;    CLSFIL   Code+00B2  Close file extent, write FCB to directory; AL=0 ok
+;    SFFFCN   Code+0109  Handler for C-function 17 (Search for First)
+;                           (dispatched by OSNTRY)
+;    SNFFCN   Code+011A  Handler for C-function 18 (Search for Next)
+;                           (dispatched by OSNTRY)
+;    DFFCN    Code+01C5  Handler for C-function 19 (Delete File) (dispatched
+;                           by OSNTRY)
+;    DELFIL   Code+01E0  Delete all directory entries matching the FCB; AL=0
+;                           ok / 0xFF
+;    RSFFCN   Code+0243  Handler for C-function 20 (Read Sequential)
+;                           (dispatched by OSNTRY)
+;    WSFFCN   Code+02BC  Handler for C-function 21 (Write Sequential)
+;                           (dispatched by OSNTRY)
+;    MFFCN    Code+03A9  Handler for C-function 22 (Make File) (dispatched by
+;                           OSNTRY)
+;    MAKFIL   Code+03C3  Create and open file; AL=mode code in; AL=0 / 0xFF
+;    RFFCN    Code+0402  Handler for C-function 23 (Rename File) (dispatched
+;                           by OSNTRY)
+;    SFAFCN   Code+04E9  Handler for C-function 30 (Set File Attributes)
+;                           (dispatched by OSNTRY)
+;    RDRAND   Code+0563  Random read entry (FFOMGR)
+;    RRFFCN   Code+0568  Handler for C-function 33 (Read Random) (dispatched
+;                           by OSNTRY)
+;    WRRAND   Code+05A9  Random write entry (FFOMGR)
+;    WRFFCN   Code+05AE  Handler for C-function 34 (Write Random); C-function
+;                           40 (Write Random Zero Fill) (dispatched by OSNTRY)
+;    CKLERR   Code+061D  Random-access error exit: restore CR/EX/S2 of FCB
+;    CKLEXT   Code+0648  Select extent for the FCB's random record number;
+;                           AL=0 same extent, 0xFF extent changed, error code +
+;                           CF
+;    CFSFCN   Code+06E8  Handler for C-function 35 (Compute File Size)
+;                           (dispatched by OSNTRY)
+;    CFSFIL   Code+06F2  Compute file size into FCB R0-R2; AL=0 / 0xFF
+;    SRRFCN   Code+07EC  Handler for C-function 36 (Set Random Record)
+;                           (dispatched by OSNTRY)
+;    LFFCN    Code+084B  Handler for T-function 15 (Load File) (dispatched by
+;                           OSNTRY)
+;    RAVFCN   Code+084E  Handler for T-function 19 (Return Alloc Info)
+;                           (dispatched by OSNTRY)
+;    RDPFCN   Code+088E  Handler for T-function 20 (Return Physical Info)
+;                           (dispatched by OSNTRY)
+;    SRSFCN   Code+08AA  Handler for T-function 21 (Get/Set Drive Status)
+;                           (dispatched by OSNTRY)
+;    RDMFCN   Code+0909  Handler for T-function 11 (Rebuild Disk Map)
+;                           (dispatched by OSNTRY)
+;    RDDFCN   Code+0926  Handler for T-function 42 (Reorg Disk Directory)
+;                           (dispatched by OSNTRY)
+;    CQMCOM   Code+09D2  ES:BX=11-byte name; ZF=1 if it contains '?'; AL=0xFF
+;    ROVECT   Data+0000  Read-only drive bit vector (bit n = drive n
+;                           write-protected by T-function 21); initially 0
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ADVDNO#  FILSUP: advance to next directory entry; CF=1 more
+;    ALVNIT#  FILSUP: initialise ALV from directory
+;    ASWEXT#  FILLOK: switch to extent EX/S2 if different from node's
+;    CALCBV#  AL=drive -> BX=1<<AL
+;    CHKALV#  FILSUP: ensure allocation vector valid (rebuild); CF=1
+;              error
+;    CHKHDS#  FILSUP: directory scan limit check (?)
+;    CHKTFF#  hook (not in this package; (?) timestamp/FIFO update at
+;              close)
+;    CKDRO#   FILSUP: drive read-only? CF=1 AL=FF
+;    CKDRVL#  Check whether drive AL is locked by another process
+;              (T-function 25); AL=0 ok
+;    CKFRO#   FILSUP: file read-only attribute check (ZF=1 writable)
+;    CKOPND#  FILLOK: AL=drive -> AL<>0 if files are open on that
+;              drive
+;    CKOPNF#  FILLOK: is this file already open elsewhere? AL<>0 yes
+;    CKSPFN#  FILSUP: ZF=1 if FCB names a special file ($.DIR/$.DSK),
+;              AL=2 DIR /1 DSK
+;    CKWRLK#  [FILLOK] Check a (random) write against record locks of
+;              other processes: AL=FF locked, 0 free. Skipped (AL=0)
+;              for FIFO files, files not opened shared, logical-lock
+;              compat flag or suspend flag.
+;    CKWSLK#  FILLOK: check write/record lock for the record; AL=0 ok
+;    CLSEXT#  FILSUP: write FCB extent back to directory
+;    CLSFFO#  FFOMGR: close FIFO file
+;    CLSFP#   FILLOK: close and drop pending node
+;    CRFCBP#  FILLOK: create open-file node
+;    DAFCBP#  FILLOK: delete current open-file node (FCB pointer) of
+;              this process
+;    DRFFO1#  FFOMGR: FIFO bookkeeping before directory change (?)
+;    DRFFO2#  FFOMGR: FIFO bookkeeping before rename (?)
+;    DSKMGR#  Physical disk transfer; request in process area
+;              0x1B..0x24, AL=0 ok
+;    FNDDDE#  FILSUP: find first deleted (free) entry
+;    FNDDE#   FILSUP: find first directory entry matching the template
+;              at 0x9C[SI]; AL=0 found
+;    FNDDEC#  FILSUP: continue directory scan from 0x6F/0x71[SI]
+;    FNDFFP#  FILLOK: find first FP
+;    FNDNDE#  FILSUP: next directory match
+;    FNDNFP#  FILLOK: find next FP
+;    FREFIL#  FILLOK: leave file-system critical section
+;    GETABA#  FILSUP: ALV address
+;    GETABN#  FILSUP: next allocation block number of entry; ZF=1
+;              none/unused (?)
+;    GETAVL#  FILSUP: ALV length
+;    GETCRA#  FILCOM: ES:BX = &FCB.CR
+;    GETDEA#  FILSUP: get directory entry (BX=address in buffer,
+;              buffer held)
+;    GETDEN#  FILSUP: copy directory entry 0x6F[SI] into entry image
+;              0xBD[SI]; BX=&image
+;    GETDLS#  FILSUP: directory-list status (?)
+;    GETEXM#  FILSUP: AL = extent mask EXM of the drive
+;    GETF1A#  FFOMGR: BX=&FCB[1], ZF=0 if f1' bit 7 set (FIFO file)
+;    GETF1C#  FFOMGR: FIFO check for delete (?)
+;    GETF5A#  FILCOM: ZF=0 if f5 attribute set
+;    GETFXA#  FILCOM: ES:BX = &FCB.EX
+;    GETLSA#  FILSUP: BX = &ALV-status byte of drive
+;    GETNAB#  FILSUP: next ALV byte; ZF=0 more
+;    GETS1A#  FILCOM: ES:BX = &FCB.S1
+;    GETS2A#  FILCOM: ES:BX=&FCB.S2
+;    GETTSV#  FILLOK: compute open-mode code from interface attributes
+;              f5/f6 and compat flags -> AL
+;    GETXDR#  Translate drive AL (logical) to local drive index
+;              (DSKAST)
+;    INCRRN#  FILCOM: increment 24-bit random record number in FCB
+;    LCLLOD#  external: local load (T-function 15 no-op)
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LOKFIL#  FILLOK: enter file-system critical section
+;    MAKEXT#  FILSUP: create directory extent
+;    OCECOM#  FILSUP: open/close extent common prologue (SRHNIT +
+;              user-0 template flag)
+;    OMFXIT#  FILLOK: open/make exit: finish open bookkeeping and
+;              shared-mode flags
+;    OPNEXT#  FILSUP: open extent
+;    OPNFFO#  FFOMGR: open FIFO file special handling; AL=0 ok
+;    OSMCOM#  FILSUP: common C-function prologue (select drive,
+;              normalise FCB extent, zero S1/S2)
+;    RDFIFO#  FFOMGR: sequential read of FIFO file; AL<>0 handled
+;    RDREC#   FILSUP: read record CR of current extent to DMA; AL=0
+;              ok, 1 EOF
+;    RESBIT#  FILSUP: free block DX in ALV
+;    RESCUR#  FILLOK: re-establish current extent/record after a
+;              random access
+;    RESFCB#  FILLOK: restore FCB from kernel's saved image; AL=0 ok
+;    RESRRN#  FILCOM: restore random record number saved by SAVRRN
+;    SAVEDM#  FILSUP: set up disk-map walk of directory entry (CX =
+;              block count) (?)
+;    SAVFCB#  FILLOK: save FCB state for other openers
+;    SAVRRN#  FILCOM: save FCB random record number on stack (returns
+;              through DX)
+;    SELDSK#  FILSUP: select drive from 0x55[SI] (DL) and load DST
+;    SELFCB#  FILSUP: select drive/user/mode flags for the FCB; AL<>0
+;              error
+;    SETAAF#  FILLOK: set archive attribute flag on other open-file
+;              nodes
+;    SRHNIT#  FILSUP: build directory search template (user + FCB
+;              bytes 1-15) at 0x9C[SI]
+;    VALOPN#  FILLOK: validate open mode against other openers;
+;              creates open-file node (FP); AL=0 ok / 0xFF conflict
+;    WRFIFO#  FFOMGR: sequential write of FIFO file
+;    WRITDE#  FILSUP: write entry image 0xBD[SI] to the directory
+;    WRREC#   FILSUP: write record to DMA; AL=0 ok, 2 disk full
+;    ZERODN#  FILSUP: directory entry number := 0
+;==============================================================================
+	MODULE	"FILMGR"
+Origin::	EQU	2
+Unit::	EQU	0x045E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  ROVECT - read-only drive bit vector (patch/public variable, also read by
+;  FILSUP CKDRO). Bit n set = drive n (translated by GETXDR) is software
+;  write-protected. Set/cleared by T-function 21; initially 0.
+;------------------------------------------------------------------------------
+ROVECT::
+	WORD	0			;0000
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  OFFCN - C-function 15 Open File.
+;  ENTRY: DX = FCB (user segment DS); FCB bytes 0-12 initialised, f5/f6
+;  select the open mode (exclusive/shared/read-only/permissive), t2 global.
+;  EXIT: AL = 0 file opened (FCB filled from directory), 0xFF not found /
+;  mode conflict.
+;  CALLS: OSMCOM, GETTSV (open mode -> AL), OPNFIL.
+;------------------------------------------------------------------------------
+OFFCN::
+	CALL	FATOPN#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	CALL	OSMCOM#			;0000  E8 00 00          common prologue: SELFCB + FCB sanity
+	CALL	GETTSV#			;0003  E8 00 00          AL = open mode code from f5/f6/compat
+	CALL	OPNFIL			;0006  E8 04 00          open the file
+	MOV	0x4F[SI],AL		;0009  88 44 4F          return code
+	RET				;000C  C3
+
+;------------------------------------------------------------------------------
+;  OPNFIL - open a file (shared by C-15 and internal callers, e.g. FILLOK
+;  re-open).
+;  ENTRY: AL = open-mode code (stored in 0x8C[SI]); FCB set up by OSMCOM.
+;  EXIT: AL=0 ok, 0xFF fail (FCB pointer node released on failure).
+;  Flow: VALOPN (mode compatible with other openers? creates the open-file
+;  node) -> OPNEXT (find extent in current user's directory); if not found
+;  and a logged-on user other than 0 is active retry as user 0 (GLOBTRY, only
+;  files with global attribute t2 qualify) -> OMFXIT / OPNFFO (FIFO special
+;  open) -> if the FCB's CR was 0xFF set CR from the directory entry's byte
+;  13 (exact byte count / last record (?)).
+;------------------------------------------------------------------------------
+OPNFIL::
+	MOV	0x8C[SI],AL		;000D  88 84 8C 00       remember open mode
+	CALL	VALOPN#			;0011  E8 00 00          mode compatible with other openers?
+	TEST	AL,AL			;0014  84 C0
+	JNE	L0094			;0016  75 7C             no: fail
+	CALL	OPNEXT#			;0018  E8 00 00          find extent 0 in directory
+	TEST	AL,AL			;001B  84 C0
+	JE	OPNDONE			;001D  74 23             found -> finish open
+	CALL	DAFCBP#			;001F  E8 00 00          not found: drop FP, try user 0 (global)
+	CALL	GLOBTRY			;0022  E8 50 00          retry allowed?
+	JE	RETFF			;0025  74 4B
+	CALL	VALOPN#			;0027  E8 00 00          FILLOK: validate open mode against other openers; creates open-file node (FP); AL=0 ok / 0xFF conflict
+	TEST	AL,AL			;002A  84 C0
+	JNE	L0094			;002C  75 66
+	CALL	OPNEXT#			;002E  E8 00 00          search again as user 0
+	TEST	AL,AL			;0031  84 C0
+	JNE	OPNFAIL			;0033  75 3A
+	MOV	BX,0x55[SI]		;0035  8B 5C 55          directory entry found: BX=FCB
+	MOV	ES,0x5D[SI]		;0038  8E 44 5D
+	ES TEST	BYTE 0xA[BX],=0x80	;003B  26 F6 47 0A 80    only a global (t2) file may be opened this way
+	JE	OPNFAIL			;0040  74 2D
+OPNDONE:
+	CALL	OMFXIT#			;0042  E8 00 00          finish open (saved FCB, locks)
+	CALL	OPNFFO#			;0045  E8 00 00          FIFO file open hook
+	TEST	AL,AL			;0048  84 C0
+	JNE	OPNFAIL			;004A  75 23
+	CALL	GETCRA#			;004C  E8 00 00          FCB.CR
+	ES MOV	AL,[BX]			;004F  26 8A 07
+	INC	AL			;0052  FE C0             CR = 0xFF ?
+	JNE	OPNOK			;0054  75 16
+	CALL	OCECOM#			;0056  E8 00 00          look up the entry again
+	CALL	FNDDE#			;0059  E8 00 00          FILSUP: find first directory entry matching the template at 0x9C[SI]; AL=0 found
+	TEST	AL,AL			;005C  84 C0             not found
+	JNE	L0094			;005E  75 34
+	CALL	GETDEA#			;0060  E8 00 00          dir entry byte 13
+	MOV	AL,0xD[BX]		;0063  8A 47 0D
+	CALL	GETCRA#			;0066  E8 00 00          FILCOM: ES:BX = &FCB.CR
+	ES MOV	[BX],AL			;0069  26 88 07          CR := directory byte 13
+OPNOK:
+	XOR	AL,AL			;006C  30 C0             AL = 0 success
+	RET				;006E  C3
+OPNFAIL:
+	CALL	DAFCBP#			;006F  E8 00 00          release the open-file node
+RETFF:
+	MOV	AL,=0xFF		;0072  B0 FF             AL = -1 failure
+	RET				;0074  C3
+
+;------------------------------------------------------------------------------
+;  GLOBTRY - prepare retry of an open under user 0 (global file search).
+;  EXIT: ZF=1 no retry possible (compat bit 2 of 0x8A set, not logged on, or
+;  already user 0); ZF=0 and FCB.S1 bit 0x20 set = look in user 0 (FFPCOM in
+;  FILLOK treats S1&0x20 as 'use user 0').
+;------------------------------------------------------------------------------
+GLOBTRY:
+	MOV	AL,0x8A[SI]		;0075  8A 84 8A 00       0x8A bit 2 = no global retry (?)
+	AND	AL,=4			;0079  24 04
+	CMP	AL,=4			;007B  3C 04
+	JE	L0094			;007D  74 15
+	TEST	BYTE 0x89[SI],=0x20	;007F  F6 84 89 00 20    must be logged on
+	JE	L0094			;0084  74 0E
+	MOV	AL,0x6E[SI]		;0086  8A 44 6E          current user number
+	TEST	AL,AL			;0089  84 C0             user 0 has nothing to fall back to
+	JE	L0094			;008B  74 07
+	CALL	GETS1A#			;008D  E8 00 00          BX = &FCB.S1
+	ES OR	BYTE [BX],=0x20		;0090  26 80 0F 20       S1 bit 0x20: look in user 0
+L0094:
+	RET				;0094  C3
+
+;------------------------------------------------------------------------------
+;  CFFCN - C-function 16 Close File.
+;  ENTRY: DX = FCB. EXIT: AL=0 ok, 0xFF error (also set when the FCB is not
+;  recognised: RESFCB fails).
+;  Restores the FCB from the kernel image (SELFCB, RESFCB), calls CLSFIL,
+;  then deletes the FCB pointer node (DAFCBP) unless compat bit 0x01 of 0x8A
+;  (f5 attribute = 'keep open'/partial close (?)) is set.
+;------------------------------------------------------------------------------
+CFFCN::
+	CALL	FATCLS#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	CALL	SELFCB#			;0095  E8 00 00          select/validate drive and FCB
+	CALL	RESFCB#			;0098  E8 00 00          restore FCB from kernel image
+	TEST	AL,AL			;009B  84 C0
+	JNE	CFEXIT			;009D  75 0F
+	CALL	CLSFIL			;009F  E8 10 00          close the file
+	PUSH	AX			;00A2  50
+	TEST	BYTE 0x8A[SI],=1	;00A3  F6 84 8A 00 01    f5: keep node
+	JNE	L00AD			;00A8  75 03
+	CALL	DAFCBP#			;00AA  E8 00 00          delete the open-file node
+L00AD:
+	POP	AX			;00AD  58
+CFEXIT:
+	MOV	0x4F[SI],AL		;00AE  88 44 4F          AL = result
+	RET				;00B1  C3
+
+;------------------------------------------------------------------------------
+;  CLSFIL - close a file/extent.
+;  CLSFFO (FIFO close), CLSEXT (write FCB extent to directory). If the file
+;  was written (S1 bit 0x40) the archive attribute t3 (FCB+11 bit 7) is
+;  cleared and the directory entries are updated by SETATT (all extents) -
+;  CHKTFF is an external hook (not in this package) (?). If other processes
+;  still have the file open (CKOPNF) SETAAF marks their nodes instead.
+;  EXIT: AL=0 ok.
+;------------------------------------------------------------------------------
+CLSFIL::
+	CALL	CLSFFO#			;00B2  E8 00 00          FIFO close
+	CALL	CLSEXT#			;00B5  E8 00 00          write extent to directory
+	TEST	AL,AL			;00B8  84 C0
+	JNE	L0108			;00BA  75 4C
+	CALL	GETS1A#			;00BC  E8 00 00          BX = &S1
+	ES TEST	BYTE [BX],=0x40		;00BF  26 F6 07 40       S1 bit 0x40 = file was written
+	JE	L0108			;00C3  74 43
+	PUSH	BX			;00C5  53
+	PUSH	ES			;00C6  06
+	AND	BYTE 0x8A[SI],=0xFD	;00C7  80 A4 8A 00 FD    clear f6 flag
+	CALL	CHKTFF#			;00CC  E8 00 00          external timestamp hook (?)
+	POP	ES			;00CF  07
+	POP	BX			;00D0  5B
+	ES MOV	CL,[BX]			;00D1  26 8A 0F          CL = S1
+	ES MOV	CH,-2[BX]		;00D4  26 8A 6F FE       CH = FCB+11 (t3 archive byte)
+	ES AND	BYTE -2[BX],=0x7F	;00D8  26 80 67 FE 7F    clear archive attribute
+	TEST	AL,AL			;00DD  84 C0
+	JNE	CLSUPD			;00DF  75 11
+	TEST	CH,=0x80		;00E1  F6 C5 80          was archived?
+	JE	L0108			;00E4  74 22
+	PUSH	CX			;00E6  51
+	CALL	CKOPNF#			;00E7  E8 00 00          others have it open?
+	POP	CX			;00EA  59
+	TEST	AL,AL			;00EB  84 C0
+	JE	CLSUPD			;00ED  74 03
+	JMP	SETAAF#			;00EF  E9 00 00          mark their nodes (set-archive-attr)
+CLSUPD:
+	MOV	AL,0x6E[SI]		;00F2  8A 44 6E          save current user
+	PUSH	AX			;00F5  50
+	TEST	CL,=0x20		;00F6  F6 C1 20          global file S1 flag?
+	JE	L00FF			;00F9  74 04
+	MOV	BYTE 0x6E[SI],=0	;00FB  C6 44 6E 00       update under user 0
+L00FF:
+	CALL	SETATT			;00FF  E8 02 04          rewrite attributes in all extents
+	POP	AX			;0102  58
+	MOV	0x6E[SI],AL		;0103  88 44 6E          restore user
+	XOR	AL,AL			;0106  30 C0
+L0108:
+	RET				;0108  C3
+
+;------------------------------------------------------------------------------
+;  SFFFCN - C-function 17 Search for First.
+;  ENTRY: DX = FCB with name/type (may contain '?'; FCB drive byte '?' = any
+;  user); DMA = 128-byte buffer.
+;  EXIT: AL = 0..3 directory entry index in the DMA record (the 128-byte
+;  directory record containing the match is copied to the DMA address), 0xFF
+;  no match. $.DIR/$.DSK (privileged) return a fabricated entry (SPECDIR).
+;  State saved for Search-Next: 0x7A = FCB address, 0x7C/0x7E = directory
+;  position/entries left (SRCHRES).
+;------------------------------------------------------------------------------
+SFFFCN::
+	CALL	FATSFF#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	MOV	AX,0x55[SI]		;0109  8B 44 55          FCB address
+	MOV	0x7A[SI],AX		;010C  89 44 7A          save for Search Next
+	CALL	SRCHSET			;010F  E8 2D 00          set up search
+	JE	L0119			;0112  74 05
+	CALL	FNDDE#			;0114  E8 00 00          search first entry
+	JMP	SRCHRES			;0117  EB 79
+L0119:
+	RET				;0119  C3
+
+;------------------------------------------------------------------------------
+;  SNFFCN - C-function 18 Search for Next.
+;  Reloads 0x7A/0x7C/0x7E into 0x55/0x6F/0x71, re-runs SRCHSET and continues
+;  at FNDDEC; returns like Search for First (0xFF when no more or when the
+;  previous match was a special file).
+;------------------------------------------------------------------------------
+SNFFCN::
+	CALL	FATSNF#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	MOV	AX,0x7A[SI]		;011A  8B 44 7A          restore Search-Next state
+	MOV	0x55[SI],AX		;011D  89 44 55
+	MOV	AX,0x7C[SI]		;0120  8B 44 7C          directory position
+	MOV	0x6F[SI],AX		;0123  89 44 6F
+	MOV	AX,0x7E[SI]		;0126  8B 44 7E          entries left
+	MOV	0x71[SI],AX		;0129  89 44 71
+	CALL	SRCHSET			;012C  E8 10 00          redo setup
+	NOT	AL			;012F  F6 D0
+	JNE	L0137			;0131  75 04
+	MOV	0x4F[SI],AL		;0133  88 44 4F
+	RET				;0136  C3
+L0137:
+	CALL	CHKHDS#			;0137  E8 00 00          CHKHDS: check directory end (?)
+	CALL	FNDDEC#			;013A  E8 00 00          find next matching entry
+	JMPS	SRCHRES			;013D  EB 53
+
+;------------------------------------------------------------------------------
+;  SRCHSET - set up a directory search for Search First/Next.
+;  EXIT: ZF=1 (AL=0) special file $.DIR/$.DSK - a fake directory entry has
+;  been stored at the DMA address; AL=0xFF/ZF=0 if the FCB drive byte is '?'
+;  (match every user: template user byte := '?'); otherwise SRHNIT (template
+;  built) with ZF=0.
+;------------------------------------------------------------------------------
+SRCHSET:
+	MOV	BX,0x55[SI]		;013F  8B 5C 55          BX = &FCB
+	MOV	ES,0x5D[SI]		;0142  8E 44 5D
+	ES MOV	AL,[BX]			;0145  26 8A 07          FCB drive byte
+	AND	AL,=0x7F		;0148  24 7F
+	CMP	AL,=0x3F		;014A  3C 3F             '?' = all users
+	JNE	L015A			;014C  75 0C
+	MOV	0x9C[SI],AL		;014E  88 84 9C 00       template user := '?'
+	CALL	SELFCB#			;0152  E8 00 00          FILSUP: select drive/user/mode flags for the FCB; AL<>0 error
+	XOR	AL,AL			;0155  30 C0
+	DEC	AL			;0157  FE C8
+	RET				;0159  C3
+L015A:
+	CALL	OSMCOM#			;015A  E8 00 00          normal prologue
+	CALL	CKSPFN#			;015D  E8 00 00          $.DIR / $.DSK ?
+	JE	SPECDIR			;0160  74 03
+	JMP	SRHNIT#			;0162  E9 00 00          no: build search template
+
+;------------------------------------------------------------------------------
+;  SPECDIR - build a 32-byte fake directory entry for $.DIR/$.DSK at the DMA
+;  address: user byte, the 11-byte name, then 20 zero bytes.
+;------------------------------------------------------------------------------
+SPECDIR:
+	MOV	BX,0x6A[SI]		;0165  8B 5C 6A          ES:BX = DMA buffer
+	MOV	ES,0x6C[SI]		;0168  8E 44 6C
+	MOV	DX,0x55[SI]		;016B  8B 54 55          DX = FCB+1
+	INC	DX			;016E  42
+	MOV	AL,0x6E[SI]		;016F  8A 44 6E          user byte first
+	ES MOV	[BX],AL			;0172  26 88 07
+	INC	BX			;0175  43
+	XCHG	BX,DX			;0176  87 DA
+	MOV	CX,=0xB			;0178  B9 0B 00          11 name bytes
+	MOV	AX,0x5D[SI]		;017B  8B 44 5D
+	MOV	BP,ES			;017E  8C C5
+	CALL	LDIR#			;0180  E8 00 00          Block move AX:BX -> BP:DX, CX bytes
+	MOV	BX,DX			;0183  89 D3
+	MOV	CX,=0x14		;0185  B9 14 00          zero 20 more bytes
+L0188:
+	ES MOV	BYTE [BX],=0		;0188  26 C6 07 00       fill rest of the entry
+	INC	BX			;018C  43
+	LOOP	L0188			;018D  E2 F9
+	XOR	AL,AL			;018F  30 C0
+	RET				;0191  C3
+
+;------------------------------------------------------------------------------
+;  SRCHRES - finish a search: AL=0 found: save position for Search Next,
+;  return entry index (0-3) in AL, copy the 128-byte directory record (4
+;  entries) from the buffer (0x2B/0x2D[SI]) to the DMA address with LDIR;
+;  AL<>0: return the error.
+;------------------------------------------------------------------------------
+SRCHRES:
+	TEST	AL,AL			;0192  84 C0             AL<>0: no match
+	JNE	SRCHERR			;0194  75 2B
+	MOV	AX,0x71[SI]		;0196  8B 44 71          save position and entries left
+	MOV	0x7E[SI],AX		;0199  89 44 7E
+	MOV	AX,0x6F[SI]		;019C  8B 44 6F
+	MOV	0x7C[SI],AX		;019F  89 44 7C
+	AND	AL,=3			;01A2  24 03             entry index within record (0-3)
+	MOV	0x4F[SI],AL		;01A4  88 44 4F
+	AND	WORD 0x6F[SI],=-4	;01A7  81 64 6F FC FF    round position to record boundary
+	CALL	GETDEN#			;01AC  E8 00 00          copy entry to image, BX = buffer base
+	MOV	BX,0x2B[SI]		;01AF  8B 5C 2B          buffer address
+	MOV	DX,0x6A[SI]		;01B2  8B 54 6A          DMA offset
+	MOV	AX,0x2D[SI]		;01B5  8B 44 2D
+	MOV	BP,0x6C[SI]		;01B8  8B 6C 6C          DMA segment
+	MOV	CX,=0x80		;01BB  B9 80 00          128 bytes = 4 entries
+	JMP	LDIR#			;01BE  E9 00 00          copy record to DMA
+SRCHERR:
+	MOV	0x4F[SI],AL		;01C1  88 44 4F
+	RET				;01C4  C3
+
+;------------------------------------------------------------------------------
+;  DFFCN - C-function 19 Delete File.
+;  ENTRY: DX = FCB (name may contain '?'). EXIT: AL=0 ok, 0xFF none
+;  deleted/error. Sets 0x89 bit 0x04 (delete-in-progress, FIFO attribute
+;  honoured), PREMOD checks (drive not read-only, file not open elsewhere),
+;  DELFIL, then DAFCBP.
+;  If attribute f5 is set the call does nothing (?).
+;------------------------------------------------------------------------------
+DFFCN::
+	CALL	FATDEL#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	CALL	GETF5A#			;01C5  E8 00 00          f5 set: no-op
+	JNE	L01DF			;01C8  75 15
+	OR	BYTE 0x89[SI],=4	;01CA  80 8C 89 00 04    delete mode (FIFO files deletable)
+	CALL	PREMOD			;01CF  E8 87 07          drive writable, file not open, node made
+	JB	L01DC			;01D2  72 08
+	CALL	DELFIL			;01D4  E8 09 00          delete matching entries
+	PUSH	AX			;01D7  50
+	CALL	DAFCBP#			;01D8  E8 00 00          free open-file node
+	POP	AX			;01DB  58
+L01DC:
+	MOV	0x4F[SI],AL		;01DC  88 44 4F
+L01DF:
+	RET				;01DF  C3
+
+;------------------------------------------------------------------------------
+;  DELFIL - delete all matching directory entries.
+;  ENTRY: template/FCB prepared. EXIT: AL=0 ok, 0xFF no match.
+;  Special files ($.DIR/$.DSK) are silently ignored. For each matching entry
+;  (FNDALL/NXTMAT): skip read-only files (t1) (CKFRO), skip FIFO files unless
+;  delete mode, set directory byte 0 := 0xE5, WRITDE, and if the allocation
+;  vector is valid release every allocation block of the entry (SAVEDM /
+;  GETABN / RESBIT loop). A bad ALV is re-checked at the end (CHKALV).
+;------------------------------------------------------------------------------
+DELFIL::
+	CALL	CKSPFN#			;01E0  E8 00 00          $.DIR/$.DSK: nothing to do
+	JNE	DELGO			;01E3  75 03
+	MOV	AL,=0			;01E5  B0 00
+	RET				;01E7  C3
+DELGO:
+	CALL	LOKFIL#			;01E8  E8 00 00          interlock file system
+	CALL	CHKALV#			;01EB  E8 00 00          ALV valid? (CF=error saved)
+	PUSHF				;01EE  9C
+	CALL	FNDALL			;01EF  E8 89 07          find first match
+	JNE	L022F			;01F2  75 3B
+DELLP:
+	CALL	GETDEN#			;01F4  E8 00 00          BX = entry image
+	PUSH	BX			;01F7  53
+	MOV	AX,DS			;01F8  8C D8
+	MOV	ES,AX			;01FA  8E C0
+	CALL	CKFRO#			;01FC  E8 00 00          read-only (t1) file?
+	POP	BX			;01FF  5B
+	JNE	DELNXT			;0200  75 28             yes: skip
+	PUSH	BX			;0202  53
+	TEST	BYTE 0x89[SI],=4	;0203  F6 84 89 00 04    delete mode?
+	JE	L020D			;0208  74 03
+	CALL	GETF1C#			;020A  E8 00 00          FIFO file check
+L020D:
+	POP	BX			;020D  5B
+	JNE	DELNXT			;020E  75 1A
+	MOV	BYTE [BX],=0xE5		;0210  C6 07 E5          mark entry free
+	CALL	WRITDE#			;0213  E8 00 00          write entry to disk
+	POPF				;0216  9D                ALV unusable?
+	PUSHF				;0217  9C
+	JB	DELNXT			;0218  72 10
+	CALL	GETDEN#			;021A  E8 00 00          FILSUP: copy directory entry 0x6F[SI] into entry image 0xBD[SI]; BX=&image
+	CALL	SAVEDM#			;021D  E8 00 00          collect the entry's block numbers
+DELBLK:
+	CALL	GETABN#			;0220  E8 00 00          next block number
+	JE	L0228			;0223  74 03
+	CALL	RESBIT#			;0225  E8 00 00          clear its bit in the ALV
+L0228:
+	LOOP	DELBLK			;0228  E2 F6             CX = blocks left
+DELNXT:
+	CALL	NXTMAT			;022A  E8 76 07          next matching extent
+	JNE	DELLP			;022D  75 C5
+L022F:
+	MOV	CL,AL			;022F  88 C1             AL = 0xFF if none deleted
+	POPF				;0231  9D
+	INC	CL			;0232  FE C1
+	JE	DELEXIT			;0234  74 07
+	JAE	DELEXIT			;0236  73 05
+	CALL	CHKALV#			;0238  E8 00 00          rebuild ALV if it was bad
+	XOR	AL,AL			;023B  30 C0
+DELEXIT:
+	PUSH	AX			;023D  50
+	CALL	FREFIL#			;023E  E8 00 00          release interlock
+	POP	AX			;0241  58
+	RET				;0242  C3
+
+;------------------------------------------------------------------------------
+;  RSFFCN - C-function 20 Read Sequential (multi-sector count 0x8B+1 records
+;  via SEQRD, DMA advanced by 128 per record, DMA offset restored at the
+;  end).
+;  EXIT: AL=0 ok, 1 end of file, other = error.
+;------------------------------------------------------------------------------
+RSFFCN::
+	CALL	FATRSF#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	PUSH	0x6A[SI]		;0243  FF 74 6A          save DMA offset
+	MOV	CL,0x8B[SI]		;0246  8A 8C 8B 00       multi-sector count - 1
+	MOV	CH,=0			;024A  B5 00
+	INC	CX			;024C  41                CX = records to read
+RSLOOP:
+	PUSH	CX			;024D  51
+	CALL	SEQRD			;024E  E8 13 00          read one record
+	POP	CX			;0251  59
+	MOV	AL,0x4F[SI]		;0252  8A 44 4F          stop on error
+	TEST	AL,AL			;0255  84 C0
+	JNE	L0260			;0257  75 07
+	ADD	WORD 0x6A[SI],=0x80	;0259  81 44 6A 80 00    next 128-byte DMA slot
+	LOOP	RSLOOP			;025E  E2 ED
+L0260:
+	POP	0x6A[SI]		;0260  8F 44 6A          restore DMA offset
+	RET				;0263  C3
+
+;------------------------------------------------------------------------------
+;  SEQRD - read one record sequentially.
+;  SELRES (FCB restore + extent check), RDFIFO (FIFO files: handled entirely
+;  there), if CR = 0x80 the next extent is opened (CLSEXT, SAVFCB, SAVEXT,
+;  NEXTEXT, OPNEXT; no such extent -> AL=1 EOF and EX/S2 are put back by
+;  RSTEXT), CR > 0x80 -> error; RDREC reads the record, CR is incremented.
+;------------------------------------------------------------------------------
+SEQRD:
+	CALL	SELRES			;0264  E8 18 01          restore FCB / extent
+	TEST	AL,AL			;0267  84 C0
+	JNE	SRDSTO			;0269  75 4D
+	CALL	RDFIFO#			;026B  E8 00 00          FIFO file?
+	TEST	AL,AL			;026E  84 C0
+	JNE	L02BB			;0270  75 49
+	CALL	GETCRA#			;0272  E8 00 00          BX = &CR
+	MOV	AL,=0x80		;0275  B0 80             limit 0x80
+	ES CMP	AL,[BX]			;0277  26 3A 07
+	JB	SRDSTO			;027A  72 3C             CR > 0x80: error
+	JNE	SRDREC			;027C  75 27             CR < 0x80: read
+	CALL	CLSEXT#			;027E  E8 00 00          CR = 0x80: close extent
+	TEST	AL,AL			;0281  84 C0
+	JNE	SRDSTO			;0283  75 33
+	CALL	SAVFCB#			;0285  E8 00 00          save FCB image
+	CALL	SAVEXT			;0288  E8 40 04          remember EX/S2
+	CALL	NEXTEXT			;028B  E8 FF 00          EX+1
+	TEST	AL,AL			;028E  84 C0
+	JNE	SRDERR			;0290  75 21
+	CALL	OPNEXT#			;0292  E8 00 00          open next extent
+	TEST	AL,AL			;0295  84 C0
+	MOV	AL,=1			;0297  B0 01             AL=1: EOF if absent
+	JNE	SRDERR			;0299  75 18
+	CALL	SAVFCB#			;029B  E8 00 00          update image
+	CALL	GETCRA#			;029E  E8 00 00          FILCOM: ES:BX = &FCB.CR
+	ES MOV	BYTE [BX],=0		;02A1  26 C6 07 00       CR := 0
+SRDREC:
+	CALL	RDREC#			;02A5  E8 00 00          read record at CR
+	TEST	AL,AL			;02A8  84 C0
+	JNE	SRDSTO			;02AA  75 0C
+	CALL	GETCRA#			;02AC  E8 00 00          advance CR
+	ES INC	BYTE [BX]		;02AF  26 FE 07
+	RET				;02B2  C3
+SRDERR:
+	PUSH	AX			;02B3  50
+	CALL	RSTEXT			;02B4  E8 70 03          put back EX/S2
+	POP	AX			;02B7  58
+SRDSTO:
+	MOV	0x4F[SI],AL		;02B8  88 44 4F
+L02BB:
+	RET				;02BB  C3
+
+;------------------------------------------------------------------------------
+;  WSFFCN - C-function 21 Write Sequential (multi-sector loop as RSFFCN,
+;  using SEQWR).
+;------------------------------------------------------------------------------
+WSFFCN::
+	CALL	FATWSF#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	PUSH	0x6A[SI]		;02BC  FF 74 6A          as RSFFCN
+	MOV	CL,0x8B[SI]		;02BF  8A 8C 8B 00
+	MOV	CH,=0			;02C3  B5 00
+	INC	CX			;02C5  41
+WSLOOP:
+	PUSH	CX			;02C6  51
+	CALL	SEQWR			;02C7  E8 13 00
+	POP	CX			;02CA  59
+	MOV	AL,0x4F[SI]		;02CB  8A 44 4F
+	TEST	AL,AL			;02CE  84 C0
+	JNE	L02D9			;02D0  75 07
+	ADD	WORD 0x6A[SI],=0x80	;02D2  81 44 6A 80 00
+	LOOP	WSLOOP			;02D7  E2 ED
+L02D9:
+	POP	0x6A[SI]		;02D9  8F 44 6A
+	RET				;02DC  C3
+
+;------------------------------------------------------------------------------
+;  SEQWR - write one record sequentially.
+;  SELRES, WRFIFO (FIFO), CR=0x80 -> close extent, NEXTEXT, OPNEXT else
+;  MAKEXT (new extent; failure -> error 5 via SWRMKER), CKWSLK
+;  (write-lock/record lock check), RESCUR (FCB from saved image), WRREC; CR
+;  is incremented and if it reaches 0x80 the next extent is
+;  pre-opened/created immediately (so that the FCB is always usable) and CR
+;  := 0.
+;------------------------------------------------------------------------------
+SEQWR:
+	CALL	SELRES			;02DD  E8 9F 00          restore FCB / extent
+	TEST	AL,AL			;02E0  84 C0
+	JE	L02E7			;02E2  74 03
+	JMP	SWRSTO			;02E4  E9 7F 00
+L02E7:
+	CALL	WRFIFO#			;02E7  E8 00 00          FIFO write?
+	TEST	AL,AL			;02EA  84 C0
+	JNE	L0369			;02EC  75 7B
+	CALL	GETCRA#			;02EE  E8 00 00          BX = &CR
+	MOV	AL,=0x80		;02F1  B0 80             limit 0x80
+	ES CMP	AL,[BX]			;02F3  26 3A 07
+	JB	SWRSTO			;02F6  72 6E
+	JNE	SWRREC			;02F8  75 28
+	CALL	CLSEXT#			;02FA  E8 00 00          CR = 0x80: close extent
+	TEST	AL,AL			;02FD  84 C0
+	JNE	SWRSTO			;02FF  75 65
+	CALL	SAVFCB#			;0301  E8 00 00          FILLOK: save FCB state for other openers
+	CALL	SAVEXT			;0304  E8 C4 03
+	CALL	NEXTEXT			;0307  E8 83 00
+	TEST	AL,AL			;030A  84 C0
+	JNE	SWRFAIL			;030C  75 63             S2 overflow
+	CALL	ZEROCR			;030E  E8 66 00          CR := 0
+	CALL	OPNEXT#			;0311  E8 00 00          extent exists?
+	TEST	AL,AL			;0314  84 C0
+	JE	L031F			;0316  74 07
+	CALL	MAKEXT#			;0318  E8 00 00          no: create
+	TEST	AL,AL			;031B  84 C0
+	JNE	SWRMKER			;031D  75 4B
+L031F:
+	CALL	SAVFCB#			;031F  E8 00 00          update image
+SWRREC:
+	CALL	CKWSLK#			;0322  E8 00 00          write lock check
+	TEST	AL,AL			;0325  84 C0
+	JNE	SWRSTO			;0327  75 3D
+	CALL	RESCUR#			;0329  E8 00 00          FCB from kernel image
+	CALL	WRREC#			;032C  E8 00 00          write record
+	TEST	AL,AL			;032F  84 C0
+	JNE	SWRSTO			;0331  75 33
+	CALL	GETCRA#			;0333  E8 00 00          BX = &CR
+	ES INC	BYTE [BX]		;0336  26 FE 07          CR+1
+	JS	L033E			;0339  78 03             CR=0x80: extent full
+	JMP	SAVFCB#			;033B  E9 00 00          no: save FCB
+L033E:
+	CALL	CLSEXT#			;033E  E8 00 00          close full extent
+	TEST	AL,AL			;0341  84 C0
+	JNE	SWRSTO			;0343  75 21
+	CALL	SAVFCB#			;0345  E8 00 00          FILLOK: save FCB state for other openers
+	CALL	SAVEXT			;0348  E8 80 03          remember EX/S2
+	CALL	NEXTEXT			;034B  E8 3F 00          EX+1
+	TEST	AL,AL			;034E  84 C0
+	JNE	SWRREST			;0350  75 22
+	CALL	OPNEXT#			;0352  E8 00 00          extent exists?
+	TEST	AL,AL			;0355  84 C0
+	JE	L0360			;0357  74 07
+	CALL	MAKEXT#			;0359  E8 00 00          no: create
+	TEST	AL,AL			;035C  84 C0
+	JNE	SWRREST			;035E  75 14
+L0360:
+	CALL	ZEROCR			;0360  E8 14 00          CR := 0
+	JMP	SAVFCB#			;0363  E9 00 00          save FCB image
+SWRSTO:
+	MOV	0x4F[SI],AL		;0366  88 44 4F
+L0369:
+	RET				;0369  C3
+SWRMKER:
+	CALL	GETCRA#			;036A  E8 00 00          FILCOM: ES:BX = &FCB.CR
+	ES MOV	BYTE [BX],=0x80		;036D  26 C6 07 80       CR := 0x80 (mark unusable)
+SWRFAIL:
+	CALL	SWRSTO			;0371  E8 F2 FF
+SWRREST:
+	JMP	RSTEXT			;0374  E9 B0 02
+
+;------------------------------------------------------------------------------
+;  ZEROCR - FCB.CR := 0.
+;------------------------------------------------------------------------------
+ZEROCR:
+	CALL	GETCRA#			;0377  E8 00 00          FILCOM: ES:BX = &FCB.CR
+	ES MOV	BYTE [BX],=0		;037A  26 C6 07 00
+	RET				;037E  C3
+
+;------------------------------------------------------------------------------
+;  SELRES - SELFCB + RESFCB (restore FCB from kernel image); on success
+;  tail-jump to ASWEXT (FILLOK: switch to the extent given by EX/S2 if
+;  needed). AL<>0 on failure.
+;------------------------------------------------------------------------------
+SELRES:
+	CALL	SELFCB#			;037F  E8 00 00          drive/FCB select
+	CALL	RESFCB#			;0382  E8 00 00          restore FCB
+	TEST	AL,AL			;0385  84 C0
+	JNE	L038C			;0387  75 03
+	JMP	ASWEXT#			;0389  E9 00 00          switch extent if EX/S2 differ
+L038C:
+	RET				;038C  C3
+
+;------------------------------------------------------------------------------
+;  NEXTEXT - advance to the next extent: EX := EX+1; if EX >= 32 then EX := 0
+;  and S2 := S2+1; AL=1 if S2 wrapped (file too large) else 0.
+;------------------------------------------------------------------------------
+NEXTEXT:
+	CALL	GETFXA#			;038D  E8 00 00          BX = &EX
+	ES INC	BYTE [BX]		;0390  26 FE 07          EX+1
+	ES MOV	AL,[BX]			;0393  26 8A 07
+	CMP	AL,=0x20		;0396  3C 20             EX < 32 ?
+	MOV	AL,=0			;0398  B0 00
+	JB	L03A8			;039A  72 0C
+	ES MOV	[BX],AL			;039C  26 88 07          else EX := 0
+	INC	BX			;039F  43                BX = &S2
+	INC	BX			;03A0  43
+	ES INC	BYTE [BX]		;03A1  26 FE 07          S2+1
+	JNE	L03A8			;03A4  75 02
+	INC	AL			;03A6  FE C0             S2 wrapped: AL=1
+L03A8:
+	RET				;03A8  C3
+
+;------------------------------------------------------------------------------
+;  MFFCN - C-function 22 Make File.
+;  ENTRY: DX = FCB (no '?' allowed). EXIT: AL=0 ok, 0xFF exists/no directory
+;  space/'?' in name. Clears f6 of the FCB name (open mode bits) then MAKFIL.
+;------------------------------------------------------------------------------
+MFFCN::
+	CALL	FATMAK#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	CALL	CKWILD			;03A9  E8 1F 06          '?' in name: error
+	JE	L03BF			;03AC  74 11
+	CALL	GETF5A#			;03AE  E8 00 00          FCB+5
+	ES AND	BYTE 1[BX],=0x7F	;03B1  26 80 67 01 7F    clear f6
+	CALL	OSMCOM#			;03B6  E8 00 00          common prologue
+	CALL	GETTSV#			;03B9  E8 00 00          open mode code
+	CALL	MAKFIL			;03BC  E8 04 00          create the file
+L03BF:
+	MOV	0x4F[SI],AL		;03BF  88 44 4F
+	RET				;03C2  C3
+
+;------------------------------------------------------------------------------
+;  MAKFIL - create (and open) a file.
+;  ENTRY: AL = open-mode code (-> 0x8C). Flow: VALOPN, OPNEXT: if the file
+;  already exists it is an error (0xFF) unless it is a FIFO file (f1) or a
+;  special name; for a new file all attribute bits (bit 7 of FCB bytes 1-11)
+;  are cleared, MAKEXT creates the directory entry, OMFXIT finishes opening.
+;  On failure the FCB pointer is deleted (DAFCBP).
+;------------------------------------------------------------------------------
+MAKFIL::
+	MOV	0x8C[SI],AL		;03C3  88 84 8C 00       open mode
+	CALL	VALOPN#			;03C7  E8 00 00          validate and create node
+	TEST	AL,AL			;03CA  84 C0
+	JNE	L0401			;03CC  75 33
+	CALL	OPNEXT#			;03CE  E8 00 00          already exists?
+	TEST	AL,AL			;03D1  84 C0
+	JNE	MKNEW			;03D3  75 0A
+	CALL	GETF1A#			;03D5  E8 00 00          FIFO file: open it
+	JNE	MKOK			;03D8  75 1C
+	CALL	CKSPFN#			;03DA  E8 00 00          special file name?
+	JMPS	L03F4			;03DD  EB 15
+MKNEW:
+	MOV	BX,0x55[SI]		;03DF  8B 5C 55          new file: BX = FCB
+	MOV	ES,0x5D[SI]		;03E2  8E 44 5D
+	MOV	CX,=0xB			;03E5  B9 0B 00          11 name/type bytes
+L03E8:
+	INC	BX			;03E8  43                next byte
+	ES AND	BYTE [BX],=0x7F		;03E9  26 80 27 7F       clear attribute bit 7
+	LOOP	L03E8			;03ED  E2 F9
+	CALL	MAKEXT#			;03EF  E8 00 00          make directory entry
+	TEST	AL,AL			;03F2  84 C0
+L03F4:
+	JNE	MKFAIL			;03F4  75 06
+MKOK:
+	CALL	OMFXIT#			;03F6  E8 00 00          finish open
+	XOR	AL,AL			;03F9  30 C0
+	RET				;03FB  C3
+MKFAIL:
+	CALL	DAFCBP#			;03FC  E8 00 00          free node, AL=-1
+	MOV	AL,=0xFF		;03FF  B0 FF
+L0401:
+	RET				;0401  C3
+
+;------------------------------------------------------------------------------
+;  RFFCN - C-function 23 Rename File.
+;  ENTRY: DX = FCB: bytes 1-11 = old name/type, bytes 17-27 (FCB+0x11) = new
+;  name/type; neither may contain '?'. EXIT: AL=0 ok, 0xFF.
+;  Flow: PREMOD (drive writable, file not open elsewhere), RENAME.
+;------------------------------------------------------------------------------
+RFFCN::
+	CALL	FATREN#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	CALL	CKWILD			;0402  E8 C6 05          old name has '?'
+	JE	RENEXIT			;0405  74 15
+	CALL	NEWNAMP			;0407  E8 D5 00          BX = FCB+17 new name
+	CALL	CQMCOM			;040A  E8 C5 05          new name has '?'
+	JE	RENEXIT			;040D  74 0D
+	CALL	PREMOD			;040F  E8 47 05          drive writable, not open, node
+	JB	RENEXIT			;0412  72 08
+	CALL	RENAME			;0414  E8 09 00          rename
+	PUSH	AX			;0417  50
+	CALL	DAFCBP#			;0418  E8 00 00          free node
+	POP	AX			;041B  58
+RENEXIT:
+	MOV	0x4F[SI],AL		;041C  88 44 4F
+	RET				;041F  C3
+
+;------------------------------------------------------------------------------
+;  RENAME - rename every extent of the file.
+;  Checks the old file exists and is not read-only, makes sure no file with
+;  the new name exists (FNDDUP), then for each extent copies the new name
+;  over the old one preserving attributes except that the archive attribute
+;  t3 is cleared (loop over the 11 bytes at RENLP), searches the next extent
+;  (NXTMAT) and repeats via RENLP.
+;------------------------------------------------------------------------------
+RENAME:
+	CALL	LOKFIL#			;0420  E8 00 00          interlock
+	CALL	FNDALL			;0423  E8 55 05          find old name
+	JE	L042B			;0426  74 03
+	JMP	RENEND			;0428  E9 AE 00
+L042B:
+	CALL	GETDEN#			;042B  E8 00 00          BX = entry image
+	MOV	AX,DS			;042E  8C D8
+	MOV	ES,AX			;0430  8E C0
+	CALL	CKFRO#			;0432  E8 00 00          read-only file?
+	JE	L043A			;0435  74 03
+	JMP	RENEND			;0437  E9 9F 00
+L043A:
+	CALL	DRFFO2#			;043A  E8 00 00          drop FIFO state
+RENLP:
+	LEA	DX,0x9C[SI]		;043D  8D 94 9C 00       DX = &template+1 (name)
+	INC	DX			;0441  42
+	CALL	NEWNAMP			;0442  E8 9A 00          BX = new name in FCB
+	MOV	CX,=0xB			;0445  B9 0B 00          11 bytes
+	MOV	AX,ES			;0448  8C C0
+	MOV	BP,DS			;044A  8C DD
+	CALL	LDIR#			;044C  E8 00 00          new name -> template
+	CALL	FNDDUP			;044F  E8 A3 05          new name already exists?
+	JNE	RENCPY			;0452  75 03
+	JMP	RENEND			;0454  E9 82 00          exists: error 0xFF
+RENCPY:
+	MOV	BX,0x6F[SI]		;0457  8B 5C 6F          entry number
+	PUSH	BX			;045A  53
+	MOV	AL,0xA8[SI]		;045B  8A 84 A8 00       save template EX
+	PUSH	AX			;045F  50
+	CALL	SAVDE			;0460  E8 81 05          save entry, mark deleted
+	INC	DX			;0463  42                template name offset
+	CALL	NEWNAMP			;0464  E8 78 00          BX = new name
+	MOV	CX,=0xB			;0467  B9 0B 00
+L046A:
+	ES MOV	AL,[BX]			;046A  26 8A 07          new char
+	AND	AL,=0x7F		;046D  24 7F             drop attribute bit
+	XCHG	BX,DX			;046F  87 DA             old byte -> BX
+	TEST	BYTE [BX],=0x80		;0471  F6 07 80          old attribute set?
+	MOV	[BX],AL			;0474  88 07             store new char
+	JE	L0481			;0476  74 09
+	MOV	AL,CL			;0478  88 C8             last byte (t3)?
+	DEC	AL			;047A  FE C8
+	JE	L0481			;047C  74 03
+	OR	BYTE [BX],=0x80		;047E  80 0F 80          keep old attribute except t3
+L0481:
+	XCHG	BX,DX			;0481  87 DA
+	INC	DX			;0483  42
+	INC	BX			;0484  43
+	LOOP	L046A			;0485  E2 E3
+	POP	AX			;0487  58                saved EX
+	CMP	AL,=0x3F		;0488  3C 3F
+	JE	RENPUT			;048A  74 12
+	CMP	WORD 0x73[SI],=-1	;048C  83 7C 73 FF       first free hint unset?
+	JNE	L0497			;0490  75 05
+	POP	AX			;0492  58
+	PUSH	AX			;0493  50
+	MOV	0x73[SI],AX		;0494  89 44 73          remember it
+L0497:
+	CALL	FNDFREE			;0497  E8 73 05          find free slot
+	POP	BX			;049A  5B
+	JNE	RENEND			;049B  75 3C
+	PUSH	BX			;049D  53
+RENPUT:
+	CALL	PUTDE			;049E  E8 7A 05          put renamed entry
+	MOV	CL,0xA8[SI]		;04A1  8A 8C A8 00       template EX/S2
+	MOV	CH,0xAA[SI]		;04A5  8A AC AA 00
+	PUSH	CX			;04A9  51
+	CALL	SRCHINI			;04AA  E8 D7 04          next extent
+	POP	CX			;04AD  59
+	MOV	0xAA[SI],CH		;04AE  88 AC AA 00
+	MOV	AL,0xA8[SI]		;04B2  8A 84 A8 00       restore S2
+	CMP	AL,=0x3F		;04B6  3C 3F
+	JE	L04C5			;04B8  74 0B
+	CALL	GETEXM#			;04BA  E8 00 00          extent mask
+	NOT	AL			;04BD  F6 D0
+	AND	AL,CL			;04BF  20 C8
+	MOV	0xA8[SI],AL		;04C1  88 84 A8 00
+L04C5:
+	POP	BX			;04C5  5B                restore position
+	MOV	0x6F[SI],BX		;04C6  89 5C 6F
+	CALL	NXTMAT			;04C9  E8 D7 04          next matching extent
+	JE	RENEND			;04CC  74 0B
+	MOV	AL,0xA8[SI]		;04CE  8A 84 A8 00
+	CMP	AL,=0x3F		;04D2  3C 3F
+	JE	RENCPY			;04D4  74 81             all extents
+	JMP	RENLP			;04D6  E9 64 FF          next extent
+RENEND:
+	PUSH	AX			;04D9  50                keep result
+	CALL	FREFIL#			;04DA  E8 00 00          release interlock
+	POP	AX			;04DD  58
+	RET				;04DE  C3
+NEWNAMP:
+	MOV	BX,0x55[SI]		;04DF  8B 5C 55          BX = new-name pointer in FCB
+	ADD	BX,=0x11		;04E2  83 C3 11          FCB+0x11
+	MOV	ES,0x5D[SI]		;04E5  8E 44 5D          ES = FCB segment
+	RET				;04E8  C3
+
+;------------------------------------------------------------------------------
+;  SFAFCN - C-function 30 Set File Attributes.
+;  ENTRY: DX = FCB whose bit 7 of name/type bytes carries the new attributes
+;  f1-f4, t1-t3. EXIT: AL=0 ok, 0xFF not found. PREMOD, then SETATT, DAFCBP.
+;  The FCB CR byte is saved in 0x99[SI] and (if f6 attribute bit is set in
+;  0x8A) stored into directory byte 13 as the exact byte count of the last
+;  record (?).
+;------------------------------------------------------------------------------
+SFAFCN::
+	CALL	FATSFA#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	CALL	PREMOD			;04E9  E8 6D 04          prepare modification
+	JB	L0500			;04EC  72 12
+	CALL	GETCRA#			;04EE  E8 00 00          BX = &CR
+	ES MOV	AL,[BX]			;04F1  26 8A 07
+	MOV	0x99[SI],AL		;04F4  88 84 99 00       save CR
+	CALL	SETATT			;04F8  E8 09 00          set attributes
+	PUSH	AX			;04FB  50
+	CALL	DAFCBP#			;04FC  E8 00 00          free node
+	POP	AX			;04FF  58
+L0500:
+	MOV	0x4F[SI],AL		;0500  88 44 4F
+	RET				;0503  C3
+
+;------------------------------------------------------------------------------
+;  SETATT - copy attribute bits to all extents.
+;  Special files ignored. For every matching directory entry: clear bit 7 of
+;  all 11 name/type bytes and set it again only for f1-f4 and t1-t3
+;  (positions 1-4 and 9-11) where the FCB has it set (t3 archive is thereby
+;  user-set). If 0x8A bit 1 (f6) set, byte 13 := 0x99[SI]. WRITDE each entry
+;  and continue with NXTMAT.
+;------------------------------------------------------------------------------
+SETATT:
+	CALL	CKSPFN#			;0504  E8 00 00          special file?
+	JNE	L050C			;0507  75 03
+	MOV	AL,=0			;0509  B0 00
+	RET				;050B  C3
+L050C:
+	CALL	LOKFIL#			;050C  E8 00 00          interlock
+	CALL	FNDALL			;050F  E8 69 04          find first
+	JNE	SETEND			;0512  75 49
+SETLP:
+	CALL	DRFFO1#			;0514  E8 00 00          FIFO/dir state
+	CALL	GETDEN#			;0517  E8 00 00          BX = entry image
+	INC	BX			;051A  43
+	MOV	DX,0x55[SI]		;051B  8B 54 55          DX = FCB+1
+	INC	DX			;051E  42
+	MOV	ES,0x5D[SI]		;051F  8E 44 5D
+	MOV	CX,=0xB			;0522  B9 0B 00          11 bytes
+L0525:
+	AND	BYTE [BX],=0x7F		;0525  80 27 7F          clear attr bit
+	MOV	AL,CL			;0528  88 C8             CL = byte index (11..1)
+	CMP	AL,=4			;052A  3C 04
+	JB	L0532			;052C  72 04             f1-f4: positions 8..11
+	CMP	AL,=8			;052E  3C 08
+	JB	L053F			;0530  72 0D             t1-t3: positions 1..3
+L0532:
+	XCHG	BX,DX			;0532  87 DA
+	ES TEST	BYTE [BX],=0x80		;0534  26 F6 07 80       FCB attribute set?
+	XCHG	BX,DX			;0538  87 DA
+	JE	L053F			;053A  74 03
+	OR	BYTE [BX],=0x80		;053C  80 0F 80          copy attribute to entry
+L053F:
+	INC	DX			;053F  42
+	INC	BX			;0540  43
+	LOOP	L0525			;0541  E2 E2
+	TEST	BYTE 0x8A[SI],=2	;0543  F6 84 8A 00 02    f6: byte count
+	JE	L0555			;0548  74 0B
+	LEA	BX,0xBD[SI]		;054A  8D 9C BD 00
+	MOV	AL,0x99[SI]		;054E  8A 84 99 00       CR
+	MOV	0xD[BX],AL		;0552  88 47 0D          directory byte 13
+L0555:
+	CALL	WRITDE#			;0555  E8 00 00          write entry
+	CALL	NXTMAT			;0558  E8 48 04          next extent
+	JNE	SETLP			;055B  75 B7
+SETEND:
+	PUSH	AX			;055D  50                free interlock
+	CALL	FREFIL#			;055E  E8 00 00          FILLOK: leave file-system critical section
+	POP	AX			;0561  58
+	RET				;0562  C3
+
+;------------------------------------------------------------------------------
+;  RDRAND - random read entry used by FFOMGR (FIFO): CKLEXT then fall into
+;  read.
+;------------------------------------------------------------------------------
+RDRAND::
+	CALL	CKLEXT			;0563  E8 E2 00          adjust FCB to R
+	JMPS	RDCHK			;0566  EB 28
+
+;------------------------------------------------------------------------------
+;  RRFFCN - C-function 33 Read Random.
+;  ENTRY: DX = FCB with R0-R2 = record number. EXIT: AL=0 ok, 1 reading
+;  unwritten data, 3 cannot close current extent, 4 seek to unwritten extent,
+;  6 record number out of range.
+;  Multi-sector loop (count 0x8B+1): each record RNDSEL (+CKLEXT: map R to
+;  S2/EX/CR, switching extents), OPNEXT if a different extent is needed,
+;  RDREC; DMA += 128 and R incremented (NXTREC). SAVRRN/RESRRN preserve the
+;  caller's R0-R2, so they are unchanged on return (C-function 33 does not
+;  advance the record number).
+;------------------------------------------------------------------------------
+RRFFCN::
+	CALL	FATRRF#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	PUSH	0x6A[SI]		;0568  FF 74 6A          save DMA offset
+	CALL	SAVRRN#			;056B  E8 00 00          save R0-R2
+	MOV	CL,0x8B[SI]		;056E  8A 8C 8B 00       multi-sector count - 1
+	MOV	CH,=0			;0572  B5 00
+	INC	CX			;0574  41
+RRLOOP:
+	PUSH	CX			;0575  51
+	CALL	RDONE			;0576  E8 14 00          read one record
+	POP	CX			;0579  59
+	MOV	AL,0x4F[SI]		;057A  8A 44 4F
+	TEST	AL,AL			;057D  84 C0             stop on error
+	JNE	L0586			;057F  75 05
+	CALL	NXTREC			;0581  E8 5C 01          DMA += 128, R += 1
+	LOOP	RRLOOP			;0584  E2 EF
+L0586:
+	CALL	RESRRN#			;0586  E8 00 00          restore R0-R2
+	POP	0x6A[SI]		;0589  8F 44 6A          restore DMA offset
+	RET				;058C  C3
+RDONE:
+	CALL	RNDSEL			;058D  E8 AC 00          FCB select + CKLEXT
+RDCHK:
+	JB	L05A5			;0590  72 13             error?
+	TEST	AL,AL			;0592  84 C0             same extent?
+	JE	RDDIO			;0594  74 0C
+	CALL	OPNEXT#			;0596  E8 00 00          open other extent
+	TEST	AL,AL			;0599  84 C0
+	MOV	AL,=4			;059B  B0 04             AL = 4 seek to unwritten extent
+	JE	__RWOK
+	JMP	RWFAIL
+__RWOK:	CALL	SAVFCB#			;059F  E8 00 00          save image
+RDDIO:
+	CALL	RDREC#			;05A2  E8 00 00          read record
+L05A5:
+	MOV	0x4F[SI],AL		;05A5  88 44 4F          return code
+	RET				;05A8  C3
+
+;------------------------------------------------------------------------------
+;  WRRAND - random write entry used by FFOMGR: CKLEXT then fall into write
+;  path.
+;------------------------------------------------------------------------------
+WRRAND::
+	CALL	CKLEXT			;05A9  E8 9C 00          as RRFFCN
+	JMPS	WRCHK			;05AC  EB 3B
+
+;------------------------------------------------------------------------------
+;  WRFFCN - C-function 34 Write Random and C-function 40 Write Random with
+;  Zero Fill.
+;  As RRFFCN, but a missing extent is created with MAKEXT (failure -> error
+;  5), CKWRLK checks record locks, RESCUR, WRREC. R0-R2 saved/restored around
+;  the multi-sector loop. EXIT: AL=0 ok, 2 disk full, 3, 5, 6 as above.
+;------------------------------------------------------------------------------
+WRFFCN::
+	CALL	FATWRF#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	PUSH	0x6A[SI]		;05AE  FF 74 6A
+	CALL	GETCRA#			;05B1  E8 00 00          BX = &CR
+	ES MOV	AL,1[BX]		;05B4  26 8A 47 01       save R0-R2
+	PUSH	AX			;05B8  50
+	ES PUSH	2[BX]			;05B9  26 FF 77 02
+	PUSH	BX			;05BD  53
+	PUSH	ES			;05BE  06
+	MOV	CL,0x8B[SI]		;05BF  8A 8C 8B 00       multi-sector count - 1
+	MOV	CH,=0			;05C3  B5 00
+	INC	CX			;05C5  41
+WRLOOP:
+	PUSH	CX			;05C6  51
+	CALL	WRONE			;05C7  E8 1C 00          write one record
+	POP	CX			;05CA  59
+	MOV	AL,0x4F[SI]		;05CB  8A 44 4F
+	TEST	AL,AL			;05CE  84 C0
+	JNE	L05D7			;05D0  75 05
+	CALL	NXTREC			;05D2  E8 0B 01          DMA += 128, R += 1
+	LOOP	WRLOOP			;05D5  E2 EF
+L05D7:
+	POP	ES			;05D7  07                restore R0-R2
+	POP	BX			;05D8  5B
+	ES POP	2[BX]			;05D9  26 8F 47 02
+	POP	AX			;05DD  58
+	ES MOV	1[BX],AL		;05DE  26 88 47 01
+	POP	0x6A[SI]		;05E2  8F 44 6A
+	RET				;05E5  C3
+WRONE:
+	CALL	RNDSEL			;05E6  E8 53 00          FCB select + CKLEXT
+WRCHK:
+	JB	RWSTO			;05E9  72 2B             error?
+	TEST	AL,AL			;05EB  84 C0             same extent?
+	JE	WRLOK			;05ED  74 13
+	CALL	OPNEXT#			;05EF  E8 00 00          extent exists?
+	TEST	AL,AL			;05F2  84 C0
+	JE	L05FF			;05F4  74 09
+	CALL	MAKEXT#			;05F6  E8 00 00          no: make it
+	TEST	AL,AL			;05F9  84 C0
+	MOV	AL,=5			;05FB  B0 05             AL = 5 no dir space
+	JNE	RWFAIL			;05FD  75 1B
+L05FF:
+	CALL	SAVFCB#			;05FF  E8 00 00          save image
+WRLOK:
+	CALL	CKWRLK#			;0602  E8 00 00          write lock/record lock check
+	TEST	AL,AL			;0605  84 C0
+	JNE	RWSTO			;0607  75 0D
+	CALL	RESCUR#			;0609  E8 00 00          FCB from kernel image
+	CALL	WRREC#			;060C  E8 00 00          write record
+	TEST	AL,AL			;060F  84 C0
+	JNE	RWFAIL			;0611  75 07
+	JMP	SAVFCB#			;0613  E9 00 00          save image
+RWSTO:
+	MOV	0x4F[SI],AL		;0616  88 44 4F
+	RET				;0619  C3
+RWFAIL:
+	MOV	0x4F[SI],AL		;061A  88 44 4F          error: return AL
+
+;------------------------------------------------------------------------------
+;  CKLERR - error exit of random access: restore CR (0x99), EX (0x98) and S2
+;  (0x97) in the FCB from their saved values, store AL in 0x4F[SI]'s return
+;  (falls into RSTEXT). Public: called by FILLOK.
+;------------------------------------------------------------------------------
+CKLERR::
+	CALL	GETCRA#			;061D  E8 00 00          BX = &CR
+	MOV	AL,0x99[SI]		;0620  8A 84 99 00       saved CR
+	ES MOV	[BX],AL			;0624  26 88 07
+
+;------------------------------------------------------------------------------
+;  RSTEXT - put back FCB EX and S2 from 0x98/0x97[SI] (undo a failed extent
+;  change).
+;------------------------------------------------------------------------------
+RSTEXT:
+	CALL	GETFXA#			;0627  E8 00 00          BX = &EX
+	MOV	AL,0x98[SI]		;062A  8A 84 98 00       saved EX
+	ES MOV	[BX],AL			;062E  26 88 07
+	CALL	GETS2A#			;0631  E8 00 00          BX = &S2
+	MOV	AL,0x97[SI]		;0634  8A 84 97 00       saved S2
+	ES MOV	[BX],AL			;0638  26 88 07
+	RET				;063B  C3
+
+;------------------------------------------------------------------------------
+;  RNDSEL - SELFCB + RESFCB; on failure STC/AL<>0, else fall into CKLEXT.
+;------------------------------------------------------------------------------
+RNDSEL:
+	CALL	SELFCB#			;063C  E8 00 00          FCB select
+	CALL	RESFCB#			;063F  E8 00 00          restore FCB
+	TEST	AL,AL			;0642  84 C0
+	JE	CKLEXT			;0644  74 02             ok: check extent
+	STC				;0646  F9                CF=1 error
+	RET				;0647  C3
+
+;------------------------------------------------------------------------------
+;  CKLEXT - make the FCB extent match the random record number.
+;  Saves S2/EX (SAVEXT) and CR (0x99). Sets CR := R0 & 0x7F, computes EX' =
+;  (record >> 7) & 0x1F and S2' = record >> 12 from R0-R2 (R2 > 0x0F -> AL=6,
+;  CF=1). If EX' and S2' equal the FCB's current ones return AL=0 (no
+;  change); otherwise CLSEXT (fail -> AL=3, CF=1), SAVFCB, store new EX/S2
+;  and return AL=0xFF (caller must open the extent). Public: used by
+;  FILLOK/FFOMGR.
+;------------------------------------------------------------------------------
+CKLEXT::
+	CALL	SAVEXT			;0648  E8 80 00          save S2/EX
+	CALL	GETCRA#			;064B  E8 00 00          BX = &CR
+	ES MOV	AL,[BX]			;064E  26 8A 07
+	MOV	0x99[SI],AL		;0651  88 84 99 00       remember CR
+	INC	BX			;0655  43
+	ES MOV	AL,[BX]			;0656  26 8A 07          R0
+	AND	AL,=0x7F		;0659  24 7F             R0 & 0x7F
+	DEC	BX			;065B  4B
+	ES MOV	[BX],AL			;065C  26 88 07          CR := R0 & 0x7F
+	INC	BX			;065F  43
+	ES MOV	AL,[BX]			;0660  26 8A 07          R0 again
+	INC	BX			;0663  43
+	RCL	AL,=1			;0664  D0 D0             carry = R0 bit 7
+	ES MOV	AL,[BX]			;0666  26 8A 07          R1
+	RCL	AL,=1			;0669  D0 D0             R1<<1 | R0.7
+	AND	AL,=0x1F		;066B  24 1F             extent EX' (5 bits)
+	MOV	CH,AL			;066D  88 C5             CH = EX'
+	ES MOV	AL,[BX]			;066F  26 8A 07
+	INC	BX			;0672  43                R2 position
+	RCR	AL,=1			;0673  D0 D8             R1>>4 (rotate)
+	RCR	AL,=1			;0675  D0 D8
+	RCR	AL,=1			;0677  D0 D8
+	RCR	AL,=1			;0679  D0 D8
+	AND	AL,=0x0F		;067B  24 0F             low nibble
+	MOV	CL,AL			;067D  88 C1             CL = R1>>4
+	MOV	AL,=0x0F		;067F  B0 0F
+	ES CMP	AL,[BX]			;0681  26 3A 07          R2 > 0x0F ?
+	MOV	AL,=6			;0684  B0 06             AL = 6 out of range
+	JB	L06CA			;0686  72 42
+	ES MOV	AL,[BX]			;0688  26 8A 07          R2
+	ADD	AL,AL			;068B  00 C0             R2 << 4
+	ADD	AL,AL			;068D  00 C0
+	ADD	AL,AL			;068F  00 C0
+	ADD	AL,AL			;0691  00 C0
+	OR	AL,CL			;0693  08 C8             CL = S2'
+	MOV	CL,AL			;0695  88 C1
+	ADD	BX,=-0x17		;0697  83 C3 E9          BX = &EX
+	MOV	AL,CH			;069A  88 E8
+	ES CMP	AL,[BX]			;069C  26 3A 07          same EX ?
+	JNE	L06AA			;069F  75 09
+	INC	BX			;06A1  43                BX = &S2
+	INC	BX			;06A2  43
+	MOV	AL,CL			;06A3  88 C8
+	ES SUB	AL,[BX]			;06A5  26 2A 07          same S2 -> AL=0
+	JE	L06CA			;06A8  74 20
+L06AA:
+	PUSH	CX			;06AA  51
+	CALL	CLSEXT#			;06AB  E8 00 00          close current extent
+	POP	CX			;06AE  59
+	TEST	AL,AL			;06AF  84 C0
+	MOV	AL,=3			;06B1  B0 03             AL = 3
+	STC				;06B3  F9
+	JNE	L06CA			;06B4  75 14
+	PUSH	CX			;06B6  51
+	CALL	SAVFCB#			;06B7  E8 00 00          save image
+	POP	CX			;06BA  59
+	CALL	GETFXA#			;06BB  E8 00 00          BX = &EX
+	ES MOV	[BX],CH			;06BE  26 88 2F          EX := EX'
+	INC	BX			;06C1  43
+	INC	BX			;06C2  43
+	ES MOV	[BX],CL			;06C3  26 88 0F          S2 := S2'
+	XOR	AL,AL			;06C6  30 C0
+	DEC	AL			;06C8  FE C8             AL = 0xFF: open new extent
+L06CA:
+	RET				;06CA  C3
+
+;------------------------------------------------------------------------------
+;  SAVEXT - remember FCB S2 and EX in 0x97/0x98[SI] (for RSTEXT/CKLERR).
+;------------------------------------------------------------------------------
+SAVEXT:
+	CALL	GETS2A#			;06CB  E8 00 00          BX = &S2
+	ES MOV	AL,[BX]			;06CE  26 8A 07
+	MOV	0x97[SI],AL		;06D1  88 84 97 00       save S2
+	CALL	GETFXA#			;06D5  E8 00 00          BX = &EX
+	ES MOV	AL,[BX]			;06D8  26 8A 07
+	MOV	0x98[SI],AL		;06DB  88 84 98 00       save EX
+	RET				;06DF  C3
+
+;------------------------------------------------------------------------------
+;  NXTREC - after one record of a multi-sector random transfer: DMA offset +=
+;  128 then INCRRN (increment R0-R2).
+;------------------------------------------------------------------------------
+NXTREC:
+	ADD	WORD 0x6A[SI],=0x80	;06E0  81 44 6A 80 00    next 128-byte DMA slot
+	JMP	INCRRN#			;06E5  E9 00 00          R0-R2 += 1
+
+;------------------------------------------------------------------------------
+;  CFSFCN - C-function 35 Compute File Size: SELFCB, CFSFIL, AL -> 0x4F.
+;  Result in R0-R2 of the FCB (record count; 'virtual' size = last record +
+;  1).
+;------------------------------------------------------------------------------
+CFSFCN::
+	CALL	FATCFS#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	CALL	SELFCB#			;06E8  E8 00 00          select FCB
+	CALL	CFSFIL			;06EB  E8 04 00          compute
+	MOV	0x4F[SI],AL		;06EE  88 44 4F
+	RET				;06F1  C3
+
+;------------------------------------------------------------------------------
+;  CFSFIL - compute file size into FCB R0-R2.
+;  Wildcard name -> error. Special file $.DSK: size = NMBLKS << block-size
+;  shift; $.DIR: NMBDIR << shift (in 128-byte records) (CFSSPEC). Otherwise
+;  scan all extents of the file (MAXEXT keeps the maximum of (S2,EX,RC) in
+;  0x97/0x98/0x99), and if nothing is found under the current user and the
+;  logon is not user 0 retry under user 0 for global files (t2). The result
+;  is converted by EXT2RN. EXIT: AL=0 ok, 0xFF not found.
+;------------------------------------------------------------------------------
+CFSFIL::
+	CALL	CKWILD			;06F2  E8 D6 02          '?' in name?
+	JNE	L06F8			;06F5  75 01
+	RET				;06F7  C3
+L06F8:
+	CALL	CKSPFN#			;06F8  E8 00 00          special file?
+	JNE	L0700			;06FB  75 03
+	JMP	CFSSPEC			;06FD  E9 89 00          yes: $.DSK/$.DIR
+L0700:
+	XOR	AL,AL			;0700  30 C0             clear maxima
+	MOV	0x97[SI],AL		;0702  88 84 97 00
+	MOV	0x98[SI],AL		;0706  88 84 98 00
+	MOV	0x99[SI],AL		;070A  88 84 99 00
+	MOV	CL,0x6E[SI]		;070E  8A 4C 6E          remember user
+	PUSH	CX			;0711  51
+	CALL	FNDALL			;0712  E8 66 02          find first extent
+	JNE	CFSEND			;0715  75 0B
+CFSLP:
+	CALL	GETDEN#			;0717  E8 00 00          BX = entry image
+	CALL	MAXEXT			;071A  E8 92 00          update maximum
+	CALL	NXTMAT			;071D  E8 83 02          next extent
+	JNE	CFSLP			;0720  75 F5
+CFSEND:
+	TEST	AL,AL			;0722  84 C0             found anything?
+	JE	CFSOK			;0724  74 26
+	TEST	BYTE 0x89[SI],=0x20	;0726  F6 84 89 00 20    logged on?
+	JE	CFSRES			;072B  74 46
+	MOV	AL,0x6E[SI]		;072D  8A 44 6E          current user
+	TEST	AL,AL			;0730  84 C0
+	NOT	AL			;0732  F6 D0
+	JE	CFSRES			;0734  74 3D
+	MOV	BYTE 0x6E[SI],=0	;0736  C6 44 6E 00       retry as user 0
+	CALL	FNDALL			;073A  E8 3E 02          search under user 0
+	JNE	CFSRES			;073D  75 34
+	CALL	GETDEN#			;073F  E8 00 00          FILSUP: copy directory entry 0x6F[SI] into entry image 0xBD[SI]; BX=&image
+	TEST	BYTE 0xA[BX],=0x80	;0742  F6 47 0A 80       global (t2) file?
+	JNE	CFSLP			;0746  75 CF
+	MOV	AL,=0xFF		;0748  B0 FF
+	JMPS	CFSRES			;074A  EB 27
+CFSOK:
+	CALL	GETS1A#			;074C  E8 00 00          S1 bit 0x20 marker
+	ES TEST	BYTE [BX],=0x20		;074F  26 F6 07 20
+	PUSHF				;0753  9C
+	ES AND	BYTE [BX],=0xDF		;0754  26 80 27 DF
+	CALL	FNDFFP#			;0758  E8 00 00          search all extents
+L075B:
+	TEST	AL,AL			;075B  84 C0
+	JE	L0767			;075D  74 08
+	CALL	MAXEXT			;075F  E8 4D 00          update maximum
+	CALL	FNDNFP#			;0762  E8 00 00          next
+	JMPS	L075B			;0765  EB F4
+L0767:
+	CALL	GETS1A#			;0767  E8 00 00          FILCOM: ES:BX = &FCB.S1
+	POPF				;076A  9D
+	MOV	AL,=0			;076B  B0 00
+	JE	CFSRES			;076D  74 04
+	ES OR	BYTE [BX],=0x20		;076F  26 80 0F 20       mark as user-0 file
+CFSRES:
+	POP	CX			;0773  59
+	MOV	0x6E[SI],CL		;0774  88 4C 6E          restore user
+	MOV	BH,0x99[SI]		;0777  8A BC 99 00       RC maximum
+	MOV	DL,0x98[SI]		;077B  8A 94 98 00       EX maximum
+	MOV	DH,0x97[SI]		;077F  8A B4 97 00       S2 maximum
+	PUSH	AX			;0783  50
+	CALL	EXT2RN			;0784  E8 78 00          store record count
+	POP	AX			;0787  58
+	RET				;0788  C3
+CFSSPEC:
+	DEC	AL			;0789  FE C8             AL=1 $.DSK
+	JE	L0794			;078B  74 07
+	MOV	BL,0x13[SI]		;078D  8A 5C 13          $.DIR: NMBDIR
+	MOV	BH,=0			;0790  B7 00
+	JMPS	L0797			;0792  EB 03
+L0794:
+	MOV	BX,0x11[SI]		;0794  8B 5C 11          $.DSK: NMBLKS
+L0797:
+	MOV	CL,0x10[SI]		;0797  8A 4C 10          BLKSIZ & 7
+	MOV	CH,=0			;079A  B5 00
+	AND	CL,=7			;079C  80 E1 07          block size code
+	XOR	AL,AL			;079F  30 C0
+L07A1:
+	ADD	BX,BX			;07A1  01 DB             blocks << code
+	ADC	AL,AL			;07A3  10 C0
+	LOOP	L07A1			;07A5  E2 FA
+	MOV	CX,BX			;07A7  89 D9             CX:AL = records
+	CALL	STORERN			;07A9  E8 8F 00          store in R0-R2
+	XOR	AL,AL			;07AC  30 C0
+	RET				;07AE  C3
+
+;------------------------------------------------------------------------------
+;  MAXEXT - BX = &directory entry image: if (S2,EX,RC) of the entry exceeds
+;  the running maximum in 0x97/0x98/0x99[SI] replace it.
+;------------------------------------------------------------------------------
+MAXEXT:
+	ADD	BX,=0xE			;07AF  83 C3 0E          entry+0xE = S2
+	MOV	AL,0x97[SI]		;07B2  8A 84 97 00       saved S2
+	CMP	AL,[BX]			;07B6  3A 07             entry S2 > max ?
+	JB	L07D4			;07B8  72 1A
+	JNE	L07D3			;07BA  75 17
+	DEC	BX			;07BC  4B
+	DEC	BX			;07BD  4B
+	MOV	AL,0x98[SI]		;07BE  8A 84 98 00       saved EX
+	CMP	AL,[BX]			;07C2  3A 07             entry EX
+	JB	L07DC			;07C4  72 16
+	JNE	L07D3			;07C6  75 0B
+	INC	BX			;07C8  43
+	INC	BX			;07C9  43
+	INC	BX			;07CA  43
+	MOV	AL,0x99[SI]		;07CB  8A 84 99 00       saved RC
+	CMP	AL,[BX]			;07CF  3A 07             entry RC
+	JB	L07E5			;07D1  72 12
+L07D3:
+	RET				;07D3  C3
+L07D4:
+	MOV	AL,[BX]			;07D4  8A 07             take entry S2
+	MOV	0x97[SI],AL		;07D6  88 84 97 00
+	DEC	BX			;07DA  4B
+	DEC	BX			;07DB  4B
+L07DC:
+	MOV	AL,[BX]			;07DC  8A 07             take entry EX
+	MOV	0x98[SI],AL		;07DE  88 84 98 00
+	INC	BX			;07E2  43
+	INC	BX			;07E3  43
+	INC	BX			;07E4  43
+L07E5:
+	MOV	AL,[BX]			;07E5  8A 07             take entry RC
+	MOV	0x99[SI],AL		;07E7  88 84 99 00
+	RET				;07EB  C3
+
+;------------------------------------------------------------------------------
+;  SRRFCN - C-function 36 Set Random Record: R0-R2 := (S2*32+EX)*128 + CR
+;  from the FCB (record number of the last sequential record) via EXT2RN.
+;------------------------------------------------------------------------------
+SRRFCN::
+	CALL	GETCRA#			;07EC  E8 00 00          BX = &CR
+	ES MOV	AL,[BX]			;07EF  26 8A 07          AL = CR
+	ADD	BX,=-0x14		;07F2  83 C3 EC          BX = &EX
+	ES MOV	DL,[BX]			;07F5  26 8A 17          DL = EX
+	INC	BX			;07F8  43
+	INC	BX			;07F9  43
+	ES MOV	DH,[BX]			;07FA  26 8A 37          DH = S2
+	MOV	BH,AL			;07FD  88 C7             BH = CR
+
+;------------------------------------------------------------------------------
+;  EXT2RN - convert extent coordinates to a record number and store it in the
+;  FCB.
+;  ENTRY: DH = S2, DL = EX, BH = RC/CR. record = S2*4096 + EX*128 + BH;
+;  stored into R0 (CL), R1 (CH), R2 (AL) of the FCB via STORERN.
+;------------------------------------------------------------------------------
+EXT2RN:
+	MOV	AL,DL			;07FF  88 D0             EX bit 0
+	ROR	AL,=1			;0801  D0 C8             -> bit 7
+	AND	AL,=0x80		;0803  24 80             (EX & 1)*128
+	ADD	AL,BH			;0805  00 F8             + CR
+	MOV	CL,AL			;0807  88 C1             CL = low byte
+	MOV	AL,=0			;0809  B0 00
+	ADC	AL,AL			;080B  10 C0             carry
+	MOV	CH,AL			;080D  88 C5
+	MOV	AL,DL			;080F  88 D0             EX >> 1
+	ROR	AL,=1			;0811  D0 C8
+	AND	AL,=0x0F		;0813  24 0F             4 bits
+	ADD	AL,CH			;0815  00 E8             + carry
+	MOV	CH,AL			;0817  88 C5
+	MOV	AL,DH			;0819  88 F0             S2
+	ADD	AL,AL			;081B  00 C0             S2 << 4
+	ADD	AL,AL			;081D  00 C0
+	ADD	AL,AL			;081F  00 C0
+	ADD	AL,AL			;0821  00 C0
+	ADD	AL,CH			;0823  00 E8             CH = middle byte
+	MOV	CH,AL			;0825  88 C5
+	PUSHF				;0827  9C                carry out
+	MOV	AL,DH			;0828  88 F0
+	RCR	AL,=1			;082A  D0 D8
+	RCR	AL,=1			;082C  D0 D8
+	RCR	AL,=1			;082E  D0 D8
+	RCR	AL,=1			;0830  D0 D8             S2 >> 4
+	AND	AL,=0x0F		;0832  24 0F
+	MOV	DL,AL			;0834  88 C2             high nibble
+	POPF				;0836  9D
+	MOV	AL,=0			;0837  B0 00
+	ADC	AL,DL			;0839  10 D0             AL = R2
+
+;------------------------------------------------------------------------------
+;  STORERN - store CL, CH, AL into FCB R0, R1, R2 (GETCRA+1..+3).
+;------------------------------------------------------------------------------
+STORERN:
+	CALL	GETCRA#			;083B  E8 00 00          BX = &CR
+	INC	BX			;083E  43                R0
+	ES MOV	[BX],CL			;083F  26 88 0F
+	INC	BX			;0842  43
+	ES MOV	[BX],CH			;0843  26 88 2F          R1
+	INC	BX			;0846  43
+	ES MOV	[BX],AL			;0847  26 88 07          R2
+	RET				;084A  C3
+
+;------------------------------------------------------------------------------
+;  LFFCN - T-function 15 Load File: tail-jump to LCLLOD (external; no-op
+;  under 8086 TurboDOS per the manual - resolves to UndCode and returns
+;  AL=0).
+;------------------------------------------------------------------------------
+LFFCN::
+	JMP	LCLLOD#			;084B  E9 00 00          external: local load (T-function 15 no-op)
+
+;------------------------------------------------------------------------------
+;  RAVFCN - T-function 19 Return Alloc Info.
+;  ENTRY: DL = drive. EXIT: AL = BLKSIZ (3=1K..7=16K, +0x80 fixed, +0x40
+;  EXM=0), BX (0x51) = total blocks (NMBLKS), CL (0x53) = directory blocks
+;  (NMBDIR), DX = free blocks or 0xFFFF if the allocation vector cannot be
+;  built (CHKALV error). Free blocks = number of zero bits in the allocation
+;  vector (counted with FREELP/FREEBIT on the stack).
+;------------------------------------------------------------------------------
+RAVFCN::
+	CALL	FATRAV#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	CALL	SELDSK#			;084E  E8 00 00          select drive, read DST
+	CALL	CHKALV#			;0851  E8 00 00          build ALV if needed
+	MOV	DX,=-1			;0854  BA FF FF          -1 = unknown
+	JB	RAVSET			;0857  72 1F
+	INC	DX			;0859  42                free counter := 0
+	PUSH	DX			;085A  52
+	CALL	GETABA#			;085B  E8 00 00          ALV address
+	CALL	GETAVL#			;085E  E8 00 00          ALV length
+FREELP:
+	MOV	DH,=8			;0861  B6 08             8 bits/byte
+	MOV	AL,[BX]			;0863  8A 07
+FREEBIT:
+	ROR	AL,=1			;0865  D0 C8             ALV bit -> CF
+	JB	L086E			;0867  72 05
+	MOV	BP,SP			;0869  89 E5             free block: count
+	INC	WORD 0[BP]		;086B  FF 46 00          count on stack
+L086E:
+	DEC	DH			;086E  FE CE
+	JNE	FREEBIT			;0870  75 F3
+	CALL	GETNAB#			;0872  E8 00 00          next ALV byte
+	JNE	FREELP			;0875  75 EA
+	POP	DX			;0877  5A                DX = free count
+RAVSET:
+	MOV	0x55[SI],DX		;0878  89 54 55          DX = free blocks
+	MOV	BX,0x11[SI]		;087B  8B 5C 11          total blocks
+	MOV	0x51[SI],BX		;087E  89 5C 51
+	MOV	AL,0x13[SI]		;0881  8A 44 13          directory blocks
+	MOV	0x53[SI],AL		;0884  88 44 53
+	MOV	AL,0x10[SI]		;0887  8A 44 10          BLKSIZ
+	MOV	0x4F[SI],AL		;088A  88 44 4F          return in AL
+	RET				;088D  C3
+
+;------------------------------------------------------------------------------
+;  RDPFCN - T-function 20 Return Physical Info.
+;  ENTRY: DL = drive. EXIT: AL = sector size code (DST SECSIZ 0x14), BX =
+;  sectors/track (0x15), DX = total tracks (0x17), CX = reserved tracks
+;  (0x19); all copied from the DST image at 0x10[SI] after SELDSK.
+;------------------------------------------------------------------------------
+RDPFCN::
+	CALL	SELDSK#			;088E  E8 00 00          select drive
+	MOV	AX,0x15[SI]		;0891  8B 44 15          SECTRK
+	MOV	0x51[SI],AX		;0894  89 44 51
+	MOV	AX,0x17[SI]		;0897  8B 44 17          MTRKDSK
+	MOV	0x55[SI],AX		;089A  89 44 55
+	MOV	AX,0x19[SI]		;089D  8B 44 19          RESTRK
+	MOV	0x53[SI],AX		;08A0  89 44 53
+	MOV	AL,0x14[SI]		;08A3  8A 44 14          SECSIZ
+	MOV	0x4F[SI],AL		;08A6  88 44 4F
+	RET				;08A9  C3
+
+;------------------------------------------------------------------------------
+;  SRSFCN - T-function 21 Get/Set Drive Status.
+;  ENTRY: DL = drive, DH = 0 set read/write, 1 set read-only, -1 return
+;  status. EXIT: AL=0 ok / 0xFF if files are open on the drive (CKOPND), BL =
+;  0xFF drive ready / 0, BH = 0xFF read-only / 0.
+;  Maintains ROVECT; the ready test calls DSKMGR with request state 3 (drive
+;  ready) unless the drive is locked by another process (CKDRVL).
+;------------------------------------------------------------------------------
+SRSFCN::
+	MOV	AL,0x55[SI]		;08AA  8A 44 55          drive number
+	CALL	GETXDR#			;08AD  E8 00 00          translate drive
+	CALL	CALCBV#			;08B0  E8 00 00          BX = drive bit
+	MOV	DX,ROVECT		;08B3  8B 16 00 00       DX = read-only vector
+	INC	BYTE 0x56[SI]		;08B7  FE 44 56          DH=-1: get status
+	JE	DRVRDY			;08BA  74 27
+	PUSH	DX			;08BC  52                set: files open on drive?
+	PUSH	BX			;08BD  53
+	MOV	AL,0x55[SI]		;08BE  8A 44 55
+	CALL	CKOPND#			;08C1  E8 00 00          FILLOK: AL=drive -> AL<>0 if files are open on that drive
+	POP	BX			;08C4  5B
+	POP	DX			;08C5  5A
+	TEST	AL,AL			;08C6  84 C0
+	JNE	SRSERR			;08C8  75 0E             open files: error
+	DEC	BYTE 0x56[SI]		;08CA  FE 4C 56          DH=0: set read/write
+	JNE	SETRO			;08CD  75 0D
+	NOT	BX			;08CF  F7 D3             clear drive bit
+	AND	BX,DX			;08D1  21 D3
+	MOV	ROVECT,BX		;08D3  89 1E 00 00       store ROVECT
+	RET				;08D7  C3
+SRSERR:
+	MOV	0x4F[SI],AL		;08D8  88 44 4F
+	RET				;08DB  C3
+SETRO:
+	OR	BX,DX			;08DC  09 D3             DH=1: set read-only
+	MOV	ROVECT,BX		;08DE  89 1E 00 00       store ROVECT
+	RET				;08E2  C3
+DRVRDY:
+	MOV	AL,=0			;08E3  B0 00             drive read-only?
+	TEST	BX,DX			;08E5  85 D3
+	JE	L08EB			;08E7  74 02
+	DEC	AL			;08E9  FE C8             BH = -1 read-only
+L08EB:
+	MOV	BH,AL			;08EB  88 C7             BH := read-only status
+	PUSH	BX			;08ED  53
+	MOV	AL,0x55[SI]		;08EE  8A 44 55          drive
+	MOV	0x1C[SI],AL		;08F1  88 44 1C
+	MOV	BYTE 0x1B[SI],=3	;08F4  C6 44 1B 03       request 3: drive ready
+	CALL	CKDRVL#			;08F8  E8 00 00          locked by another?
+	INC	AL			;08FB  FE C0
+	JE	L0902			;08FD  74 03
+	CALL	DSKMGR#			;08FF  E8 00 00          ask driver
+L0902:
+	POP	BX			;0902  5B
+	MOV	BL,AL			;0903  88 C3             BL = ready flag
+	MOV	0x51[SI],BX		;0905  89 5C 51          return BX
+	RET				;0908  C3
+
+;------------------------------------------------------------------------------
+;  RDMFCN - T-function 11 Rebuild Disk Map.
+;  ENTRY: DL = drive. Fails if the drive is read-only (CKDRO). Marks the
+;  allocation-vector status invalid (GETLSA byte := 0), then CHKALV, ZERODN
+;  and ALVNIT rebuild the ALV from the directory. EXIT: AL=0 ok.
+;------------------------------------------------------------------------------
+RDMFCN::
+	CALL	FATRDM#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	CALL	SELDSK#			;0909  E8 00 00          select drive
+	CALL	CKDRO#			;090C  E8 00 00          read-only?
+	JB	RDMEND			;090F  72 11
+	CALL	GETLSA#			;0911  E8 00 00          ALV status byte
+	MOV	BYTE [BX],=0		;0914  C6 07 00          mark ALV invalid
+	CALL	CHKALV#			;0917  E8 00 00          rebuild ALV
+	JB	RDMEND			;091A  72 06
+	CALL	ZERODN#			;091C  E8 00 00          clear directory position
+	CALL	ALVNIT#			;091F  E8 00 00          init ALV from directory
+RDMEND:
+	MOV	0x4F[SI],AL		;0922  88 44 4F
+	RET				;0925  C3
+
+;------------------------------------------------------------------------------
+;  RDDFCN - T-function 42 Reorganize Disk Directory.
+;  ENTRY: DL = drive. Compacts the directory: every used entry is copied
+;  (SAVDE), marked free, and rewritten (PUTDE) into the first free slot found
+;  (FNDFREE uses the first-free hint 0x73[SI] left by FNDDE), so all free
+;  entries end up at the end. EXIT: AL=0 ok, else error.
+;------------------------------------------------------------------------------
+RDDFCN::
+	CALL	SELDSK#			;0926  E8 00 00          select drive
+	CALL	ZERODN#			;0929  E8 00 00          directory position := 0
+RDDLP:
+	CALL	GETDEA#			;092C  E8 00 00          BX = entry in buffer
+	MOV	AL,[BX]			;092F  8A 07             first byte (user)
+	CMP	AL,=0xE5		;0931  3C E5             0xE5 free?
+	JE	RDDNXT			;0933  74 1A
+	CALL	SAVDE			;0935  E8 AC 00          copy entry, mark free
+	CALL	FNDDUP			;0938  E8 BA 00          duplicate of itself?
+	JE	RDDERR			;093B  74 18
+	MOV	BX,0x6F[SI]		;093D  8B 5C 6F          save position
+	PUSH	BX			;0940  53
+	CALL	FNDFREE			;0941  E8 C9 00          find first free slot
+	POP	BX			;0944  5B
+	JNE	RDDERR			;0945  75 0E
+	PUSH	BX			;0947  53
+	CALL	PUTDE			;0948  E8 D0 00          write entry there
+	POP	BX			;094B  5B
+	MOV	0x6F[SI],BX		;094C  89 5C 6F          restore position
+RDDNXT:
+	CALL	ADVDNO#			;094F  E8 00 00          next entry
+	JB	RDDLP			;0952  72 D8
+	RET				;0954  C3
+RDDERR:
+	MOV	0x4F[SI],AL		;0955  88 44 4F          AL = result
+	RET				;0958  C3
+
+;------------------------------------------------------------------------------
+;  PREMOD - prepare a modifying directory operation (delete/rename/set
+;  attributes).
+;  SELFCB, CKDRO (read-only drive -> CF=1, AL=0xFF), clear FCB.S1 bit 0x20,
+;  CKOPNF (file open elsewhere -> CF=1), CLSFP + CRFCBP (create exclusive
+;  open-file node). EXIT: CF=0 ok, CF=1 error with AL<>0.
+;------------------------------------------------------------------------------
+PREMOD:
+	CALL	SELFCB#			;0959  E8 00 00          select drive/FCB
+	CALL	CKDRO#			;095C  E8 00 00          read-only drive?
+	JB	L097A			;095F  72 19
+	CALL	GETS1A#			;0961  E8 00 00          S1
+	ES AND	BYTE [BX],=0xDF		;0964  26 80 27 DF       clear 0x20
+	CALL	CKOPNF#			;0968  E8 00 00          open elsewhere?
+	TEST	AL,AL			;096B  84 C0
+	JNE	L0979			;096D  75 0A
+	CALL	CLSFP#			;096F  E8 00 00          drop previous node
+	CALL	CRFCBP#			;0972  E8 00 00          create exclusive node
+	OR	AL,AL			;0975  08 C0
+	JE	L097A			;0977  74 01             ok
+L0979:
+	STC				;0979  F9                CF = error
+L097A:
+	RET				;097A  C3
+
+;------------------------------------------------------------------------------
+;  FNDALL - SRCHINI then FNDDE: find the first directory entry matching the
+;  template. EXIT: ZF=1 (AL=0) found.
+;------------------------------------------------------------------------------
+FNDALL:
+	CALL	SRCHINI			;097B  E8 06 00          init template
+	CALL	FNDDE#			;097E  E8 00 00          first match
+	TEST	AL,AL			;0981  84 C0
+	RET				;0983  C3
+
+;------------------------------------------------------------------------------
+;  SRCHINI - SRHNIT, then template EX := 0 and S2 := 0xAA := 0; if the name
+;  contains '?' (CKWILD) or the file attribute test GETDLS indicates a
+;  non-simple search, EX := 0x3F (wildcard: all extents).
+;------------------------------------------------------------------------------
+SRCHINI:
+	CALL	SRHNIT#			;0984  E8 00 00          build template from FCB
+	MOV	BYTE 0xA8[SI],=0	;0987  C6 84 A8 00 00    EX := 0
+	MOV	BYTE 0xAA[SI],=0	;098C  C6 84 AA 00 00    S2 := 0
+	CALL	CKWILD			;0991  E8 37 00          '?' in name?
+	JE	L099D			;0994  74 07
+	CALL	GETDLS#			;0996  E8 00 00          extent compare mode
+	INC	AL			;0999  FE C0
+	JE	L09A2			;099B  74 05
+L099D:
+	MOV	BYTE 0xA8[SI],=0x3F	;099D  C6 84 A8 00 3F    EX = 0x3F (any extent)
+L09A2:
+	RET				;09A2  C3
+
+;------------------------------------------------------------------------------
+;  NXTMAT - find the next matching entry / next extent of the same file: if
+;  template EX = 0x3F keep it, else EX += EXM+1 (extent mask), carry into S2
+;  (0xAA) when EX reaches 32; then FNDNDE. EXIT: ZF=1 found (AL=0), AL=0xFF
+;  none.
+;------------------------------------------------------------------------------
+NXTMAT:
+	MOV	AL,0xA8[SI]		;09A3  8A 84 A8 00       template EX
+	CMP	AL,=0x3F		;09A7  3C 3F             wildcard extent
+	JE	L09C5			;09A9  74 1A
+	MOV	CL,AL			;09AB  88 C1             CL = EX
+	CALL	GETEXM#			;09AD  E8 00 00          extent mask
+	INC	AL			;09B0  FE C0
+	ADD	AL,CL			;09B2  00 C8
+	MOV	0xA8[SI],AL		;09B4  88 84 A8 00       EX += mask+1
+	CMP	AL,=0x20		;09B8  3C 20             EX < 32 ?
+	JB	L09C5			;09BA  72 09
+	MOV	BYTE 0xA8[SI],=0	;09BC  C6 84 A8 00 00    EX := 0
+	INC	BYTE 0xAA[SI]		;09C1  FE 84 AA 00       S2++
+L09C5:
+	CALL	FNDNDE#			;09C5  E8 00 00          find next entry
+	INC	AL			;09C8  FE C0             AL=0 found
+	RET				;09CA  C3
+
+;------------------------------------------------------------------------------
+;  CKWILD - test the FCB name and type (FCB+1..11) for '?' wildcards (falls
+;  into CQMCOM).
+;  CQMCOM (public) - ENTRY: ES:BX = 11-byte name; EXIT: ZF=1 if any byte (&
+;  0x7F) is '?', AL=0xFF always.
+;------------------------------------------------------------------------------
+CKWILD:
+	MOV	BX,0x55[SI]		;09CB  8B 5C 55          FCB+1
+	INC	BX			;09CE  43
+	MOV	ES,0x5D[SI]		;09CF  8E 44 5D          ES = FCB segment
+CQMCOM::
+	MOV	CX,=0xB			;09D2  B9 0B 00          11 bytes
+L09D5:
+	ES MOV	AL,[BX]			;09D5  26 8A 07          char
+	INC	BX			;09D8  43
+	AND	AL,=0x7F		;09D9  24 7F             drop attribute
+	CMP	AL,=0x3F		;09DB  3C 3F             '?' ?
+	MOV	AL,=0xFF		;09DD  B0 FF             AL = -1
+	JE	L09E3			;09DF  74 02
+	LOOP	L09D5			;09E1  E2 F2
+L09E3:
+	RET				;09E3  C3
+
+;------------------------------------------------------------------------------
+;  SAVDE - copy the current directory entry image (0xBD) into the template
+;  (0x9C), mark the image 0xE5 (free) and write it to disk.
+;------------------------------------------------------------------------------
+SAVDE:
+	CALL	DEPTRS			;09E4  E8 3F 00          DX=template, BX=image
+	PUSH	DX			;09E7  52
+	PUSH	BX			;09E8  53
+	CALL	LDIR#			;09E9  E8 00 00          copy image to template
+	POP	BX			;09EC  5B
+	MOV	BYTE [BX],=0xE5		;09ED  C6 07 E5          mark image free
+	CALL	WRITDE#			;09F0  E8 00 00          write to disk
+	POP	DX			;09F3  5A
+	RET				;09F4  C3
+
+;------------------------------------------------------------------------------
+;  FNDDUP - FNDDE preserving 0x6F/0x71: is there already an entry matching
+;  the template? EXIT: ZF=1 = yes found (AL=0xFF after NOT).
+;------------------------------------------------------------------------------
+FNDDUP:
+	MOV	BX,0x6F[SI]		;09F5  8B 5C 6F          entry number
+	PUSH	BX			;09F8  53
+	MOV	DX,0x71[SI]		;09F9  8B 54 71          entries left
+	PUSH	DX			;09FC  52
+	CALL	FNDDE#			;09FD  E8 00 00          search
+	POP	DX			;0A00  5A
+	MOV	0x71[SI],DX		;0A01  89 54 71
+	POP	BX			;0A04  5B
+	MOV	0x6F[SI],BX		;0A05  89 5C 6F
+	TEST	AL,AL			;0A08  84 C0             ZF=found
+	NOT	AL			;0A0A  F6 D0             AL=-1 if found
+	RET				;0A0C  C3
+
+;------------------------------------------------------------------------------
+;  FNDFREE - FNDDDE (FILSUP) preserving 0x71: locate the first free directory
+;  entry (0x73[SI]); ZF=1 if found.
+;------------------------------------------------------------------------------
+FNDFREE:
+	MOV	DX,0x71[SI]		;0A0D  8B 54 71          entries left
+	PUSH	DX			;0A10  52
+	CALL	FNDDDE#			;0A11  E8 00 00          find free entry
+	POP	DX			;0A14  5A
+	MOV	0x71[SI],DX		;0A15  89 54 71
+	TEST	AL,AL			;0A18  84 C0
+	RET				;0A1A  C3
+
+;------------------------------------------------------------------------------
+;  PUTDE - copy the template (0x9C) into the entry image (0xBD) at the
+;  current position and WRITDE.
+;------------------------------------------------------------------------------
+PUTDE:
+	CALL	DEPTRS			;0A1B  E8 08 00          DX=template, BX=image
+	XCHG	BX,DX			;0A1E  87 DA             template -> image
+	CALL	LDIR#			;0A20  E8 00 00          write entry
+	JMP	WRITDE#			;0A23  E9 00 00          FILSUP: write entry image 0xBD[SI] to the directory
+
+;------------------------------------------------------------------------------
+;  DEPTRS - helper: DX = &template (0x9C[SI]), BX = &entry image (0xBD[SI],
+;  filled by GETDEN), CX = 32, AX = BP = DS (same-segment LDIR).
+;------------------------------------------------------------------------------
+DEPTRS:
+	LEA	DX,0x9C[SI]		;0A26  8D 94 9C 00       template
+	MOV	CX,=0x20		;0A2A  B9 20 00          32 bytes
+	CALL	GETDEN#			;0A2D  E8 00 00          entry image in BX
+	MOV	AX,DS			;0A30  8C D8
+	MOV	BP,DS			;0A32  8C DD
+	RET				;0A34  C3
+
+	END

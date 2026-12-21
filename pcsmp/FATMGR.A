@@ -1,0 +1,3216 @@
+;==============================================================================
+;  FATMGR.A - FAT12/FAT16 filesystem manager for TurboDOS 86 (CDOS-style).
+;
+;  Hooks into FILMGR at the BDOS/TurboDOS file entry points. When the target
+;  drive is a local drive whose sector 0 holds a valid FAT12 or FAT16 BPB,
+;  FATMGR handles the call; otherwise it returns AL=1 so FILMGR runs normally.
+;
+;  Concurrent DOS semantics:
+;    - User 0 owns all FAT files (if current user != 0, no files match)
+;    - 8.3 uppercase filenames; FAT R/O -> F1', HID|SYS -> F2', ARC -> F3'
+;    - 128-byte CP/M records mapped to exact FAT byte sizes (0x1A ^Z padded
+;      on partial final record reads; file size extended on writes)
+;    - Per-(client_node, drive) current working directory cluster (0 = root)
+;      managed via T-function 41 module "FATDIR  " (CHDIR / GETCWD)
+;
+;  Assembles purely with TurboDOS TASM.CMD (all symbols <= 6 chars).
+;==============================================================================
+	MODULE	"FATMGR"
+
+MAXOF	==	24			; open file table slots
+MAXND	==	16			; per-(node, drive) CWD slots
+
+; Drive table entry (24 bytes per drive 0..15):
+;   +0  state (0=unprobed, 1=FAT, 2=not FAT)
+;   +1  isfat16 (0=FAT12, 1=FAT16)
+;   +2  spc (sectors per cluster)
+;   +3  nfats
+;   +4  unit (from DSKAST)
+;   +5  pad
+;   +6  drvent (word: disk driver entry)
+;   +8  sectrk (word: SECTRK from DST)
+;   +10 fatst (word: FAT start LBA)
+;   +12 fatsz (word: sectors per FAT)
+;   +14 rootst (word: root dir start LBA)
+;   +16 rootsz (word: root dir sectors)
+;   +18 datst (word: data start LBA)
+;   +20 maxcl (word: highest valid cluster number, 2..maxcl)
+;   +22 rooten (word: root dir entry count)
+DRVSZ	==	24
+
+; Open file table entry (20 bytes per slot):
+;   +0  used (0/1)
+;   +1  drv (0..15)
+;   +2  attr (FAT attr)
+;   +3  dirty (0/1: size/firstcl changed)
+;   +4  fcboff (word)
+;   +6  fcbseg (word)
+;   +8  dircl (word: dir cluster, 0=root)
+;   +10 dirix (word: entry index in dir)
+;   +12 fstcl (word: first cluster, 0=empty)
+;   +14 curcl (word: cached cluster)
+;   +16 curix (word: cached cluster index 0..)
+;   +18 sizlo (word)
+;   +20 sizhi (word)
+OFSZ	==	22
+
+; CWD table entry (34 bytes per node: node(2) + 16*cwd_clus(32)):
+CWDSZ	==	34
+
+	LOC	Data#
+
+FATSEM:	WORD	1			; mutex semaphore
+	WORD	FATSEM+2
+	WORD	FATSEM+2
+
+MODNAM:	BYTE	"FATDIR  "		; T41 module name (8 bytes)
+
+PDR:	RES	16			; disk driver packet
+CDRV:	BYTE	0xFF			; cached sector drive
+CDIRTY:	BYTE	0			; cache dirty flag
+CLBALO:	WORD	0			; cached LBA
+CLBAHI:	WORD	0
+SECBUF:	RES	512			; 512-byte sector cache
+
+DRVTAB:	RES	16*DRVSZ		; per-drive FAT metadata
+OFTAB:	RES	MAXOF*OFSZ		; open file table
+CWDTAB:	RES	MAXND*CWDSZ		; per-(node, drive) CWD clusters
+OFRR:	WORD	0			; round-robin eviction index
+
+; Working state (protected by FATSEM)
+WPCB:	WORD	0			; saved SI (PCB)
+WDRV:	BYTE	0			; current drive 0..15
+WATTR:	BYTE	0
+WERR:	BYTE	0
+WFCBO:	WORD	0
+WFCBS:	WORD	0
+WDMAO:	WORD	0
+WDMAS:	WORD	0
+WCWD:	WORD	0			; current dir cluster for this call
+WDIRCL:	WORD	0			; found entry's dir cluster
+WDIRIX:	WORD	0			; found entry's index in dir
+WFSTCL:	WORD	0			; found entry's first cluster
+WSIZLO:	WORD	0
+WSIZHI:	WORD	0
+WNAM:	RES	11			; 8.3 uppercase template/name
+WNAM2:	RES	11			; second 8.3 name (rename)
+WOFF:	WORD	0			; byte offset in directory sector
+WLBLO:	WORD	0
+WLBHI:	WORD	0
+WCL:	WORD	0
+WSUB:	WORD	0
+WRECL:	WORD	0			; 128B record number (32-bit)
+WRECH:	WORD	0
+WBYT:	WORD	0			; byte offset inside 512B sector
+WRES:	BYTE	0
+WSAV:	WORD	0			; temp
+WCNT:	WORD	0
+WPATH:	RES	64			; buffer for GETCWD path building
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  T-function 41 registration & handler ("FATDIR  ")
+;    BL=0: CHDIR  (DL=drive 0..15, ES:CX = ASCIIZ path) -> AL=0 ok, 0xFF err
+;    BL=1: GETCWD (DL=drive 0..15, ES:CX = 64B buffer) -> AL=0 ok, 0xFF err
+;------------------------------------------------------------------------------
+USRINA::
+	MOV	AL,=8
+	MOV	BX,&MODNAM
+	RET
+
+USRFCA::
+	PUSH	SI
+	PUSH	DI
+	PUSH	DS
+	PUSH	ES
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	MOV	WPCB,SI
+	MOV	AL,BL
+	CMP	AL,=7
+	JA	__BAD
+	MOV	AL,DL
+	AND	AL,=0x0F
+	CALL	LOCKF
+	CALL	PRBDRV
+	JNZ	__ERR
+	POP	DX
+	POP	CX
+	POP	BX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	CMP	BL,=0
+	JNZ	__B1
+	CALL	DOCHDR
+	JMP	__DN
+__B1:	CMP	BL,=1
+	JNZ	__B2
+	CALL	DOGTWD
+	JMP	__DN
+__B2:	CMP	BL,=2
+	JNZ	__B3
+	XOR	AL,AL
+	JMPS	__DN
+__B3:	CMP	BL,=3
+	JNZ	__B4
+	CALL	DOMKD
+	JMPS	__DN
+__B4:	CMP	BL,=4
+	JNZ	__B5
+	CALL	DORMD
+	JMPS	__DN
+__B5:	CMP	BL,=5
+	JNZ	__B6
+	CALL	DOFIND
+	JMPS	__DN
+__B6:	CMP	BL,=6
+	JNZ	__B7
+	CALL	DOATTR
+	JMPS	__DN
+__B7:	CALL	DOMVRN
+__DN:	CALL	UNLKF
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	ES
+	POP	DS
+	POP	DI
+	POP	SI
+	RET
+__ERR:	CALL	UNLKF
+__BAD:	MOV	AL,=0xFF
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	ES
+	POP	DS
+	POP	DI
+	POP	SI
+	RET
+
+;------------------------------------------------------------------------------
+;  FILMGR hook entry points
+;    Return AL=0 if handled (result stored in 0x4F[SI] etc.), AL=1 if not FAT.
+;------------------------------------------------------------------------------
+FATOPN::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	__NF
+	CALL	DOOPN
+	JMPS	__OK
+__NF:	POP	SI
+	MOV	AL,=1
+	RET
+__OK:	MOV	BX,WPCB
+	MOV	0x4F[BX],AL
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+
+FATMAK::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	__NF
+	CALL	DOMAK
+	JMPS	__OK
+__NF:	POP	SI
+	MOV	AL,=1
+	RET
+__OK:	MOV	BX,WPCB
+	MOV	0x4F[BX],AL
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+
+FATCLS::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	__NF
+	CALL	DOCLS
+	JMPS	__OK
+__NF:	POP	SI
+	MOV	AL,=1
+	RET
+__OK:	MOV	BX,WPCB
+	MOV	0x4F[BX],AL
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+
+FATSFF::
+	PUSH	SI
+	CALL	CHKSFF
+	JNZ	__NF
+	MOV	BX,WPCB
+	MOV	AX,0x55[BX]
+	MOV	0x7A[BX],AX
+	MOV	WORD 0x7C[BX],=0
+	CALL	DOSRCH
+	JMPS	__OK
+__NF:	POP	SI
+	MOV	AL,=1
+	RET
+__OK:	MOV	BX,WPCB
+	MOV	0x4F[BX],AL
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+
+FATSNF::
+	PUSH	SI
+	CALL	LOCKF
+	MOV	WPCB,SI
+	MOV	BX,0x7A[SI]
+	MOV	ES,0x5D[SI]
+	CALL	CHKFBX
+	JNZ	__NF
+	MOV	BX,WPCB
+	MOV	AX,0x7A[BX]
+	MOV	0x55[BX],AX
+	MOV	WFCBO,AX
+	CALL	DOSRCH
+	MOV	BX,WPCB
+	MOV	0x4F[BX],AL
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+__NF:	CALL	UNLKF
+	POP	SI
+	MOV	AL,=1
+	RET
+
+FATDEL::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	__NF
+	CALL	DODEL
+	JMPS	__OK
+__NF:	POP	SI
+	MOV	AL,=1
+	RET
+__OK:	MOV	BX,WPCB
+	MOV	0x4F[BX],AL
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+
+FATREN::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	__NF
+	CALL	DOREN
+	JMPS	__OK
+__NF:	POP	SI
+	MOV	AL,=1
+	RET
+__OK:	MOV	BX,WPCB
+	MOV	0x4F[BX],AL
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+
+FATSFA::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	__NF
+	CALL	DOSFA
+	JMPS	__OK
+__NF:	POP	SI
+	MOV	AL,=1
+	RET
+__OK:	MOV	BX,WPCB
+	MOV	0x4F[BX],AL
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+
+FATRSF::
+	MOV	AL,=0
+	JMPS	FATMUL
+FATWSF::
+	MOV	AL,=1
+	JMPS	FATMUL
+FATRRF::
+	MOV	AL,=2
+	JMPS	FATMUL
+FATWRF::
+	MOV	AL,=3
+FATMUL:	PUSH	SI
+	PUSH	AX
+	CALL	CHKFCB
+	POP	AX
+	JZ	__GO
+	POP	SI
+	MOV	AL,=1
+	RET
+__GO:	MOV	WRES,AL
+	MOV	BX,WPCB
+	PUSH	0x6A[BX]		; save DMA offset
+	TEST	AL,=2
+	JZ	__NS
+	MOV	ES,WFCBS
+	MOV	DI,WFCBO
+	ES PUSH	WORD 33[DI]		; save R0..R1
+	ES MOV	DL,35[DI]		; save R2
+	PUSH	DX
+__NS:	MOV	CL,0x8B[BX]		; multi-sector count - 1
+	XOR	CH,CH
+	INC	CX
+__LP:	PUSH	CX
+	MOV	AL,WRES
+	PUSH	AX
+	CALL	DORW
+	POP	DX			; DL = saved WRES
+	MOV	WRES,DL
+	POP	CX
+	TEST	AL,AL
+	JNZ	__DN
+	MOV	BX,WPCB
+	ADD	WORD 0x6A[BX],=128
+	TEST	DL,=2
+	JZ	__NX
+	MOV	ES,WFCBS
+	MOV	DI,WFCBO
+	ES ADD	BYTE 33[DI],=1
+	ES ADC	BYTE 34[DI],=0
+	ES ADC	BYTE 35[DI],=0
+__NX:	LOOP	__LP
+__DN:	TEST	WRES,=2
+	JZ	__RS
+	MOV	ES,WFCBS
+	MOV	DI,WFCBO
+	POP	DX
+	ES MOV	35[DI],DL
+	ES POP	WORD 33[DI]
+__RS:	MOV	BX,WPCB
+	POP	0x6A[BX]
+	MOV	0x4F[BX],AL
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+
+FATCFS::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	__NF
+	CALL	DOCFS
+	JMPS	__OK
+__NF:	POP	SI
+	MOV	AL,=1
+	RET
+__OK:	MOV	BX,WPCB
+	MOV	0x4F[BX],AL
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+
+FATRAV::
+	PUSH	SI
+	CALL	LOCKF
+	MOV	WPCB,SI
+	MOV	AL,0x55[SI]
+	AND	AL,=0x0F
+	CALL	PRBDRV
+	JZ	__GO
+	CALL	UNLKF
+	POP	SI
+	MOV	AL,=1
+	RET
+__GO:	CALL	DORAV
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+
+FATRDM::
+	PUSH	SI
+	CALL	LOCKF
+	MOV	WPCB,SI
+	MOV	AL,0x55[SI]
+	AND	AL,=0x0F
+	CALL	INVDRV
+	CALL	UNLKF
+	POP	SI
+	MOV	AL,=1			; always let FILMGR run too
+	RET
+
+;------------------------------------------------------------------------------
+;  TPCSUP hook entry points (T-functions 44-49)
+;------------------------------------------------------------------------------
+FATTOF::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	NF44
+	CALL	DOOPN
+	TEST	AL,AL
+	JNZ	DN44
+	MOV	BX,WPCB
+	CMP	BYTE 0x51[BX],=0xFF
+	JNZ	DN44
+	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	MOV	AX,WSIZLO
+	ES MOV	32[BX],AX
+	MOV	AX,WSIZHI
+	ES MOV	34[BX],AX
+	XOR	AL,AL
+DN44:	MOV	BX,WPCB
+	MOV	0x4F[BX],AL
+	CALL	UNLKF
+	POP	SI
+	XOR	AL,AL
+	RET
+NF44:	POP	SI
+	MOV	AL,=1
+	RET
+
+FATTMF::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	NF44
+	CALL	DOMAK
+	JMPS	DN44
+
+FATTLR::
+FATTFR::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	NF44
+	XOR	AL,AL
+	JMPS	DN44
+
+FATSFL::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	NF44
+	CALL	FINDOF
+	JNC	__SF1
+	CALL	REOPENF
+	JC	__SFE
+__SF1:	MOV	BX,WPCB
+	MOV	AX,0x6A[BX]
+	MOV	ES,0x6C[BX]
+	MOV	BX,AX
+	ES MOV	AX,[BX]
+	ES MOV	DX,2[BX]
+	MOV	18[DI],AX
+	MOV	20[DI],DX
+	MOV	BYTE 3[DI],=1
+	TEST	AX,AX
+	JNZ	__SFOK
+	TEST	DX,DX
+	JNZ	__SFOK
+	MOV	AX,12[DI]
+	TEST	AX,AX
+	JZ	__SFOK
+	PUSH	DI
+	CALL	FREECH
+	POP	DI
+	MOV	WORD 12[DI],=0
+	MOV	WORD 14[DI],=0
+	MOV	WORD 16[DI],=0
+__SFOK:	XOR	AL,AL
+	JMP	DN44
+__SFE:	MOV	AL,=0xFF
+	JMP	DN44
+
+FATRFL::
+	PUSH	SI
+	CALL	CHKFCB
+	JNZ	NF44
+	CALL	FINDOF
+	JNC	__RF1
+	CALL	REOPENF
+	JC	__SFE2
+__RF1:	MOV	BX,WPCB
+	MOV	AX,0x6A[BX]
+	MOV	ES,0x6C[BX]
+	MOV	BX,AX
+	MOV	AX,18[DI]
+	MOV	DX,20[DI]
+	ES MOV	[BX],AX
+	ES MOV	2[BX],DX
+	XOR	AL,AL
+	JMP	DN44
+__SFE2:	MOV	AL,=0xFF
+	JMP	DN44
+
+;------------------------------------------------------------------------------
+;  Lock / Unlock & Drive Check Helpers
+;------------------------------------------------------------------------------
+LOCKF:	PUSH	AX
+	PUSH	BX
+	PUSH	SI
+	MOV	BX,&FATSEM
+	CALL	WAIT#
+	POP	SI
+	POP	BX
+	POP	AX
+	RET
+
+UNLKF:	PUSH	AX
+	PUSH	BX
+	PUSH	SI
+	CALL	CFLUSH
+	MOV	BX,&FATSEM
+	CALL	SIGNAL#
+	POP	SI
+	POP	BX
+	POP	AX
+	RET
+
+;  CHKSFF / CHKFCB - acquire FATSEM, check drive; if FAT, keep lock & ZF=1!
+;  If NOT FAT, release FATSEM & ZF=0.
+CHKSFF:	CALL	LOCKF
+	MOV	WPCB,SI
+	MOV	BX,0x55[SI]
+	MOV	ES,0x5D[SI]
+	MOV	WFCBO,BX
+	MOV	AX,ES
+	MOV	WFCBS,AX
+	ES MOV	AL,[BX]
+	AND	AL,=0x7F
+	CMP	AL,='?'
+	JNZ	__D1
+	MOV	AL,0x64[SI]
+	JMPS	CHKDAL
+__D1:	TEST	AL,AL
+	JNZ	__D2
+	MOV	AL,0x64[SI]
+	JMPS	CHKDAL
+__D2:	DEC	AL
+	JMPS	CHKDAL
+
+CHKFCB:	CALL	LOCKF
+	MOV	WPCB,SI
+	MOV	BX,0x55[SI]
+	MOV	ES,0x5D[SI]
+CHKFBX:	MOV	WFCBO,BX
+	MOV	AX,ES
+	MOV	WFCBS,AX
+	ES MOV	AL,[BX]
+	AND	AL,=0x7F
+	TEST	AL,AL
+	JNZ	__D1
+	MOV	AL,0x64[SI]
+	JMPS	CHKDAL
+__D1:	DEC	AL
+CHKDAL:	AND	AL,=0x0F
+	CALL	PRBDRV
+	JZ	__FAT
+	CALL	UNLKF
+	MOV	AL,=1
+	OR	AL,AL
+	RET
+__FAT:	XOR	AL,AL
+	RET
+
+;  INVDRV - invalidate cached state for drive AL
+INVDRV:	PUSH	AX
+	CMP	AL,CDRV
+	JNZ	__S
+	MOV	CDRV,=0xFF
+	MOV	CDIRTY,=0
+__S:	CALL	DRVPTR
+	MOV	BYTE [BX],=0
+	POP	AX
+	RET
+
+;  DRVPTR - BX = &DRVTAB[AL * DRVSZ]
+DRVPTR:	PUSH	AX
+	XOR	AH,AH
+	MOV	BX,=DRVSZ
+	MUL	BX
+	ADD	AX,&DRVTAB
+	MOV	BX,AX
+	POP	AX
+	RET
+
+;  PRBDRV - probe drive AL; ZF=1 if local FAT12/FAT16 (WDRV=AL, WCWD loaded)
+PRBDRV:	MOV	WDRV,AL
+	CALL	DRVPTR
+	MOV	AL,[BX]
+	CMP	AL,=1
+	JNZ	__P1
+	JMP	__YES
+__P1:	CMP	AL,=2
+	JNZ	__P2
+	JMP	__NO
+__P2:	; Check DSKAST[WDRV]
+	MOV	AL,WDRV
+	XOR	AH,AH
+	MOV	DI,AX
+	ADD	AX,DI
+	ADD	AX,DI
+	ADD	AX,&DSKAST#
+	MOV	SI,AX
+	TEST	BYTE [SI],=0x80
+	JNZ	__NOT0
+	MOV	AL,[SI]			; unit
+	MOV	4[BX],AL
+	MOV	AX,1[SI]		; driver addr
+	MOV	6[BX],AX
+	PUSH	BX
+	MOV	BX,AX
+	CALL	TSTUND#
+	POP	BX
+	JZ	__NOT0
+	; Check ready (opcode 3)
+	MOV	BYTE PDR,=3
+	MOV	AL,4[BX]
+	MOV	BYTE PDR+1,AL
+	PUSH	BX
+	MOV	SI,&PDR
+	CALLI	6[BX]
+	POP	BX
+	TEST	AL,AL
+	JZ	__NOT0
+	; Select DST (opcode 2) to get SECTRK
+	MOV	BYTE PDR,=2
+	MOV	AL,4[BX]
+	MOV	BYTE PDR+1,AL
+	PUSH	BX
+	MOV	SI,&PDR
+	CALLI	6[BX]
+	POP	BX
+	TEST	AL,AL
+	JZ	__NOT0
+	MOV	SI,WORD PDR+14
+	MOV	AX,5[SI]		; DST+5 = SECTRK
+	TEST	AX,AX
+	JZ	__NOT0
+	JMPS	__OK0
+__NOT0:	JMP	__NOT
+__OK0:	MOV	8[BX],AX
+	; Read LBA 0 (BPB) directly via driver
+	MOV	WORD PDR,=0		; op=0, unit below
+	MOV	AL,4[BX]
+	MOV	BYTE PDR+1,AL
+	MOV	WORD PDR+2,=0
+	MOV	WORD PDR+4,=0
+	MOV	WORD PDR+6,=1
+	MOV	WORD PDR+10,&SECBUF
+	MOV	WORD PDR+12,DS
+	PUSH	BX
+	MOV	SI,&PDR
+	CALLI	6[BX]
+	POP	BX
+	TEST	AL,AL
+	JNZ	__NOT1
+	MOV	CDRV,=0xFF
+	MOV	CDIRTY,=0
+	; Validate BPB in SECBUF
+	CMP	WORD SECBUF+11,=512	; bytes/sec
+	JNZ	__NOT1
+	MOV	AL,SECBUF+13		; sec/clus (power of 2)
+	TEST	AL,AL
+	JZ	__NOT1
+	MOV	AH,AL
+	DEC	AH
+	TEST	AL,AH
+	JNZ	__NOT1
+	MOV	2[BX],AL
+	MOV	AX,SECBUF+14		; rsvd_sec
+	TEST	AX,AX
+	JZ	__NOT1
+	MOV	10[BX],AX		; fatst
+	MOV	AL,SECBUF+16		; nfats
+	TEST	AL,AL
+	JZ	__NOT1
+	MOV	3[BX],AL
+	MOV	AX,SECBUF+17		; root_ents
+	TEST	AX,AX
+	JZ	__NOT1
+	TEST	AX,=15
+	JNZ	__NOT1
+	MOV	22[BX],AX
+	MOV	CL,=4
+	SHR	AX,CL
+	MOV	16[BX],AX		; rootsz (sectors)
+	MOV	AX,SECBUF+22		; fat_sz16
+	TEST	AX,AX
+	JZ	__NOT1
+	JMPS	__OK1
+__NOT1:	JMP	__NOT
+__OK1:	MOV	12[BX],AX		; fatsz
+	; rootst = fatst + nfats * fatsz
+	XOR	CH,CH
+	MOV	CL,3[BX]
+	MUL	CX
+	TEST	DX,DX
+	JNZ	__NOT
+	ADD	AX,10[BX]
+	JC	__NOT
+	MOV	14[BX],AX		; rootst
+	ADD	AX,16[BX]		; datst = rootst + rootsz
+	JC	__NOT
+	MOV	18[BX],AX
+	; Total sectors (16-bit or 32-bit)
+	MOV	AX,SECBUF+19
+	XOR	DX,DX
+	TEST	AX,AX
+	JNZ	__TS
+	MOV	AX,SECBUF+32
+	MOV	DX,SECBUF+34
+__TS:	SUB	AX,18[BX]		; data_sec = tot_sec - datst
+	SBB	DX,=0
+	JC	__NOT
+	; clusters = data_sec / spc
+	XOR	CH,CH
+	MOV	CL,2[BX]
+	MOV	SI,AX			; divide DX:AX by CX
+	MOV	AX,DX
+	XOR	DX,DX
+	DIV	CX
+	TEST	AX,AX
+	JNZ	__NOT			; > 65535 clusters -> not FAT12/16
+	MOV	AX,SI
+	DIV	CX
+	CMP	AX,=2
+	JB	__NOT
+	CMP	AX,=65525
+	JAE	__NOT
+	INC	AX			; maxcl = clusters + 1
+	MOV	20[BX],AX
+	MOV	BYTE 1[BX],=0		; FAT12
+	CMP	AX,=4086
+	JB	__F12
+	MOV	BYTE 1[BX],=1		; FAT16
+__F12:	MOV	BYTE [BX],=1
+__YES:	CALL	GETCWD
+	MOV	WCWD,AX
+	XOR	AL,AL
+	RET
+__NOT:	MOV	BYTE [BX],=2
+__NO:	MOV	AL,=1
+	OR	AL,AL
+	RET
+
+;------------------------------------------------------------------------------
+;  Sector Cache: GETSEC (WDRV, DX:AX=LBA) -> SECBUF; CFLUSH writes dirty
+;------------------------------------------------------------------------------
+GETSEC:	CMP	AX,CLBALO
+	JNZ	__MISS
+	CMP	DX,CLBAHI
+	JNZ	__MISS
+	MOV	BL,WDRV
+	CMP	BL,CDRV
+	JNZ	__MISS
+	CLC
+	RET
+__MISS:	PUSH	AX
+	PUSH	DX
+	CALL	CFLUSH
+	JC	__ERR
+	POP	DX
+	POP	AX
+	MOV	CLBALO,AX
+	MOV	CLBAHI,DX
+	MOV	BL,WDRV
+	MOV	CDRV,BL
+	MOV	AL,=0
+	CALL	SECIO
+	JNC	__OK
+	MOV	CDRV,=0xFF
+	STC
+__OK:	RET
+__ERR:	ADD	SP,=4
+	STC
+	RET
+
+CFLUSH:	CMP	CDIRTY,=0
+	JZ	__OK
+	CMP	CDRV,=0xFF
+	JZ	__OK
+	PUSH	WORD WDRV
+	MOV	AL,CDRV
+	MOV	WDRV,AL
+	MOV	AL,=1
+	CALL	SECIO
+	POP	WORD WDRV
+	JC	__ERR
+	MOV	CDIRTY,=0
+__OK:	CLC
+	RET
+__ERR:	STC
+	RET
+
+;  SECIO - AL=0 read / 1 write CLBAHI:CLBALO on WDRV <-> SECBUF; CF on error
+SECIO:	PUSH	AX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	POP	AX
+	MOV	PDR,AL
+	MOV	AL,4[BX]
+	MOV	PDR+1,AL
+	MOV	AX,CLBALO
+	MOV	DX,CLBAHI
+	MOV	CX,8[BX]		; SECTRK
+	DIV	CX			; AX=track, DX=sector
+	MOV	PDR+2,AX
+	MOV	PDR+4,DX
+	MOV	WORD PDR+6,=1
+	MOV	WORD PDR+10,&SECBUF
+	MOV	WORD PDR+12,DS
+	MOV	SI,&PDR
+	CALLI	6[BX]
+	TEST	AL,AL
+	JNZ	__ERR
+	CLC
+	RET
+__ERR:	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  FAT12 / FAT16 Helpers (clus in AX)
+;------------------------------------------------------------------------------
+CLUS2L:	SUB	AX,=2			; DX:AX = datst + (AX-2)*spc
+	PUSH	AX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	XOR	CH,CH
+	MOV	CL,2[BX]
+	MOV	SI,18[BX]
+	POP	AX
+	MUL	CX
+	ADD	AX,SI
+	ADC	DX,=0
+	RET
+
+GETFAT:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	MOV	WSAV,AX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	AL,1[BX]
+	MOV	SI,10[BX]		; fatst
+	TEST	AL,AL
+	JZ	__F12
+	; FAT16: offset = clus * 2
+	MOV	AX,WSAV
+	XOR	DX,DX
+	SHL	AX,=1
+	RCL	DX,=1
+	MOV	CX,AX
+	AND	CX,=511
+	MOV	WBYT,CX
+	MOV	CL,=9
+	SHR	AX,CL
+	TEST	DX,DX
+	JZ	__S1
+	OR	AX,=0x0080
+__S1:	ADD	AX,SI
+	XOR	DX,DX
+	CALL	GETSEC
+	JC	__ERR
+	MOV	BX,WBYT
+	MOV	AX,SECBUF[BX]
+	CMP	AX,=0xFFF8
+	JB	__OK
+	MOV	AX,=0xFFFF
+	JMPS	__OK
+__F12:	; FAT12: offset = clus + (clus >> 1)
+	MOV	AX,WSAV
+	MOV	CX,AX
+	SHR	CX,=1
+	ADD	AX,CX
+	MOV	CX,AX
+	AND	CX,=511
+	MOV	WBYT,CX
+	MOV	CL,=9
+	SHR	AX,CL
+	ADD	AX,SI
+	XOR	DX,DX
+	PUSH	AX
+	CALL	GETSEC
+	JC	__E2
+	MOV	BX,WBYT
+	MOV	AL,SECBUF[BX]
+	CMP	BX,=511
+	JNZ	__B2
+	POP	BX
+	INC	BX
+	PUSH	AX
+	MOV	AX,BX
+	XOR	DX,DX
+	CALL	GETSEC
+	JC	__E2
+	POP	AX
+	MOV	AH,SECBUF
+	JMPS	__M12
+__B2:	POP	DX
+	MOV	AH,SECBUF+1[BX]
+__M12:	TEST	WORD WSAV,=1
+	JZ	__EV
+	MOV	CL,=4
+	SHR	AX,CL
+	JMPS	__C12
+__EV:	AND	AX,=0x0FFF
+__C12:	CMP	AX,=0x0FF8
+	JB	__OK
+	MOV	AX,=0xFFFF
+__OK:	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	CLC
+	RET
+__E2:	POP	AX
+__ERR:	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	MOV	AX,=0xFFFF
+	STC
+	RET
+
+;  SETFAT - set FAT entry AX to DX (writes all FAT copies)
+SETFAT:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	SI
+	PUSH	DI
+	MOV	WSAV,AX
+	MOV	WCNT,DX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	AL,3[BX]
+	MOV	WRES,AL			; nfats
+	MOV	DI,=0			; fat copy index 0..nfats-1
+__FL:	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	AX,DI
+	MUL	WORD 12[BX]		; fat_idx * fatsz
+	ADD	AX,10[BX]
+	MOV	SI,AX			; SI = fat copy start
+	MOV	AL,1[BX]
+	TEST	AL,AL
+	JZ	__F12
+	; FAT16
+	MOV	AX,WSAV
+	XOR	DX,DX
+	SHL	AX,=1
+	RCL	DX,=1
+	MOV	CX,AX
+	AND	CX,=511
+	MOV	WBYT,CX
+	MOV	CL,=9
+	SHR	AX,CL
+	TEST	DX,DX
+	JZ	__S1
+	OR	AX,=0x0080
+__S1:	ADD	AX,SI
+	XOR	DX,DX
+	CALL	GETSEC
+	JC	__E1
+	MOV	BX,WBYT
+	MOV	AX,WCNT
+	MOV	SECBUF[BX],AX
+	MOV	CDIRTY,=1
+	JMP	__NX
+__E1:	JMP	__ERR
+__F12:	; FAT12
+	MOV	AX,WSAV
+	MOV	CX,AX
+	SHR	CX,=1
+	ADD	AX,CX
+	MOV	CX,AX
+	AND	CX,=511
+	MOV	WBYT,CX
+	MOV	CL,=9
+	SHR	AX,CL
+	ADD	AX,SI
+	XOR	DX,DX
+	MOV	WLBLO,AX
+	CALL	GETSEC
+	JC	__E1
+	MOV	BX,WBYT
+	MOV	AX,WCNT
+	AND	AX,=0x0FFF
+	TEST	WORD WSAV,=1
+	JZ	__EV
+	MOV	CL,=4
+	SHL	AX,CL
+	AND	BYTE SECBUF[BX],=0x0F
+	OR	SECBUF[BX],AL
+	MOV	CDIRTY,=1
+	CMP	BX,=511
+	JNZ	__EVH
+	MOV	AL,AH
+	PUSH	AX
+	MOV	AX,WLBLO
+	INC	AX
+	XOR	DX,DX
+	CALL	GETSEC
+	POP	AX
+	JC	__ERR
+	AND	BYTE SECBUF,=0xF0
+	OR	SECBUF,AL
+	MOV	CDIRTY,=1
+	JMPS	__NX
+__EVH:	AND	BYTE SECBUF+1[BX],=0xF0
+	OR	SECBUF+1[BX],AH
+	MOV	CDIRTY,=1
+	JMPS	__NX
+__EV:	MOV	SECBUF[BX],AL
+	MOV	CDIRTY,=1
+	CMP	BX,=511
+	JNZ	__EBH
+	MOV	AL,AH
+	PUSH	AX
+	MOV	AX,WLBLO
+	INC	AX
+	XOR	DX,DX
+	CALL	GETSEC
+	POP	AX
+	JC	__ERR
+	AND	BYTE SECBUF,=0xF0
+	OR	SECBUF,AL
+	MOV	CDIRTY,=1
+	JMPS	__NX
+__EBH:	AND	BYTE SECBUF+1[BX],=0xF0
+	OR	SECBUF+1[BX],AH
+	MOV	CDIRTY,=1
+__NX:	INC	DI
+	MOV	AX,DI
+	CMP	AL,WRES
+	JAE	__OK
+	JMP	__FL
+__OK:	POP	DI
+	POP	SI
+	POP	CX
+	POP	BX
+	POP	AX
+	CLC
+	RET
+__ERR:	POP	DI
+	POP	SI
+	POP	CX
+	POP	BX
+	POP	AX
+	STC
+	RET
+
+;  ALLOCL - allocate a free cluster -> AX (0 if full)
+ALLOCL:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	CX,20[BX]		; maxcl
+	MOV	AX,=2
+__LP:	CMP	AX,CX
+	JA	__FULL
+	PUSH	AX
+	CALL	GETFAT
+	TEST	AX,AX
+	POP	AX
+	JZ	__GOT
+	INC	AX
+	JMPS	__LP
+__GOT:	MOV	DX,=0xFFFF
+	CALL	SETFAT
+	JC	__FULL
+	POP	DX
+	POP	CX
+	POP	BX
+	RET
+__FULL:	XOR	AX,AX
+	POP	DX
+	POP	CX
+	POP	BX
+	RET
+
+;  FREECH - free cluster chain starting at AX
+FREECH:	TEST	AX,AX
+	JZ	__X
+	CMP	AX,=0xFFF8
+	JAE	__X
+__L:	PUSH	AX
+	CALL	GETFAT
+	MOV	BX,AX
+	POP	AX
+	MOV	DX,=0
+	PUSH	BX
+	CALL	SETFAT
+	POP	AX
+	TEST	AX,AX
+	JZ	__X
+	CMP	AX,=0xFFF8
+	JB	__L
+__X:	RET
+
+;  ZEROCL - zero all sectors of cluster AX
+ZEROCL:	CALL	CLUS2L
+	MOV	WLBLO,AX
+	MOV	WLBHI,DX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	XOR	CH,CH
+	MOV	CL,2[BX]
+__L:	PUSH	CX
+	MOV	AX,WLBLO
+	MOV	DX,WLBHI
+	CALL	GETSEC
+	JC	__E
+	PUSH	DS
+	POP	ES
+	MOV	DI,&SECBUF
+	XOR	AX,AX
+	MOV	CX,=256
+	CLD
+	REP	STOS	WORD
+	MOV	CDIRTY,=1
+	ADD	WLBLO,=1
+	ADC	WLBHI,=0
+	POP	CX
+	LOOP	__L
+	CLC
+	RET
+__E:	POP	CX
+	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  Per-(node, drive) CWD Table
+;------------------------------------------------------------------------------
+GETNOD:	MOV	BX,WPCB
+	MOV	BX,0x95[BX]
+	TEST	BX,BX
+	JZ	__BSP
+	MOV	AX,4[BX]		; NETSVC client node ID
+	RET
+__BSP:	MOV	AX,=0xFFFF
+	RET
+
+GETCWD:	CALL	GETNOD
+	MOV	SI,&CWDTAB
+	MOV	CX,=MAXND
+__L:	CMP	[SI],AX
+	JZ	__F
+	ADD	SI,=CWDSZ
+	LOOP	__L
+	XOR	AX,AX
+	RET
+__F:	MOV	BL,WDRV
+	XOR	BH,BH
+	SHL	BX,=1
+	MOV	AX,2[SI+BX]
+	RET
+
+SETCWD:	PUSH	AX
+	CALL	GETNOD
+	MOV	SI,&CWDTAB
+	MOV	CX,=MAXND
+	MOV	DI,=0
+__L:	CMP	[SI],AX
+	JZ	__F
+	CMP	WORD [SI],=0
+	JNZ	__N
+	TEST	DI,DI
+	JNZ	__N
+	MOV	DI,SI
+__N:	ADD	SI,=CWDSZ
+	LOOP	__L
+	TEST	DI,DI
+	JNZ	__NEW
+	MOV	DI,&CWDTAB		; overwrite slot 0 if full (never BSP)
+	ADD	DI,=CWDSZ
+__NEW:	MOV	SI,DI
+	MOV	[SI],AX
+	PUSH	DS
+	POP	ES
+	ADD	DI,=2
+	MOV	CX,=16
+	XOR	AX,AX
+	CLD
+	REP	STOS	WORD
+__F:	MOV	BL,WDRV
+	XOR	BH,BH
+	SHL	BX,=1
+	POP	AX
+	MOV	2[SI+BX],AX
+	RET
+
+;------------------------------------------------------------------------------
+;  Directory Entry Locator: DIRAT (WCWD, CX=index) -> SECBUF[WOFF]
+;    CF if past end of dir; ZF=1 if free/end (0x00)
+;------------------------------------------------------------------------------
+DIRAT:	MOV	AX,WCWD
+	TEST	AX,AX
+	JNZ	__SUB
+	; Root directory
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	AX,CX
+	CMP	AX,22[BX]
+	JAE	__END
+	MOV	DX,AX
+	AND	DX,=15
+	MOV	CL,=5
+	SHL	DX,CL
+	MOV	WOFF,DX
+	MOV	CL,=4
+	SHR	AX,CL
+	ADD	AX,14[BX]
+	XOR	DX,DX
+	CALL	GETSEC
+	RET
+__SUB:	; Subdirectory cluster chain
+	PUSH	CX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	CL,2[BX]
+	XOR	CH,CH
+	MOV	AX,CX
+	MOV	CL,=4
+	SHL	AX,CL			; entries per cluster
+	MOV	DI,AX
+	POP	AX			; index
+	XOR	DX,DX
+	DIV	DI			; AX=clus_idx, DX=entry_in_clus
+	PUSH	DX
+	MOV	CX,AX
+	MOV	AX,WCWD
+__WL:	JCXZ	__WC
+	CALL	GETFAT
+	CMP	AX,=2
+	JB	__E2
+	CMP	AX,=0xFFF8
+	JAE	__E2
+	DEC	CX
+	JMPS	__WL
+__WC:	CALL	CLUS2L
+	POP	CX			; entry_in_clus
+	PUSH	AX
+	PUSH	DX
+	MOV	AX,CX
+	AND	AX,=15
+	MOV	CL,=5
+	SHL	AX,CL
+	MOV	WOFF,AX
+	MOV	AX,CX
+	MOV	CL,=4
+	SHR	AX,CL
+	POP	DX
+	POP	BX
+	ADD	AX,BX
+	ADC	DX,=0
+	CALL	GETSEC
+	RET
+__E2:	POP	DX
+__END:	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  Name Helpers: FCB -> WNAM (11 bytes, stripped attributes, uppercase)
+;------------------------------------------------------------------------------
+CPYNAM:	PUSH	ES
+	MOV	ES,WFCBS
+	MOV	SI,WFCBO
+	INC	SI
+	MOV	DI,&WNAM
+	MOV	CX,=11
+__L:	ES MOV	AL,[SI]
+	AND	AL,=0x7F
+	CMP	AL,='a'
+	JB	__U
+	CMP	AL,='z'
+	JA	__U
+	SUB	AL,=0x20
+__U:	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__L
+	POP	ES
+	RET
+
+ISWILD:	MOV	SI,&WNAM
+	MOV	CX,=11
+__L:	CMP	BYTE [SI],='?'
+	JZ	__Y
+	INC	SI
+	LOOP	__L
+	MOV	AL,=1
+	OR	AL,AL
+	RET
+__Y:	XOR	AL,AL
+	RET
+
+;  MATCHN - compare SECBUF[WOFF] against WNAM (wildcards allowed); ZF=1 match
+MATCHN:	PUSH	BX
+	PUSH	CX
+	MOV	BX,WOFF
+	MOV	SI,&WNAM
+	MOV	CX,=11
+__L:	MOV	AL,[SI]
+	CMP	AL,='?'
+	JZ	__OK
+	CMP	AL,SECBUF[BX]
+	JNZ	__NO
+__OK:	INC	SI
+	INC	BX
+	LOOP	__L
+	POP	CX
+	POP	BX
+	XOR	AL,AL
+	RET
+__NO:	POP	CX
+	POP	BX
+	MOV	AL,=1
+	OR	AL,AL
+	RET
+
+;  FINDNM - find WNAM in WCWD starting at CX; skips vol labels; AL=1 match subdirs
+;  Returns CF if not found, else WDIRCL, WDIRIX, WFSTCL, WSIZLO/HI, WATTR, WOFF
+FINDNM:	MOV	WRES,AL
+__L:	PUSH	CX
+	CALL	DIRAT
+	POP	CX
+	JC	__NO
+	MOV	BX,WOFF
+	MOV	AL,SECBUF[BX]
+	TEST	AL,AL
+	JZ	__NO			; 0x00 = end of dir
+	CMP	AL,=0xE5
+	JZ	__NX
+	MOV	AL,SECBUF+11[BX]
+	TEST	AL,=0x08		; volume label / LFN
+	JNZ	__NX
+	CMP	WRES,=0
+	JNZ	__CK
+	TEST	AL,=0x10		; skip subdirs for normal file ops
+	JNZ	__NX
+__CK:	CALL	MATCHN
+	JNZ	__NX
+	MOV	AX,WCWD
+	MOV	WDIRCL,AX
+	MOV	WDIRIX,CX
+	MOV	AL,SECBUF+11[BX]
+	MOV	WATTR,AL
+	MOV	AX,SECBUF+26[BX]
+	MOV	WFSTCL,AX
+	MOV	AX,SECBUF+28[BX]
+	MOV	WSIZLO,AX
+	MOV	AX,SECBUF+30[BX]
+	MOV	WSIZHI,AX
+	CLC
+	RET
+__NX:	INC	CX
+	JMPS	__L
+__NO:	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  DOSRCH - SFFFCN / SNFFCN implementation
+;------------------------------------------------------------------------------
+DOSRCH:	MOV	BX,WPCB
+	MOV	ES,WFCBS
+	MOV	DI,WFCBO
+	ES MOV	AL,[DI]
+	AND	AL,=0x7F
+	CMP	AL,='?'
+	JZ	__UOK
+	CMP	BYTE 0x6E[BX],=0
+	JNZ	__NN1
+__UOK:	CALL	CPYNAM
+	MOV	BX,WPCB
+	MOV	CX,0x7C[BX]
+__L:	PUSH	CX
+	CALL	DIRAT
+	POP	CX
+	JC	__NN1
+	MOV	BX,WOFF
+	MOV	AL,SECBUF[BX]
+	TEST	AL,AL
+	JZ	__NN1
+	CMP	AL,=0xE5
+	JZ	__NX
+	MOV	AL,SECBUF+11[BX]
+	TEST	AL,=0x08
+	JNZ	__NX
+	CALL	MATCHN
+	JZ	__FND
+__NX:	INC	CX
+	JMPS	__L
+__NN1:	JMP	__NONE
+__FND:	INC	CX
+	MOV	BX,WPCB
+	MOV	0x7C[BX],CX
+	; Format 32-byte CP/M dir entry at DMA (0x6A/0x6C[WPCB])
+	MOV	DI,0x6A[BX]
+	MOV	ES,0x6C[BX]
+	MOV	SI,WOFF
+	ES MOV	BYTE [DI],=0		; user 0
+	INC	DI
+	MOV	CX,=11
+__CP:	MOV	AL,SECBUF[SI]
+	ES MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__CP
+	; Map FAT attr -> F1'(R/O), F2'(SYS), F3'(ARC)
+	MOV	SI,WOFF
+	MOV	AL,SECBUF+11[SI]
+	SUB	DI,=3
+	TEST	AL,=0x01
+	JZ	__A2
+	ES OR	BYTE [DI],=0x80
+__A2:	TEST	AL,=0x06
+	JZ	__A3
+	ES OR	BYTE 1[DI],=0x80
+__A3:	TEST	AL,=0x20
+	JZ	__SZ
+	ES OR	BYTE 2[DI],=0x80
+__SZ:	ADD	DI,=3			; DI -> byte 12 (EX)
+	MOV	AX,SECBUF+28[SI]	; file_size
+	MOV	DX,SECBUF+30[SI]
+	CALL	SZ2EXT			; CL=EX, CH=S2, BL=RC
+	ES MOV	[DI],CL
+	ES MOV	BYTE 1[DI],=0
+	ES MOV	2[DI],CH
+	ES MOV	3[DI],BL
+	ADD	DI,=4
+	PUSH	DI
+	XOR	AL,AL
+	MOV	CX,=16
+__ZR:	ES MOV	[DI],AL
+	INC	DI
+	LOOP	__ZR
+	POP	DI
+	; Populate dummy DM entries so DIR.CMD shows file KB
+	MOV	AX,SECBUF+28[SI]
+	MOV	DX,SECBUF+30[SI]
+	MOV	CX,AX
+	OR	CX,DX
+	JZ	__DMOK			; 0-byte file or subdir -> 0K
+	ADD	AX,=127
+	ADC	DX,=0
+	MOV	CL,=7
+	SHR	AX,CL
+	MOV	CL,=9
+	SHL	DX,CL
+	OR	AX,DX			; AX = 128B records
+	PUSH	AX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	CL,2[BX]		; spc
+	MOV	DX,20[BX]		; maxcl
+	DEC	DX			; total_blocks (approx)
+	POP	AX
+	MOV	CH,=3			; shift=3 (1K = 8 recs)
+	CMP	CL,=2
+	JBE	__SH
+	MOV	CH,=4			; 2K
+	CMP	CL,=4
+	JZ	__SH
+	MOV	CH,=5			; 4K
+	CMP	CL,=8
+	JZ	__SH
+	MOV	CH,=6			; 8K
+	CMP	CL,=16
+	JZ	__SH
+	MOV	CH,=7			; 16K
+__SH:	MOV	BX,=1
+	MOV	CL,CH
+	SHL	BX,CL			; BX = recs per block
+	DEC	BX
+	ADD	AX,BX
+	SHR	AX,CL			; AX = blocks
+	TEST	AX,AX
+	JNZ	__BNZ
+	INC	AX
+__BNZ:	CMP	DX,=256
+	JB	__DM8
+	CMP	AX,=8
+	JBE	__D16
+	MOV	AX,=8
+__D16:	MOV	CX,AX
+__L16:	ES MOV	WORD [DI],=1
+	ADD	DI,=2
+	LOOP	__L16
+	JMPS	__DMOK
+__DM8:	CMP	AX,=16
+	JBE	__D8
+	MOV	AX,=16
+__D8:	MOV	CX,AX
+__L8:	ES MOV	BYTE [DI],=1
+	INC	DI
+	LOOP	__L8
+__DMOK:	XOR	AL,AL
+	RET
+__NONE:	MOV	AL,=0xFF
+	RET
+
+;  SZ2EXT - DX:AX byte size -> CL=EX(0..31), CH=S2, BL=RC(0..128)
+SZ2EXT:	ADD	AX,=127
+	ADC	DX,=0
+	MOV	CL,=7
+	SHR	AX,CL
+	MOV	CL,=9
+	SHL	DX,CL
+	OR	AX,DX			; AX = 128B records (up to 65535)
+	TEST	AX,AX
+	JNZ	__NZ
+	XOR	CX,CX
+	XOR	BL,BL
+	RET
+__NZ:	DEC	AX
+	MOV	BX,AX
+	AND	BX,=0x7F
+	INC	BL			; RC = 1..128
+	MOV	CL,=7
+	SHR	AX,CL
+	MOV	CL,AL
+	AND	CL,=0x1F		; EX
+	MOV	CH,AL
+	MOV	AL,=5
+	PUSH	CX
+	MOV	CL,AL
+	SHR	CH,CL
+	POP	CX
+	MOV	CH,CH			; S2 = total_ext >> 5
+	RET
+
+;------------------------------------------------------------------------------
+;  Open / Make / Close / Delete / Rename / SetAttr / ComputeFileSize
+;------------------------------------------------------------------------------
+DOOPN:	MOV	BX,WPCB
+	CMP	BYTE 0x6E[BX],=0
+	JNZ	__NF
+	CALL	CPYNAM
+	CALL	ISWILD
+	JZ	__NF
+	XOR	CX,CX
+	MOV	AL,=0
+	CALL	FINDNM
+	JC	__NF
+	CALL	ALLOCF
+	; Fill FCB EX=0, S1=0, S2=0, RC=min(recs,128), DM+0..5 = FAT handle
+	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	ES MOV	WORD 16[BX],=0xFA71
+	MOV	AX,WDIRCL
+	ES MOV	18[BX],AX
+	MOV	AX,WDIRIX
+	ES MOV	20[BX],AX
+	ES MOV	BYTE 12[BX],=0
+	ES MOV	BYTE 13[BX],=0
+	ES MOV	BYTE 14[BX],=0
+	MOV	AX,WSIZLO
+	MOV	DX,WSIZHI
+	ADD	AX,=127
+	ADC	DX,=0
+	MOV	CL,=7
+	SHR	AX,CL
+	MOV	CL,=9
+	SHL	DX,CL
+	OR	AX,DX
+	CMP	AX,=128
+	JBE	__RC
+	MOV	AL,=128
+__RC:	ES MOV	15[BX],AL
+	XOR	AL,AL
+	RET
+__NF:	MOV	AL,=0xFF
+	RET
+
+DOMAK:	MOV	BX,WPCB
+	CMP	BYTE 0x6E[BX],=0
+	JNZ	__NF
+	CALL	CPYNAM
+	CALL	ISWILD
+	JZ	__NF
+	XOR	CX,CX
+	MOV	AL,=1
+	CALL	FINDNM
+	JNC	__NF			; already exists
+	CALL	CREENT
+	JC	__NF
+	MOV	WFSTCL,=0
+	MOV	WSIZLO,=0
+	MOV	WSIZHI,=0
+	MOV	WATTR,=0x20
+	CALL	ALLOCF
+	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	ES MOV	WORD 16[BX],=0xFA71
+	MOV	AX,WDIRCL
+	ES MOV	18[BX],AX
+	MOV	AX,WDIRIX
+	ES MOV	20[BX],AX
+	ES MOV	BYTE 12[BX],=0
+	ES MOV	BYTE 13[BX],=0
+	ES MOV	BYTE 14[BX],=0
+	ES MOV	BYTE 15[BX],=0
+	XOR	AL,AL
+	RET
+__NF:	MOV	AL,=0xFF
+	RET
+
+;  CREENT - create 0-byte FAT entry for WNAM in WCWD; sets WDIRCL, WDIRIX
+CREENT:	XOR	CX,CX
+__L:	PUSH	CX
+	CALL	DIRAT
+	POP	CX
+	JC	__EXT
+	MOV	BX,WOFF
+	MOV	AL,SECBUF[BX]
+	TEST	AL,AL
+	JZ	__PUT
+	CMP	AL,=0xE5
+	JZ	__PUT
+	INC	CX
+	JMPS	__L
+__EXT:	; Extend subdirectory if WCWD != 0
+	CMP	WCWD,=0
+	JZ	__FULL
+	CALL	ALLOCL
+	TEST	AX,AX
+	JZ	__FULL
+	PUSH	AX
+	CALL	ZEROCL
+	POP	DX
+	JC	__FULL
+	; Link at end of WCWD chain
+	MOV	AX,WCWD
+__WL:	PUSH	AX
+	CALL	GETFAT
+	CMP	AX,=0xFFF8
+	JAE	__LK
+	ADD	SP,=2
+	JMPS	__WL
+__LK:	POP	AX
+	CALL	SETFAT
+	JC	__FULL
+	CALL	DIRAT
+	JC	__FULL
+__PUT:	MOV	WDIRIX,CX
+	MOV	BX,WOFF
+	PUSH	DS
+	POP	ES
+	LEA	DI,SECBUF[BX]
+	PUSH	DI
+	MOV	SI,&WNAM
+	MOV	CX,=11
+	CLD
+	REP	MOVS	BYTE
+	POP	DI
+	MOV	BYTE 11[DI],=0x20	; Archive
+	XOR	AX,AX
+	MOV	CX,=10
+	ADD	DI,=12
+	REP	STOS	WORD
+	MOV	CDIRTY,=1
+	MOV	AX,WCWD
+	MOV	WDIRCL,AX
+	CLC
+	RET
+__FULL:	STC
+	RET
+
+DOCLS:	CALL	FINDOF
+	JC	__OK
+	CALL	FLUSHOF
+	MOV	BYTE [DI],=0
+__OK:	XOR	AL,AL
+	RET
+
+DODEL:	MOV	BX,WPCB
+	CMP	BYTE 0x6E[BX],=0
+	JNZ	__NF
+	CALL	CPYNAM
+	XOR	CX,CX
+	XOR	DX,DX			; deleted count
+__L:	PUSH	DX
+	MOV	AL,=0
+	CALL	FINDNM
+	POP	DX
+	JC	__DN
+	TEST	WATTR,=0x01		; read-only?
+	JNZ	__NX
+	MOV	BX,WOFF
+	MOV	BYTE SECBUF[BX],=0xE5
+	MOV	CDIRTY,=1
+	MOV	AX,WFSTCL
+	CALL	FREECH
+	INC	DX
+__NX:	MOV	CX,WDIRIX
+	INC	CX
+	JMPS	__L
+__DN:	TEST	DX,DX
+	JZ	__NF
+	XOR	AL,AL
+	RET
+__NF:	MOV	AL,=0xFF
+	RET
+
+DOREN:	MOV	BX,WPCB
+	CMP	BYTE 0x6E[BX],=0
+	JNZ	__NF
+	; Copy new name (FCB+16..27) to WNAM2
+	MOV	ES,WFCBS
+	MOV	SI,WFCBO
+	ADD	SI,=17
+	MOV	DI,&WNAM2
+	MOV	CX,=11
+__C2:	ES MOV	AL,[SI]
+	AND	AL,=0x7F
+	CMP	AL,='a'
+	JB	__U2
+	CMP	AL,='z'
+	JA	__U2
+	SUB	AL,=0x20
+__U2:	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__C2
+	CALL	CPYNAM
+	CALL	ISWILD
+	JZ	__NF
+	XOR	CX,CX
+	MOV	AL,=0
+	CALL	FINDNM
+	JC	__NF
+	MOV	BX,WOFF
+	PUSH	DS
+	POP	ES
+	LEA	DI,SECBUF[BX]
+	MOV	SI,&WNAM2
+	MOV	CX,=11
+	CLD
+	REP	MOVS	BYTE
+	MOV	CDIRTY,=1
+	XOR	AL,AL
+	RET
+__NF:	MOV	AL,=0xFF
+	RET
+
+DOSFA:	MOV	BX,WPCB
+	CMP	BYTE 0x6E[BX],=0
+	JNZ	__NF
+	CALL	CPYNAM
+	CALL	ISWILD
+	JZ	__NF
+	XOR	CX,CX
+	MOV	AL,=0
+	CALL	FINDNM
+	JC	__NF
+	MOV	ES,WFCBS
+	MOV	SI,WFCBO
+	XOR	AL,AL
+	ES TEST	BYTE 9[SI],=0x80	; F1' -> R/O
+	JZ	__A2
+	OR	AL,=0x01
+__A2:	ES TEST	BYTE 10[SI],=0x80	; F2' -> HID|SYS
+	JZ	__A3
+	OR	AL,=0x06
+__A3:	ES TEST	BYTE 11[SI],=0x80	; F3' -> ARC
+	JZ	__ST
+	OR	AL,=0x20
+__ST:	MOV	BX,WOFF
+	MOV	SECBUF+11[BX],AL
+	MOV	CDIRTY,=1
+	XOR	AL,AL
+	RET
+__NF:	MOV	AL,=0xFF
+	RET
+
+DOCFS:	MOV	BX,WPCB
+	CMP	BYTE 0x6E[BX],=0
+	JNZ	__NF
+	CALL	CPYNAM
+	CALL	ISWILD
+	JZ	__NF
+	XOR	CX,CX
+	MOV	AL,=0
+	CALL	FINDNM
+	JC	__NF
+	MOV	AX,WSIZLO
+	MOV	DX,WSIZHI
+	ADD	AX,=127
+	ADC	DX,=0
+	MOV	CL,=7
+	SHR	AX,CL
+	MOV	CL,=9
+	SHL	DX,CL
+	OR	AX,DX
+	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	ES MOV	33[BX],AL
+	ES MOV	34[BX],AH
+	ES MOV	BYTE 35[BX],=0
+	XOR	AL,AL
+	RET
+__NF:	MOV	AL,=0xFF
+	RET
+
+;------------------------------------------------------------------------------
+;  Open File Table (DI = slot)
+;------------------------------------------------------------------------------
+ALLOCF:	CALL	FINDOF
+	JNC	__FILL
+	MOV	DI,&OFTAB
+	MOV	CX,=MAXOF
+__L:	CMP	BYTE [DI],=0
+	JZ	__FILL
+	ADD	DI,=OFSZ
+	LOOP	__L
+	; Evict round-robin
+	MOV	AX,OFRR
+	INC	AX
+	CMP	AX,=MAXOF
+	JB	__RR
+	XOR	AX,AX
+__RR:	MOV	OFRR,AX
+	MOV	BX,=OFSZ
+	MUL	BX
+	ADD	AX,&OFTAB
+	MOV	DI,AX
+	CALL	FLUSHOF
+__FILL:	MOV	BYTE [DI],=1
+	MOV	AL,WDRV
+	MOV	1[DI],AL
+	MOV	AL,WATTR
+	MOV	2[DI],AL
+	MOV	BYTE 3[DI],=0
+	MOV	AX,WFCBO
+	MOV	4[DI],AX
+	MOV	AX,WFCBS
+	MOV	6[DI],AX
+	MOV	AX,WDIRCL
+	MOV	8[DI],AX
+	MOV	AX,WDIRIX
+	MOV	10[DI],AX
+	MOV	AX,WFSTCL
+	MOV	12[DI],AX
+	MOV	14[DI],AX
+	MOV	WORD 16[DI],=0
+	MOV	AX,WSIZLO
+	MOV	18[DI],AX
+	MOV	AX,WSIZHI
+	MOV	20[DI],AX
+	RET
+
+FINDOF:	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	ES CMP	WORD 16[BX],=0xFA71
+	JNZ	__BYFCB
+	ES MOV	AX,18[BX]
+	ES MOV	BX,20[BX]
+	MOV	DL,WDRV
+	MOV	DI,&OFTAB
+	MOV	CX,=MAXOF
+__HL:	CMP	BYTE [DI],=0
+	JZ	__HN
+	CMP	1[DI],DL
+	JNZ	__HN
+	CMP	8[DI],AX
+	JNZ	__HN
+	CMP	10[DI],BX
+	JNZ	__HN
+	CLC
+	RET
+__HN:	ADD	DI,=OFSZ
+	LOOP	__HL
+	STC
+	RET
+__BYFCB:
+	MOV	DI,&OFTAB
+	MOV	CX,=MAXOF
+	MOV	AX,WFCBO
+	MOV	BX,WFCBS
+	MOV	DL,WDRV
+__L:	CMP	BYTE [DI],=0
+	JZ	__N
+	CMP	1[DI],DL
+	JNZ	__N
+	CMP	4[DI],AX
+	JNZ	__N
+	CMP	6[DI],BX
+	JNZ	__N
+	CLC
+	RET
+__N:	ADD	DI,=OFSZ
+	LOOP	__L
+	STC
+	RET
+
+REOPENF:
+	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	ES CMP	WORD 16[BX],=0xFA71
+	JNZ	__RERR
+	PUSH	WORD WCWD
+	ES MOV	AX,18[BX]
+	MOV	WCWD,AX
+	ES MOV	CX,20[BX]
+	CALL	DIRAT
+	JC	__RPOP
+	MOV	AX,WCWD
+	MOV	WDIRCL,AX
+	MOV	WDIRIX,CX
+	MOV	BX,WOFF
+	MOV	AL,SECBUF+11[BX]
+	MOV	WATTR,AL
+	MOV	AX,SECBUF+26[BX]
+	MOV	WFSTCL,AX
+	MOV	AX,SECBUF+28[BX]
+	MOV	WSIZLO,AX
+	MOV	AX,SECBUF+30[BX]
+	MOV	WSIZHI,AX
+	POP	WORD WCWD
+	CALL	ALLOCF
+	CLC
+	RET
+__RPOP:	POP	WORD WCWD
+__RERR:	STC
+	RET
+
+FLUSHOF:
+	CMP	BYTE [DI],=0
+	JZ	__X
+	CMP	BYTE 3[DI],=0
+	JZ	__X
+	PUSH	DI
+	MOV	AX,8[DI]
+	MOV	WCWD,AX
+	MOV	CX,10[DI]
+	CALL	DIRAT
+	POP	DI
+	JC	__X
+	MOV	BX,WOFF
+	MOV	AX,12[DI]
+	MOV	SECBUF+26[BX],AX
+	MOV	AX,18[DI]
+	MOV	SECBUF+28[BX],AX
+	MOV	AX,20[DI]
+	MOV	SECBUF+30[BX],AX
+	MOV	CDIRTY,=1
+	MOV	BYTE 3[DI],=0
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  DORW - Read/Write Sequential (0/1) and Random (2/3)
+;------------------------------------------------------------------------------
+DORW:	MOV	WRES,AL
+	CALL	FINDOF
+	JNC	__HAVE
+	CALL	REOPENF
+	JNC	__HAVE
+	; Re-open transparently if caller copied FCB (preserve EX, S1, S2, RC)
+	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	ES PUSH	WORD 12[BX]
+	ES PUSH	WORD 14[BX]
+	PUSH	WORD WRES
+	CALL	DOOPN
+	POP	AX
+	MOV	WRES,AL
+	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	ES POP	WORD 14[BX]
+	ES POP	WORD 12[BX]
+	CALL	FINDOF
+	JNC	__HAVE
+	MOV	AL,=0xFF
+	RET
+__HAVE:	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	TEST	WRES,=2
+	JNZ	__RND
+	; Sequential: rec = (S2&0x3F)*4096 + (EX&0x1F)*128 + CR
+	ES MOV	AL,14[BX]
+	AND	AL,=0x3F
+	XOR	AH,AH
+	MOV	DX,AX
+	MOV	CL,=4
+	SHR	DX,CL			; DX = (S2 & 0x3F) >> 4
+	MOV	CL,=12
+	SHL	AX,CL			; AX = (S2 & 0x0F) << 12
+	PUSH	AX
+	ES MOV	AL,12[BX]
+	AND	AL,=0x1F
+	XOR	AH,AH
+	MOV	CL,=7
+	SHL	AX,CL			; AX = (EX & 0x1F) * 128
+	ES MOV	CL,32[BX]
+	XOR	CH,CH
+	ADD	AX,CX
+	POP	CX
+	ADD	AX,CX
+	ADC	DX,=0
+	JMPS	__REC
+__RND:	; Random: rec = R0 + R1*256 + (R2&3)*65536
+	ES MOV	AX,33[BX]
+	ES MOV	DL,35[BX]
+	AND	DX,=0x0003
+	; Also update EX, S2, CR to match random record
+	PUSH	AX
+	PUSH	DX
+	MOV	CX,AX
+	AND	CL,=0x7F
+	ES MOV	32[BX],CL		; CR
+	MOV	CL,=7
+	SHR	AX,CL
+	MOV	CL,=9
+	SHL	DX,CL
+	OR	AX,DX
+	MOV	CL,AL
+	AND	CL,=0x1F
+	ES MOV	12[BX],CL		; EX
+	MOV	CL,=5
+	SHR	AX,CL
+	ES MOV	14[BX],AL		; S2
+	POP	DX
+	POP	AX
+__REC:	MOV	WRECL,AX
+	MOV	WRECH,DX
+	TEST	WRES,=1
+	JZ	__RD1
+	JMP	__WR
+__RD1:	; --- READ ---
+	; Byte offset = rec * 128
+	MOV	CL,=7
+	SHL	DX,CL
+	MOV	BX,AX
+	MOV	CL,=9
+	SHR	BX,CL
+	OR	DX,BX
+	MOV	CL,=7
+	SHL	AX,CL			; DX:AX = byte offset
+	CMP	DX,20[DI]
+	JBE	__RD2
+	JMP	__EOF
+__RD2:	JB	__ROK
+	CMP	AX,18[DI]
+	JAE	__EOF
+__ROK:	CALL	SEEKCL			; WCL = cluster, WSUB = sec_in_clus, WBYT = byte_in_sec
+	JC	__IOE
+	CALL	CLUS2L
+	ADD	AX,WSUB
+	ADC	DX,=0
+	CALL	GETSEC
+	JC	__IOE
+	; Copy min(128, file_size - byte_offset) bytes, pad rest with 0x1A
+	MOV	AX,WRECL
+	MOV	DX,WRECH
+	MOV	CL,=7
+	SHL	DX,CL
+	MOV	BX,AX
+	MOV	CL,=9
+	SHR	BX,CL
+	OR	DX,BX
+	MOV	CL,=7
+	SHL	AX,CL
+	MOV	BX,18[DI]
+	MOV	CX,20[DI]
+	SUB	BX,AX
+	SBB	CX,DX			; CX:BX = bytes remaining
+	MOV	AX,=128
+	TEST	CX,CX
+	JNZ	__FULL
+	CMP	BX,AX
+	JAE	__FULL
+	MOV	AX,BX
+__FULL:	MOV	BX,WPCB
+	MOV	ES,0x6C[BX]
+	MOV	BX,0x6A[BX]		; ES:BX = user DMA
+	MOV	SI,WBYT
+	ADD	SI,&SECBUF
+	MOV	CX,AX
+	JCXZ	__PAD
+__CP:	MOV	DL,[SI]
+	ES MOV	[BX],DL
+	INC	SI
+	INC	BX
+	LOOP	__CP
+__PAD:	MOV	CX,=128
+	SUB	CX,AX
+	JCXZ	__ADV
+__P1:	ES MOV	BYTE [BX],=0x1A
+	INC	BX
+	LOOP	__P1
+__ADV:	TEST	WRES,=2
+	JNZ	__OK
+	CALL	ADVSEQ
+__OK:	XOR	AL,AL
+	RET
+__EOF:	MOV	AL,=1
+	RET
+__IOE:	MOV	AL,=0xFF
+	RET
+
+__WR:	; --- WRITE ---
+	TEST	BYTE 2[DI],=0x01	; read-only?
+	JNZ	__IOE
+	CALL	SEEKEX			; ensure cluster exists for WRECL/WRECH
+	JC	__IOE
+	CALL	CLUS2L
+	ADD	AX,WSUB
+	ADC	DX,=0
+	CALL	GETSEC
+	JC	__IOE
+	PUSH	DI
+	PUSH	DS
+	POP	ES
+	MOV	DI,WBYT
+	ADD	DI,&SECBUF
+	; Copy 128 bytes user DMA -> SECBUF
+	MOV	BX,WPCB
+	PUSH	DS
+	MOV	SI,0x6A[BX]
+	MOV	DS,0x6C[BX]
+	MOV	CX,=64
+	CLD
+	REP	MOVS	WORD
+	POP	DS
+	POP	DI
+	MOV	CDIRTY,=1
+	; Update file_size = max(file_size, (rec + 1) * 128)
+	MOV	AX,WRECL
+	MOV	DX,WRECH
+	ADD	AX,=1
+	ADC	DX,=0
+	MOV	CL,=7
+	SHL	DX,CL
+	MOV	BX,AX
+	MOV	CL,=9
+	SHR	BX,CL
+	OR	DX,BX
+	MOV	CL,=7
+	SHL	AX,CL
+	CMP	DX,20[DI]
+	JB	__NOEX
+	JA	__EX
+	CMP	AX,18[DI]
+	JBE	__NOEX
+__EX:	MOV	18[DI],AX
+	MOV	20[DI],DX
+	MOV	BYTE 3[DI],=1
+__NOEX:	TEST	WRES,=2
+	JNZ	__OK
+	CALL	ADVSEQ
+	XOR	AL,AL
+	RET
+
+ADVSEQ:	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	ES INC	BYTE 32[BX]		; CR++
+	ES CMP	BYTE 32[BX],=128
+	JB	__X
+	ES MOV	BYTE 32[BX],=0
+	ES INC	BYTE 12[BX]		; EX++
+	ES CMP	BYTE 12[BX],=32
+	JB	__X
+	ES MOV	BYTE 12[BX],=0
+	ES INC	BYTE 14[BX]		; S2++
+__X:	RET
+
+;  SEEKCL / SEEKEX - locate cluster for WRECH:WRECL on open file DI
+;    Sets WCL, WSUB (sec_in_clus), WBYT (byte_in_sec)
+SEEKCL:	XOR	AL,AL
+	JMPS	SEEKGO
+SEEKEX:	MOV	AL,=1
+SEEKGO:	MOV	WCNT,AX
+	MOV	AX,WRECL
+	MOV	DX,WRECH
+	MOV	CL,=2
+	SHR	AX,CL
+	MOV	CL,=14
+	SHL	DX,CL
+	OR	AX,DX			; AX = 512B sector index in file
+	PUSH	AX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	XOR	CH,CH
+	MOV	CL,2[BX]		; spc
+	POP	AX
+	XOR	DX,DX
+	DIV	CX			; AX = target clus_idx, DX = sec_in_clus
+	MOV	WSUB,DX
+	MOV	BX,AX			; BX = target clus_idx
+	MOV	AX,12[DI]
+	TEST	AX,AX
+	JNZ	__HAS
+	TEST	BYTE WCNT,=1
+	JZ	__ERR
+	CALL	ALLOCL
+	TEST	AX,AX
+	JZ	__ERR
+	MOV	12[DI],AX
+	MOV	14[DI],AX
+	MOV	WORD 16[DI],=0
+	MOV	BYTE 3[DI],=1
+__HAS:	CMP	BX,16[DI]
+	JB	__FR0
+	MOV	CX,BX
+	SUB	CX,16[DI]
+	MOV	AX,14[DI]
+	JMPS	__WL
+__FR0:	MOV	CX,BX
+	MOV	AX,12[DI]
+__WL:	JCXZ	__DONE
+	PUSH	AX
+	CALL	GETFAT
+	CMP	AX,=2
+	JB	__NEED
+	CMP	AX,=0xFFF8
+	JAE	__NEED
+	ADD	SP,=2
+	DEC	CX
+	JMPS	__WL
+__NEED:	POP	AX
+	TEST	BYTE WCNT,=1
+	JZ	__ERR
+	PUSH	AX
+	CALL	ALLOCL
+	TEST	AX,AX
+	POP	DX			; prev clus
+	JZ	__ERR
+	PUSH	AX
+	XCHG	AX,DX			; AX=prev, DX=new
+	CALL	SETFAT
+	POP	AX
+	JC	__ERR
+	DEC	CX
+	JMPS	__WL
+__DONE:	MOV	WCL,AX
+	MOV	14[DI],AX
+	MOV	16[DI],BX
+	MOV	AX,WRECL
+	AND	AX,=3
+	MOV	CL,=7
+	SHL	AX,CL
+	MOV	WBYT,AX			; (rec & 3) * 128
+	MOV	AX,WCL
+	CLC
+	RET
+__ERR:	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  DORAV - T-function 19 Return Alloc Info for WDRV
+;------------------------------------------------------------------------------
+DORAV:	MOV	AL,WDRV
+	CALL	DRVPTR
+	XOR	CH,CH
+	MOV	CL,2[BX]		; spc (1..128)
+	MOV	AX,20[BX]
+	DEC	AX			; total clusters = maxcl - 1
+	; Scale to 1K..16K block size (BLKSIZ 3..7) in DL
+	MOV	DL,=3			; 1K (spc=2)
+	CMP	CL,=1
+	JNZ	__S2
+	SHR	AX,=1			; 512B -> 1K
+	JMPS	__SC
+__S2:	CMP	CL,=2
+	JBE	__SC
+	MOV	DL,=4			; 2K
+	CMP	CL,=4
+	JZ	__SC
+	MOV	DL,=5			; 4K
+	CMP	CL,=8
+	JZ	__SC
+	MOV	DL,=6			; 8K
+	CMP	CL,=16
+	JZ	__SC
+	MOV	DL,=7			; 16K
+	CMP	CL,=32
+	JBE	__SC
+	SHL	AX,=1			; 32K -> 16K
+__SC:	PUSH	AX			; total blocks
+	PUSH	DX			; DL = BLKSIZ
+	; Count free clusters
+	XOR	DX,DX
+	MOV	CX,20[BX]
+	MOV	AX,=2
+__FL:	CMP	AX,CX
+	JA	__FD
+	PUSH	AX
+	PUSH	DX
+	CALL	GETFAT
+	TEST	AX,AX
+	POP	DX
+	POP	AX
+	JNZ	__FN
+	INC	DX
+__FN:	INC	AX
+	JMPS	__FL
+__FD:	PUSH	DX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	POP	DX
+	MOV	CL,2[BX]
+	CMP	CL,=1
+	JNZ	__FD2
+	SHR	DX,=1
+	JMPS	__FDO
+__FD2:	CMP	CL,=64
+	JNZ	__FDO
+	SHL	DX,=1
+__FDO:	POP	AX			; AL = BLKSIZ (3..7, no 0xC0)
+	POP	BX			; total blocks
+	MOV	SI,WPCB
+	MOV	0x4F[SI],AL
+	MOV	0x51[SI],BX
+	MOV	BYTE 0x53[SI],=8	; dir blocks approx
+	MOV	0x55[SI],DX		; free blocks
+	RET
+
+;------------------------------------------------------------------------------
+;  DOCHDR / DOGTWD - T41 CHDIR / GETCWD (ES:CX = buffer)
+;------------------------------------------------------------------------------
+DOCHDR:	MOV	SI,CX
+	; Skip optional "X:" prefix
+	ES CMP	BYTE 1[SI],=':'
+	JNZ	__P0
+	ADD	SI,=2
+__P0:	ES MOV	AL,[SI]
+	TEST	AL,AL
+	JNZ	__P1
+	JMP	__OK
+__P1:	CMP	AL,=0x5C
+	JZ	__RT
+	CMP	AL,='/'
+	JNZ	__LP
+__RT:	MOV	WCWD,=0
+	INC	SI
+__LP:	ES MOV	AL,[SI]
+	TEST	AL,AL
+	JNZ	__P2
+	JMP	__OK
+__P2:	CMP	AL,=0x5C
+	JZ	__SK
+	CMP	AL,='/'
+	JNZ	__CMP
+__SK:	INC	SI
+	JMPS	__LP
+__CMP:	; Space-fill WNAM (11 bytes) without disturbing ES
+	MOV	BX,&WNAM
+	MOV	CX,=11
+__SP:	MOV	BYTE [BX],=' '
+	INC	BX
+	LOOP	__SP
+	; Handle "." and ".."
+	ES CMP	BYTE [SI],='.'
+	JNZ	__NM
+	ES MOV	AL,1[SI]
+	TEST	AL,AL
+	JZ	__DOT1
+	CMP	AL,=0x5C
+	JZ	__DOT1
+	CMP	AL,='/'
+	JZ	__DOT1
+	CMP	AL,='.'
+	JNZ	__ERR1
+	ES MOV	AL,2[SI]
+	TEST	AL,AL
+	JZ	__DOT2
+	CMP	AL,=0x5C
+	JZ	__DOT2
+	CMP	AL,='/'
+	JZ	__DOT2
+__ERR1:	JMP	__ERR
+__DOT2:	ADD	SI,=2
+	CMP	WCWD,=0
+	JZ	__LP
+	MOV	WNAM,='.'
+	MOV	WNAM+1,='.'
+	JMPS	__FND
+__DOT1:	INC	SI
+	JMPS	__LP
+__NM:	; Parse up to 8 name chars
+	MOV	DI,&WNAM
+	MOV	CX,=8
+__NL:	ES MOV	AL,[SI]
+	TEST	AL,AL
+	JZ	__FND
+	CMP	AL,=0x5C
+	JZ	__FND
+	CMP	AL,='/'
+	JZ	__FND
+	CMP	AL,='.'
+	JZ	__EXT
+	INC	SI
+	CMP	AL,='a'
+	JB	__NU
+	CMP	AL,='z'
+	JA	__NU
+	SUB	AL,=0x20
+__NU:	JCXZ	__NL
+	MOV	[DI],AL
+	INC	DI
+	DEC	CX
+	JMPS	__NL
+__EXT:	INC	SI
+	MOV	DI,&WNAM+8
+	MOV	CX,=3
+__EL:	ES MOV	AL,[SI]
+	TEST	AL,AL
+	JZ	__FND
+	CMP	AL,=0x5C
+	JZ	__FND
+	CMP	AL,='/'
+	JZ	__FND
+	INC	SI
+	CMP	AL,='a'
+	JB	__EU
+	CMP	AL,='z'
+	JA	__EU
+	SUB	AL,=0x20
+__EU:	JCXZ	__EL
+	MOV	[DI],AL
+	INC	DI
+	DEC	CX
+	JMPS	__EL
+__FND:	PUSH	SI
+	PUSH	ES
+	XOR	CX,CX
+	MOV	AL,=1
+	CALL	FINDNM
+	POP	ES
+	POP	SI
+	JC	__ERR
+	TEST	WATTR,=0x10
+	JZ	__ERR
+	MOV	AX,WFSTCL
+	MOV	WCWD,AX
+	JMP	__LP
+__OK:	MOV	AX,WCWD
+	CALL	SETCWD
+	XOR	AL,AL
+	RET
+__ERR:	MOV	AL,=0xFF
+	RET
+
+DOGTWD:	MOV	DI,CX
+	MOV	AX,WCWD
+	TEST	AX,AX
+	JNZ	__SUB
+	ES MOV	BYTE [DI],=0x5C
+	ES MOV	BYTE 1[DI],=0
+	XOR	AL,AL
+	RET
+__SUB:	PUSH	ES
+	PUSH	DI
+	MOV	SI,&WPATH+63
+	MOV	BYTE [SI],=0
+__UP:	MOV	AX,WCWD
+	TEST	AX,AX
+	JNZ	__UP1
+	JMP	__CPY
+__UP1:	PUSH	SI			; save WPATH cursor
+	PUSH	AX			; save child cluster
+	; Find ".." in WCWD
+	MOV	BX,&WNAM
+	MOV	CX,=11
+__SP:	MOV	BYTE [BX],=' '
+	INC	BX
+	LOOP	__SP
+	MOV	WNAM,='.'
+	MOV	WNAM+1,='.'
+	XOR	CX,CX
+	MOV	AL,=1
+	CALL	FINDNM
+	POP	DX			; DX = child cluster
+	JNC	__UP2
+	POP	SI
+	JMP	__CPY
+__UP2:	MOV	AX,WFSTCL
+	MOV	WCWD,AX			; WCWD = parent cluster
+	; Search parent for entry with fstcl == DX and attr & 0x10
+	XOR	CX,CX
+__SC:	PUSH	CX
+	PUSH	DX
+	CALL	DIRAT
+	POP	DX
+	POP	CX
+	JNC	__SC1
+	POP	SI
+	JMP	__CPY
+__SC1:	MOV	BX,WOFF
+	MOV	AL,SECBUF[BX]
+	TEST	AL,AL
+	JNZ	__SC2
+	POP	SI
+	JMP	__CPY
+__SC2:	CMP	AL,=0xE5
+	JZ	__SN
+	CMP	AL,='.'
+	JZ	__SN
+	MOV	AL,SECBUF+11[BX]
+	TEST	AL,=0x08
+	JNZ	__SN
+	TEST	AL,=0x10
+	JZ	__SN
+	CMP	SECBUF+26[BX],DX
+	JZ	__GOT
+__SN:	INC	CX
+	JMPS	__SC
+__GOT:	POP	SI			; restore WPATH cursor
+	; Format 8.3 name at SECBUF[BX] into WNAM, then prepend "\" + name
+	MOV	DI,&WNAM
+	MOV	CX,=8
+__G1:	MOV	AL,SECBUF[BX]
+	CMP	AL,=' '
+	JZ	__G2
+	MOV	[DI],AL
+	INC	DI
+	INC	BX
+	LOOP	__G1
+__G2:	MOV	BX,WOFF
+	ADD	BX,=8
+	CMP	BYTE SECBUF[BX],=' '
+	JZ	__G4
+	MOV	BYTE [DI],='.'
+	INC	DI
+	MOV	CX,=3
+__G3:	MOV	AL,SECBUF[BX]
+	CMP	AL,=' '
+	JZ	__G4
+	MOV	[DI],AL
+	INC	DI
+	INC	BX
+	LOOP	__G3
+__G4:	; Prepend WNAM[0..DI-1] and '\' before SI
+	MOV	CX,DI
+	SUB	CX,&WNAM
+	MOV	AX,SI
+	SUB	AX,CX
+	DEC	AX
+	CMP	AX,&WPATH
+	JB	__CPY
+	SUB	SI,CX
+	PUSH	SI
+	PUSH	DS
+	POP	ES
+	MOV	DI,SI
+	MOV	SI,&WNAM
+	CLD
+	REP	MOVS	BYTE
+	POP	SI
+	DEC	SI
+	MOV	BYTE [SI],=0x5C
+	JMP	__UP
+__CPY:	POP	DI
+	POP	ES
+	CMP	BYTE [SI],=0
+	JNZ	__OC
+	ES MOV	BYTE [DI],=0x5C
+	ES MOV	BYTE 1[DI],=0
+	XOR	AL,AL
+	RET
+__OC:	MOV	AL,[SI]
+	ES MOV	[DI],AL
+	INC	SI
+	INC	DI
+	TEST	AL,AL
+	JNZ	__OC
+	XOR	AL,AL
+	RET
+
+;------------------------------------------------------------------------------
+;  PARSENAM - parse component at ES:SI (up to 0, '\', '/') into WNAM (11B)
+;    Advances SI to delimiter. CF=1 if invalid/empty.
+;------------------------------------------------------------------------------
+PARSENAM:
+	MOV	BX,&WNAM
+	MOV	CX,=11
+__SP:	MOV	BYTE [BX],=' '
+	INC	BX
+	LOOP	__SP
+	ES MOV	AL,[SI]
+	TEST	AL,AL
+	JZ	__BAD
+	CMP	AL,=0x5C
+	JZ	__BAD
+	CMP	AL,='/'
+	JZ	__BAD
+	CMP	AL,='.'
+	JNZ	__NM
+	ES MOV	AL,1[SI]
+	TEST	AL,AL
+	JZ	__D1
+	CMP	AL,=0x5C
+	JZ	__D1
+	CMP	AL,='/'
+	JZ	__D1
+	CMP	AL,='.'
+	JNZ	__BAD
+	ES MOV	AL,2[SI]
+	TEST	AL,AL
+	JZ	__D2
+	CMP	AL,=0x5C
+	JZ	__D2
+	CMP	AL,='/'
+	JZ	__D2
+__BAD:	STC
+	RET
+__D1:	MOV	WNAM,='.'
+	INC	SI
+	CLC
+	RET
+__D2:	MOV	WNAM,='.'
+	MOV	WNAM+1,='.'
+	ADD	SI,=2
+	CLC
+	RET
+__NM:	MOV	DI,&WNAM
+	MOV	CX,=8
+__NL:	ES MOV	AL,[SI]
+	TEST	AL,AL
+	JZ	__OK
+	CMP	AL,=0x5C
+	JZ	__OK
+	CMP	AL,='/'
+	JZ	__OK
+	CMP	AL,='.'
+	JZ	__EXT
+	INC	SI
+	CMP	AL,='a'
+	JB	__NU
+	CMP	AL,='z'
+	JA	__NU
+	SUB	AL,=0x20
+__NU:	JCXZ	__NL
+	MOV	[DI],AL
+	INC	DI
+	DEC	CX
+	JMPS	__NL
+__EXT:	INC	SI
+	MOV	DI,&WNAM+8
+	MOV	CX,=3
+__EL:	ES MOV	AL,[SI]
+	TEST	AL,AL
+	JZ	__OK
+	CMP	AL,=0x5C
+	JZ	__OK
+	CMP	AL,='/'
+	JZ	__OK
+	INC	SI
+	CMP	AL,='a'
+	JB	__EU
+	CMP	AL,='z'
+	JA	__EU
+	SUB	AL,=0x20
+__EU:	JCXZ	__EL
+	MOV	[DI],AL
+	INC	DI
+	DEC	CX
+	JMPS	__EL
+__OK:	CLC
+	RET
+
+;------------------------------------------------------------------------------
+;  SPLTPTH - resolve parent dir of ES:SI into WCWD, final component -> WNAM
+;    CF=1 if path not found or empty component.
+;------------------------------------------------------------------------------
+SPLTPTH:
+	ES CMP	BYTE 1[SI],=':'
+	JNZ	__S0
+	ADD	SI,=2
+__S0:	; Find last '\' or '/' in ES:SI -> DX (0 if none)
+	XOR	DX,DX
+	MOV	BX,SI
+__FL:	ES MOV	AL,[BX]
+	TEST	AL,AL
+	JZ	__FD
+	CMP	AL,=0x5C
+	JZ	__SL
+	CMP	AL,='/'
+	JNZ	__FN
+__SL:	MOV	DX,BX
+__FN:	INC	BX
+	JMPS	__FL
+__FD:	TEST	DX,DX
+	JZ	__LAST
+	; Has directory prefix up to DX
+	ES MOV	AL,[SI]
+	CMP	AL,=0x5C
+	JZ	__RT
+	CMP	AL,='/'
+	JNZ	__LP
+__RT:	MOV	WCWD,=0
+	INC	SI
+__LP:	CMP	SI,DX
+	JAE	__AFT
+	ES MOV	AL,[SI]
+	CMP	AL,=0x5C
+	JZ	__SK
+	CMP	AL,='/'
+	JNZ	__CMP
+__SK:	INC	SI
+	JMPS	__LP
+__CMP:	PUSH	DX
+	CALL	PARSENAM
+	POP	DX
+	JC	__ERR
+	CMP	WNAM,='.'
+	JNZ	__FND
+	CMP	WNAM+1,=' '
+	JZ	__LP
+	CMP	WCWD,=0
+	JZ	__LP
+__FND:	PUSH	SI
+	PUSH	DX
+	PUSH	ES
+	XOR	CX,CX
+	MOV	AL,=1
+	CALL	FINDNM
+	POP	ES
+	POP	DX
+	POP	SI
+	JC	__ERR
+	TEST	WATTR,=0x10
+	JZ	__ERR
+	MOV	AX,WFSTCL
+	MOV	WCWD,AX
+	JMPS	__LP
+__AFT:	MOV	SI,DX
+	INC	SI
+__LAST:	CALL	PARSENAM
+	JC	__ERR
+	CMP	WNAM,='.'
+	JZ	__ERR
+	CLC
+	RET
+__ERR:	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  DOMKD - T41 BL=3: MKDIR (ES:CX = ASCIIZ path) -> AL=0 ok, 3 path, 5 denied
+;------------------------------------------------------------------------------
+DOMKD:	MOV	SI,CX
+	CALL	SPLTPTH
+	JNC	__M1
+	MOV	AL,=3
+	RET
+__M1:	XOR	CX,CX
+	MOV	AL,=1
+	CALL	FINDNM
+	JC	__M2
+	MOV	AL,=5			; already exists
+	RET
+__M2:	CALL	CREENT
+	JNC	__M3
+	MOV	AL,=5
+	RET
+__M3:	MOV	AX,WDIRCL
+	PUSH	AX			; save parent_cl
+	MOV	AX,WDIRIX
+	PUSH	AX			; save parent_ix
+	CALL	ALLOCL
+	TEST	AX,AX
+	JNZ	__M4
+	JMP	__MFUL
+__M4:	PUSH	AX			; save new_cl
+	CALL	ZEROCL
+	POP	AX
+	JNC	__M4A
+	JMP	__MFUL2
+__M4A:
+	; Create "." and ".." in new_cl
+	MOV	WSAV,AX			; WSAV = new_cl
+	MOV	WCWD,AX
+	XOR	CX,CX
+	CALL	DIRAT
+	JC	__MFUL2
+	MOV	BX,WOFF
+	PUSH	DS
+	POP	ES
+	LEA	DI,SECBUF[BX]
+	MOV	AL,='.'
+	ES MOV	[DI],AL
+	INC	DI
+	MOV	CX,=10
+	MOV	AL,=' '
+	CLD
+	REP	STOS	BYTE
+	MOV	BYTE SECBUF+11[BX],=0x10
+	MOV	AX,WSAV
+	MOV	SECBUF+26[BX],AX
+	MOV	CX,=1
+	CALL	DIRAT
+	JNC	__M4B
+	JMP	__MFUL2
+__M4B:
+	MOV	BX,WOFF
+	PUSH	DS
+	POP	ES
+	LEA	DI,SECBUF[BX]
+	MOV	AL,='.'
+	ES MOV	[DI],AL
+	ES MOV	1[DI],AL
+	ADD	DI,=2
+	MOV	CX,=9
+	MOV	AL,=' '
+	CLD
+	REP	STOS	BYTE
+	MOV	BYTE SECBUF+11[BX],=0x10
+	POP	DX			; parent_ix
+	POP	AX			; parent_cl
+	PUSH	AX
+	PUSH	DX
+	MOV	SECBUF+26[BX],AX
+	MOV	CDIRTY,=1
+	; Update parent directory entry: attr=0x10, fstcl=WSAV
+	POP	CX			; parent_ix
+	POP	AX			; parent_cl
+	MOV	WCWD,AX
+	CALL	DIRAT
+	MOV	BX,WOFF
+	MOV	BYTE SECBUF+11[BX],=0x10
+	MOV	AX,WSAV
+	MOV	SECBUF+26[BX],AX
+	MOV	CDIRTY,=1
+	XOR	AL,AL
+	RET
+__MFUL2:
+	MOV	AX,WSAV
+	CALL	FREECH
+__MFUL:	POP	CX			; parent_ix
+	POP	AX			; parent_cl
+	MOV	WCWD,AX
+	CALL	DIRAT
+	JC	__MFX
+	MOV	BX,WOFF
+	MOV	BYTE SECBUF[BX],=0xE5
+	MOV	CDIRTY,=1
+__MFX:	MOV	AL,=5
+	RET
+
+;------------------------------------------------------------------------------
+;  DORMD - T41 BL=4: RMDIR (ES:CX = ASCIIZ path) -> AL=0 ok, 3 path, 5 denied
+;------------------------------------------------------------------------------
+DORMD:	MOV	SI,CX
+	CALL	SPLTPTH
+	JNC	__R1
+	MOV	AL,=3
+	RET
+__R1:	XOR	CX,CX
+	MOV	AL,=1
+	CALL	FINDNM
+	JNC	__R2
+	MOV	AL,=3
+	RET
+__R2:	TEST	WATTR,=0x10
+	JNZ	__R3
+	MOV	AL,=3
+	RET
+__R3:	TEST	WATTR,=0x01
+	JZ	__R4
+	MOV	AL,=5
+	RET
+__R4:	MOV	AX,WDIRCL
+	PUSH	AX
+	MOV	AX,WDIRIX
+	PUSH	AX
+	MOV	AX,WFSTCL
+	PUSH	AX
+	MOV	WCWD,AX
+	XOR	CX,CX
+__RL:	PUSH	CX
+	CALL	DIRAT
+	POP	CX
+	JC	__REMP
+	MOV	BX,WOFF
+	MOV	AL,SECBUF[BX]
+	TEST	AL,AL
+	JZ	__REMP
+	CMP	AL,=0xE5
+	JZ	__RNX
+	CMP	AL,='.'
+	JZ	__RNX
+	ADD	SP,=6
+	MOV	AL,=5			; not empty
+	RET
+__RNX:	INC	CX
+	JMPS	__RL
+__REMP:	POP	AX			; WFSTCL
+	CALL	FREECH
+	POP	CX			; WDIRIX
+	POP	AX			; WDIRCL
+	MOV	WCWD,AX
+	CALL	DIRAT
+	JC	__RERR
+	MOV	BX,WOFF
+	MOV	BYTE SECBUF[BX],=0xE5
+	MOV	CDIRTY,=1
+	XOR	AL,AL
+	RET
+__RERR:	MOV	AL,=5
+	RET
+
+;------------------------------------------------------------------------------
+;  DOFIND - T41 BL=5: FINDFIRST/NEXT in WCWD (ES:CX = 128B buffer)
+;    In:  +0..1 start_idx, +2 sattr, +3..13 pattern (11B)
+;    Out: +0..1 next_idx, +2..12 name (11B), +13 attr, +14..15 time,
+;         +16..17 date, +18..21 size; AL=0 ok, 0xFF none
+;------------------------------------------------------------------------------
+DOFIND:	MOV	DI,CX
+	ES MOV	AX,22[DI]		; dir_cl (0xFFFF = use WCWD)
+	CMP	AX,=0xFFFF
+	JZ	__UWC
+	MOV	WCWD,AX
+__UWC:	ES MOV	CX,[DI]			; start_idx
+	ES MOV	AL,2[DI]
+	MOV	WRES,AL			; sattr
+	MOV	BX,DI
+	ADD	BX,=3
+	XOR	SI,SI
+__CP:	ES MOV	AL,[BX]
+	MOV	WNAM[SI],AL
+	INC	BX
+	INC	SI
+	CMP	SI,=11
+	JB	__CP
+__LP:	PUSH	CX
+	PUSH	ES
+	PUSH	DI
+	CALL	DIRAT
+	POP	DI
+	POP	ES
+	POP	CX
+	JC	__NON
+	MOV	BX,WOFF
+	MOV	AL,SECBUF[BX]
+	TEST	AL,AL
+	JZ	__NON
+	CMP	AL,=0xE5
+	JZ	__NX
+	MOV	AL,SECBUF+11[BX]
+	CMP	AL,=0x0F		; skip LFN entries
+	JZ	__NX
+	TEST	AL,=0x08		; volume label
+	JZ	__NV
+	TEST	WRES,=0x08
+	JNZ	__M
+	JMPS	__NX
+__NV:	CMP	WRES,=0x08
+	JZ	__NX
+__AT:	MOV	AH,WRES
+	NOT	AH
+	AND	AH,AL
+	TEST	AH,=0x16		; hidden/system/dir mask
+	JNZ	__NX
+__M:	PUSH	CX
+	PUSH	ES
+	PUSH	DI
+	CALL	MATCHN
+	POP	DI
+	POP	ES
+	POP	CX
+	JZ	__GOT
+__NX:	INC	CX
+	JMPS	__LP
+__NON:	MOV	AL,=0xFF
+	RET
+__GOT:	INC	CX
+	ES MOV	[DI],CX			; next_idx
+	MOV	BX,WOFF
+	PUSH	DI
+	ADD	DI,=2
+	XOR	SI,SI
+__CN:	MOV	AL,SECBUF[BX+SI]
+	ES MOV	[DI],AL
+	INC	DI
+	INC	SI
+	CMP	SI,=11
+	JB	__CN
+	POP	DI
+	MOV	AL,SECBUF+11[BX]
+	ES MOV	13[DI],AL
+	MOV	AX,SECBUF+22[BX]
+	ES MOV	14[DI],AX
+	MOV	AX,SECBUF+24[BX]
+	ES MOV	16[DI],AX
+	MOV	AX,SECBUF+28[BX]
+	ES MOV	18[DI],AX
+	MOV	AX,SECBUF+30[BX]
+	ES MOV	20[DI],AX
+	MOV	AX,WCWD
+	ES MOV	22[DI],AX
+	XOR	AL,AL
+	RET
+
+;------------------------------------------------------------------------------
+;  DOATTR - T41 BL=6: GET/SET FAT attr (DH=0 get, 1 set, CH=new_attr)
+;    ES:CX+0..10 = 11B name in WCWD -> AL=0 ok, 2 not found, 5 denied
+;------------------------------------------------------------------------------
+DOATTR:	MOV	DI,CX
+	MOV	BX,DI
+	XOR	SI,SI
+__CP:	ES MOV	AL,[BX]
+	MOV	WNAM[SI],AL
+	INC	BX
+	INC	SI
+	CMP	SI,=11
+	JB	__CP
+	PUSH	DX
+	PUSH	CX
+	PUSH	ES
+	PUSH	DI
+	XOR	CX,CX
+	MOV	AL,=1
+	CALL	FINDNM
+	POP	DI
+	POP	ES
+	POP	CX
+	POP	DX
+	JNC	__FND
+	MOV	AL,=2
+	RET
+__FND:	MOV	BX,WOFF
+	TEST	DH,DH
+	JNZ	__SET
+	MOV	AL,SECBUF+11[BX]
+	ES MOV	13[DI],AL
+	MOV	AX,SECBUF+22[BX]
+	ES MOV	14[DI],AX
+	MOV	AX,SECBUF+24[BX]
+	ES MOV	16[DI],AX
+	MOV	AX,SECBUF+28[BX]
+	ES MOV	18[DI],AX
+	MOV	AX,SECBUF+30[BX]
+	ES MOV	20[DI],AX
+	MOV	AX,WCWD
+	ES MOV	22[DI],AX
+	XOR	AL,AL
+	RET
+__SET:	TEST	WATTR,=0x18
+	JZ	__S1
+	MOV	AL,=5
+	RET
+__S1:	ES MOV	AL,11[DI]
+	AND	AL,=0x27
+	MOV	SECBUF+11[BX],AL
+	MOV	CDIRTY,=1
+	XOR	AL,AL
+	RET
+
+;------------------------------------------------------------------------------
+;  DOMVRN - T41 BL=7: cross-dir RENAME (ES:CX+0 = src, ES:CX+64 = dst)
+;------------------------------------------------------------------------------
+DOMVRN:	MOV	DI,CX
+	MOV	SI,DI
+	PUSH	ES
+	PUSH	DI
+	CALL	SPLTPTH
+	POP	DI
+	POP	ES
+	JNC	__S1
+	MOV	AL,=3
+	RET
+__S1:	PUSH	ES
+	PUSH	DI
+	XOR	CX,CX
+	MOV	AL,=1
+	CALL	FINDNM
+	POP	DI
+	POP	ES
+	JNC	__S2
+	MOV	AL,=2
+	RET
+__S2:	; Save src dircl, dirix, and 32B entry in WPATH
+	MOV	AX,WDIRCL
+	PUSH	AX
+	MOV	AX,WDIRIX
+	PUSH	AX
+	MOV	BX,WOFF
+	MOV	SI,=0
+__SV:	MOV	AL,SECBUF[BX+SI]
+	MOV	WPATH[SI],AL
+	INC	SI
+	CMP	SI,=32
+	JB	__SV
+	; Resolve dst_path at ES:DI+64
+	MOV	SI,DI
+	ADD	SI,=64
+	PUSH	ES
+	CALL	SPLTPTH
+	POP	ES
+	JNC	__D1
+	ADD	SP,=4
+	MOV	AL,=3
+	RET
+__D1:	XOR	CX,CX
+	MOV	AL,=1
+	CALL	FINDNM
+	JC	__D2
+	ADD	SP,=4
+	MOV	AL,=5			; dst exists
+	RET
+__D2:	POP	DX			; src_ix
+	POP	AX			; src_cl
+	CMP	AX,WCWD
+	JNZ	__MOV
+	; Same directory: overwrite 11-byte name in place
+	MOV	CX,DX
+	CALL	DIRAT
+	MOV	BX,WOFF
+	MOV	SI,=0
+__RN:	MOV	AL,WNAM[SI]
+	MOV	SECBUF[BX+SI],AL
+	INC	SI
+	CMP	SI,=11
+	JB	__RN
+	MOV	CDIRTY,=1
+	XOR	AL,AL
+	RET
+__MOV:	; Different directory: CREENT in WCWD, copy WPATH+11..31, delete src
+	PUSH	AX			; src_cl
+	PUSH	DX			; src_ix
+	CALL	CREENT
+	JNC	__M1
+	ADD	SP,=4
+	MOV	AL,=5
+	RET
+__M1:	MOV	BX,WOFF
+	MOV	SI,=11
+__CP:	MOV	AL,WPATH[SI]
+	MOV	SECBUF[BX+SI],AL
+	INC	SI
+	CMP	SI,=32
+	JB	__CP
+	MOV	CDIRTY,=1
+	; Delete src entry
+	POP	CX			; src_ix
+	POP	AX			; src_cl
+	PUSH	WCWD			; save dst_cl
+	MOV	WCWD,AX
+	CALL	DIRAT
+	MOV	BX,WOFF
+	MOV	BYTE SECBUF[BX],=0xE5
+	MOV	CDIRTY,=1
+	POP	DX			; dst_cl
+	; If moving a directory, update ".." fstcl to dst_cl
+	TEST	BYTE WPATH+11,=0x10
+	JZ	__OK
+	MOV	AX,WPATH+26
+	MOV	WCWD,AX
+	MOV	CX,=1
+	CALL	DIRAT
+	JC	__OK
+	MOV	BX,WOFF
+	MOV	SECBUF+26[BX],DX
+	MOV	CDIRTY,=1
+__OK:	XOR	AL,AL
+	RET
+
+	END

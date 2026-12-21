@@ -10,7 +10,7 @@ CKTVIO		; CKTDRA: virtio-net link to tdfsd (rings at 0x88000-0x9E7FF)
 CKTSMPM		; CKTDRB: shared-memory SPSC ring driver to AP slaves
 DSKVIO		; DSKDRA: virtio-blk RomWBW hd1k slices K:-N: (0x77000-0x7FFFF)
 VSERSMP		; above-1MB unreal-mode virtio-serial multiport -> AP CONSMP rings
-CONPC		; CONDRA: console on COM1
+CONBSM		; CONDRA: console on COM1 (yields on idle CSTAT so BSP never starves APs)
 NITSMM		; HDWNIT (calls CKTINA# + CKTINB#), 50 Hz PIT channel 0 tick
 IDLEPC		; STI; HLT idle routine
 MSTSMM		; memory table (0x0050 - 0x8000 = ~510 KB)

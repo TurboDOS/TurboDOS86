@@ -1,0 +1,11 @@
+; OSSLAVES.GEN - PC SMP AP slave (1 MB private RAM, circuit 02)
+STDSLAVE	; standard slave package (with DSPCHRID)
+CPMSUP		; CP/M support functions
+CKTSMP		; CKTDRA: shared-memory SPSC ring to BSP master
+CONSMP		; CONDRA: IPC console rings (0xF000:C000+), shown by the BSP as Alt-Fn consoles
+NITSMP		; HDWNIT, vector 0x08 RTCISR (no 8254/8259)
+IDLEPC		; STI; HLT idle routine (trapped cleanly by V86 monitor)
+MSTSMP		; memory table (0x0050 - 0xF000 = ~958 KB private RAM)
+NETSVC		; serve requests from other machines
+USRSUP		; T-function 41 dispatcher
+PATCH		; patch space
