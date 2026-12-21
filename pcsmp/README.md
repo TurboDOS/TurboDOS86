@@ -24,7 +24,7 @@ Outputs:
   - `+0x2000`: `OSSLAVES.SYS` (≤ 24 KB, copied to `0x001E8000` and each AP slice `+0x0500`)
   - `+0x8000`: `OSMASTRS.SYS` (≤ 60 KB, moved to `0050:0000` for the BSP)
 - `images/bootsmp.0` — PXE NBP (`tdfsd/boot/bootser.asm -DUNDI -DSUFX="'P'"`)
-- `drives/A/PCSLIST.CMD`, `PCSRESET.CMD`, `TDFDISK.CMD`, `CD.CMD`
+- `drives/A/PCSLIST.CMD`, `PCSRESET.CMD`, `TDFDISK.CMD`, `CD.CMD`, `TPC3.CMD`
 
 On a real PC (needs ≥ 16 MB RAM for 11 APs), press **F8** at `pxe01`'s PXE prompt and choose **"TurboDOS 86 SMP: master + one slave per CPU (Alt-F1..F11, Alt-F12)"**.
 
@@ -67,6 +67,10 @@ On a real PC (needs ≥ 16 MB RAM for 11 APs), press **F8** at `pxe01`'s PXE pro
 - **`CD.CMD`** (runs on BSP or any AP): changes or displays the per-console/node working directory on FAT12/FAT16 drives (`O:`–`P:`).
   - Uses TurboDOS T-function 41 module `"FATDIR  "` so each AP console and the BSP have independent current directories per FAT drive.
   - Note: TurboDOS `CMDINT` treats `\` as a multi-command separator on command lines, so use `/` for multi-component paths (e.g. `CD O:/SUBDIR/DEEP`, `CD O:..`, `CD O:/`).
+- **`TPC3.CMD [prog [args]]`** (runs on BSP or any AP): clean-room MS-DOS 3.30 (`INT 21h`) emulator and `.COM` / `MZ` `.EXE` program loader (see [TPC3.md](TPC3.md) for architecture, supported calls, and gotchas).
+  - Run a single DOS program and return to TurboDOS: `TPC3 PROG [args]`
+  - Or launch without arguments for an interactive `]` prompt (`EXIT` to return to `0A}`).
+  - Allocates a transient DOS arena with real MCBs (`48h`/`49h`/`4Ah`), supports DOS 2.x/3.x handle/path/directory I/O on FAT12/FAT16 drives (`O:`–`P:`) via `FATDIR` (`T-41`) and `TPCSUP` (`T-44`/`T-48`), and falls back to CP/M record I/O on `A:`–`N:`.
 
 ## FAT12/FAT16 Filesystem Support (`FATMGR.A` + `TPCSUP.A`)
 

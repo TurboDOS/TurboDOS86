@@ -1,0 +1,2056 @@
+;==============================================================================
+;  TPC3FS.A - MS-DOS 3.30 File System, Handle & Path Layer for TPC3
+;
+;  Implements:
+;    - Loader helpers: OPNFIL#, RDSEQ#, SKPROG#, CLSFIL#
+;    - Handle table (0..19) with refcounting, DUP (45h), DUP2 (46h)
+;    - Path & directory ops: MKDIR (39h), RMDIR (3Ah), CHDIR (3Bh), GETCWD (47h)
+;    - File ops: CREAT (3Ch), OPEN (3Dh), CLOSE (3Eh), READ (3Fh), WRITE (40h),
+;      UNLINK (41h), LSEEK (42h), CHMOD (43h), IOCTL (44h), RENAME (56h),
+;      FDATE (57h), CREATEMP (5Ah), CREATNEW (5Bh), TRUENAME (60h), EXTOPEN (6Ch)
+;    - Find ops: FINDFIRST (4Eh), FINDNEXT (4Fh)
+;    - FCB parse: PARSFN# (29h)
+;
+;  Native FAT12/FAT16 support via FATDIR (T-41) and TPCSUP (T-44, T-48).
+;==============================================================================
+	MODULE	"TPC3FS"
+
+	LOC	Data#
+
+MAXH	==	20
+MAXSLOT	==	16
+LDRSLOT	==	15
+SLOTSZ	==	48
+
+; Slot offsets
+S_FCB	==	0			; 36-byte FCB
+S_POS	==	36			; 32-bit file position
+S_SIZ	==	40			; 32-bit file size
+S_REF	==	44			; refcount (0 = free)
+S_MOD	==	45			; open mode (0=R,1=W,2=RW)
+S_DRV	==	46			; drive 0..15
+S_FLG	==	47			; bit0=dirty, bit1=FAT
+
+; Handle table: 0xFF = free, 0x80..0x82 = CON/AUX/PRN, 0..14 = slot index
+HNDTAB:	RES	MAXH
+SLOTS:	RES	MAXSLOT*SLOTSZ
+
+; FATDIR T-41 base function per drive (0xFF=unprobed, 0=CP/M, >0=BASEFN)
+FATDRV:	RES	16
+
+; Working variables for path resolution & find
+WRKFCB:	RES	36
+TMPFCB:	RES	36
+OLDDIR:	RES	68
+DIRBUF:	RES	68
+NAMBUF:	RES	16
+CURDRV:	BYTE	0
+SAVDRV:	BYTE	0
+DIRCHG:	BYTE	0
+CURBASE:BYTE	0
+FNDIDX:	WORD	0
+FNDCL:	WORD	0
+FNDDRV:	BYTE	0
+FNDBAS:	BYTE	0
+FNDATT:	BYTE	0
+FNDPAT:	RES	11
+TMPSEQ:	WORD	1
+FATNAM:	BYTE	"FATDIR  "
+EXTTMP:	BYTE	".TMP",0
+STARS:	BYTE	"*.*",0
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  FSINIT# / FSCLSALL#
+;------------------------------------------------------------------------------
+FSINIT::
+	MOV	DI,&FATDRV
+	MOV	CX,=16
+	MOV	AL,=0xFF
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	STOS	BYTE
+	; Pre-open standard handles 0..4
+	MOV	BYTE HNDTAB+0,=0x80	; STDIN  (CON)
+	MOV	BYTE HNDTAB+1,=0x80	; STDOUT (CON)
+	MOV	BYTE HNDTAB+2,=0x80	; STDERR (CON)
+	MOV	BYTE HNDTAB+3,=0x81	; STDAUX (AUX)
+	MOV	BYTE HNDTAB+4,=0x82	; STDPRN (PRN)
+	MOV	DI,&HNDTAB+5
+	MOV	CX,=MAXH-5
+	MOV	AL,=0xFF
+	REP	STOS	BYTE
+	MOV	DI,&SLOTS
+	MOV	CX,=MAXSLOT*SLOTSZ
+	XOR	AL,AL
+	REP	STOS	BYTE
+	RET
+
+FSCLSALL::
+	MOV	BX,=5
+__LP:	PUSH	BX
+	CALL	CLS_HND
+	POP	BX
+	INC	BX
+	CMP	BX,=MAXH
+	JB	__LP
+	; Also close loader slot if open
+	MOV	AL,=LDRSLOT
+	CALL	RELSLOT
+	RET
+
+;------------------------------------------------------------------------------
+;  FATDIR T-41 Probe (AL = drive 0..15) -> AL = BASEFN (0 if not FAT)
+;------------------------------------------------------------------------------
+PRBFAT:	XOR	AH,AH
+	MOV	BX,AX
+	MOV	AL,FATDRV[BX]
+	CMP	AL,=0xFF
+	JZ	__DO
+	RET
+__DO:	PUSH	SI
+	PUSH	BX
+	MOV	SI,&FATNAM
+	MOV	DI,&RECBUF#
+	PUSH	DS
+	POP	ES
+	MOV	CX,=8
+	CLD
+	REP	MOVS	BYTE
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	POP	BX
+	PUSH	BX
+	MOV	CH,BL
+	OR	CH,=0x10
+	MOV	CL,=41
+	MOV	BL,=0
+	XOR	DX,DX
+	INT	0xDF
+	POP	BX
+	POP	SI
+	CMP	AL,=0xFF
+	JNZ	__SV
+	XOR	AL,AL
+__SV:	MOV	FATDRV[BX],AL
+	RET
+
+;------------------------------------------------------------------------------
+;  Slot helpers: ALCSLOT -> AL=slot (0..14) or CF=1
+;                SLOTPTR (AL=slot) -> SI=&SLOTS[AL]
+;                RELSLOT (AL=slot)
+;------------------------------------------------------------------------------
+SLOTPTR:
+	PUSH	CX
+	XOR	AH,AH
+	MOV	CL,=SLOTSZ
+	MUL	CL
+	ADD	AX,&SLOTS
+	MOV	SI,AX
+	POP	CX
+	RET
+
+ALCSLOT:
+	XOR	AL,AL
+__LP:	PUSH	AX
+	CALL	SLOTPTR
+	CMP	BYTE S_REF[SI],=0
+	JZ	__OK
+	POP	AX
+	INC	AL
+	CMP	AL,=LDRSLOT
+	JB	__LP
+	STC
+	RET
+__OK:	POP	AX
+	PUSH	AX
+	MOV	DI,SI
+	MOV	CX,=SLOTSZ
+	XOR	AL,AL
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	STOS	BYTE
+	POP	AX
+	CLC
+	RET
+
+ALCHND:	MOV	BX,=5
+__LP:	CMP	BYTE HNDTAB[BX],=0xFF
+	JZ	__OK
+	INC	BX
+	CMP	BX,=MAXH
+	JB	__LP
+	STC
+	RET
+__OK:	CLC
+	RET
+
+RELSLOT:
+	PUSH	AX
+	CALL	SLOTPTR
+	CMP	BYTE S_REF[SI],=0
+	JZ	__DN
+	DEC	BYTE S_REF[SI]
+	JNZ	__DN
+	; Close FCB on its drive
+	MOV	CL,=25
+	INT	0xE0
+	PUSH	AX
+	MOV	DL,S_DRV[SI]
+	MOV	CL,=14
+	INT	0xE0
+	MOV	DX,SI
+	MOV	CL,=16			; C-16 Close File
+	INT	0xE0
+	POP	DX
+	MOV	CL,=14
+	INT	0xE0
+__DN:	POP	AX
+	RET
+
+CLS_HND:
+	CMP	BX,=MAXH
+	JAE	__BAD
+	MOV	AL,HNDTAB[BX]
+	CMP	AL,=0xFF
+	JZ	__BAD
+	MOV	BYTE HNDTAB[BX],=0xFF
+	TEST	AL,=0x80
+	JNZ	__OK
+	CALL	RELSLOT
+__OK:	CLC
+	RET
+__BAD:	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  Copy ASCIIZ string from AX:DX to DSEG:DI (max 127 bytes), uppercase
+;------------------------------------------------------------------------------
+CPYPATH:
+	PUSH	DS
+	MOV	DS,AX
+	MOV	SI,DX
+	MOV	CX,=126
+	CLD
+__LP:	LODS	BYTE
+	CMP	AL,='a'
+	JB	__S
+	CMP	AL,='z'
+	JA	__S
+	SUB	AL,=0x20
+__S:	CMP	AL,='/'
+	JNZ	__S2
+	MOV	AL,=0x5C
+__S2:	ES STOS	BYTE
+	TEST	AL,AL
+	JZ	__DN
+	LOOP	__LP
+	XOR	AL,AL
+	ES STOS	BYTE
+__DN:	POP	DS
+	RET
+
+;------------------------------------------------------------------------------
+;  SPLTPATH: Parse PATHB# -> CURDRV, DIRBUF (dir part or ""), NAMBUF (11B FCB)
+;  If FAT drive & DIRBUF non-empty, saves OLDDIR and CHDIRs to DIRBUF (DIRCHG=1)
+;  On exit: CF=1 if invalid drive or CHDIR failed (AX=3)
+;------------------------------------------------------------------------------
+SPLTPATH:
+	MOV	DIRCHG,=0
+	MOV	CL,=25
+	INT	0xE0
+	MOV	SAVDRV,AL
+	MOV	CURDRV,AL
+	MOV	SI,&PATHB#
+	CMP	BYTE 1[SI],=':'
+	JNZ	__NODRV
+	MOV	AL,[SI]
+	SUB	AL,='A'
+	CMP	AL,=16
+	JB	__D1
+	MOV	AX,=15			; invalid drive
+	STC
+	RET
+__D1:	MOV	CURDRV,AL
+	ADD	SI,=2
+__NODRV:
+	; Find last '\' in SI..end
+	XOR	BX,BX			; last slash ptr (0 = none)
+	MOV	DI,SI
+__FS:	MOV	AL,[DI]
+	TEST	AL,AL
+	JZ	__FSE
+	CMP	AL,=0x5C
+	JNZ	__FS1
+	MOV	BX,DI
+__FS1:	INC	DI
+	JMPS	__FS
+__FSE:	MOV	BYTE DIRBUF,=0
+	TEST	BX,BX
+	JZ	__FNM
+	; Copy SI..BX into DIRBUF (if BX==SI, keep "\")
+	MOV	DI,&DIRBUF
+	CMP	BX,SI
+	JNZ	__CD1
+	MOV	BYTE [DI],=0x5C
+	MOV	BYTE 1[DI],=0
+	INC	SI
+	JMPS	__FNM
+__CD1:	MOV	AL,[SI]
+	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	CMP	SI,BX
+	JB	__CD1
+	MOV	BYTE [DI],=0
+	INC	SI			; skip '\'
+__FNM:	; Convert filename at SI into 11-byte FCB name at NAMBUF
+	PUSH	SI
+	MOV	DI,&NAMBUF
+	MOV	CX,=11
+	MOV	AL,=' '
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	STOS	BYTE
+	POP	SI
+	MOV	DI,&NAMBUF
+	MOV	CX,=8
+__N1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__NEND
+	CMP	AL,='.'
+	JZ	__NEXT
+	CMP	AL,='*'
+	JNZ	__N1B
+	MOV	AL,='?'
+	REP	STOS	BYTE
+__N1S:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__NEND
+	CMP	AL,='.'
+	JNZ	__N1S
+	JMPS	__NEXT
+__N1B:	TEST	CX,CX
+	JZ	__N1
+	STOS	BYTE
+	DEC	CX
+	JMPS	__N1
+__NEXT:	MOV	DI,&NAMBUF+8
+	MOV	CX,=3
+__E1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__NEND
+	CMP	AL,='*'
+	JNZ	__E1B
+	MOV	AL,='?'
+	REP	STOS	BYTE
+	JMPS	__NEND
+__E1B:	TEST	CX,CX
+	JZ	__NEND
+	STOS	BYTE
+	DEC	CX
+	JMPS	__E1
+__NEND:
+	; Switch drive if needed
+	MOV	AL,CURDRV
+	CMP	AL,SAVDRV
+	JZ	__SCWD
+	MOV	DL,AL
+	MOV	CL,=14
+	INT	0xE0
+__SCWD:	MOV	AL,CURDRV
+	CALL	PRBFAT
+	MOV	CURBASE,AL
+	TEST	AL,AL
+	JZ	__NOFAT
+	CMP	BYTE DIRBUF,=0
+	JZ	__OK
+	; Save OLDDIR via T-41 GETCWD (BASEFN+1)
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	MOV	CL,=41
+	MOV	BL,CURBASE
+	INC	BL
+	MOV	CH,CURDRV
+	OR	CH,=0x10
+	MOV	DL,CURDRV
+	INT	0xDF
+	TEST	AL,AL
+	JNZ	__ERR3
+	MOV	SI,&RECBUF#
+	MOV	DI,&OLDDIR
+	MOV	CX,=64
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	MOVS	BYTE
+	; CHDIR to DIRBUF via T-41 (BASEFN+0)
+	MOV	SI,&DIRBUF
+	MOV	DI,&RECBUF#
+	MOV	CX,=64
+	REP	MOVS	BYTE
+	MOV	CL,=41
+	MOV	BL,CURBASE
+	MOV	CH,CURDRV
+	OR	CH,=0x10
+	MOV	DL,CURDRV
+	INT	0xDF
+	TEST	AL,AL
+	JNZ	__ERR3
+	MOV	DIRCHG,=1
+	JMPS	__OK
+__NOFAT:
+	CMP	BYTE DIRBUF,=0
+	JZ	__OK
+	CMP	BYTE DIRBUF,=0x5C
+	JNZ	__ERR3
+	CMP	BYTE DIRBUF+1,=0
+	JNZ	__ERR3
+__OK:	CLC
+	RET
+__ERR3:	CALL	RESTPATH
+	MOV	AX,=3
+	STC
+	RET
+
+RESTPATH:
+	CMP	DIRCHG,=0
+	JZ	__RD
+	MOV	SI,&OLDDIR
+	MOV	DI,&RECBUF#
+	MOV	CX,=64
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	MOVS	BYTE
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	MOV	CL,=41
+	MOV	BL,CURBASE
+	MOV	CH,CURDRV
+	OR	CH,=0x10
+	MOV	DL,CURDRV
+	INT	0xDF
+	MOV	DIRCHG,=0
+__RD:	MOV	AL,SAVDRV
+	CMP	AL,CURDRV
+	JZ	__DN
+	MOV	DL,AL
+	MOV	CL,=14
+	INT	0xE0
+__DN:	RET
+
+;------------------------------------------------------------------------------
+;  BLDFCB: Build 36B WRKFCB from CURDRV+1 and NAMBUF
+;------------------------------------------------------------------------------
+BLDFCB:	MOV	DI,&WRKFCB
+	MOV	CX,=36
+	XOR	AL,AL
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	STOS	BYTE
+	MOV	AL,CURDRV
+	INC	AL
+	MOV	WRKFCB,AL
+	MOV	SI,&NAMBUF
+	MOV	DI,&WRKFCB+1
+	MOV	CX,=11
+	REP	MOVS	BYTE
+	RET
+
+;------------------------------------------------------------------------------
+;  GETLEN: Populate S_SIZ[SI] for open slot SI (using T-44 BL=0xFF or C-35)
+;------------------------------------------------------------------------------
+GETLEN:	PUSH	SI
+	MOV	CL,=25
+	INT	0xE0
+	PUSH	AX
+	MOV	DL,S_DRV[SI]
+	MOV	CL,=14
+	INT	0xE0
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	MOV	DX,SI
+	MOV	CL,=44
+	MOV	BL,=0xFF
+	INT	0xDF
+	TEST	AL,AL
+	JNZ	__C35
+	MOV	AX,S_FCB+32[SI]
+	MOV	DX,S_FCB+34[SI]
+	JMPS	__ST
+__C35:	MOV	DX,SI
+	MOV	CL,=35
+	INT	0xE0
+	MOV	AX,S_FCB+33[SI]
+	MOV	DL,S_FCB+35[SI]
+	XOR	DH,DH
+	; Multiply DX:AX by 128
+	MOV	CX,=7
+__SH:	SHL	AX,=1
+	RCL	DX,=1
+	LOOP	__SH
+__ST:	MOV	S_SIZ[SI],AX
+	MOV	S_SIZ+2[SI],DX
+	POP	DX
+	MOV	CL,=14
+	INT	0xE0
+	POP	SI
+	RET
+
+;------------------------------------------------------------------------------
+;  SETLEN: Persist S_SIZ[SI] via T-48 (SFLFCN)
+;------------------------------------------------------------------------------
+SETLEN:	PUSH	SI
+	MOV	CL,=25
+	INT	0xE0
+	PUSH	AX
+	MOV	DL,S_DRV[SI]
+	MOV	CL,=14
+	INT	0xE0
+	MOV	AX,S_SIZ[SI]
+	MOV	RECBUF#,AX
+	MOV	AX,S_SIZ+2[SI]
+	MOV	RECBUF#+2,AX
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	MOV	DX,SI
+	MOV	CL,=48
+	INT	0xDF
+	POP	DX
+	MOV	CL,=14
+	INT	0xE0
+	POP	SI
+	RET
+
+;------------------------------------------------------------------------------
+;  Loader helpers: OPNFIL#, RDSEQ#, SKPROG#, CLSFIL#
+;------------------------------------------------------------------------------
+OPNFIL::
+	; PATHB# already has ASCIIZ filename in DSEG; uppercase slashes
+	MOV	SI,&PATHB#
+__UP:	MOV	AL,[SI]
+	TEST	AL,AL
+	JZ	__UPE
+	CMP	AL,='a'
+	JB	__U1
+	CMP	AL,='z'
+	JA	__U1
+	SUB	BYTE [SI],=0x20
+__U1:	CMP	AL,='/'
+	JNZ	__U2
+	MOV	BYTE [SI],=0x5C
+__U2:	INC	SI
+	JMPS	__UP
+__UPE:	CALL	SPLTPATH
+	JC	__FAIL
+	CALL	BLDFCB
+	MOV	DX,&WRKFCB
+	MOV	CL,=15
+	INT	0xE0
+	CMP	AL,=0xFF
+	JZ	__FAILR
+	MOV	AL,=LDRSLOT
+	CALL	SLOTPTR
+	MOV	DI,SI
+	MOV	CX,=SLOTSZ
+	XOR	AL,AL
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	STOS	BYTE
+	PUSH	SI
+	MOV	DI,SI
+	MOV	SI,&WRKFCB
+	MOV	CX,=36
+	REP	MOVS	BYTE
+	POP	SI
+	MOV	BYTE S_REF[SI],=1
+	MOV	AL,CURDRV
+	MOV	S_DRV[SI],AL
+	CALL	GETLEN
+	CALL	RESTPATH
+	CLC
+	RET
+__FAILR:CALL	RESTPATH
+__FAIL:	STC
+	RET
+
+CLSFIL::
+	MOV	AL,=LDRSLOT
+	JMP	RELSLOT
+
+SKPROG::
+	; DX:AX = offset in loader slot
+	PUSH	AX
+	PUSH	DX
+	MOV	AL,=LDRSLOT
+	CALL	SLOTPTR
+	POP	DX
+	POP	AX
+	MOV	S_POS[SI],AX
+	MOV	S_POS+2[SI],DX
+	CLC
+	RET
+
+RDSEQ::
+	; AX:DX = dest buf, CX = count -> CX = bytes read, CF=1 on error
+	PUSH	AX
+	PUSH	DX
+	PUSH	CX
+	MOV	AL,=LDRSLOT
+	CALL	SLOTPTR
+	POP	CX
+	POP	DX
+	POP	AX
+	CALL	SLOTREAD
+	RET
+
+;------------------------------------------------------------------------------
+;  SLOTREAD: SI=slot, AX:DX=caller buf, CX=req bytes -> CX=bytes read, CF=0/1
+;------------------------------------------------------------------------------
+SLOTREAD:
+	PUSH	BP
+	MOV	BP,SP
+	PUSH	AX			; [BP-2] dest seg
+	PUSH	DX			; [BP-4] dest off
+	PUSH	CX			; [BP-6] req count
+	XOR	BX,BX			; bytes transferred
+	PUSH	BX			; [BP-8] xfer count
+
+	; Check POS >= SIZE
+	MOV	AX,S_SIZ[SI]
+	MOV	DX,S_SIZ+2[SI]
+	SUB	AX,S_POS[SI]
+	SBB	DX,S_POS+2[SI]
+	JAE	__M0
+	JMP	__EOF
+__M0:	TEST	DX,DX
+	JNZ	__MORE
+	CMP	AX,CX
+	JAE	__MORE
+	MOV	CX,AX
+	MOV	-6[BP],CX
+__MORE:	TEST	CX,CX
+	JNZ	__M1
+	JMP	__EOF
+__M1:	; Switch drive
+	MOV	CL,=25
+	INT	0xE0
+	PUSH	AX			; [BP-10] saved drv
+	MOV	DL,S_DRV[SI]
+	MOV	CL,=14
+	INT	0xE0
+
+__LOOP:	MOV	CX,-6[BP]
+	JCXZ	__DONE
+	; Record = POS >> 7
+	MOV	AX,S_POS[SI]
+	MOV	DX,S_POS+2[SI]
+	MOV	BL,AL
+	AND	BL,=0x7F		; offset in 128B record
+	PUSH	BX
+	MOV	CL,=7
+__SHR:	SHR	DX,=1
+	RCR	AX,=1
+	LOOP	__SHR
+	MOV	S_FCB+33[SI],AX
+	MOV	S_FCB+35[SI],DL
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	MOV	DX,SI
+	MOV	CL,=33			; C-33 Read Random
+	INT	0xE0
+	POP	BX
+	TEST	AL,AL
+	JNZ	__DONE
+	; Copy min(rem, 128 - BL)
+	MOV	AX,=128
+	XOR	BH,BH
+	SUB	AX,BX
+	MOV	CX,-6[BP]
+	CMP	AX,CX
+	JBE	__C1
+	MOV	AX,CX
+__C1:	PUSH	AX
+	MOV	CX,AX
+	PUSH	SI
+	MOV	SI,&RECBUF#
+	ADD	SI,BX
+	MOV	ES,-2[BP]
+	MOV	DI,-4[BP]
+	CLD
+	REP	MOVS	BYTE
+	POP	SI
+	POP	AX
+	; Advance pointers
+	ADD	-4[BP],AX
+	JNC	__NSEG
+	ADD	WORD -2[BP],=0x1000
+__NSEG:	ADD	-8[BP],AX
+	SUB	-6[BP],AX
+	ADD	S_POS[SI],AX
+	ADC	WORD S_POS+2[SI],=0
+	JMP	__LOOP
+
+__DONE:	POP	DX
+	MOV	CL,=14
+	INT	0xE0
+__EOF:	MOV	CX,-8[BP]
+	MOV	SP,BP
+	POP	BP
+	CLC
+	RET
+
+;------------------------------------------------------------------------------
+;  SLWRITE: SI=slot, AX:DX=caller buf, CX=count -> CX=written, CF=0/1
+;------------------------------------------------------------------------------
+SLWRITE:
+	PUSH	BP
+	MOV	BP,SP
+	PUSH	AX			; [BP-2] src seg
+	PUSH	DX			; [BP-4] src off
+	PUSH	CX			; [BP-6] rem count
+	XOR	BX,BX
+	PUSH	BX			; [BP-8] written
+
+	; Switch drive
+	MOV	CL,=25
+	INT	0xE0
+	PUSH	AX			; [BP-10] saved drv
+	MOV	DL,S_DRV[SI]
+	MOV	CL,=14
+	INT	0xE0
+
+	MOV	CX,-6[BP]
+	TEST	CX,CX
+	JNZ	__LOOP
+	; CX == 0: truncate/extend SIZE = POS
+	MOV	AX,S_POS[SI]
+	MOV	S_SIZ[SI],AX
+	MOV	AX,S_POS+2[SI]
+	MOV	S_SIZ+2[SI],AX
+	JMP	__PERS
+
+__LOOP:	MOV	CX,-6[BP]
+	TEST	CX,CX
+	JNZ	__L1
+	JMP	__UPD
+__L1:	MOV	AX,S_POS[SI]
+	MOV	DX,S_POS+2[SI]
+	MOV	BL,AL
+	AND	BL,=0x7F
+	PUSH	BX
+	MOV	CL,=7
+__SHR:	SHR	DX,=1
+	RCR	AX,=1
+	LOOP	__SHR
+	MOV	S_FCB+33[SI],AX
+	MOV	S_FCB+35[SI],DL
+	POP	BX
+	; Chunk = min(rem, 128 - BL)
+	MOV	AX,=128
+	XOR	BH,BH
+	SUB	AX,BX
+	MOV	CX,-6[BP]
+	CMP	AX,CX
+	JBE	__C1
+	MOV	AX,CX
+__C1:	PUSH	AX			; chunk size
+	PUSH	BX			; offset in record
+	CMP	AX,=128
+	JZ	__FILL
+	; Pre-read existing record (zero-fill on error)
+	MOV	DI,&RECBUF#
+	MOV	CX,=128
+	XOR	AL,AL
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	STOS	BYTE
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	MOV	DX,SI
+	MOV	CL,=33
+	INT	0xE0
+__FILL:	POP	BX			; off in rec
+	POP	AX			; chunk
+	PUSH	AX
+	MOV	CX,AX
+	MOV	DI,&RECBUF#
+	ADD	DI,BX
+	PUSH	DS
+	POP	ES
+	PUSH	SI
+	PUSH	DS
+	MOV	SI,-4[BP]
+	MOV	DS,-2[BP]
+	CLD
+	REP	MOVS	BYTE
+	POP	DS
+	POP	SI
+	; Write record
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	MOV	DX,SI
+	MOV	CL,=34			; C-34 Write Random
+	INT	0xE0
+	POP	AX
+	ADD	-4[BP],AX
+	JNC	__NSEG
+	ADD	WORD -2[BP],=0x1000
+__NSEG:	ADD	-8[BP],AX
+	SUB	-6[BP],AX
+	ADD	S_POS[SI],AX
+	ADC	WORD S_POS+2[SI],=0
+	JMP	__LOOP
+
+__UPD:	; If POS > SIZE, SIZE = POS
+	MOV	AX,S_POS[SI]
+	MOV	DX,S_POS+2[SI]
+	CMP	DX,S_SIZ+2[SI]
+	JA	__SET
+	JB	__DONE
+	CMP	AX,S_SIZ[SI]
+	JBE	__DONE
+__SET:	MOV	S_SIZ[SI],AX
+	MOV	S_SIZ+2[SI],DX
+__PERS:	OR	BYTE S_FLG[SI],=1
+	CALL	SETLEN
+
+__DONE:	POP	DX
+	MOV	CL,=14
+	INT	0xE0
+	MOV	CX,-8[BP]
+	MOV	SP,BP
+	POP	BP
+	CLC
+	RET
+
+;------------------------------------------------------------------------------
+;  DO39H# (MKDIR), DO3AH# (RMDIR), DO3BH# (CHDIR)
+;------------------------------------------------------------------------------
+DO39H::
+	MOV	BL,=3
+	JMPS	DIR_OP
+DO3AH::
+	MOV	BL,=4
+DIR_OP:	PUSH	BX
+	MOV	AX,RDS#
+	MOV	DX,RDX#
+	MOV	DI,&PATHB#
+	PUSH	DS
+	POP	ES
+	CALL	CPYPATH
+	; Parse optional X:
+	MOV	CL,=25
+	INT	0xE0
+	MOV	SAVDRV,AL
+	MOV	SI,&PATHB#
+	CMP	BYTE 1[SI],=':'
+	JNZ	__ND
+	MOV	AL,[SI]
+	SUB	AL,='A'
+	CMP	AL,=16
+	JB	__D1
+	POP	BX
+	MOV	WORD RAX#,=3
+	JMP	SETCF#
+__D1:	ADD	SI,=2
+__ND:	PUSH	AX
+	CALL	PRBFAT
+	POP	DX
+	POP	BX			; BL = 3 or 4
+	TEST	AL,AL
+	JNZ	__FAT
+	MOV	WORD RAX#,=5
+	JMP	SETCF#
+__FAT:	ADD	BL,AL			; BASEFN + 3 or 4
+	PUSH	BX
+	PUSH	DX
+	MOV	DI,&RECBUF#
+	MOV	CX,=64
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	MOVS	BYTE
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	POP	DX			; DL = drive
+	POP	BX
+	MOV	CH,DL
+	OR	CH,=0x10
+	MOV	CL,=41
+	INT	0xDF
+	TEST	AL,AL
+	JZ	__OK
+	XOR	AH,AH
+	MOV	RAX#,AX
+	JMP	SETCF#
+__OK:	RET
+
+DO3BH::
+	MOV	AX,RDS#
+	MOV	DX,RDX#
+	MOV	DI,&PATHB#
+	PUSH	DS
+	POP	ES
+	CALL	CPYPATH
+	MOV	CL,=25
+	INT	0xE0
+	MOV	SI,&PATHB#
+	CMP	BYTE 1[SI],=':'
+	JNZ	__ND
+	MOV	AL,[SI]
+	SUB	AL,='A'
+	CMP	AL,=16
+	JB	__D1
+	MOV	WORD RAX#,=3
+	JMP	SETCF#
+__D1:	ADD	SI,=2
+__ND:	PUSH	AX
+	CALL	PRBFAT
+	POP	DX
+	TEST	AL,AL
+	JNZ	__FAT
+	; Non-FAT: accept "\" or ""
+	CMP	BYTE [SI],=0
+	JZ	__OK
+	CMP	BYTE [SI],=0x5C
+	JNZ	__E3
+	CMP	BYTE 1[SI],=0
+	JZ	__OK
+__E3:	MOV	WORD RAX#,=3
+	JMP	SETCF#
+__FAT:	PUSH	AX
+	PUSH	DX
+	MOV	DI,&RECBUF#
+	MOV	CX,=64
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	MOVS	BYTE
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	POP	DX
+	POP	BX			; BL = BASEFN
+	MOV	CH,DL
+	OR	CH,=0x10
+	MOV	CL,=41
+	INT	0xDF
+	TEST	AL,AL
+	JZ	__OK
+	MOV	WORD RAX#,=3
+	JMP	SETCF#
+__OK:	RET
+
+;------------------------------------------------------------------------------
+;  DO47H# - GETCWD (DL=drive 0=def,1=A.. -> DS:SI 64B no leading '\')
+;------------------------------------------------------------------------------
+DO47H::
+	MOV	AL,BYTE RDX#
+	TEST	AL,AL
+	JNZ	__D1
+	MOV	CL,=25
+	INT	0xE0
+	INC	AL
+__D1:	DEC	AL
+	CMP	AL,=16
+	JB	__D2
+	MOV	WORD RAX#,=15
+	JMP	SETCF#
+__D2:	PUSH	AX
+	CALL	PRBFAT
+	POP	DX
+	TEST	AL,AL
+	JZ	__EMPTY
+	MOV	BL,AL
+	INC	BL			; BASEFN + 1
+	PUSH	BX
+	PUSH	DX
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	POP	DX
+	POP	BX
+	MOV	CH,DL
+	OR	CH,=0x10
+	MOV	CL,=41
+	INT	0xDF
+	TEST	AL,AL
+	JNZ	__EMPTY
+	; Copy RECBUF# (skip leading '\') to RDS:RSI
+	MOV	SI,&RECBUF#
+	CMP	BYTE [SI],=0x5C
+	JNZ	__CP
+	INC	SI
+__CP:	MOV	ES,RDS#
+	MOV	DI,RSI#
+	MOV	CX,=64
+	CLD
+__L:	LODS	BYTE
+	ES STOS	BYTE
+	TEST	AL,AL
+	JZ	__OK
+	LOOP	__L
+	XOR	AL,AL
+	ES STOS	BYTE
+__OK:	MOV	WORD RAX#,=0x0100
+	RET
+__EMPTY:
+	MOV	ES,RDS#
+	MOV	DI,RSI#
+	ES MOV	BYTE [DI],=0
+	MOV	WORD RAX#,=0x0100
+	RET
+
+;------------------------------------------------------------------------------
+;  DO3CH# (CREAT), DO3DH# (OPEN), DO5BH# (CREATNEW), DO6CH# (EXTOPEN)
+;------------------------------------------------------------------------------
+DO3CH::
+	MOV	AL,=1			; create/truncate
+	JMPS	OPEN_COM
+DO5BH::
+	MOV	AL,=2			; create-new (fail if exists)
+	JMPS	OPEN_COM
+DO3DH::
+	XOR	AL,AL			; open existing
+OPEN_COM:
+	PUSH	AX			; save action flag
+	MOV	AX,RDS#
+	MOV	DX,RDX#
+	MOV	DI,&PATHB#
+	PUSH	DS
+	POP	ES
+	CALL	CPYPATH
+	CALL	SPLTPATH
+	JNC	__P1
+	POP	CX
+	MOV	RAX#,AX
+	JMP	SETCF#
+__P1:	CALL	BLDFCB
+	CALL	ALCHND
+	JNC	__P2
+	POP	CX
+	CALL	RESTPATH
+	MOV	WORD RAX#,=4			; too many open files
+	JMP	SETCF#
+__P2:	PUSH	BX			; handle
+	CALL	ALCSLOT
+	JNC	__P3
+	POP	BX
+	POP	CX
+	CALL	RESTPATH
+	MOV	WORD RAX#,=4
+	JMP	SETCF#
+__P3:	MOV	BL,AL			; BL = slot
+	POP	DX			; DL = handle
+	POP	AX			; AL = action (0=open,1=creat,2=new)
+	PUSH	AX
+	PUSH	BX
+	PUSH	DX
+	CMP	AL,=0
+	JZ	__DOOPN
+	CMP	AL,=2
+	JNZ	__DOCRT
+	; Check if exists
+	MOV	DX,&WRKFCB
+	MOV	CL,=15
+	INT	0xE0
+	CMP	AL,=0xFF
+	JZ	__DOCRT
+	MOV	DX,&WRKFCB
+	MOV	CL,=16
+	INT	0xE0
+	POP	DX
+	POP	BX
+	POP	AX
+	CALL	RESTPATH
+	MOV	WORD RAX#,=80		; file exists
+	JMP	SETCF#
+__DOCRT:
+	MOV	DX,&WRKFCB
+	MOV	CL,=19			; delete existing
+	INT	0xE0
+	MOV	DX,&WRKFCB
+	MOV	CL,=22			; C-22 Make File
+	INT	0xE0
+	CMP	AL,=0xFF
+	JZ	__FAIL5
+	JMPS	__INITSL
+__DOOPN:
+	MOV	DX,&WRKFCB
+	MOV	CL,=15			; C-15 Open File
+	INT	0xE0
+	CMP	AL,=0xFF
+	JZ	__FAIL2
+__INITSL:
+	POP	DX			; handle
+	POP	BX			; slot
+	POP	AX			; action
+	PUSH	AX
+	PUSH	DX
+	MOV	AL,BL
+	CALL	SLOTPTR
+	MOV	DI,SI
+	MOV	SI,&WRKFCB
+	MOV	CX,=36
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	MOVS	BYTE
+	MOV	SI,DI
+	SUB	SI,=36
+	MOV	BYTE S_REF[SI],=1
+	MOV	AL,CURDRV
+	MOV	S_DRV[SI],AL
+	POP	DX			; handle
+	MOV	DI,DX
+	AND	DI,=0xFF
+	MOV	HNDTAB[DI],BL
+	POP	AX			; action
+	PUSH	DX
+	TEST	AL,AL
+	JZ	__GTSZ
+	; New/truncated file -> size 0 via T-48
+	MOV	WORD S_SIZ[SI],=0
+	MOV	WORD S_SIZ+2[SI],=0
+	CALL	SETLEN
+	JMPS	__FIN
+__GTSZ:	CALL	GETLEN
+__FIN:	POP	DX
+	AND	DX,=0xFF
+	MOV	RAX#,DX
+	CALL	RESTPATH
+	RET
+__FAIL2:
+	POP	DX
+	POP	BX
+	POP	AX
+	CALL	RESTPATH
+	MOV	WORD RAX#,=2
+	JMP	SETCF#
+__FAIL5:
+	POP	DX
+	POP	BX
+	POP	AX
+	CALL	RESTPATH
+	MOV	WORD RAX#,=5
+	JMP	SETCF#
+
+DO6CH::
+	; Extended open: DS:SI = path, BX = mode, CX = attr, DX = action
+	MOV	AX,RSI#
+	MOV	RDX#,AX
+	MOV	AX,RDX#
+	AND	AL,=0x0F
+	CMP	AL,=1
+	JNZ	__E1
+	JMP	DO3DH
+__E1:	JMP	DO3CH
+
+;------------------------------------------------------------------------------
+;  DO3EH# - CLOSE (BX = handle)
+;------------------------------------------------------------------------------
+DO3EH::
+	MOV	BX,RBX#
+	CALL	CLS_HND
+	JNC	__OK
+	MOV	WORD RAX#,=6
+	JMP	SETCF#
+__OK:	RET
+
+;------------------------------------------------------------------------------
+;  DO3FH# - READ (BX=handle, CX=count, DS:DX=buf)
+;------------------------------------------------------------------------------
+DO3FH::
+	MOV	BX,RBX#
+	CMP	BX,=MAXH
+	JAE	__BAD
+	MOV	AL,HNDTAB[BX]
+	CMP	AL,=0xFF
+	JZ	__BAD
+	TEST	AL,=0x80
+	JNZ	__CHAR
+	CALL	SLOTPTR
+	MOV	AX,RDS#
+	MOV	DX,RDX#
+	MOV	CX,RCX#
+	CALL	SLOTREAD
+	MOV	RAX#,CX
+	RET
+__BAD:	MOV	WORD RAX#,=6
+	JMP	SETCF#
+__CHAR:	CMP	AL,=0x80
+	JZ	__CON
+	MOV	WORD RAX#,=0			; AUX/PRN EOF
+	RET
+__CON:	; Read up to CX bytes from console (CR -> CRLF)
+	MOV	CX,RCX#
+	JCXZ	__Z
+	XOR	DI,DI			; count
+	MOV	ES,RDS#
+	MOV	BX,RDX#
+__CL:	PUSH	CX
+	PUSH	BX
+	PUSH	DI
+	MOV	CL,=1
+	INT	0xE0
+	POP	DI
+	POP	BX
+	POP	CX
+	ES MOV	[BX],AL
+	INC	BX
+	INC	DI
+	CMP	AL,=13
+	JNZ	__C2
+	DEC	CX
+	JZ	__CD
+	ES MOV	BYTE [BX],=10
+	INC	BX
+	INC	DI
+	JMPS	__CD
+__C2:	LOOP	__CL
+__CD:	MOV	RAX#,DI
+	RET
+__Z:	MOV	WORD RAX#,=0
+	RET
+
+;------------------------------------------------------------------------------
+;  DO40H# - WRITE (BX=handle, CX=count, DS:DX=buf)
+;------------------------------------------------------------------------------
+DO40H::
+	MOV	BX,RBX#
+	CMP	BX,=MAXH
+	JAE	__BAD
+	MOV	AL,HNDTAB[BX]
+	CMP	AL,=0xFF
+	JZ	__BAD
+	TEST	AL,=0x80
+	JNZ	__CHAR
+	CALL	SLOTPTR
+	MOV	AX,RDS#
+	MOV	DX,RDX#
+	MOV	CX,RCX#
+	CALL	SLWRITE
+	MOV	RAX#,CX
+	RET
+__BAD:	MOV	WORD RAX#,=6
+	JMP	SETCF#
+__CHAR:	AND	AL,=0x03
+	MOV	BL,=2			; C-2 CON
+	CMP	AL,=1
+	JNZ	__CH1
+	MOV	BL,=4			; C-4 AUX
+__CH1:	CMP	AL,=2
+	JNZ	__CH2
+	MOV	BL,=5			; C-5 PRN
+__CH2:	MOV	CX,RCX#
+	JCXZ	__Z
+	MOV	SI,RDX#
+	MOV	ES,RDS#
+	PUSH	CX
+__WL:	ES MOV	DL,[SI]
+	INC	SI
+	PUSH	CX
+	PUSH	BX
+	MOV	CL,BL
+	INT	0xE0
+	POP	BX
+	POP	CX
+	LOOP	__WL
+	POP	AX
+	MOV	RAX#,AX
+	RET
+__Z:	MOV	WORD RAX#,=0
+	RET
+
+;------------------------------------------------------------------------------
+;  DO41H# - UNLINK (DS:DX = path)
+;------------------------------------------------------------------------------
+DO41H::
+	MOV	AX,RDS#
+	MOV	DX,RDX#
+	MOV	DI,&PATHB#
+	PUSH	DS
+	POP	ES
+	CALL	CPYPATH
+	CALL	SPLTPATH
+	JNC	__P1
+	MOV	RAX#,AX
+	JMP	SETCF#
+__P1:	CALL	BLDFCB
+	MOV	DX,&WRKFCB
+	MOV	CL,=19			; C-19 Delete File
+	INT	0xE0
+	PUSH	AX
+	CALL	RESTPATH
+	POP	AX
+	CMP	AL,=0xFF
+	JNZ	__OK
+	MOV	WORD RAX#,=2
+	JMP	SETCF#
+__OK:	RET
+
+;------------------------------------------------------------------------------
+;  DO42H# - LSEEK (BX=handle, AL=origin 0/1/2, CX:DX=offset) -> DX:AX
+;------------------------------------------------------------------------------
+DO42H::
+	MOV	BX,RBX#
+	CMP	BX,=MAXH
+	JAE	__BAD
+	MOV	AL,HNDTAB[BX]
+	CMP	AL,=0xFF
+	JZ	__BAD
+	TEST	AL,=0x80
+	JNZ	__OK0
+	CALL	SLOTPTR
+	MOV	AX,RDX#
+	MOV	DX,RCX#
+	MOV	BL,BYTE RAX#
+	TEST	BL,BL
+	JZ	__SET
+	CMP	BL,=1
+	JZ	__CUR
+	CMP	BL,=2
+	JZ	__END
+	MOV	WORD RAX#,=1
+	JMP	SETCF#
+__CUR:	ADD	AX,S_POS[SI]
+	ADC	DX,S_POS+2[SI]
+	JMPS	__SET
+__END:	ADD	AX,S_SIZ[SI]
+	ADC	DX,S_SIZ+2[SI]
+__SET:	MOV	S_POS[SI],AX
+	MOV	S_POS+2[SI],DX
+	MOV	RAX#,AX
+	MOV	RDX#,DX
+	RET
+__OK0:	MOV	WORD RAX#,=0
+	MOV	WORD RDX#,=0
+	RET
+__BAD:	MOV	WORD RAX#,=6
+	JMP	SETCF#
+
+;------------------------------------------------------------------------------
+;  DO43H# - CHMOD (DS:DX=path, AL=0 get / 1 set CX=attr) -> CX=attr
+;------------------------------------------------------------------------------
+DO43H::
+	MOV	AX,RDS#
+	MOV	DX,RDX#
+	MOV	DI,&PATHB#
+	PUSH	DS
+	POP	ES
+	CALL	CPYPATH
+	CALL	SPLTPATH
+	JNC	__P1
+	MOV	RAX#,AX
+	JMP	SETCF#
+__P1:	MOV	AL,CURBASE
+	TEST	AL,AL
+	JZ	__CPM
+	; FATDIR T-41 BL=BASEFN+6
+	MOV	SI,&NAMBUF
+	MOV	DI,&RECBUF#
+	MOV	CX,=11
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	MOVS	BYTE
+	MOV	AL,BYTE RCX#
+	MOV	RECBUF#+11,AL
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	MOV	BL,CURBASE
+	ADD	BL,=6
+	MOV	CH,CURDRV
+	OR	CH,=0x10
+	MOV	DH,BYTE RAX#
+	AND	DH,=1
+	MOV	DL,CURDRV
+	MOV	CL,=41
+	INT	0xDF
+	PUSH	AX
+	CALL	RESTPATH
+	POP	AX
+	TEST	AL,AL
+	JZ	__OKF
+	XOR	AH,AH
+	MOV	RAX#,AX
+	JMP	SETCF#
+__OKF:	MOV	AL,RECBUF#+13
+	XOR	AH,AH
+	MOV	RCX#,AX
+	RET
+__CPM:	CALL	BLDFCB
+	MOV	DX,&WRKFCB
+	MOV	CL,=15
+	INT	0xE0
+	CMP	AL,=0xFF
+	JZ	__NF
+	MOV	DX,&WRKFCB
+	MOV	CL,=16
+	INT	0xE0
+	CALL	RESTPATH
+	MOV	WORD RCX#,=0x20
+	RET
+__NF:	CALL	RESTPATH
+	MOV	WORD RAX#,=2
+	JMP	SETCF#
+
+;------------------------------------------------------------------------------
+;  DO44H# - IOCTL
+;------------------------------------------------------------------------------
+DO44H::
+	MOV	AL,BYTE RAX#
+	TEST	AL,AL
+	JNZ	__N0
+	MOV	BX,RBX#
+	CMP	BX,=MAXH
+	JAE	__BAD
+	MOV	AL,HNDTAB[BX]
+	CMP	AL,=0xFF
+	JZ	__BAD
+	TEST	AL,=0x80
+	JNZ	__DEV
+	CALL	SLOTPTR
+	MOV	AL,S_DRV[SI]
+	XOR	AH,AH
+	MOV	RDX#,AX
+	RET
+__DEV:	MOV	DX,=0x0083		; char dev, stdin+stdout
+	CMP	AL,=0x80
+	JZ	__DV
+	MOV	DX,=0x0080
+__DV:	MOV	RDX#,DX
+	RET
+__N0:	CMP	AL,=6			; input status
+	JZ	__RDY
+	CMP	AL,=7			; output status
+	JZ	__RDY
+	CMP	AL,=8			; removable?
+	JZ	__REM
+	CMP	AL,=9			; remote?
+	JZ	__LOC
+	CMP	AL,=0x0A
+	JZ	__LOC
+	MOV	WORD RAX#,=1
+	JMP	SETCF#
+__RDY:	MOV	BYTE RAX#,=0xFF
+	RET
+__REM:	MOV	WORD RAX#,=1			; fixed
+	RET
+__LOC:	MOV	WORD RDX#,=0
+	RET
+__BAD:	MOV	WORD RAX#,=6
+	JMP	SETCF#
+
+;------------------------------------------------------------------------------
+;  DO45H# (DUP) / DO46H# (DUP2)
+;------------------------------------------------------------------------------
+DO45H::
+	MOV	BX,RBX#
+	CMP	BX,=MAXH
+	JAE	__BAD
+	MOV	AL,HNDTAB[BX]
+	CMP	AL,=0xFF
+	JZ	__BAD
+	PUSH	AX
+	CALL	ALCHND
+	JNC	__OK
+	POP	AX
+	MOV	WORD RAX#,=4
+	JMP	SETCF#
+__OK:	POP	AX
+	MOV	HNDTAB[BX],AL
+	TEST	AL,=0x80
+	JNZ	__DN
+	CALL	SLOTPTR
+	INC	BYTE S_REF[SI]
+__DN:	MOV	RAX#,BX
+	RET
+__BAD:	MOV	WORD RAX#,=6
+	JMP	SETCF#
+
+DO46H::
+	MOV	BX,RBX#
+	CMP	BX,=MAXH
+	JAE	__BAD
+	MOV	AL,HNDTAB[BX]
+	CMP	AL,=0xFF
+	JZ	__BAD
+	MOV	CX,RCX#
+	CMP	CX,=MAXH
+	JAE	__BAD
+	CMP	BX,CX
+	JZ	__DN
+	PUSH	AX
+	PUSH	CX
+	MOV	BX,CX
+	CALL	CLS_HND
+	POP	BX
+	POP	AX
+	MOV	HNDTAB[BX],AL
+	TEST	AL,=0x80
+	JNZ	__DN
+	CALL	SLOTPTR
+	INC	BYTE S_REF[SI]
+__DN:	RET
+__BAD:	MOV	WORD RAX#,=6
+	JMP	SETCF#
+
+;------------------------------------------------------------------------------
+;  DO4EH# (FINDFIRST) / DO4FH# (FINDNEXT)
+;------------------------------------------------------------------------------
+DO4EH::
+	MOV	AX,RDS#
+	MOV	DX,RDX#
+	MOV	DI,&PATHB#
+	PUSH	DS
+	POP	ES
+	CALL	CPYPATH
+	CALL	SPLTPATH
+	JNC	__P1
+	MOV	RAX#,AX
+	JMP	SETCF#
+__P1:	MOV	AL,CURDRV
+	MOV	FNDDRV,AL
+	MOV	AL,CURBASE
+	MOV	FNDBAS,AL
+	MOV	AL,BYTE RCX#
+	MOV	FNDATT,AL
+	MOV	FNDIDX,=0
+	MOV	FNDCL,=0xFFFF
+	MOV	SI,&NAMBUF
+	MOV	DI,&FNDPAT
+	MOV	CX,=11
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	MOVS	BYTE
+	CALL	FNDNXT
+	PUSHF
+	CALL	RESTPATH
+	POPF
+	JNC	__OK
+	MOV	WORD RAX#,=18		; no more files
+	JMP	SETCF#
+__OK:	RET
+
+DO4FH::
+	MOV	CL,=25
+	INT	0xE0
+	MOV	SAVDRV,AL
+	MOV	AL,FNDDRV
+	MOV	CURDRV,AL
+	CMP	AL,SAVDRV
+	JZ	__ND
+	MOV	DL,AL
+	MOV	CL,=14
+	INT	0xE0
+__ND:	MOV	DIRCHG,=0
+	CALL	FNDNXT
+	PUSHF
+	CALL	RESTPATH
+	POPF
+	JNC	__OK
+	MOV	WORD RAX#,=18
+	JMP	SETCF#
+__OK:	RET
+
+FNDNXT:
+	MOV	AL,FNDBAS
+	TEST	AL,AL
+	JNZ	__FT
+	JMP	__CPM
+__FT:	; FATDIR T-41 BL=FNDBAS+5
+	MOV	AX,FNDIDX
+	MOV	RECBUF#,AX
+	MOV	AL,FNDATT
+	MOV	RECBUF#+2,AL
+	MOV	SI,&FNDPAT
+	MOV	DI,&RECBUF#+3
+	MOV	CX,=11
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	MOVS	BYTE
+	MOV	AX,FNDCL
+	MOV	RECBUF#+22,AX
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	MOV	BL,FNDBAS
+	ADD	BL,=5
+	MOV	CH,FNDDRV
+	OR	CH,=0x10
+	MOV	DL,FNDDRV
+	MOV	CL,=41
+	INT	0xDF
+	TEST	AL,AL
+	JZ	__FGOT
+	STC
+	RET
+__FGOT:	MOV	AX,RECBUF#
+	MOV	FNDIDX,AX
+	MOV	AX,RECBUF#+22
+	MOV	FNDCL,AX
+	; Populate 43-byte DOS DTA at DTASEG#:DTAOFF#
+	MOV	ES,DTASEG#
+	MOV	DI,DTAOFF#
+	MOV	AL,RECBUF#+13		; attr
+	ES MOV	21[DI],AL
+	MOV	AX,RECBUF#+14		; time
+	ES MOV	22[DI],AX
+	MOV	AX,RECBUF#+16		; date
+	ES MOV	24[DI],AX
+	MOV	AX,RECBUF#+18		; size lo
+	ES MOV	26[DI],AX
+	MOV	AX,RECBUF#+20		; size hi
+	ES MOV	28[DI],AX
+	MOV	SI,&RECBUF#+2		; 11B 8.3 name
+	ADD	DI,=30
+	CALL	FCB2ASC
+	CLC
+	RET
+__CPM:	; CP/M fallback via C-17 / C-18
+	MOV	DI,&WRKFCB
+	MOV	CX,=36
+	XOR	AL,AL
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	STOS	BYTE
+	MOV	AL,FNDDRV
+	INC	AL
+	MOV	WRKFCB,AL
+	MOV	SI,&FNDPAT
+	MOV	DI,&WRKFCB+1
+	MOV	CX,=11
+	REP	MOVS	BYTE
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	MOV	DX,&WRKFCB
+	CMP	FNDIDX,=0
+	JNZ	__CNX
+	MOV	CL,=17
+	INT	0xE0
+	JMPS	__CCK
+__CNX:	; Advance FNDIDX via C-17 then C-18 loop
+	MOV	CL,=17
+	INT	0xE0
+	MOV	CX,FNDIDX
+__CL:	CMP	AL,=0xFF
+	JZ	__CNO
+	PUSH	CX
+	MOV	CL,=18
+	INT	0xE0
+	POP	CX
+	LOOP	__CL
+__CCK:	CMP	AL,=0xFF
+	JZ	__CNO
+	INC	WORD FNDIDX
+	AND	AL,=3
+	MOV	CL,=5
+	SHL	AL,CL
+	XOR	AH,AH
+	ADD	AX,&RECBUF#
+	MOV	SI,AX
+	INC	SI			; 11B name
+	MOV	ES,DTASEG#
+	MOV	DI,DTAOFF#
+	ES MOV	BYTE 21[DI],=0x20
+	ES MOV	WORD 22[DI],=0
+	ES MOV	WORD 24[DI],=0
+	MOV	AL,14[SI]		; RC
+	XOR	AH,AH
+	MOV	CL,=7
+	SHL	AX,CL
+	ES MOV	26[DI],AX
+	ES MOV	WORD 28[DI],=0
+	ADD	DI,=30
+	CALL	FCB2ASC
+	CLC
+	RET
+__CNO:	STC
+	RET
+
+; Convert 11-byte DS:SI name -> ASCIIZ at ES:DI ("NAME.EXT\0")
+FCB2ASC:
+	PUSH	SI
+	MOV	CX,=8
+__N1:	LODS	BYTE
+	AND	AL,=0x7F
+	CMP	AL,=' '
+	JZ	__N2
+	ES STOS	BYTE
+	LOOP	__N1
+__N2:	POP	SI
+	ADD	SI,=8
+	MOV	AL,[SI]
+	AND	AL,=0x7F
+	CMP	AL,=' '
+	JZ	__DN
+	MOV	AL,='.'
+	ES STOS	BYTE
+	MOV	CX,=3
+__E1:	LODS	BYTE
+	AND	AL,=0x7F
+	CMP	AL,=' '
+	JZ	__DN
+	ES STOS	BYTE
+	LOOP	__E1
+__DN:	XOR	AL,AL
+	ES STOS	BYTE
+	RET
+
+;------------------------------------------------------------------------------
+;  DO56H# - RENAME (DS:DX=old, ES:DI=new)
+;------------------------------------------------------------------------------
+DO56H::
+	MOV	AX,RDS#
+	MOV	DX,RDX#
+	MOV	DI,&PATHB#
+	PUSH	DS
+	POP	ES
+	CALL	CPYPATH
+	MOV	AX,RES#
+	MOV	DX,RDI#
+	MOV	DI,&PATHB2#
+	PUSH	DS
+	POP	ES
+	CALL	CPYPATH
+	; Determine drive of PATHB#
+	MOV	CL,=25
+	INT	0xE0
+	MOV	SAVDRV,AL
+	MOV	CURDRV,AL
+	MOV	SI,&PATHB#
+	CMP	BYTE 1[SI],=':'
+	JNZ	__D1
+	MOV	AL,[SI]
+	SUB	AL,='A'
+	MOV	CURDRV,AL
+	ADD	SI,=2
+__D1:	PUSH	SI
+	MOV	AL,CURDRV
+	CALL	PRBFAT
+	POP	SI
+	TEST	AL,AL
+	JNZ	__F1
+	JMP	__CPM
+__F1:	; FATDIR T-41 BL=BASEFN+7 (RECBUF+0 = src, RECBUF+64 = dst)
+	PUSH	AX
+	MOV	DI,&RECBUF#
+	MOV	CX,=64
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	MOVS	BYTE
+	MOV	SI,&PATHB2#
+	CMP	BYTE 1[SI],=':'
+	JNZ	__D2
+	ADD	SI,=2
+__D2:	MOV	DI,&RECBUF#+64
+	MOV	CX,=64
+	REP	MOVS	BYTE
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF#
+	INT	0xE0
+	POP	BX
+	ADD	BL,=7
+	MOV	CH,CURDRV
+	OR	CH,=0x10
+	MOV	DL,CURDRV
+	MOV	CL,=41
+	INT	0xDF
+	TEST	AL,AL
+	JZ	__OK
+	XOR	AH,AH
+	MOV	RAX#,AX
+	JMP	SETCF#
+__OK:	RET
+__CPM:	; Single-dir CP/M rename via C-23
+	CALL	SPLTPATH
+	JNC	__C1
+	MOV	RAX#,AX
+	JMP	SETCF#
+__C1:	CALL	BLDFCB
+	; Copy PATHB2# into PATHB# temporarily to parse new name
+	MOV	SI,&PATHB2#
+	MOV	DI,&PATHB#
+	MOV	CX,=128
+	PUSH	DS
+	POP	ES
+	CLD
+	REP	MOVS	BYTE
+	PUSH	WORD WRKFCB
+	; save WRKFCB into TMPFCB
+	MOV	SI,&WRKFCB
+	MOV	DI,&TMPFCB
+	MOV	CX,=16
+	REP	MOVS	BYTE
+	POP	AX
+	CALL	SPLTPATH
+	JC	__C2
+	MOV	SI,&NAMBUF
+	MOV	DI,&TMPFCB+17
+	MOV	CX,=11
+	REP	MOVS	BYTE
+	MOV	DX,&TMPFCB
+	MOV	CL,=23
+	INT	0xE0
+	PUSH	AX
+	CALL	RESTPATH
+	POP	AX
+	CMP	AL,=0xFF
+	JZ	__C2
+	RET
+__C2:	CALL	RESTPATH
+	MOV	WORD RAX#,=2
+	JMP	SETCF#
+
+;------------------------------------------------------------------------------
+;  DO57H# - GET/SET FILE DATE & TIME (BX=handle, AL=0 get / 1 set)
+;------------------------------------------------------------------------------
+DO57H::
+	MOV	BX,RBX#
+	CMP	BX,=MAXH
+	JAE	__BAD
+	MOV	AL,HNDTAB[BX]
+	CMP	AL,=0xFF
+	JZ	__BAD
+	CMP	BYTE RAX#,=0
+	JNZ	__OK
+	MOV	WORD RCX#,=0
+	MOV	WORD RDX#,=0x0C21		; 1986-01-01
+__OK:	RET
+__BAD:	MOV	WORD RAX#,=6
+	JMP	SETCF#
+
+;------------------------------------------------------------------------------
+;  DO5AH# - CREATEMP (DS:DX = dir, CX = attr)
+;------------------------------------------------------------------------------
+DO5AH::
+	MOV	AX,RDS#
+	MOV	DX,RDX#
+	MOV	DI,&PATHB#
+	PUSH	DS
+	POP	ES
+	CALL	CPYPATH
+	; Append TMPnnnn.TMP
+	MOV	DI,&PATHB#
+__E:	CMP	BYTE [DI],=0
+	JZ	__E1
+	INC	DI
+	JMPS	__E
+__E1:	CMP	DI,&PATHB#
+	JZ	__E2
+	CMP	BYTE -1[DI],=0x5C
+	JZ	__E2
+	CMP	BYTE -1[DI],=':'
+	JZ	__E2
+	MOV	BYTE [DI],=0x5C
+	INC	DI
+__E2:	MOV	BYTE [DI],='T'
+	MOV	BYTE 1[DI],='M'
+	MOV	BYTE 2[DI],='P'
+	ADD	DI,=3
+	MOV	AX,TMPSEQ
+	INC	WORD TMPSEQ
+	MOV	CX,=4
+__HX:	ROL	AX,=1
+	ROL	AX,=1
+	ROL	AX,=1
+	ROL	AX,=1
+	PUSH	AX
+	AND	AL,=0x0F
+	ADD	AL,='0'
+	CMP	AL,='9'
+	JBE	__H1
+	ADD	AL,=7
+__H1:	MOV	[DI],AL
+	INC	DI
+	POP	AX
+	LOOP	__HX
+	MOV	SI,&EXTTMP
+	PUSH	DS
+	POP	ES
+	CLD
+__ET:	LODS	BYTE
+	STOS	BYTE
+	TEST	AL,AL
+	JNZ	__ET
+	; Copy back to caller DS:DX
+	MOV	ES,RDS#
+	MOV	DI,RDX#
+	MOV	SI,&PATHB#
+__CB:	LODS	BYTE
+	ES STOS	BYTE
+	TEST	AL,AL
+	JNZ	__CB
+	JMP	DO3CH
+
+;------------------------------------------------------------------------------
+;  DO60H# - TRUENAME (DS:SI = src, ES:DI = dst)
+;------------------------------------------------------------------------------
+DO60H::
+	MOV	AX,RDS#
+	MOV	DX,RSI#
+	MOV	DI,&PATHB#
+	PUSH	DS
+	POP	ES
+	CALL	CPYPATH
+	MOV	ES,RES#
+	MOV	DI,RDI#
+	MOV	SI,&PATHB#
+	CMP	BYTE 1[SI],=':'
+	JZ	__HD
+	MOV	CL,=25
+	INT	0xE0
+	ADD	AL,='A'
+	ES STOS	BYTE
+	MOV	AL,=':'
+	ES STOS	BYTE
+	CMP	BYTE [SI],=0x5C
+	JZ	__CP
+	MOV	AL,=0x5C
+	ES STOS	BYTE
+	JMPS	__CP
+__HD:	LODS	BYTE
+	ES STOS	BYTE
+	LODS	BYTE
+	ES STOS	BYTE
+	CMP	BYTE [SI],=0x5C
+	JZ	__CP
+	MOV	AL,=0x5C
+	ES STOS	BYTE
+__CP:	LODS	BYTE
+	ES STOS	BYTE
+	TEST	AL,AL
+	JNZ	__CP
+	MOV	WORD RAX#,=0
+	RET
+
+;------------------------------------------------------------------------------
+;  PARSFN# - DOS 29h Parse Filename (AL=flags, RDS:RSI -> RES:RDI)
+;------------------------------------------------------------------------------
+PARSFN::
+	MOV	ES,RES#
+	MOV	DI,RDI#
+	; Zero 37-byte FCB & space-fill 11-byte name
+	PUSH	DI
+	XOR	AL,AL
+	ES STOS	BYTE
+	MOV	CX,=11
+	MOV	AL,=' '
+	CLD
+	REP	STOS	BYTE
+	MOV	CX,=25
+	XOR	AL,AL
+	REP	STOS	BYTE
+	POP	DI
+	; Copy up to 32 chars into PATHB# from RDS:RSI#
+	MOV	AX,RDS#
+	MOV	DX,RSI#
+	PUSH	DI
+	MOV	DI,&PATHB#
+	PUSH	DS
+	POP	ES
+	CALL	CPYPATH
+	POP	DI
+	MOV	ES,RES#
+	MOV	SI,&PATHB#
+	; Skip leading separators if bit 0 of AL set
+	TEST	BYTE RAX#,=1
+	JZ	__ND
+__SK:	MOV	AL,[SI]
+	CMP	AL,=' '
+	JZ	__SK1
+	CMP	AL,=9
+	JZ	__SK1
+	CMP	AL,=','
+	JZ	__SK1
+	JMPS	__ND
+__SK1:	INC	SI
+	JMPS	__SK
+__ND:	CMP	BYTE 1[SI],=':'
+	JNZ	__NM
+	MOV	AL,[SI]
+	SUB	AL,='A'-1
+	ES MOV	[DI],AL
+	ADD	SI,=2
+__NM:	XOR	AH,AH			; wildcard flag
+	MOV	CX,=8
+	INC	DI
+__N1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__END
+	CMP	AL,=' '
+	JZ	__END
+	CMP	AL,=','
+	JZ	__END
+	CMP	AL,='.'
+	JZ	__EX
+	CMP	AL,='*'
+	JNZ	__N2
+	MOV	AH,=1
+	MOV	AL,='?'
+	REP	STOS	BYTE
+	JMPS	__N1
+__N2:	CMP	AL,='?'
+	JNZ	__N3
+	MOV	AH,=1
+__N3:	TEST	CX,CX
+	JZ	__N1
+	ES STOS	BYTE
+	DEC	CX
+	JMPS	__N1
+__EX:	MOV	DI,RDI#
+	ADD	DI,=9
+	MOV	CX,=3
+__E1:	LODS	BYTE
+	TEST	AL,AL
+	JZ	__END
+	CMP	AL,=' '
+	JZ	__END
+	CMP	AL,=','
+	JZ	__END
+	CMP	AL,='*'
+	JNZ	__E2
+	MOV	AH,=1
+	MOV	AL,='?'
+	REP	STOS	BYTE
+	JMPS	__END
+__E2:	CMP	AL,='?'
+	JNZ	__E3
+	MOV	AH,=1
+__E3:	TEST	CX,CX
+	JZ	__END
+	ES STOS	BYTE
+	DEC	CX
+	JMPS	__E1
+__END:	DEC	SI
+	SUB	SI,&PATHB#
+	ADD	RSI#,SI
+	MOV	BYTE RAX#,AH
+	RET
+
+	END
