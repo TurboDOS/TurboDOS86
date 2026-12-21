@@ -1,0 +1,150 @@
+;==============================================================================
+;  RMDIR.A - Remove an empty subdirectory on FAT12/FAT16 or tdfsd drives.
+;
+;  Usage:
+;    RMDIR SUBDIR
+;    RMDIR E:/JRL/SUBDIR
+;    RMDIR A:OLDDIR
+;
+;  Uses TurboDOS T-function 41 module "FATDIR  " (BL = BASEFN + 4).
+;  Note: TurboDOS CMDINT treats '\' as a command separator, so use '/' for
+;  multi-component paths.
+;  Assembles with TASM.CMD / TLINK.CMD.
+;==============================================================================
+	MODULE	"RMDIR"
+
+	LOC	Data#
+
+MODNAM:	BYTE	"FATDIR  "
+USAGE:	BYTE	"Usage: RMDIR [d:]path",13,10,"$"
+NOFAT:	BYTE	"Directory operations not supported on this drive.",13,10,"$"
+ERRPTH:	BYTE	"Directory not found.",13,10,"$"
+ERRDEN:	BYTE	"Unable to remove directory (not empty or access denied).",13,10,"$"
+DRV:	BYTE	0
+BASEFN:	BYTE	0
+ARG:	WORD	0
+RECBUF:	RES	128
+
+	LOC	Code#
+
+START::
+	; NUL-terminate command tail at 0x0080
+	MOV	BL,0x80
+	XOR	BH,BH
+	MOV	BYTE 0x81[BX],=0
+	MOV	SI,=0x0081
+__SK:	MOV	AL,[SI]
+	CMP	AL,=' '
+	JZ	__SP
+	CMP	AL,=9
+	JNZ	__AR
+__SP:	INC	SI
+	JMPS	__SK
+__AR:	MOV	ARG,SI
+	TEST	AL,AL
+	JNZ	__HAV
+	MOV	DX,&USAGE
+	MOV	CL,=9
+	INT	0xE0
+	JMP	__EXIT
+
+__HAV:	; Default drive via C-function 25
+	MOV	CL,=0x19
+	INT	0xE0
+	MOV	DRV,AL
+
+	; Check for "X:" prefix
+	MOV	SI,ARG
+	MOV	AL,[SI]
+	CMP	BYTE 1[SI],=':'
+	JNZ	__GO
+	CMP	AL,='a'
+	JB	__UC
+	CMP	AL,='z'
+	JA	__UC
+	SUB	AL,=0x20
+__UC:	SUB	AL,='A'
+	CMP	AL,=16
+	JB	__DK
+	JMP	__PERR
+__DK:	MOV	DRV,AL
+	CMP	BYTE 2[SI],=0
+	JNZ	__GO
+	JMP	__PERR
+
+__GO:	; Set DMA offset to RECBUF
+	MOV	CL,=0x1A
+	MOV	DX,&RECBUF
+	INT	0xE0
+
+	; Look up "FATDIR  " via T-function 41 BL=0, CH=0x10+DRV
+	PUSH	DS
+	POP	ES
+	MOV	SI,&MODNAM
+	MOV	DI,&RECBUF
+	MOV	CX,=8
+	CLD
+	REP	MOVS	BYTE
+	MOV	CL,=41
+	MOV	BL,=0
+	MOV	CH,DRV
+	OR	CH,=0x10
+	XOR	DX,DX
+	INT	0xDF
+	TEST	AL,AL
+	JNZ	__OKF
+	JMP	__NOF
+__OKF:	MOV	BASEFN,AL
+
+	; Copy path into RECBUF (trimming trailing whitespace)
+	MOV	SI,ARG
+	MOV	DI,&RECBUF
+	MOV	CX,=127
+__CP:	MOV	AL,[SI]
+	TEST	AL,AL
+	JZ	__CE
+	CMP	AL,=' '
+	JZ	__CE
+	CMP	AL,=9
+	JZ	__CE
+	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__CP
+__CE:	MOV	BYTE [DI],=0
+
+	; RMDIR: T-function 41 BL = BASEFN + 4, CH = 0x10 + DRV, DL = DRV
+	MOV	CL,=41
+	MOV	BL,BASEFN
+	ADD	BL,=4
+	MOV	CH,DRV
+	OR	CH,=0x10
+	MOV	DL,DRV
+	INT	0xDF
+	TEST	AL,AL
+	JZ	__EXIT
+	CMP	AL,=3
+	JZ	__PERR
+	CMP	AL,=5
+	JZ	__DERR
+	JMPS	__NOF
+
+__PERR:	MOV	DX,&ERRPTH
+	MOV	CL,=9
+	INT	0xE0
+	JMPS	__EXIT
+
+__DERR:	MOV	DX,&ERRDEN
+	MOV	CL,=9
+	INT	0xE0
+	JMPS	__EXIT
+
+__NOF:	MOV	DX,&NOFAT
+	MOV	CL,=9
+	INT	0xE0
+
+__EXIT:	MOV	CL,=0
+	INT	0xE0
+	RET
+
+	END

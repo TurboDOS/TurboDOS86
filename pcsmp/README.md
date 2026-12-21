@@ -93,9 +93,9 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 - **`TDFDISK.CMD`** (runs on BSP `Alt-F12` only): interactive MBR partitioning utility for BIOS drives `0x80`–`0x83`.
   - Directly manages CP/M partitions (`0x2E` RomWBW hd1k, `0xD8` CP/M-86, `0x52` CP/M-80, `0xDB` CP/M / CCP/M-86) in 2048-sector-aligned whole 8 MB slices (up to 16 slices per partition).
   - Also allows creating (`5) Hex`), retyping (`T`), and deleting (`D`) non-CP/M partitions with explicit warnings; `C)lear` (directory wipe with `0xE5`) is restricted to CP/M partitions. Refuses GPT (`0xEE`) disks.
-- **`CD.CMD`** (runs on BSP or any AP): changes or displays the per-console/node working directory on FAT12/FAT16 drives (`O:`–`P:`).
-  - Uses TurboDOS T-function 41 module `"FATDIR  "` so each AP console and the BSP have independent current directories per FAT drive.
-  - Note: TurboDOS `CMDINT` treats `\` as a multi-command separator on command lines, so use `/` for multi-component paths (e.g. `CD O:/SUBDIR/DEEP`, `CD O:..`, `CD O:/`).
+- **`CD.CMD`, `MKDIR.CMD`, `RMDIR.CMD`** (run on BSP or any AP): change/display, create, or remove subdirectories on local FAT12/FAT16 drives (`A:`–`D:` / `O:`–`P:`) and `tdfsd` drives (`E:`–`J:` / `A:`–`J:`).
+  - Uses TurboDOS T-function 41 module `"FATDIR  "` so each AP console and the BSP have independent current directories per drive.
+  - Note: TurboDOS `CMDINT` treats `\` as a multi-command separator on command lines, so use `/` for multi-component paths (e.g. `CD E:/JRL/SUB`, `MKDIR E:/JRL/SUB`, `RMDIR E:/JRL/SUB`, `CD ..`, `CD /`).
 - **`TPC3.CMD [cmd [args]]`** (runs on BSP, any AP, or stock TurboDOS 86 1.43): clean-room MS-DOS 3.30 (`INT 21h`) emulator, `.COM`/`MZ` `.EXE` loader, and `COMMAND.COM`-like interactive shell (see [TPC3.md](TPC3.md) for architecture, commands, and gotchas).
   - Run a single DOS command/program and return to TurboDOS: `TPC3 PROG [args]`
   - Or launch without arguments for a `COMMAND.COM`-style `A:\>` prompt (`DIR [/W][/P]`, `TYPE`, `COPY`, `DEL`/`ERASE`, `REN`/`RENAME`, `CD`/`CHDIR`, `MD`/`MKDIR`, `RD`/`RMDIR`, `CLS`, `VER`, `VOL`, `DATE`, `TIME`, `MEM`, `ECHO`, `REM`, `PAUSE`, `SET`, `PATH`, `PROMPT`, `EXIT`, `HELP`/`?`, `<drv>:`, `<`/`>`/`>>` redirection, `.BAT` batch files with `@`/`%0`-`%9`/`GOTO`/`IF`, and `INT 21h AH=4Bh` EXEC).

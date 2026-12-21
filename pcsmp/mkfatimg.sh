@@ -88,7 +88,7 @@ mcopy -i "$TMP_PART" "$TMP_STAGE/SYSLINUX.CFG" "::/SYSLINUX.CFG"
 # 4. Copy TurboDOS 86 SMP boot files & utilities
 mcopy -i "$TMP_PART" "$WORK/TDOSBOOT.BIN" "::/TDOSBOOT.BIN"
 mcopy -i "$TMP_PART" "$WORK/OSSLAVEF.SYS" "::/OSSLAVEF.SYS"
-for u in PCSLIST.CMD PCSRESET.CMD TDFDISK.CMD CD.CMD TPC3.CMD; do
+for u in PCSLIST.CMD PCSRESET.CMD TDFDISK.CMD CD.CMD MKDIR.CMD RMDIR.CMD TPC3.CMD; do
     [ -f "$WORK/$u" ] && mcopy -i "$TMP_PART" "$WORK/$u" "::/$u"
 done
 

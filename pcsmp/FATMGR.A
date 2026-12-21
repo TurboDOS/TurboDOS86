@@ -199,7 +199,7 @@ FATOPN::
 	PUSH	SI
 	CALL	CHKFCB
 	JNZ	__NF
-	CALL	DOOPN
+	CALL	DOOPNC
 	JMPS	__OK
 __NF:	POP	SI
 	MOV	AL,=1
@@ -1590,6 +1590,24 @@ __NZ:	DEC	AX
 ;------------------------------------------------------------------------------
 ;  Open / Make / Close / Delete / Rename / SetAttr / ComputeFileSize
 ;------------------------------------------------------------------------------
+;  DOOPNC - C-15 open with A:\ root fallback for .CMD executables when in subdir
+DOOPNC:	CALL	DOOPN
+	TEST	AL,AL
+	JZ	__OK
+	CMP	WDRV,=0			; drive A: only
+	JNZ	__OK
+	CMP	WCWD,=0			; only when in a subdir
+	JZ	__OK
+	CMP	WORD WNAM+8,=0x4D43	; "CM"
+	JNZ	__OK
+	CMP	BYTE WNAM+10,='D'	; "D" -> .CMD
+	JNZ	__OK
+	PUSH	WCWD
+	MOV	WCWD,=0			; retry in A:\ root
+	CALL	DOOPN
+	POP	WCWD
+__OK:	RET
+
 DOOPN:	CALL	CPYNAM
 	CALL	ISWILD
 	JZ	__NF
