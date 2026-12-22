@@ -25,7 +25,7 @@ TCPIP: ready, Q ends it, S shows counts
 
 - `TCPIP D:NAME.CFG` reads another file.
 - It does not check whether another machine already has the address.
-- There are two receive buffers. A ping over 1472 bytes comes in several frames, and one is often lost if they arrive back to back.
+- There are 128 receive buffers, so bursts of frames and the fragments of large pings come through. If they are all full, frames are lost.
 
 ## Building it
 

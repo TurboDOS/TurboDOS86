@@ -499,7 +499,7 @@ Every call takes `EDX = ptr` to a 32-byte block, which must lie completely insid
 | `NET_EFULL` | -5 | The last frame is not sent yet: try again |
 
 - **Claim:** frames that arrive while nobody has claimed the interface are dropped. The claim ends with the program, whether it exits, faults or is aborted, and when its AP is reset.
-- **Lost frames:** there are two receive buffers. A frame that finds both full is lost and counted in `dropped`, so a program must keep calling `243`. The counters are 16-bit and run on from one program to the next.
+- **Lost frames:** there are 128 receive buffers. A frame that finds all of them full is lost and counted in `dropped`, so a program must keep calling `243`. The counters are 16-bit and run on from one program to the next.
 - **While a program waits in `243`**, TurboDOS on its AP does not run. Call function `11` (`C_STAT`) now and then to notice a key.
 
 ```c
