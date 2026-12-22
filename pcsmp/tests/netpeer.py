@@ -16,7 +16,7 @@ class Peer:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
         self.sock.bind(('127.0.0.1', port))
         self.port, self.qemu, self.got = port, ('127.0.0.1', port - 1), queue.Queue()
-        self.tcp, self.arp_for = {}, None       # connections by our port; answer ARP by itself for this address
+        self.tcp, self.arp_for = {}, None       # connections by our port; for them: answer ARP for this address
         self.behind = None
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -26,7 +26,9 @@ class Peer:
         while True:
             f = self.sock.recv(2048)
             if self.behind and f[:6] != self.mac and f[12:14] != b'\x88\xb5': self.behind.sendto(f, self.behind_qemu)
-            if f[12:14] == b'\x08\0' and f[23] == 6 and f[:6] == self.mac:      # TCP: for that connection only
+            # TCP: for that connection only. Not in other tests: their frames have
+            # random contents, some of which look like TCP
+            if self.arp_for and f[12:14] == b'\x08\0' and f[23] == 6 and f[:6] == self.mac:
                 c = self.tcp.get(struct.unpack('>H', f[36:38])[0])
                 if c: c.got.put(f)
                 continue
