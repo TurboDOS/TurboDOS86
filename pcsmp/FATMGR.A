@@ -286,8 +286,7 @@ FATSNF::
 	POP	SI
 	XOR	AL,AL
 	RET
-__NF:	CALL	UNLKF
-	POP	SI
+__NF:	POP	SI			; CHKFBX has released FATSEM
 	MOV	AL,=1
 	RET
 
