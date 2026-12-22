@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include "libc_int.h"
 
 #define _IO_OPEN       0x0001
 #define _IO_READ       0x0002
@@ -54,14 +55,15 @@ static void register_stdio_cleanup(void) {
     __libc_atexit_stdio = stdio_cleanup_all;
 }
 
-static int write_all(int fd, const unsigned char *p, size_t n) {
+/* Returns the number of bytes written; less than n means an error. */
+static size_t write_all(int fd, const unsigned char *p, size_t n) {
     size_t done = 0U;
     while (done < n) {
         ssize_t w = write(fd, p + done, n - done);
-        if (w <= 0) return -1;
+        if (w <= 0) break;
         done += (size_t)w;
     }
-    return 0;
+    return done;
 }
 
 int fflush(FILE *stream) {
@@ -80,7 +82,11 @@ int fflush(FILE *stream) {
     }
     if (stream->flags & _IO_DIRTY) {
         if (stream->buf_pos > 0U) {
-            if (write_all(stream->fd, stream->buf, stream->buf_pos) != 0) {
+            size_t done = write_all(stream->fd, stream->buf, stream->buf_pos);
+            if (done < stream->buf_pos) {
+                /* Keep only what was not written, for a later retry. */
+                stream->buf_pos -= done;
+                memmove(stream->buf, stream->buf + done, stream->buf_pos);
                 stream->flags |= _IO_ERR;
                 return EOF;
             }
@@ -166,6 +172,8 @@ FILE *fopen(const char *path, const char *mode) {
         errno = saved_err;
         return NULL;
     }
+    /* O_APPEND opens at offset 0; a write-only "a" stream reports the end. */
+    if (mode[0] == 'a' && !plus) (void)lseek(fd, 0L, SEEK_END);
     return f;
 }
 
@@ -205,6 +213,13 @@ void clearerr(FILE *stream) {
     if (stream) stream->flags &= ~(_IO_EOF | _IO_ERR);
 }
 
+/* A prompt written to stdout must be visible before input is awaited. */
+static void flush_before_input(const FILE *stream) {
+    if (stream->fd == STDIN_FILENO && (stdout->flags & _IO_DIRTY)) {
+        (void)fflush(stdout);
+    }
+}
+
 int fgetc(FILE *stream) {
     if (!stream || !(stream->flags & _IO_READ)) {
         errno = EBADF;
@@ -213,6 +228,7 @@ int fgetc(FILE *stream) {
     if (stream->flags & _IO_DIRTY) {
         if (fflush(stream) == EOF) return EOF;
     }
+    flush_before_input(stream);
     if (stream->has_unget) {
         stream->has_unget = 0;
         stream->flags &= ~_IO_EOF;
@@ -311,17 +327,24 @@ int fputc(int c, FILE *stream) {
     }
     unsigned char ch = (unsigned char)c;
     if (stream->flags & _IO_UNBUF) {
-        if (write_all(stream->fd, &ch, 1U) != 0) {
+        if (write_all(stream->fd, &ch, 1U) != 1U) {
             stream->flags |= _IO_ERR;
             return EOF;
         }
         return (int)ch;
     }
+    /* Never store into a full buffer. */
+    if (stream->buf_pos >= stream->buf_size && fflush(stream) == EOF) return EOF;
     stream->buf[stream->buf_pos++] = ch;
     stream->flags |= _IO_DIRTY;
     if (stream->buf_pos >= stream->buf_size ||
         ((stream->flags & _IO_LINEBUF) && ch == '\n')) {
-        if (fflush(stream) == EOF) return EOF;
+        if (fflush(stream) == EOF) {
+            /* ch is the last unwritten byte: drop it, as EOF reports it
+             * was not accepted. Earlier bytes stay buffered. */
+            if (--stream->buf_pos == 0U) stream->flags &= ~_IO_DIRTY;
+            return EOF;
+        }
     }
     return (int)ch;
 }
@@ -366,6 +389,7 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
         stream->has_unget = 0;
         stream->flags &= ~_IO_EOF;
     }
+    flush_before_input(stream);
 
     if (!(stream->flags & _IO_UNBUF) && stream->buf_pos < stream->buf_len && got < total) {
         size_t avail = stream->buf_len - stream->buf_pos;
@@ -423,12 +447,9 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
     const unsigned char *src = (const unsigned char *)ptr;
 
     if (stream->flags & _IO_UNBUF) {
-        ssize_t w = write(stream->fd, src, total);
-        if (w < 0) {
-            stream->flags |= _IO_ERR;
-            return 0U;
-        }
-        return (size_t)w / size;
+        size_t w = write_all(stream->fd, src, total);
+        if (w < total) stream->flags |= _IO_ERR;
+        return w / size;
     }
 
     size_t sent = 0U;
@@ -466,13 +487,14 @@ int fseek(FILE *stream, long offset, int whence) {
         }
     }
 
+    /* Seek first: on failure the buffer and position must stay as they are. */
+    if (lseek(stream->fd, (off_t)offset, whence) == (off_t)-1) return -1;
+
     stream->buf_pos = 0U;
     stream->buf_len = 0U;
     stream->has_unget = 0;
     stream->flags &= ~(_IO_EOF | _IO_LAST_READ);
-
-    off_t r = lseek(stream->fd, (off_t)offset, whence);
-    return (r == (off_t)-1) ? -1 : 0;
+    return 0;
 }
 
 long ftell(FILE *stream) {
@@ -484,10 +506,19 @@ long ftell(FILE *stream) {
     if (pos == (off_t)-1) return -1L;
 
     if (stream->flags & _IO_DIRTY) {
+        /* Buffered data of an append stream goes to the end of the file. */
+        long end = __libc_append_end(stream->fd);
+        if (end >= 0L) pos = (off_t)end;
         pos += (off_t)stream->buf_pos;
-    } else if (stream->flags & _IO_LAST_READ) {
-        pos -= (off_t)(stream->buf_len - stream->buf_pos);
+    } else {
+        if (stream->flags & _IO_LAST_READ) {
+            pos -= (off_t)(stream->buf_len - stream->buf_pos);
+        }
         if (stream->has_unget) pos -= 1L;
+        if (pos < 0) {
+            errno = EINVAL; /* ungetc() at the start of the file */
+            return -1L;
+        }
     }
     return (long)pos;
 }
@@ -695,6 +726,7 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
         const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
         char numbuf[24];
         int ndig = 0;
+        int nonzero = (uval != 0ULL);
         if (uval == 0ULL) {
             if (prec != 0) numbuf[ndig++] = '0';
         } else {
@@ -713,12 +745,13 @@ int vsnprintf(char *str, size_t size, const char *format, va_list ap) {
             if (neg) pfx[npfx++] = '-';
             else if (plus) pfx[npfx++] = '+';
             else if (space) pfx[npfx++] = ' ';
-        } else if (alt && (spec == 'p' || ndig > 0)) {
-            if (base == 16U) {
+        } else if (alt) {
+            if (base == 16U && (spec == 'p' || nonzero)) {
                 pfx[npfx++] = '0';
                 pfx[npfx++] = upper ? 'X' : 'x';
-            } else if (base == 8U && zprec == 0) {
-                pfx[npfx++] = '0';
+            } else if (base == 8U && zprec == 0 &&
+                       (ndig == 0 || numbuf[ndig - 1] != '0')) {
+                pfx[npfx++] = '0'; /* the first digit must be a 0 */
             }
         }
 

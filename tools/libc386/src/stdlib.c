@@ -51,7 +51,11 @@ void __libc_init_and_run(void) {
 }
 
 void _exit(int status) {
-    (void)tdos_bdos(BDOS_P_CODE, (uint32_t)(status & 0xFFFF));
+    uint32_t code = (uint32_t)status & 0xFFFFU;
+    /* Function 108 reads 0xFFFF as "get the code", which would leave success:
+     * report it as 0xFF, what a shell shows for exit(-1). */
+    if (code == 0xFFFFU) code = 0xFFU;
+    (void)tdos_bdos(BDOS_P_CODE, code);
     (void)tdos_bdos(0U, 0U);
     for (;;) {}
 }

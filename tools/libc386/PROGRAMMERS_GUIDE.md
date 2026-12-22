@@ -155,8 +155,8 @@ When `CMDINT38` (or `CPM386.CMD`) launches a `.386` binary, the CP/M-386 Base Pa
 | Function | Cleanup Performed | Return Code Behavior |
 |---|---|---|
 | `return rc;` from `main` | Calls `exit(rc)` | Flushes/closes streams & FDs, sets `BDOS_P_CODE`, exits |
-| `exit(int status)` | Calls `__libc_atexit_stdio()` (flushes all streams and `fclose()`s `3..FOPEN_MAX-1`), then `__libc_atexit_io()` (calls `close()` on open FDs `3..MAX_FDS-1`, committing `TDOS_SET_LEN` + `F_CLOSE`), then calls `_exit(status)` | Sets 16-bit code via `BDOS_P_CODE` (`108`), then `P_TERM` (`0`) |
-| `_exit(int status)` | None (immediate termination; open dirty files are **not** flushed or closed) | `tdos_bdos(BDOS_P_CODE, status & 0xFFFF)` then `tdos_bdos(0, 0)` |
+| `exit(int status)` | Calls `__libc_atexit_stdio()` (flushes all streams and `fclose()`s `3..FOPEN_MAX-1`), then `__libc_atexit_io()` (calls `close()` on open FDs `3..MAX_FDS-1`, committing `TDOS_SET_LEN` + `F_CLOSE`), then calls `_exit(status)` | Sets 16-bit code via `BDOS_P_CODE` (`108`), then `P_TERM` (`0`). Low 16 bits of `0xFFFF` (e.g. `exit(-1)`) are reported as `0xFF` |
+| `_exit(int status)` | None (immediate termination; open dirty files are **not** flushed or closed) | `tdos_bdos(BDOS_P_CODE, status & 0xFFFF)` then `tdos_bdos(0, 0)`; `0xFFFF` becomes `0xFF`, because function `108` treats `0xFFFF` as "get the code" |
 | `abort(void)` | Calls `_exit(134)` | Sets `BDOS_P_CODE = 134`, then `P_TERM` (`0`) |
 
 ---
@@ -243,7 +243,12 @@ void   perror(const char *s);
 - **Width & Precision:** Decimal integers or `*` (`int` argument)
 - **Length modifiers:** `hh`, `h`, `l`, `ll`, `z`
 - **Conversion specifiers:** `d`, `i`, `u`, `o`, `x`, `X`, `p`, `c`, `s`, `%`
-- **Notes:** `vsnprintf()` returns the full untruncated character count (C99 semantics) and NUL-terminates when `size > 0`. `vfprintf()` uses a 256-byte stack buffer and dynamically `malloc()`s if output exceeds 255 characters. `ungetc()` pushes back into the read buffer or a 1-byte unget slot.
+- **Notes:** `vsnprintf()` returns the full untruncated character count (C99 semantics) and NUL-terminates when `size > 0`. `vfprintf()` uses a 256-byte stack buffer and dynamically `malloc()`s if output exceeds 255 characters. `ungetc()` pushes back into the read buffer or a 1-byte unget slot. With `#`, a zero value gets no `0x` prefix, and octal output always starts with one `0`.
+- **Stream behaviour:**
+  - Reading from `stdin` flushes `stdout` first, so prompts appear.
+  - If writing a buffer fails, `fflush()` returns `EOF`, sets the error flag and keeps only the unwritten bytes for a later retry. The `fputc()` that triggered the failed flush returns `EOF` and its byte is not kept. `fclose()` returns `EOF` and discards what it cannot write.
+  - A failed `fseek()` leaves the position and read buffer unchanged.
+  - `ftell()` counts a byte pushed back with `ungetc()`; for buffered data on an append stream it counts from the end of the file. `"a"` streams start at the end of the file, `"a+"` streams read from offset 0.
 
 ---
 
@@ -335,7 +340,7 @@ int isascii(int c);   int toupper(int c);   int tolower(int c);
 - Access modes: `O_RDONLY` (`0x0000`), `O_WRONLY` (`0x0001`), `O_RDWR` (`0x0002`), `O_ACCMODE` (`0x0003`)
 - Creation/status flags: `O_CREAT` (`0x0040`), `O_EXCL` (`0x0080`), `O_TRUNC` (`0x0200`), `O_APPEND` (`0x0400`)
 - Compatibility no-ops: `O_BINARY` (`0x0000`), `O_TEXT` (`0x0000`)
-- Function: `int open(const char *path, int flags, ...);` (accepts optional `mode` argument when `O_CREAT` is set; permissions are ignored on FAT/CP/M)
+- Function: `int open(const char *path, int flags, ...);` (accepts optional `mode` argument when `O_CREAT` is set; permissions are ignored on FAT/CP/M). The file offset starts at 0, also with `O_APPEND`; every `write()` of an `O_APPEND` descriptor goes to the end of the file
 
 **`unistd.h`:**
 - Descriptor constants: `STDIN_FILENO` (`0`), `STDOUT_FILENO` (`1`), `STDERR_FILENO` (`2`), `SEEK_SET` (`0`), `SEEK_CUR` (`1`), `SEEK_END` (`2`)
@@ -423,7 +428,7 @@ static inline uint32_t tdos_bdos(uint32_t func, uint32_t info);
 
 ### 4.11 64-Bit Compiler-RT Helpers (`src/div64.c`)
 
-Because `-nostdlib` omits `libgcc`, `libc386.a` provides the 32-bit x86 ABI division/modulo helpers emitted automatically by GCC/Clang for `int64_t` and `uint64_t` `/` and `%`:
+Because `-nostdlib` omits `libgcc`, `libc386.a` provides the 32-bit x86 ABI helpers that GCC/Clang emit for `int64_t` and `uint64_t` `/` and `%` and for the bit-counting builtins:
 
 ```c
 uint64_t __udivmoddi4(uint64_t a, uint64_t b, uint64_t *rem);
@@ -431,6 +436,11 @@ uint64_t __udivdi3(uint64_t a, uint64_t b);
 uint64_t __umoddi3(uint64_t a, uint64_t b);
 int64_t  __divdi3(int64_t a, int64_t b);
 int64_t  __moddi3(int64_t a, int64_t b);
+int64_t  __divmoddi4(int64_t a, int64_t b, int64_t *rem);  /* gcc 13: / and % together */
+int      __popcountsi2(uint32_t x);
+int      __popcountdi2(uint64_t x);
+int      __ctzdi2(uint64_t x);
+int      __clzdi2(uint64_t x);
 ```
 
 - Fast-paths 32-bit division when `(a >> 32) == 0 && (b >> 32) == 0`.
@@ -456,14 +466,15 @@ Unlike raw CP/M files (which are padded to 128-byte record boundaries), `libc386
 
 1. **Opening (`open()`):**
    - Existing files call `TDOS_OPEN_LEN` (`236`) with `FCB[32] = 1` (read-only) or `0` (shared RW); if unsupported (`0xFFFF`), falls back to `F_OPEN` (`15`).
-   - Exact byte size is queried via `TDOS_GET_LEN` (`239`) into `FCB[32..35]`. If unavailable, falls back to the length returned by `TDOS_OPEN_LEN`, or `F_SIZE` (`35`) `* 128` bytes on pure CP/M drives.
+   - The byte length is taken from `TDOS_GET_LEN` (`239`), else from `TDOS_OPEN_LEN`, but only if it ends within the last 128-byte record counted by `F_SIZE` (`35`); without a recorded length `T-49` can return uninitialised bytes. Otherwise the size is `F_SIZE * 128`. (`FATMGR` reports only the low 16 bits of the record count for files of 8 MB and more, so for those the low 16 bits are compared.)
    - New or `O_TRUNC` files call `F_DELETE` (`19`, when `O_TRUNC` is active) and `TDOS_MAKE_LEN` (`237`), falling back to `F_MAKE` (`22`). `O_CREAT | O_EXCL` probes with `F_OPEN` (`15`) and fails with `EEXIST` if the file exists.
 2. **Reading & Writing (`read()`, `write()`):**
    - Translates current byte offset `slot->pos` to 128-byte record `rec = slot->pos >> 7` and intra-record offset `off = slot->pos & 127U`, invoking `F_READRAND` (`33`) / `F_WRITERAND` (`34`).
-   - **Partial-record Read-Modify-Write:** When writing less than a full 128-byte record (or at a non-zero `off`) inside an existing record (`(rec << 7) < slot->size`), `write_record_rmw()` reads the existing record first via `F_READRAND`, zero-pads any bytes past `slot->size`, patches the new bytes at `off`, and writes the 128-byte record back via `F_WRITERAND`.
+   - **Partial-record Read-Modify-Write:** When writing less than a full 128-byte record (or at a non-zero `off`) inside an existing record (`(rec << 7) < slot->size`), `write_record_rmw()` reads the existing record first via `F_READRAND`, zero-pads any bytes past `slot->size`, patches the new bytes at `off`, and writes the 128-byte record back via `F_WRITERAND`. A read result of `1` or `4` (unwritten data or extent) counts as zeros; any other read error makes `write()` fail with `EIO` and leaves the record as it was.
    - **Sparse Seeks:** Seeking past `slot->size` (`lseek()`) and writing zero-fills the intervening gap (`zero_fill_gap()`).
 3. **Closing (`close()`, `exit()`):**
    - If the file was modified (`slot->dirty`), writes the 32-bit `slot->size` into `FCB[32..35]` and invokes `TDOS_SET_LEN` (`238`) before calling `F_CLOSE` (`16`).
+   - If `TDOS_SET_LEN` fails on a drive that answered `TDOS_GET_LEN` when the file was opened, `close()` still closes the file and frees the descriptor but returns `-1` with `errno = EIO`. On drives without exact lengths the failure is ignored.
    - Note that `exit()` (and returning from `main()`) flushes `stdio` buffers and closes all open FDs `3..15` automatically.
 
 ### 5.3 Drive & Subdirectory Path Handling
@@ -476,7 +487,7 @@ Unlike raw CP/M files (which are padded to 128-byte record boundaries), `libc386
 Rules & behavior:
 - **8.3 formatting:** The basename is uppercased and truncated to 8 characters; the extension is uppercased and truncated to 3 characters. Wildcards (`*`, `?`) and extra dots in the extension are rejected with `EINVAL`.
 - **Transparent directory switching:** When a directory prefix is present, `io.c` saves the target drive's current working directory via `TDOS_GETCWD` (`233`), calls `TDOS_CHDIR` (`232`) to enter the directory, performs the FCB call (`open`, `unlink`, or `rename`), and restores the saved working directory via `TDOS_CHDIR` (`232`).
-- **`rename()`:** Requires `oldpath` and `newpath` to reside on the same drive and directory; otherwise fails with `EXDEV`.
+- **`rename()`:** Requires `oldpath` and `newpath` to reside on the same drive and directory; otherwise fails with `EXDEV`. A name without a drive letter means the default drive (`DRV_GET`, `25`).
 - **`chdir()`, `getcwd()`, `rmdir()`:** Wrap `TDOS_CHDIR` (`232`), `TDOS_GETCWD` (`233`) (returning `"D:<path>"`), and `TDOS_RMDIR` (`235`). For directory creation, call `tdos_bdos(TDOS_MKDIR, (uint32_t)path)` from `<tdos386.h>`.
 
 ---
@@ -671,5 +682,7 @@ LIBC386_TEST:PASS
 2. `setjmp`/`longjmp` value propagation (including `longjmp(jb, 0)` returning `1`).
 3. `snprintf` signed/unsigned/hex/octal formatting, width/precision, `ll`/`z`/`p` modifiers, and truncation counts.
 4. `qsort`, `bsearch`, `strtol` base auto-detection, and `strtoul` `ERANGE` overflow detection.
-5. 64-bit unsigned and signed division/modulo (`__udivdi3`, `__umoddi3`, `__divdi3`, `__moddi3`).
+5. 64-bit unsigned and signed division/modulo (`__udivdi3`, `__umoddi3`, `__divdi3`, `__moddi3`, `__divmoddi4`) and bit counting (`__popcountdi2`, `__ctzdi2`, `__clzdi2`).
 6. Byte-exact 200-byte file creation (`w+b`), random-access overwrite straddling the 128-byte record boundary (offset `125`), `fseek(..., SEEK_END)`/`ftell() == 200`, content verification, EOF detection, and `remove()`.
+7. `printf` `#` flag with zero values.
+8. `ftell()` after `ungetc()`, a failed `fseek()`, append streams and `O_APPEND` descriptors, and `rename()` across drives (`EXDEV`).
