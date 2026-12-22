@@ -473,7 +473,7 @@ def test_share(cons):
     say('--- share: AP2 prints 3000 lines; AP1 takes its console and gives it back all the time')
     b.flush(); a.flush(); b.send(f'TYPE {SRC}:LINES.TXT\r')
     parts, own, end = [], '', time.time() + 300
-    while time.time() < end and not PROMPT.search(own) and not (parts and PROMPT.search(parts[-1])):
+    while time.time() < end and not any(re.search(r'\n\d[A-P]}', x) for x in [own] + parts):      # the prompt after TYPE
         a.send(f'{PROG}CONTAKE 2\r'); time.sleep(0.4 + os.urandom(1)[0] / 500); a.send('\x1d')
         o = a.until(PROMPT.search, 60, 'CONTAKE 2'); m = re.search(r'TAKEN 2\n(.*)\nRELEASED\n', o, re.S)
         if not m: check(False, 'CONTAKE 2 takes the console and gives it back', o[-300:]); break

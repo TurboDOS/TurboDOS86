@@ -30,6 +30,7 @@ static tdos_net_t net;
 static uint8_t frame[NET_MAXF];
 static struct netif card;
 static unsigned lost;           /* frames the driver did not take */
+static u32_t longest;           /* ms that we waited for it to take one */
 
 static int control(uint32_t op)
 {
@@ -50,14 +51,19 @@ static err_t card_output(struct netif *nif, struct pbuf *p)
 {
     tdos_netio_t io = {0};
     int r;
-    u32_t start = sys_now();
+    u32_t start = sys_now(), waited;
 
     (void)nif;
     if (p->tot_len > sizeof(frame)) return ERR_IF;
     io.buf = (uint32_t)frame;
     io.len = pbuf_copy_partial(p, frame, p->tot_len, 0);
-    while ((r = (int)tdos_bdos(TDOS_NET_SEND, (uint32_t)&io)) == NET_EFULL)
-        if (sys_now() - start > 200) break;     /* the master is stuck */
+    /* The master can be busy for some hundred ms (disk, PCSRESET, many CPUs).
+     * Nothing goes in or out without it, so waiting costs nothing. */
+    do {
+        r = (int)tdos_bdos(TDOS_NET_SEND, (uint32_t)&io);
+        waited = sys_now() - start;
+    } while (r == NET_EFULL && waited <= 1000);
+    if (waited > longest) longest = waited;
     if (r == 0) return ERR_OK;
     lost++;
     return ERR_IF;
@@ -194,8 +200,8 @@ static void read_config(const char *file)
 static void counts(void)
 {
     control(0);
-    printf("TCPIP: card received %u, dropped %u, sent %u, not sent %u\n",
-           net.received, net.dropped, net.sent, lost);
+    printf("TCPIP: card received %u, dropped %u, sent %u, not sent %u, longest wait %u ms\n",
+           net.received, net.dropped, net.sent, lost, (unsigned)longest);
     printf("TCPIP: ping received %u, answered %u, bad checksum %u, no buffer %u\n",
            (unsigned)lwip_stats.icmp.recv, (unsigned)lwip_stats.icmp.xmit,
            (unsigned)(lwip_stats.icmp.chkerr + lwip_stats.ip.chkerr),
