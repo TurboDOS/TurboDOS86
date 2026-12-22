@@ -58,9 +58,10 @@ TXMX:	WORD	1			; one sender at a time
 POLND:	WORD	0,0,&POLL		; dispatcher poll node (1.43 format)
 RRIDX:	WORD	1			; round-robin AP index (1..ap_count)
 WAKFLG::BYTE	0			; an AP sent a wake-up since the last idle
-DRNTIM::WORD	150			; ticks to wait for busy servers (3 s)
-STLTIM::WORD	250			; an AP that takes nothing from a full ring for
-					;  so many ticks (5 s) hangs: drop messages
+DRNTIM::WORD	55			; ticks (18.2 Hz) to wait for busy servers, 3 s
+STLTIM::WORD	27			; an AP that takes nothing from a full ring for
+					;  so many ticks (1.5 s) hangs: drop messages.
+					;  tdfsd gives up on a message after 3 s
 RSTMX:	WORD	1			; one restart at a time (reset_slot)
 	WORD	RSTMX+2
 	WORD	RSTMX+2
@@ -823,7 +824,7 @@ __S:	MOV	SESS[BX],AL
 	MOV	BYTE PARTRQ[BX],=0
 	ES MOV	0x1C,BX
 	MOV	BYTE APST[BX],=0
-	MOV	CX,=100			; wait up to 2 s for it to start
+	MOV	CX,=100			; wait up to 5 s for it to start
 __W:	PUSH	CX
 	PUSH	BX
 	CMP	CX,=99			; two SIPIs, a tick apart
