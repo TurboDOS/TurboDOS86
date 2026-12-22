@@ -1,0 +1,226 @@
+/* TCPIP.386 - TCP/IP for a TurboDOS 86 PC SMP machine, with lwIP.
+ *
+ *   TCPIP [config file]          (default A:TCPIP.CFG)
+ *
+ * It claims the virtio-net card (INT 0x30 functions 242-244 of MON32) and takes
+ * over its AP: it halts the CPU while there is nothing to do. For now it only
+ * answers ARP and ping. Q ends it.
+ */
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "tdos386.h"
+#include "lwip/etharp.h"
+#include "lwip/init.h"
+#include "lwip/ip4_frag.h"
+#include "lwip/netif.h"
+#include "lwip/stats.h"
+#include "lwip/timeouts.h"
+#include "netif/ethernet.h"
+
+#define C_READ 1
+#define C_STAT 11
+#define KEY_MS 100              /* look for a key at least this often */
+
+static tdos_net_t net;
+static uint8_t frame[NET_MAXF];
+static struct netif card;
+static unsigned lost;           /* frames the driver did not take */
+
+static int control(uint32_t op)
+{
+    net.op = op;
+    return (int)tdos_bdos(TDOS_NET_CTL, (uint32_t)&net);
+}
+
+/* lwIP's clock */
+u32_t sys_now(void)
+{
+    control(0);
+    return net.ms;
+}
+
+/* ---- the card ----------------------------------------------------------- */
+
+static err_t card_output(struct netif *nif, struct pbuf *p)
+{
+    tdos_netio_t io = {0};
+    int r;
+    u32_t start = sys_now();
+
+    (void)nif;
+    if (p->tot_len > sizeof(frame)) return ERR_IF;
+    io.buf = (uint32_t)frame;
+    io.len = pbuf_copy_partial(p, frame, p->tot_len, 0);
+    while ((r = (int)tdos_bdos(TDOS_NET_SEND, (uint32_t)&io)) == NET_EFULL)
+        if (sys_now() - start > 200) break;     /* the master is stuck */
+    if (r == 0) return ERR_OK;
+    lost++;
+    return ERR_IF;
+}
+
+static err_t card_init(struct netif *nif)
+{
+    nif->name[0] = 'e';
+    nif->name[1] = 'n';
+    nif->output = etharp_output;
+    nif->linkoutput = card_output;
+    nif->mtu = 1500;
+    nif->hwaddr_len = 6;
+    memcpy(nif->hwaddr, net.mac, 6);
+    nif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET | NETIF_FLAG_LINK_UP;
+    return ERR_OK;
+}
+
+/* Pass one frame to lwIP; wait: halt until there may be one. False: none. */
+static bool card_input(bool wait)
+{
+    tdos_netio_t io = {0};
+    int len;
+    struct pbuf *p;
+
+    io.buf = (uint32_t)frame;
+    io.len = sizeof(frame);
+    io.wait = wait;
+    len = (int)tdos_bdos(TDOS_NET_RECV, (uint32_t)&io);
+    if (len < 0) {
+        printf("TCPIP: receive failed (%d)\n", len);
+        exit(1);
+    }
+    if (len == 0) return false;
+    p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
+    if (p == NULL) return true;                 /* counted by lwIP */
+    pbuf_take(p, frame, (u16_t)len);
+    if (card.input(p, &card) != ERR_OK) pbuf_free(p);
+    return true;
+}
+
+/* ---- TCPIP.CFG ----------------------------------------------------------- */
+
+static ip4_addr_t address, mask, gateway;
+
+static void bad_config(const char *file, int line, const char *why)
+{
+    if (line) printf("TCPIP: %s line %d: %s\n", file, line, why);
+    else printf("TCPIP: %s: %s\n", file, why);
+    exit(1);
+}
+
+/* "a.b.c.d", all four numbers. (ip4addr_aton also takes "10" and "0x7F.1".) */
+static bool dotted(const char *s, ip4_addr_t *out)
+{
+    u32_t v = 0;
+    for (int part = 0; part < 4; part++) {
+        int n = 0, digits = 0;
+        while (*s >= '0' && *s <= '9' && digits < 3) { n = n * 10 + (*s++ - '0'); digits++; }
+        if (digits == 0 || n > 255 || *s != (part < 3 ? '.' : '\0')) return false;
+        v = v << 8 | (u32_t)n;
+        s++;
+    }
+    ip4_addr_set_u32(out, lwip_htonl(v));
+    return true;
+}
+
+/* Skip characters that are in set (or are not); the end of s always stops it */
+static char *skip(char *s, const char *set, bool in)
+{
+    while (*s && (strchr(set, *s) != NULL) == in) s++;
+    return s;
+}
+
+static void read_config(const char *file)
+{
+    char buf[128];
+    int line = 0;
+    u32_t a, m, g;
+    FILE *f = fopen(file, "r");
+
+    if (f == NULL) bad_config(file, 0, "cannot open");
+    while (fgets(buf, sizeof(buf), f)) {
+        char *word[3] = {0}, *s = buf;
+        int n = 0;
+        line++;
+        *skip(s, ";\x1a", false) = '\0';           /* comment, end of a CP/M file */
+        while (n < 3) {
+            s = skip(s, " \t\r\n=", true);
+            if (*s == '\0') break;
+            word[n++] = s;
+            s = skip(s, " \t\r\n=", false);
+            if (*s) *s++ = '\0';
+        }
+        if (n == 0) continue;
+        ip4_addr_t *to = !strcasecmp(word[0], "ADDRESS") ? &address
+                       : !strcasecmp(word[0], "MASK") ? &mask
+                       : !strcasecmp(word[0], "GATEWAY") ? &gateway : NULL;
+        if (to == NULL) bad_config(file, line, "expected ADDRESS, MASK or GATEWAY");
+        if (n != 2 || !dotted(word[1], to)) bad_config(file, line, "expected one address like 192.168.0.36");
+    }
+    fclose(f);
+
+    a = lwip_ntohl(ip4_addr_get_u32(&address));
+    m = lwip_ntohl(ip4_addr_get_u32(&mask));
+    g = lwip_ntohl(ip4_addr_get_u32(&gateway));
+    if (a == 0 || m == 0) bad_config(file, 0, "ADDRESS and MASK are needed");
+    if ((~m & (~m + 1)) != 0 || ~m < 3) bad_config(file, 0, "MASK is not a network mask");
+    if ((a & ~m) == 0 || (a & ~m) == ~m || (a >> 24) == 127 || (a >> 28) >= 14)
+        bad_config(file, 0, "ADDRESS cannot be used by a machine");
+    if (g != 0 && ((g ^ a) & m) != 0) bad_config(file, 0, "GATEWAY is not in the network of ADDRESS");
+}
+
+/* -------------------------------------------------------------------------- */
+
+static void counts(void)
+{
+    control(0);
+    printf("TCPIP: card received %u, dropped %u, sent %u, not sent %u\n",
+           net.received, net.dropped, net.sent, lost);
+    printf("TCPIP: ping received %u, answered %u, bad checksum %u, no buffer %u\n",
+           (unsigned)lwip_stats.icmp.recv, (unsigned)lwip_stats.icmp.xmit,
+           (unsigned)(lwip_stats.icmp.chkerr + lwip_stats.ip.chkerr),
+           (unsigned)lwip_stats.memp[MEMP_PBUF_POOL]->err);
+}
+
+int main(int argc, char **argv)
+{
+    char text[3][IP4ADDR_STRLEN_MAX];
+    u32_t looked;
+    int r;
+
+    read_config(argc > 1 ? argv[1] : "A:TCPIP.CFG");
+    r = control(1);
+    if (r == NET_ENONE) printf("TCPIP: no virtio-net card (or a PXE boot)\n");
+    else if (r == NET_EBUSY) printf("TCPIP: AP %u already uses the card\n", net.owner);
+    else if (r != 0) printf("TCPIP: cannot use the card (%d)\n", r);
+    if (r != 0) return 1;
+
+    lwip_init();
+    netif_add(&card, &address, &mask, &gateway, NULL, card_init, ethernet_input);
+    netif_set_default(&card);
+    netif_set_up(&card);                        /* announces the address (ARP) */
+
+    ip4addr_ntoa_r(&address, text[0], sizeof(text[0]));
+    ip4addr_ntoa_r(&mask, text[1], sizeof(text[1]));
+    ip4addr_ntoa_r(&gateway, text[2], sizeof(text[2]));
+    printf("TCPIP: address %s mask %s gateway %s\n", text[0], text[1],
+           ip4_addr_isany_val(gateway) ? "none" : text[2]);
+    printf("TCPIP: ready, Q ends it, S shows counts\n");
+
+    looked = sys_now();
+    for (;;) {
+        bool got = card_input(true);
+        u32_t now = sys_now();
+        sys_check_timeouts();
+        if (got && now - looked < KEY_MS) continue;
+        looked = now;
+        if ((tdos_bdos(C_STAT, 0) & 0xFFu) == 0) continue;
+        r = (int)(tdos_bdos(C_READ, 0) & 0xDFu);
+        printf("\n");
+        if (r == 'S') counts();
+        if (r == 'Q') break;
+    }
+    counts();
+    control(2);
+    return 0;
+}
