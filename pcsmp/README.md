@@ -187,6 +187,20 @@ Restart AP 3 with `PCSRESET 3` on the BSP, or reboot. Then queue jobs from any A
 
 `tests/batch_worker.py CMDDIR TDFSD [K|A]` checks this in QEMU, with the queue on `K:` or on tdfsd's `A:`.
 
+## Load Test (`tests/smptest.py`)
+
+Boots the serial-console build in QEMU with its own `tdfsd`, both on 127.0.0.1, and puts all APs to work at once: `STRES386` on the local FAT disk and on a `tdfsd` drive, then `COPY` between them with a comparison on the host. It prints a PASS or FAIL line per check, and its exit status is 0 only if all passed. It deletes its files after a pass and keeps the logs after a failure.
+
+```bash
+pcsmp/build.sh && make -C tools/tlink86 && pcsmp/tests/build.sh
+CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img 64
+pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
+```
+
+- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes `stress`, `copy` or both.
+- `--base` and `--ether` pick the ports, so that several runs can go on at once. A port in use is an error.
+- It needs `mcopy` (mtools), `gcc` with 32-bit support for `STRES386`, and the TurboDOS `COPY`, `DIR` and `DELETE` commands (`--dist86` or `DIST86`).
+
 ## FAT12/FAT16 Filesystem Support (`FATMGR.A` + `TPCSUP.A`)
 
 `FATMGR.A` hooks `FILMGR.A` and `TPCSUP.A` (`T-44..T-49`) on the BSP master so both local AP slaves and remote `TPCRDR` DOS clients can access FAT12/FAT16 MBR partitions (`O:` and `P:`):
