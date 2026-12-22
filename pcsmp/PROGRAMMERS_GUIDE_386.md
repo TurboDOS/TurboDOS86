@@ -33,7 +33,7 @@ Each AP hosts two execution environments backed by its own hardware page directo
 
 ### Key Properties
 - **Hardware isolation:** `.386` programs execute at Ring 3 with `IOPL=0` and I/O ports blocked. Any CPU exception (`#DE`, `#UD`, `#GP`, `#PF`, etc.) is caught by `MON32`, reported with vector/EIP/error-code/CR2, and unwound cleanly back to the AP's `0A}` prompt without affecting the BSP or other APs.
-- **Hardware x87 FPU support:** `MON32` explicitly enables and initializes the hardware x87 FPU (`CR0.EM=0, TS=0, MP=1, NE=1`, `fninit`) per AP upon startup, ensuring floating-point arithmetic in C, FASM, and Zig runs natively without emulation faults.
+- **Hardware x87 FPU support:** `MON32` explicitly enables and initializes the hardware x87 FPU (`CR0.EM=0, TS=0, MP=1, NE=1`, `fninit`) per AP upon startup, ensuring floating-point arithmetic in C, FASM, and Zig runs natively without emulation faults. The FPU state is reset at program start: every `.386` program begins with an empty register stack, status word 0 and control word `0x037F` (all exceptions masked), and keeps its own FPU state across BDOS calls. `MON32` resets the FPU again when the program ends (`BDOS 0` or a fault). x87 errors raised in 8086 code are cleared and ignored.
 - **Zero-copy per-AP isolation:** AP `k` (`1..11`) maps its private 2 MB Ring-3 TPA to physical `0x01000000 + (k - 1) * 0x00200000`. Multiple APs run `.386` programs concurrently without address-space conflicts.
 - **Resident & transient loaders:**
   - **Resident (`LOD386.A` + `CMDINT38.A` in `OSSLAVES.SYS`):** Launches `.386` programs directly from the `0A}` prompt with zero transient TPA wrapper overhead, dispatching `INT 0x30` directly through `LCLUSR` `CINTRY#`.
@@ -584,6 +584,8 @@ If a `.386` binary triggers a CPU fault (e.g., null dereference `#PF` vector `0E
 CP/M-386 exception 0Eh at EIP=00000142 Err=00000004 CR2=00000000
 ```
 
+An x87 exception that a program has unmasked is reported the same way, as vector `10h` (`#MF`), at its next waiting FPU instruction; the FPU is reset, so the next program is not affected. One still pending when the program calls `BDOS 0` is discarded.
+
 Control returns immediately to the AP's `0A}` prompt without corrupting V86 RAM, the BSP master, or any other AP.
 
 ### 9.2 Automated Stress Test Suite (`STRES386.386`)
@@ -595,3 +597,12 @@ The repository includes a 12-suite API & filesystem stress test in [pcsmp/tests/
 ```
 
 For multi-CPU SMP stress testing, launch `STRES386 1`, `STRES386 2`, `STRES386 3` (or with `FAT`) concurrently on `Alt-F1`, `Alt-F2`, and `Alt-F3`—each AP uses isolated filenames (`ST1_*`, `ST2_*`, `ST3_*`) and independent per-node FAT directories (`\ST1D1\SUB2`, etc.).
+
+### 9.3 x87 State Regression Tests
+`pcsmp/tests/build.sh` also builds [fpu386.c](tests/fpu386.c) (`FPU386.386`) and [fpuv86.asm](tests/fpuv86.asm) (`FPUV86.COM`):
+
+```text
+0A}fpu386      ; run twice: both must print FPU386 PASS
+0A}fpu386 mf   ; must end with "exception 10h"; fpu386 must still pass after it
+0A}fpuv86      ; 8086 code with pending x87 errors: FPUV86 PASS
+```
