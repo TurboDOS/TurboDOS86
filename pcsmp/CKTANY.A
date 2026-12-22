@@ -12,6 +12,10 @@
 ;	not wait for the next clock tick (VIOISR, UNDISR). Without a usable
 ;	IRQ the driver is polled at each tick.
 ;
+;	With virtio-net, a program on an AP can claim the card for IPv4 and
+;	ARP frames too (INT 0x30 functions 242-244 in MON32): IPRX and IPTX
+;	pass them through the IPC block. Nothing changes while none has.
+;
 ;	Speaks the tdfsd link protocol in raw Ethernet frames (EtherType 0x88B5).
 ;	Timing comes from PCTICK# (18.2 Hz, module NITSMU).
 ;
@@ -65,6 +69,24 @@ RXN	==	16
 TXN	==	8
 RXBLEN	==	1536
 VHDR	==	10			; virtio-net header
+;
+; IP frames for a program on an AP: this part of the IPC block is shared with
+; MON32 (NET_xxx in mon32.asm)
+IPCSEG	==	0x7000
+IPHDR	==	0xEC00			; +0 interface present, +2 MAC address
+IPOWN	==	8			; AP that claimed it, 0 = none
+IPHEAD	==	9			; received frames, count (driver)
+IPTAIL	==	10			; received frames, count (MON32)
+IPTXF	==	11			; frame to send: set by MON32, cleared here
+IPRLEN	==	12			; 2 words: length of each received frame
+IPTLEN	==	16			; length of the frame to send
+IPRCNT	==	18			; statistics: received, dropped, sent
+IPDCNT	==	20
+IPTCNT	==	22
+IPRBUF	==	0xEC40			; 2 receive buffers
+IPTBUF	==	0xF840			; virtio header and the frame to send
+IPBLEN	==	1536
+MAXETH	==	1514
 ;
 	LOC	Data#
 ;
@@ -125,6 +147,8 @@ VDEV:	WORD	0			; PCI bus, device/function
 OLDIRQ:	WORD	0,0			; the vector we replaced (shared IRQ)
 VIOOWN:	BYTE	0			; 0xFF = the BIOS already used this IRQ
 VIOSTR:	BYTE	0			; interrupts in a row that were not ours
+IPBUSY:	BYTE	0			; the card is sending IPTBUF
+IPSEQ:	WORD	0			; TXAVL after that frame
 ;
 ; Shared Ethernet & link state
 MYMAC:	RES	6
@@ -678,6 +702,7 @@ __TB:	MOV	DI,BX
 	INC	BX
 	CMP	BX,=TXN
 	JB	__TB
+	CALL	IPINIT
 	MOV	AL,=7			; driver ok
 	CALL	VSTATW
 	XOR	AX,AX
@@ -923,6 +948,7 @@ POLL:	PUSH	BX
 __P2:	CMP	NICMOD,=2
 	JNZ	__T
 	CALL	VIOSVC
+	CALL	IPTX
 __T:	CALL	TIMERS
 	MOV	INPOLL,=0xFF
 	CALL	SNDCTL
@@ -1073,7 +1099,13 @@ __G:	MOV	DI,RXSEEN
 	MOV	AX,=RXBLEN/16
 	MUL	BX
 	ADD	AX,=RXBSEG
-	CMP	SLOTF,=0		; SLOT full: leave a DATA frame in the ring
+	CALL	IPRX			; for the program on an AP?
+	JNC	__LK
+	INC	RXSEEN
+	POP	ES
+	PUSH	BX
+	JMP	__RP
+__LK:	CMP	SLOTF,=0		; SLOT full: leave a DATA frame in the ring
 	JZ	__TK			; (as RXDEQ does); dropping it would cost
 	MOV	ES,AX			; tdfsd's resend time
 	MOV	DI,=VHDR+16
@@ -1110,6 +1142,159 @@ __RP:	POP	BX
 	XOR	AX,AX
 	CALL	VNOTE
 	OR	SP,SP			; ZF=0
+	RET
+;
+;	IPINIT: announce the interface in the IPC block. The frame to send stays
+;	there while the card reads it, with a descriptor of its own after the
+;	TXN of the link frames. (DS = system data, called before "driver ok".)
+;
+IPINIT:	CMP	TXMSK,=TXN
+	JB	__X
+	MOV	AX,=TXQSEG
+	MOV	ES,AX
+	MOV	DI,=TXN*16
+	ES MOV	WORD [DI],=IPTBUF
+	ES MOV	WORD 2[DI],=IPCSEG/0x1000
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	DI,=IPHDR+2
+	MOV	SI,&MYMAC
+	MOV	CX,=3
+	REP MOVS WORD
+	MOV	DI,=IPHDR
+	ES MOV	BYTE [DI],=1
+__X:	RET
+;
+;	IPRX: AX = segment of a receive buffer, CX = length with the virtio
+;	header. If a program has claimed the interface and this is an IPv4 or
+;	ARP frame for our address or broadcast, copy it to the IPC block and
+;	wake that AP: C=1, the frame is done. With both buffers full it is lost,
+;	so that link frames behind it never wait. Else C=0.
+;	AX, BX, CX kept; DI, ES destroyed.
+;
+IPRX:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	SI
+	MOV	SI,=IPCSEG
+	MOV	ES,SI
+	MOV	DI,=IPHDR
+	ES MOV	BL,IPOWN[DI]
+	TEST	BL,BL
+	JZ	__NO
+	MOV	ES,AX
+	MOV	DI,=VHDR+12
+	ES MOV	SI,[DI]
+	CMP	SI,=0x0008		; IPv4
+	JZ	__IP
+	CMP	SI,=0x0608		; ARP
+	JNZ	__NO
+__IP:	MOV	DI,=VHDR
+	ES MOV	SI,[DI]
+	ES AND	SI,2[DI]
+	ES AND	SI,4[DI]
+	INC	SI
+	JZ	__US			; broadcast
+	ES MOV	SI,[DI]
+	CMP	SI,MYMAC
+	JNZ	__NO
+	ES MOV	SI,2[DI]
+	CMP	SI,MYMAC+2
+	JNZ	__NO
+	ES MOV	SI,4[DI]
+	CMP	SI,MYMAC+4
+	JZ	__US
+__NO:	CLC
+	JMPS	__X
+__US:	SUB	CX,=VHDR
+	MOV	SI,=IPCSEG
+	MOV	ES,SI
+	MOV	DI,=IPHDR
+	CMP	CX,=MAXETH
+	JA	__DR
+	ES MOV	BH,IPHEAD[DI]
+	MOV	DL,BH
+	ES SUB	DL,IPTAIL[DI]
+	CMP	DL,=2
+	JAE	__DR
+	PUSH	BX			; BL = AP
+	MOV	SI,=IPRBUF
+	TEST	BH,=1
+	JZ	__B0
+	MOV	SI,=IPRBUF+IPBLEN
+	ADD	DI,=2
+__B0:	ES MOV	IPRLEN[DI],CX
+	MOV	DI,SI
+	MOV	SI,=VHDR
+	PUSH	DS
+	MOV	DS,AX
+	INC	CX
+	SHR	CX,=1
+	REP MOVS WORD
+	POP	DS
+	MOV	DI,=IPHDR
+	ES INC	WORD IPRCNT[DI]
+	ES INC	BYTE IPHEAD[DI]		; now MON32 may take it
+	POP	CX
+	XOR	CH,CH
+	CALL	WAKAP#
+	JMPS	__TK
+__DR:	ES INC	WORD IPDCNT[DI]
+__TK:	STC
+__X:	POP	SI
+	POP	CX
+	POP	BX
+	POP	AX
+	RET
+;
+;	IPTX: give the card a frame that MON32 has put in the IPC block, and
+;	free the buffer once the card is done with it. Until then WAKFLG keeps
+;	the BSP from halting, as the card does not interrupt for sent frames.
+;	(Called by POLL.)
+;
+IPTX:	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	DI,=IPHDR
+	ES CMP	BYTE IPTXF[DI],=0
+	JNZ	__G
+	RET
+__G:	ES MOV	CX,IPTLEN[DI]
+	MOV	AX,=TXQSEG
+	MOV	ES,AX
+	MOV	DI,TXUSO
+	ES MOV	AX,2[DI]		; frames the card has sent
+	CMP	IPBUSY,=0
+	JZ	__NEW
+	SUB	AX,IPSEQ
+	JS	__W
+	MOV	IPBUSY,=0
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	DI,=IPHDR
+	ES INC	WORD IPTCNT[DI]
+	ES MOV	BYTE IPTXF[DI],=0
+	RET
+__NEW:	NEG	AX
+	ADD	AX,TXAVL
+	CMP	AX,=TXN			; as TXFRM: no more than TXN under way
+	JAE	__W
+	ADD	CX,=VHDR
+	MOV	DI,=TXN*16
+	ES MOV	8[DI],CX
+	MOV	DI,TXAVL
+	AND	DI,TXMSK
+	SHL	DI,=1
+	ADD	DI,TXAVO
+	ES MOV	WORD 4[DI],=TXN
+	INC	TXAVL
+	MOV	AX,TXAVL
+	MOV	IPSEQ,AX
+	MOV	IPBUSY,=0xFF
+	MOV	DI,TXAVO
+	ES MOV	2[DI],AX
+	MOV	AX,=1
+	CALL	VNOTE
+__W:	MOV	BYTE WAKFLG#,=0xFF
 	RET
 ;
 ;	Shared receive frame check & protocol state machine

@@ -11,7 +11,9 @@
 #                                 optional disk with CP/M or FAT partitions
 # Environment: CPUS (4), MEM (64), BIND (127.0.0.1), BASE (2350, the console
 #   port base), TDFSD_ETHER (7011), NET_PORT (TDFSD_ETHER + 110), MAC (the card,
-#   different for each VM on one tdfsd), TFTP (PXE directory, work/tftp-serial)
+#   different for each VM on one tdfsd), TFTP (PXE directory, work/tftp-serial),
+#   PEER (fat only: UDP port of a second host on the same network, such as
+#   tests/netpeer.py; QEMU's own port for it is PEER_NET, PEER - 1)
 set -euo pipefail
 
 PC=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -36,8 +38,15 @@ fi
 case $MODE in
     fat)
         [ -s "$DISK" ] || { echo "usage: $0 fat IMG" >&2; exit 1; }
-        ARGS+=(-boot c -netdev "dgram,id=n0,$LINK"
-               -device "virtio-net-pci,netdev=n0,disable-modern=on,mac=${MAC:-52:54:00:12:34:5a}") ;;
+        ARGS+=(-boot c -netdev "dgram,id=m0,$LINK")
+        NIC=m0
+        if [ -n "${PEER:-}" ]; then     # a hub: the card, tdfsd and the peer
+            NIC=hpn
+            ARGS+=(-netdev "dgram,id=p0,local.type=inet,local.host=127.0.0.1,local.port=${PEER_NET:-$((PEER - 1))},remote.type=inet,remote.host=127.0.0.1,remote.port=$PEER"
+                   -netdev hubport,id=hpn,hubid=0 -netdev hubport,id=hpm,hubid=0,netdev=m0
+                   -netdev hubport,id=hpp,hubid=0,netdev=p0)
+        fi
+        ARGS+=(-device "virtio-net-pci,netdev=$NIC,disable-modern=on,mac=${MAC:-52:54:00:12:34:5a}") ;;
     pxe)
         NBP=${NBP:-$PC/../work/pcsmpbuild/bootsmc.0}
         [ -s "$NBP" ] || { echo "missing $NBP: run pcsmp/build.sh" >&2; exit 1; }

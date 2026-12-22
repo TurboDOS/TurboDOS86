@@ -26,6 +26,27 @@ TPA_LIN     equ 0x00400000
 TPA_LEN     equ 0x00200000      ; 2 MB per AP (512 pages)
 TPA_PHYS0   equ 0x01000000      ; physical base for AP 1 (16 MB)
 
+; IPv4 and ARP frames for one Ring-3 program (functions 242-244): this part of
+; the IPC block is shared with CKTANY, which owns NET_PRESENT, NET_MAC,
+; NET_HEAD, NET_RLEN and the statistics
+NET_OFF     equ 0xEC00
+NET         equ IPC_V86 + NET_OFF
+NET_PRESENT equ NET + 0         ; byte: 1 = CKTANY has a virtio-net card
+NET_MAC     equ NET + 2         ; 6 bytes
+NET_OWNER   equ NET + 8         ; byte: AP that claimed the interface, 0 = none
+NET_HEAD    equ NET + 9         ; byte: received frames, count (CKTANY)
+NET_TAIL    equ NET + 10        ; byte: received frames, count (taken here)
+NET_TXF     equ NET + 11        ; byte: frame to send: set here, cleared by CKTANY
+NET_RLEN    equ NET + 12        ; 2 words: length of each received frame
+NET_TLEN    equ NET + 16        ; word: length of the frame to send
+NET_RCNT    equ NET + 18        ; words: frames received, dropped, sent
+NET_DCNT    equ NET + 20
+NET_TCNT    equ NET + 22
+NET_RBUF    equ NET + 0x40      ; 2 receive buffers of NET_BLEN bytes
+NET_TBUF    equ NET + 0xC40 + 10 ; frame to send, after a 10-byte virtio header
+NET_BLEN    equ 1536
+NET_MAXF    equ 1514            ; longest Ethernet frame, without its CRC
+
 OFF_TSS     equ 0x2000
 OFF_GDT     equ 0x2140
 OFF_GDTR    equ 0x2180
@@ -77,6 +98,11 @@ mon_entry:
 .park:  hlt
         jmp     .park
 .okap:
+        ; AP k was reset while its program had the network interface: free it
+        cmp     [IPC_PHYS + NET_OFF + 8], cl
+        jne     .nonet
+        mov     byte [IPC_PHYS + NET_OFF + 8], 0
+.nonet:
         ; struct_base = 0x00110000 + k * 0x4000, ESP = struct_base + OFF_ESP0
         mov     esi, ecx
         shl     esi, 14
@@ -390,6 +416,7 @@ exc_common:
         mov     eax, [esp + 52]
         mov     [edi + 0x20], eax               ; fault ESP
         fninit                                  ; program is over: clean FPU
+        call    net_release
         jmp     return_to_v86
         ; From V86 only a pending x87 error (#MF) is survivable: clear it and
         ; rerun the waiting instruction. IRETD reloads ES, DS, FS and GS.
@@ -564,6 +591,7 @@ wake_isr:
 ;      report func/info to V86 CPM386_RUN, resume V86 CPM386.CMD.
 ;    - From V86 (VM==1): CPM386.CMD hypercall (AH=0xC3, AL=0..5, DS:SI=param).
 ;      CKTSMP: AH=0xC3, AL=6 sends the wake-up interrupt to the BSP (no param).
+;      LOD386: AH=0xC3, AL=7 says that no Ring-3 program runs any more.
 ; =============================================================================
 int30_isr:
         pushad
@@ -587,7 +615,12 @@ int30_isr:
         cmp     word [esp + 0x1C], 0
         jne     .r3_live
         fninit
+        call    net_release
 .r3_live:
+        mov     eax, [esp + 0x1C]
+        sub     eax, 242
+        cmp     eax, 2
+        jbe     net_call                        ; 242-244 never leave Ring-0
         ; Save 13 dwords (52 bytes) into R3_SAVE
         mov     esi, esp
         lea     edi, [ebp + OFF_R3SAVE]
@@ -633,30 +666,20 @@ int30_isr:
         je      .fn_resume
         cmp     al, 6
         je      .fn_wake
+        cmp     al, 7
+        je      .fn_ended
         mov     word [esp + 0x1C], 0xFFFF
         jmp     .v86_ret
 
+.fn_ended:
+        ; The CLI is back at its prompt: no program runs, whatever ended it
+        call    net_release
+        mov     word [esp + 0x1C], 0
+        jmp     .v86_ret
+
 .fn_wake:
-        ; Slot 0 is the BSP: +0x20 APIC ID, +0x21 vector (0 = not ready yet).
-        ; IF=0 here, so nothing else on this CPU can use the ICR meanwhile.
-        movzx   edx, byte [IPC_V86 + 0x21]
-        test    edx, edx
-        jz      .wkx
-        mov     ecx, 100000
-.wkb:   test    dword [LAPIC + 0x300], 0x1000   ; previous IPI still pending?
-        jz      .wks
-        loop    .wkb
-.wks:   movzx   eax, byte [IPC_V86 + 0x20]
-        shl     eax, 24
-        mov     [LAPIC + 0x310], eax            ; ICR high: destination
-        or      edx, 0x4000                     ; fixed, physical, assert
-        mov     [LAPIC + 0x300], edx
-        mov     ebx, ebp
-        sub     ebx, 0x00110000
-        shr     ebx, 14
-        shl     ebx, 6
-        inc     dword [ebx + IPC_V86 + 0x44]    ; slot.wakes_out++
-.wkx:   mov     word [esp + 0x1C], 0
+        call    wake_bsp
+        mov     word [esp + 0x1C], 0
         jmp     .v86_ret
 
 .fn_probe:
@@ -729,6 +752,7 @@ int30_isr:
 .fn_start:
         ; Save V86 state & runptr, enter fresh Ring-3 at entry_eip / init_esp
         fninit                                  ; every program starts clean
+        call    net_release
         mov     [ebp + OFF_RUNPTR], ebx
         mov     word [esp + 0x1C], 0            ; V86 AX=0 upon return
         mov     esi, esp
@@ -787,5 +811,193 @@ return_to_v86:
         mov     edi, esp
         mov     ecx, 17
         rep     movsd
+        popad
+        iretd
+
+; =============================================================================
+;  WAKE_BSP - send the wake-up interrupt to the BSP. EBP = struct_base.
+;  EAX, EBX, ECX, EDX destroyed.
+; =============================================================================
+wake_bsp:
+        ; Slot 0 is the BSP: +0x20 APIC ID, +0x21 vector (0 = not ready yet).
+        ; IF=0 here, so nothing else on this CPU can use the ICR meanwhile.
+        movzx   edx, byte [IPC_V86 + 0x21]
+        test    edx, edx
+        jz      .wkx
+        mov     ecx, 100000
+.wkb:   test    dword [LAPIC + 0x300], 0x1000   ; previous IPI still pending?
+        jz      .wks
+        loop    .wkb
+.wks:   movzx   eax, byte [IPC_V86 + 0x20]
+        shl     eax, 24
+        mov     [LAPIC + 0x310], eax            ; ICR high: destination
+        or      edx, 0x4000                     ; fixed, physical, assert
+        mov     [LAPIC + 0x300], edx
+        mov     ebx, ebp
+        sub     ebx, 0x00110000
+        shr     ebx, 14
+        shl     ebx, 6
+        inc     dword [ebx + IPC_V86 + 0x44]    ; slot.wakes_out++
+.wkx:   ret
+
+; =============================================================================
+;  NET_RELEASE - free the network interface if this AP's program has it.
+;  EBP = struct_base. All other registers kept.
+; =============================================================================
+net_release:
+        push    eax
+        mov     eax, ebp
+        sub     eax, 0x00110000
+        shr     eax, 14                         ; AL = k
+        cmp     [NET_OWNER], al
+        jne     .x
+        mov     byte [NET_OWNER], 0
+.x:     pop     eax
+        ret
+
+; =============================================================================
+;  NET_CALL - functions 242 (control), 243 (receive) and 244 (transmit) from
+;  Ring-3. EAX = function - 242, stack as in int30_isr, EBP = struct_base.
+;  EDX of the program points to a 32-byte block in its TPA. Interrupts are off,
+;  but for the HLT of a receive that waits.
+; =============================================================================
+NET_ENONE   equ -1              ; no interface
+NET_EBUSY   equ -2              ; another program has it
+NET_EOWNER  equ -3              ; not claimed by this program
+NET_EPARM   equ -4              ; bad pointer, length or frame type
+NET_EFULL   equ -5              ; the last frame is not sent yet
+
+net_call:
+        mov     esi, [esp + 0x14]               ; user EDX
+        cmp     esi, TPA_LEN - 32
+        ja      .eparm
+        add     esi, TPA_LIN
+        mov     ebx, ebp
+        sub     ebx, 0x00110000
+        shr     ebx, 14                         ; BL = k
+        test    eax, eax
+        jz      .ctl
+        cmp     [NET_OWNER], bl
+        jne     .eowner
+        dec     eax
+        jnz     .send
+
+        ; --- 243: [ESI+0] buffer, [+4] its length, [+8] wait for a frame? ---
+        mov     edi, [esi + 0]
+        cmp     edi, TPA_LEN - NET_MAXF
+        ja      .eparm
+        cmp     dword [esi + 4], NET_MAXF
+        jb      .eparm
+        add     edi, TPA_LIN
+        mov     edx, [esi + 8]
+.look:  movzx   eax, byte [NET_TAIL]
+        cmp     al, [NET_HEAD]
+        jne     .take
+        xor     eax, eax
+        test    edx, edx
+        jz      .ret
+        ; Until the next interrupt: a frame, another message or a clock tick.
+        ; One that came since the look above is still pending, and ends the HLT.
+        xor     edx, edx
+        sti
+        hlt
+        cli
+        jmp     .look
+.take:  and     eax, 1
+        movzx   ecx, word [NET_RLEN + eax*2]
+        cmp     ecx, NET_MAXF
+        jbe     .tlen
+        mov     ecx, NET_MAXF
+.tlen:  imul    esi, eax, NET_BLEN
+        add     esi, NET_RBUF
+        mov     eax, ecx                        ; result: the length
+        rep     movsb
+        inc     byte [NET_TAIL]                 ; now CKTANY may fill it again
+        jmp     .ret
+
+        ; --- 244: [ESI+0] frame, [+4] its length ---
+.send:  mov     ecx, [esi + 4]
+        mov     esi, [esi + 0]
+        cmp     ecx, 14
+        jb      .eparm
+        cmp     ecx, NET_MAXF
+        ja      .eparm
+        mov     eax, TPA_LEN
+        sub     eax, ecx
+        cmp     esi, eax
+        ja      .eparm
+        add     esi, TPA_LIN
+        mov     ax, [esi + 12]
+        cmp     ax, 0x0008                      ; IPv4
+        je      .type
+        cmp     ax, 0x0608                      ; ARP
+        jne     .eparm
+.type:  mov     eax, NET_EFULL
+        cmp     byte [NET_TXF], 0
+        jne     .ret
+        mov     edx, ecx
+        mov     edi, NET_TBUF
+        rep     movsb
+        mov     ecx, 60                         ; pad a short frame with zeros
+        sub     ecx, edx
+        jbe     .long
+        mov     edx, 60
+        xor     eax, eax
+        rep     stosb
+.long:  mov     eax, [NET_MAC]                  ; the source is always our card
+        mov     [NET_TBUF + 6], eax
+        mov     ax, [NET_MAC + 4]
+        mov     [NET_TBUF + 10], ax
+        mov     [NET_TLEN], dx
+        mov     byte [NET_TXF], 1
+        call    wake_bsp
+        xor     eax, eax
+        jmp     .ret
+
+        ; --- 242: [ESI+0] 0 = status, 1 = claim, 2 = release ---
+.ctl:   mov     eax, NET_ENONE
+        cmp     byte [NET_PRESENT], 1
+        jne     .ret
+        mov     eax, [esi + 0]
+        cmp     eax, 2
+        ja      .eparm
+        jb      .claim
+        call    net_release
+.claim: xor     edx, edx                        ; result
+        cmp     eax, 1
+        jne     .stat
+        xor     eax, eax
+        lock cmpxchg [NET_OWNER], bl
+        jz      .new
+        cmp     al, bl                          ; ours already
+        je      .stat
+        mov     edx, NET_EBUSY
+        jmp     .stat
+.new:   mov     al, [NET_HEAD]                  ; forget what an earlier owner
+        mov     [NET_TAIL], al                  ; did not read
+.stat:  mov     eax, ebx
+        shl     eax, 6
+        imul    eax, [eax + IPC_V86 + 0x2C], 20 ; slot.ticks (50 Hz) -> ms
+        mov     [esi + 4], eax
+        mov     eax, [NET_MAC]
+        mov     [esi + 8], eax
+        mov     ax, [NET_MAC + 4]
+        mov     [esi + 12], ax
+        movzx   ax, byte [NET_OWNER]
+        mov     [esi + 14], ax
+        mov     eax, [NET_RCNT]                 ; received, dropped
+        mov     [esi + 16], eax
+        mov     ax, [NET_TCNT]
+        mov     [esi + 20], ax
+        mov     eax, edx
+        jmp     .ret
+
+.eowner: mov    eax, NET_EOWNER
+        jmp     .ret
+.eparm: mov     eax, NET_EPARM
+.ret:   mov     [esp + 0x1C], eax
+        mov     ax, 0x23
+        mov     ds, ax
+        mov     es, ax
         popad
         iretd

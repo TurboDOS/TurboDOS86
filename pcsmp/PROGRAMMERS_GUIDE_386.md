@@ -14,7 +14,7 @@ This manual describes the 32-bit flat protected-mode execution environment on Tu
 4. [Developing & Building `.386` Programs](#4-developing--building-386-programs)
 5. [System Call Calling Convention (`INT 0x30`)](#5-system-call-calling-convention-int-0x30)
 6. [Standard CP/M & Concurrent DOS 386 Functions (`0`–`228`)](#6-standard-cpm--concurrent-dos-386-functions-0228)
-7. [TurboDOS-386 Extended Functions (`230`–`241`)](#7-turbodos-386-extended-functions-230241)
+7. [TurboDOS-386 Extended Functions (`230`–`244`)](#7-turbodos-386-extended-functions-230244)
 8. [Worked Examples](#8-worked-examples)
 9. [Fault Handling, Testing & Diagnostics](#9-fault-handling-testing--diagnostics)
 
@@ -164,7 +164,7 @@ All 32-bit OS services are invoked via software interrupt **`INT 0x30`**:
 
 | Register | Direction | Meaning |
 |---|---|---|
-| `EAX` | Entry | Function number (`0`–`241`) |
+| `EAX` | Entry | Function number (`0`–`244`) |
 | `EDX` | Entry | Scalar parameter (8/16/32-bit value) or **flat 32-bit TPA pointer** to FCB / buffer / request structure |
 | `EAX` | Exit | Return value (zero-extended 16-bit result from BDOS/TurboDOS; `0x0000FFFF` on unsupported function or invalid pointer) |
 
@@ -184,7 +184,7 @@ static inline uint32_t tdos_bdos(uint32_t func, uint32_t info) {
 ```
 
 ### Alignment with Concurrent DOS 386
-Where a service matches a standard Digital Research CP/M-86, MP/M-86, CP/M 3, or Concurrent DOS 386 BDOS call (`0`–`46`, `104`, `105`, `108`, `141`, `142`, `150`, `163`), TurboDOS 86 uses the **exact Digital Research function number**. Services unique to TurboDOS (node serial/privilege, full allocation info, FAT12/FAT16 hierarchical directory calls, `TPCSUP` byte-exact file lengths/range locks, and `T-41` multi-processor RPC) reside in `230`–`241`.
+Where a service matches a standard Digital Research CP/M-86, MP/M-86, CP/M 3, or Concurrent DOS 386 BDOS call (`0`–`46`, `104`, `105`, `108`, `141`, `142`, `150`, `163`), TurboDOS 86 uses the **exact Digital Research function number**. Services unique to TurboDOS (node serial/privilege, full allocation info, FAT12/FAT16 hierarchical directory calls, `TPCSUP` byte-exact file lengths/range locks, `T-41` multi-processor RPC, and Ethernet frames) reside in `230`–`244`.
 
 ---
 
@@ -299,7 +299,7 @@ Where a service matches a standard Digital Research CP/M-86, MP/M-86, CP/M 3, or
 
 ---
 
-## 7. TurboDOS-386 Extended Functions (`230`–`241`)
+## 7. TurboDOS-386 Extended Functions (`230`–`244`)
 
 All structures below are defined in [tools/tlink86/tdos386.h](../tools/tlink86/tdos386.h).
 
@@ -475,6 +475,48 @@ All structures below are defined in [tools/tlink86/tdos386.h](../tools/tlink86/t
 1. **Discover base function number (`func_bl = 0`):** Put the 8-byte space-padded module name (e.g., `"FATDIR  "`, `"MYMOD   "`) in the 128-byte buffer at `buf_ptr`, set `func_bl = 0` and `route_ch`, and call `TDOS_USER_FUNC`.
    - Returns `AL = base_fn` (`1..255`) if the module is registered on the target processor, or `AL = 0` if absent.
 2. **Invoke subfunction `N` (`func_bl = base_fn + N`):** Place any 128-byte request payload in `buf_ptr`, set `arg_bh`/`dx`, and call `TDOS_USER_FUNC`. All four 16-bit registers (`ax_out..dx_out`) and the modified 128-byte buffer return to Ring 3.
+
+---
+
+### Functions 242–244 (`F2h`–`F4h`) — Ethernet Frames (`TDOS_NET_CTL`, `TDOS_NET_RECV`, `TDOS_NET_SEND`)
+
+One program on one AP can use the machine's virtio-net card for IPv4 (`0x0800`) and ARP (`0x0806`) frames, next to the `tdfsd` traffic on the same card and with the same MAC address. `MON32` answers these calls itself, so they return the 32-bit values below and do not pass through TurboDOS.
+
+Every call takes `EDX = ptr` to a 32-byte block, which must lie completely inside the 2 MB TPA, as must the frame it points to.
+
+| Function | Block | Does |
+|---|---|---|
+| `242` `TDOS_NET_CTL` | `tdos_net_t` | `op` 0 = status, 1 = claim, 2 = release. Fills in the clock, MAC address, owner and counters each time (not after `NET_ENONE` or `NET_EPARM`) |
+| `243` `TDOS_NET_RECV` | `tdos_netio_t` | Copies the next frame to `buf` (`len` at least 1514). Returns its length, or 0 for none. With `wait` = 1 it first halts the CPU until a frame, a clock tick (20 ms) or another interrupt |
+| `244` `TDOS_NET_SEND` | `tdos_netio_t` | Sends `len` bytes (14 to 1514) from `buf`. The source address is always replaced with the card's, and short frames are padded with zeros to 60 bytes |
+
+| Result | Value | Meaning |
+|---|---:|---|
+| `NET_ENONE` | -1 | No interface: not a virtio-net card, or a PXE boot |
+| `NET_EBUSY` | -2 | Another AP's program has it (`owner` says which) |
+| `NET_EOWNER` | -3 | This program has not claimed it |
+| `NET_EPARM` | -4 | Bad pointer, length, `op` or frame type |
+| `NET_EFULL` | -5 | The last frame is not sent yet: try again |
+
+- **Claim:** frames that arrive while nobody has claimed the interface are dropped. The claim ends with the program, whether it exits, faults or is aborted, and when its AP is reset.
+- **Lost frames:** there are two receive buffers. A frame that finds both full is lost and counted in `dropped`, so a program must keep calling `243`. The counters are 16-bit and run on from one program to the next.
+- **While a program waits in `243`**, TurboDOS on its AP does not run. Call function `11` (`C_STAT`) now and then to notice a key.
+
+```c
+static tdos_net_t net;
+static tdos_netio_t io;
+static uint8_t frame[NET_MAXF];
+
+net.op = 1;                                     /* claim */
+if ((int)tdos_bdos(TDOS_NET_CTL, (uint32_t)&net) == 0)
+    while (!(tdos_bdos(11, 0) & 0xFF)) {        /* until a key */
+        io.buf = (uint32_t)frame; io.len = NET_MAXF; io.wait = 1;
+        int len = (int)tdos_bdos(TDOS_NET_RECV, (uint32_t)&io);
+        if (len > 0) handle(frame, len);
+    }
+```
+
+`pcsmp/tests/netecho.c` is a complete example.
 
 ---
 

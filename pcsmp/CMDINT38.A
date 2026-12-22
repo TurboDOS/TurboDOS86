@@ -236,6 +236,7 @@ CLBNIT::
 ;  image to PGMSEG:0x5C.
 ;------------------------------------------------------------------------------
 CMDINT::
+	CALL	REL386#			;an aborted .386 program frees the network
 	MOV	DX,=0x24		;0015  BA 24 00          DX = '$'
 	MOV	CL,=0x6E		;0018  B1 6E             C-function 110 delimiter
 	CALL	CCALL			;001A  E8 D5 02          set delimiter

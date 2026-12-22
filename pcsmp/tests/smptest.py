@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,frames]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -10,12 +10,18 @@ after a failure (or with --keep) the directory with all logs stays.
 
   stress  STRES386 on all APs at once: local FAT disk, then a tdfsd drive
   copy    every AP copies files between the drives; the host compares them
+  frames  INT 0x30 functions 242-244 (FAT boot only): NETECHO on AP 1 returns
+          Ethernet frames to a host in this script (netpeer.py), alone and
+          while the other APs run STRES386 and copies over the same card. Then
+          the ways in which a program can end: the interface must be free again
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
 """
 import argparse, os, re, select, shutil, signal, socket, subprocess
 import sys, tempfile, threading, time, traceback
+import netpeer
+from netpeer import ARP, BCAST, IPV4
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.realpath(f'{HERE}/../..')
@@ -26,7 +32,7 @@ ap.add_argument('--boot', choices=('fat', 'pxe'), default='fat')
 ap.add_argument('--cpus', type=int, default=4, help='3 to 12 (default 4)')
 ap.add_argument('--tests', default='stress,copy')
 ap.add_argument('--base', type=int, default=4350, help='console port base: master base+1, AP k base+1+k')
-ap.add_argument('--ether', type=int, default=7811, help='tdfsd UDP port; +1 (QEMU) and +2 (tdfsd TCP) are used too')
+ap.add_argument('--ether', type=int, default=7811, help='tdfsd UDP port; +1 (QEMU), +2 (tdfsd TCP) and for frames +3 and +4 are used too')
 ap.add_argument('--image', default=f'{REPO}/work/pcsmp-serial.img')
 ap.add_argument('--build', default=f'{REPO}/work/pcsmpbuild', help='output directory of pcsmp/build.sh')
 ap.add_argument('--programs', default=f'{REPO}/work/tpc3test', help='output directory of pcsmp/tests/build.sh')
@@ -37,8 +43,10 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy')
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'frames'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, frames')
+if 'frames' in TESTS and A.boot != 'fat': ap.error('frames needs --boot fat (virtio-net)')
+NETTEST = 'frames' in TESTS
 APS = list(range(1, A.cpus))
 IDS = '0123456789AB'
 FAT = A.boot == 'fat'
@@ -114,6 +122,13 @@ class Console:
         self.flush(); self.send(text + '\r')
         return self.known(text, self.until(PROMPT.search, timeout, f'[{text}]'))
 
+    def start(self, text, word, timeout=60):
+        """Run a program that does not end; wait until it prints word."""
+        self.flush(); self.send(text + '\r')
+        o = self.known(text, self.until(lambda b: word in b or PROMPT.search(b), timeout, f'[{text}]'))
+        if word not in o: raise Hang(f'{self.name}: [{text}] ended: {o[-200:]!r}')
+        return o
+
     def known(self, text, out):
         if UNKNOWN in out: raise Hang(f'{self.name}: [{text}]: TurboDOS says {UNKNOWN!r}')
         return out
@@ -158,13 +173,13 @@ def port_free(kind, port):
 def boot():
     for p in [A.ether + 2] + [A.base + 1 + k for k in range(A.cpus)]:
         if not port_free(socket.SOCK_STREAM, p): raise SystemExit(f'TCP port {p} is in use')
-    for p in (A.ether, A.ether + 1):
+    for p in (A.ether, A.ether + 1) + ((A.ether + 3, A.ether + 4) if NETTEST else ()):
         if not port_free(socket.SOCK_DGRAM, p): raise SystemExit(f'UDP port {p} is in use')
     drives = {d: f'{RUN}/drives/{d}' for d in 'ABCDEFGHIJ'}
     for d in list(drives.values()) + [f'{RUN}/drives/spool']: os.makedirs(d)
     for f in ('COPY', 'DIR', 'DELETE'): shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
-    for f in ('PCSLIST.CMD', 'OSSLAVEC.SYS'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
-    progs = [f'{A.programs}/STRES386.386']
+    for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
+    progs = [f'{A.programs}/STRES386.386'] + [f'{A.programs}/NETECHO.386'] * NETTEST
     image = f'{RUN}/disk.img'
     shutil.copyfile(A.image, image)
     for f in progs:
@@ -181,6 +196,10 @@ def boot():
     env = dict(os.environ, CPUS=str(A.cpus), BIND='127.0.0.1', BASE=str(A.base), TDFSD_ETHER=str(A.ether),
                NET_PORT=str(A.ether + 1), NBP=f'{A.build}/bootsmc.0', TFTP=f'{RUN}/tftp',
                MAC=f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:{0x5a if FAT else 0x5b:02x}')
+    if NETTEST:
+        global peer
+        peer = netpeer.Peer(A.ether + 4)
+        env['PEER'] = str(A.ether + 4)
     procs.append(subprocess.Popen([f'{REPO}/pcsmp/run-serial.sh', A.boot, image], env=env, stdin=subprocess.DEVNULL,
                                   stdout=open(f'{RUN}/qemu.log', 'w'), stderr=subprocess.STDOUT))
     say(f'tdfsd pid {procs[0].pid}, QEMU pid {procs[1].pid}, logs in {RUN}')
@@ -262,15 +281,113 @@ def test_copy(cons):
         for r in range(A.rounds): copies(con, f'C{r}')
     join(parallel([(c, job) for c in cons[1:]]))
 
+# ---- frames ------------------------------------------------------------------
+FSIZES = (60, 212, 213, 1000, 1514)
+
+def netecho(con, arg=''):
+    return re.search(r'(NET owner=(\d+) mac=(\w+) received=(\d+) dropped=(\d+) sent=(\d+)|IN USE BY \d+|NO INTERFACE|ARGS bad=\d+)',
+                     con.cmd(f'{PROG}NETECHO {arg}'))
+
+def is_free(con, what):
+    m = netecho(con, 'S')
+    check(m and m[2] == '0', f'the interface is free: {what}', m[0] if m else 'no status')
+
+def round_trips(card, sizes, count, what, kinds=(IPV4, ARP)):
+    """Send frames one at a time; each must come back unchanged."""
+    peer.drain()
+    bad, times = [], []
+    for n in range(count):
+        for size in sizes:
+            data, kind = os.urandom(size - 14), kinds[n % len(kinds)]
+            t = time.time(); peer.send(card if n % 4 else BCAST, kind, data)
+            want = peer.mac + card + kind.to_bytes(2, 'big') + data
+            got = next(peer.frames(2), None)
+            if got == want: times.append((time.time() - t) * 1000)
+            else: bad.append(f'{size} bytes: ' + ('nothing came back' if got is None else f'got {len(got)} bytes, {got[:20].hex()}'))
+    times.sort()
+    say(f'     {len(times)} of {count * len(sizes)} came back' + (f', ms: median {times[len(times)//2]:.1f}, longest {times[-1]:.1f}' if times else ''))
+    return check(not bad, f'{what}: {count} round trips each of {", ".join(map(str, sizes))} bytes', f'{len(bad)} bad: ' + '; '.join(bad[:5]))
+
+def burst(card, count, size):
+    """More frames at once than the two buffers hold: some may be lost, but
+    those that come back must be whole, in order and not repeated."""
+    peer.drain()
+    sent = [i.to_bytes(4, 'big') + os.urandom(size - 18) for i in range(count)]
+    for d in sent: peer.send(card, IPV4, d)
+    got = [f[14:] for f in peer.frames(3)]
+    order = [int.from_bytes(g[:4], 'big') for g in got]
+    ok = len(got) >= 2 and all(i < count and sent[i] == g for i, g in zip(order, got)) and order == sorted(set(order))
+    check(ok, f'burst of {count} frames of {size} bytes: {len(got)} came back whole and in order', str(order))
+    return len(got)
+
+def test_frames(cons):
+    a, b = cons[1], cons[2]
+    say('--- frames: no program uses the interface')
+    m = netecho(a, 'S')
+    if not check(m and m[2] == '0', 'NETECHO S shows a free interface', a.name): return
+    card = bytes.fromhex(m[3])
+    for i in range(50): peer.send(card if i % 2 else BCAST, IPV4 if i % 3 else ARP, bytes(46))
+    got = list(peer.frames(2))
+    check(not got, 'nothing answers 50 frames', f'{len(got)}: ' + ' '.join(g[:30].hex() for g in got[:4]))
+    n = netecho(a, 'S')
+    check(n and n[0] == m[0], 'none of them was counted', f'{m[0]} / {n and n[0]}')
+    n = netecho(a, 'B')
+    check(n and n[0] == 'ARGS bad=0', 'bad pointers, lengths and types are refused', n[0] if n else '')
+    is_free(b, 'after NETECHO B')
+
+    say('--- frames: NETECHO on AP1')
+    o = a.start(f'{PROG}NETECHO', 'ECHO READY')
+    first = re.search(r'received=(\d+) dropped=(\d+) sent=(\d+)', o)
+    n = netecho(b)
+    check(n and n[0] == 'IN USE BY 1', 'another AP cannot claim it', n[0] if n else '')
+    round_trips(card, FSIZES, 40, 'AP1 alone')
+    for size in (60, 1514): burst(card, 64, size)
+    peer.send(bytes.fromhex('525400FFFF01'), IPV4, bytes(46)); peer.send(card, 0x88B6, bytes(46))
+    peer.send(bytes.fromhex('01005E000001'), IPV4, bytes(46))
+    check(not list(peer.frames(1)), 'frames to another address, to a multicast address or of another type do not come back')
+    round_trips(card, FSIZES, 10, 'after the bursts')
+
+    say(f'--- frames: STRES386 and copies on {len(APS) - 1} other APs meanwhile')
+    def load(con):
+        for drive in (LOCAL, NET): stres(con, drive)
+        copies(con, 'FR')
+    ts, n = parallel([(c, load) for c in cons[2:]]), 0
+    while any(t.is_alive() for t in ts):
+        n += 1; round_trips(card, FSIZES, 20, f'under load {n}')
+    join(ts)
+    a.send(' '); o = a.until(PROMPT.search, 60, 'end of NETECHO')
+    last = re.search(r'ECHOED (\d+)\s+NET owner=0 mac=\w+ received=(\d+) dropped=(\d+) sent=(\d+)', o)
+    if check(last, 'NETECHO ends at a key and has released the interface', o[-300:]):
+        diff = [(int(last[i + 1]) - int(first[i])) & 0xFFFF for i in (1, 2, 3)]
+        say(f'     received {diff[0]}, dropped {diff[1]}, sent {diff[2]}')
+        check(diff[0] == diff[2] == int(last[1]), 'every frame taken in was sent back', f'{diff}, echoed {last[1]}')
+
+    say('--- frames: ways to end')
+    a.cmd(f'{PROG}NETECHO X'); is_free(b, 'the program ended without a release')
+    o = a.cmd(f'{PROG}NETECHO F')
+    check(re.search('fault|exception', o, re.I), 'NETECHO F ends in a fault', o[-200:]); is_free(b, 'the program faulted')
+    a.start(f'{PROG}NETECHO K', 'WAITING'); a.send('\x13\x03')      # attention, abort
+    a.until(PROMPT.search, 60, 'prompt after ^S ^C'); is_free(b, 'the program was aborted with ^S ^C')
+    for n in range(3):
+        a.start(f'{PROG}NETECHO', 'ECHO READY')
+        for i in range(8): peer.send(card, IPV4, bytes(1000))
+        o = cons[0].cmd('PCSRESET 1', 120)
+        check('reset sent' in o, 'PCSRESET 1 while NETECHO runs', o[-200:])
+        a.until(PROMPT.search, 120, 'prompt after the reset'); is_free(b, 'its AP was reset')
+    b.start(f'{PROG}NETECHO', 'ECHO READY')
+    round_trips(card, FSIZES, 10, 'AP2 after all that')
+    b.send(' '); b.until(PROMPT.search, 60, 'end of NETECHO'); is_free(a, 'AP2 has ended it')
+
 def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy'):
+        for t in ('stress', 'copy', 'frames'):
             if t in TESTS: globals()['test_' + t](cons)
+        if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:
         if e.code: check(False, str(e.code))
-    except Hang as e: check(False, 'every console answers', str(e))
+    except (Hang, OSError) as e: check(False, 'every console answers', str(e))
     except BaseException: check(False, 'test script', traceback.format_exc())
     finally: stop()
     ok = nfail == 0 and npass > 0

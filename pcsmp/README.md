@@ -117,6 +117,10 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 - `0x0340 + (k-1)*16`: `CKTSMP`/`CKTSMPM` status table (`state`, `node`, `com`, `ticks`, `ap_rx`, `ap_tx`, `bsp_tx`, `bsp_rx`)
 - `0x0400 + (k-1)*0x1000`: SPSC packet rings (`RX` at `+0x000`, `TX` at `+0x800`)
 - `0xC000 + (k-1)*0x0400`: `CONSMP` console rings, served by `CONVC` or `VSERSMP` (256-byte `IN` at `+0x000`, 256-byte `OUT` at `+0x200`)
+- `0xEC00`–`0xFE3F`: Ethernet frames between `CKTANY` and a `.386` program (`INT 0x30` functions 242-244):
+  - `0xEC00`: interface present `+0`, MAC address `+2`, owner AP `+8`, frames received `+9` and taken `+10`, frame to send `+11`, received lengths `+12` and `+14`, length to send `+16`, counts of frames received `+18`, dropped `+20` and sent `+22`
+  - `0xEC40` and `0xF240`: two receive buffers of 1536 bytes
+  - `0xF840`: 10-byte virtio header and the frame to send. The card reads it from here.
 
 ### Implementation notes
 
@@ -132,6 +136,11 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - The line can be shared: an interrupt that is not ours goes to the old vector. After 200 of those in a row, and only if the BIOS did not use the line, `VIOISR` masks it and the driver goes on polled.
   - QEMU often puts `virtio-net` and `virtio-serial` on the same line. `VSERSMP` is polled and never reads its interrupt status, so it sets `avail.flags = 1` (no interrupts) on every queue. Another virtio driver on this machine must do the same or handle its interrupt.
   - A DATA frame that comes while the last one is still in `SLOT` stays in the receive ring instead of being dropped, which would cost tdfsd's resend time.
+- One `.386` program can claim the virtio-net card for IPv4 and ARP frames ([functions 242-244](PROGRAMMERS_GUIDE_386.md#functions-242244-f2hf4h--ethernet-frames-tdos_net_ctl-tdos_net_recv-tdos_net_send)). Link frames keep their path, and while no program has the interface nothing changes.
+  - `CKTANY` hands over frames for the card's address or broadcast only. When both buffers are full it drops the frame, so a slow program never holds up `tdfsd` traffic.
+  - The card does not interrupt for sent frames. While it has an IP frame, `IPTX` sets `WAKFLG`, so that the BSP keeps polling instead of halting.
+  - `MON32` frees the interface when the program exits or faults, when its AP starts again after `PCSRESET`, and when the CLI returns to its prompt (`REL386`), which covers a program aborted with `^S` `^C`.
+  - PXE boot (`CKTUND`) and cards driven through UNDI have no interface yet.
 - The APs' TSS I/O bitmap blocks every port: AP code may not use `IN`/`OUT`, and console and disk go through the shared IPC block.
 - BIOS and UNDI calls can reset the BSP's 4 GB `ES` limit. Code that reaches above 1 MB must set it again each time (`FLAT` in `VSERSMP.A`).
 
@@ -197,7 +206,8 @@ CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img 64
 pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 ```
 
-- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes `stress`, `copy` or both.
+- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy` and `frames`.
+- `--tests frames` (FAT boot only) checks functions 242-244 with `NETECHO.386` on AP 1 and a second host on the VM's network, which the script plays itself (`netpeer.py`): round trips of 60 to 1514 bytes, bursts, the same while the other APs run the load, bad arguments, and that the interface is free after every way a program can end.
 - `--base` and `--ether` pick the ports, so that several runs can go on at once. A port in use is an error.
 - It needs `mcopy` (mtools), `gcc` with 32-bit support for `STRES386`, and the TurboDOS `COPY`, `DIR` and `DELETE` commands (`--dist86` or `DIST86`).
 
@@ -219,7 +229,7 @@ pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 
 ## Native 32-Bit `.386` Mode & CLI Dispatch (`MON32` + `LOD386` + `CMDINT38`)
 
-> **Full reference:** See [PROGRAMMERS_GUIDE_386.md](PROGRAMMERS_GUIDE_386.md) for the complete 32-bit Programmer's Guide, `M386` binary format, `tlink86` build instructions, and full `INT 0x30` API reference (`0`–`241`).
+> **Full reference:** See [PROGRAMMERS_GUIDE_386.md](PROGRAMMERS_GUIDE_386.md) for the complete 32-bit Programmer's Guide, `M386` binary format, `tlink86` build instructions, and full `INT 0x30` API reference (`0`–`244`).
 
 Each PC SMP Application Processor (`Alt-F1..Alt-F11`) runs under `MON32`
 (`pcsmp/mon32.asm`), which maps a private 2 MB Ring-3 TPA per AP at linear
@@ -229,7 +239,7 @@ gate (`IRBM[0x30] = 1`, `IDT[0x30]` DPL=3).
 
 - **Resident native execution (`LOD386.A` + `CMDINT38.A`):** Linked directly into `OSSLAVES.SYS` (and `CMDINT38.A` into `OSMASTRS.SYS`/`OSMASTFT.SYS`). Typing a command with no extension searches **`.386` -> `.CMD` -> `.EXE`** per drive on 386 APs, and **`.CMD` -> `.EXE`** on the BSP master / 16-bit nodes (where `CHK386#` resolves to `UndCode#` -> `0`, and explicit `.386` prints `386 execution not supported`). Matched `.EXE` files launch transparently via `TPC3.CMD`, while `.COM` stays unambiguous for Z80/`TZ80` nodes (or explicit `TPC3 <name>`).
 - **16-bit MP/M & CDOS support (`MPMSUP`):** Linked into `OSSLAVES.SYS`, `OSMASTRS.SYS`, and `OSMASTFT.SYS` (`INT 0xE0` `134`–`142`, `153`, `159`–`161`).
-- **Concurrent DOS 386 & TurboDOS-386 `INT 0x30` API (`tools/tlink86/tdos386.h`):** Both resident `LOD386.A` and transient `CPM386.CMD` (`pcsmp/CPM386.A`) implement standard CP/M & Concurrent DOS 386 BDOS calls (`0`–`40`, `42`/`43` `F_LOCK`/`F_UNLOCK`, `46` `DRV_SPACE`, `104`/`105` `T_SET`/`T_GET`, `108` `P_CODE`, `141` `P_DELAY`, `142` `P_DISPATCH`, `150` `P_CLI`, `163` `S_OSVER`, `221`, `228`) plus TurboDOS-386 extensions `230`–`241` (`TDOS_NODE_INFO`, `TDOS_ALLOC_INFO`, `TDOS_CHDIR`/`GETCWD`/`MKDIR`/`RMDIR`, `TPCSUP` byte-exact file lengths & byte-range locks, and `241` `TDOS_USER_FUNC` for network-routable `T-41` RPC across processors).
+- **Concurrent DOS 386 & TurboDOS-386 `INT 0x30` API (`tools/tlink86/tdos386.h`):** Both resident `LOD386.A` and transient `CPM386.CMD` (`pcsmp/CPM386.A`) implement standard CP/M & Concurrent DOS 386 BDOS calls (`0`–`40`, `42`/`43` `F_LOCK`/`F_UNLOCK`, `46` `DRV_SPACE`, `104`/`105` `T_SET`/`T_GET`, `108` `P_CODE`, `141` `P_DELAY`, `142` `P_DISPATCH`, `150` `P_CLI`, `163` `S_OSVER`, `221`, `228`) plus TurboDOS-386 extensions `230`–`241` (`TDOS_NODE_INFO`, `TDOS_ALLOC_INFO`, `TDOS_CHDIR`/`GETCWD`/`MKDIR`/`RMDIR`, `TPCSUP` byte-exact file lengths & byte-range locks, and `241` `TDOS_USER_FUNC` for network-routable `T-41` RPC across processors). `242`–`244` (Ethernet frames) are answered by `MON32` itself.
 - **Hardware x87 FPU support:** `MON32` initializes and enables the hardware x87 FPU (`CR0.EM=0, TS=0, MP=1, NE=1`, `fninit`) per AP, allowing floating-point arithmetic in C, FASM, and Zig to run natively. The FPU state is reset at program start (and when a `.386` program ends, by `BDOS 0` or a fault) and kept across the program's other BDOS calls. x87 errors raised in 8086 code are cleared and ignored.
 - **Hardware fault isolation:** CPU exceptions (`#DE`, `#UD`, `#GP`, `#PF`, etc.) are caught by `MON32`, reported with vector/EIP/Err/CR2, and unwound cleanly back to the AP's `0A}` prompt without affecting the BSP or other APs.
 - **32-Bit Toolchains & Runtime SDKs:**
