@@ -91,7 +91,9 @@ enum reloc_kind {
     REL_ABS8  = 2,  /* byte += target */
     REL_ABS16 = 3,  /* word += target */
     REL_PC8   = 4,  /* byte += target - (pc + 1) */
-    REL_PC16  = 5   /* word += target - (pc + 2) */
+    REL_PC16  = 5,  /* word += target - (pc + 2) */
+    REL_ABS32 = 6,  /* dword += target (gcc -m16 R_386_32) */
+    REL_PC32  = 7   /* dword += target - pc (gcc -m16 R_386_PC32/PLT32) */
 };
 
 typedef struct {
@@ -509,10 +511,12 @@ static int load_elf32(const u8 *d, u32 n, const char *fname) {
             u32 st_val   = rd32(sy + 4);
             u16 st_shndx = rd16(sy + 14);
             u8  rk;
-            if      (r_type == 20 || r_type == 1) rk = REL_ABS16; /* R_386_16 / R_386_32 */
-            else if (r_type == 21 || r_type == 2) rk = REL_PC16;  /* R_386_PC16 / R_386_PC32 */
+            if      (r_type == 20)                rk = REL_ABS16; /* R_386_16 */
+            else if (r_type == 21)                rk = REL_PC16;  /* R_386_PC16 */
             else if (r_type == 22)                rk = REL_ABS8;  /* R_386_8 */
             else if (r_type == 23)                rk = REL_PC8;   /* R_386_PC8 */
+            else if (r_type == 1)                 rk = REL_ABS32; /* R_386_32 */
+            else if (r_type == 2 || r_type == 4)  rk = REL_PC32;  /* R_386_PC32 / R_386_PLT32 */
             else continue;
 
             u16 dst = (u16)(in_base + r_off);
@@ -1267,6 +1271,10 @@ int tlink_main(int argc, char **argv) {
         } else if (rl->kind == REL_PC16) {
             u16 v = (u16)(target + rd16(buf + rl->off) - (rl->off + 2u));
             wr16(buf + rl->off, v);
+        } else if (rl->kind == REL_ABS32) {
+            wr32(buf + rl->off, rd32(buf + rl->off) + (u32)target);
+        } else if (rl->kind == REL_PC32) {
+            wr32(buf + rl->off, rd32(buf + rl->off) + (u32)target - (u32)rl->off);
         }
     }
 

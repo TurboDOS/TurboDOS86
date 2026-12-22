@@ -1,15 +1,16 @@
-# tlink86 — Open-Source TurboDOS 86 Linker (Host & CP/M-386 `.386`)
+# tlink86 — Open-Source TurboDOS 86 Linker (Host, Native `.CMD` & CP/M-386 `.386`)
 
-`tlink86` is a freestanding, zero-libc C99 drop-in replacement for TurboDOS `TLINK.CMD` that compiles from the **same portable core** (`tlink86.c`) for:
+`tlink86` is a freestanding, zero-libc C99 drop-in replacement for TurboDOS `TLINK.CMD` available in three targets:
 
 1. **Linux / POSIX host** (`tlink86`) — fast native cross-linking on the build host.
-2. **CP/M-386 `.386` executable** (`TLINK86.386`, ~14 KB) — self-hosted linking directly on any TurboDOS 86 PC SMP Application Processor (`Alt-F1..Alt-F11`) via `CPM386.CMD`.
+2. **Native TurboDOS 86 `.CMD`** (`TLINK86.CMD`, ~13 KB) — runs directly on TurboDOS 86 (no `CPM386.CMD` or protected mode required). Built with `gcc -Os -m16` (16-bit real/V86 mode with 32-bit operand overrides), uses 2-pass streaming + BDOS `MC_ALLOC` 64 KB far segments, and opens with a pure-8086 CPU guard that prints a warning and exits cleanly if run on an 8086/80186/80286 processor.
+3. **CP/M-386 `.386` executable** (`TLINK86.386`, ~17 KB) — full 32-bit self-hosted linking (including `.386` output) on any TurboDOS 86 PC SMP Application Processor (`Alt-F1..Alt-F11`) via `CPM386.CMD`.
 
 ## Features
 
 - **TurboDOS `.O` relocatable objects** — full support for single-module `.O` files and multi-module `PACKAGE.CMD` archives (`STDSLAVE.O`, `STDMASTR.O`).
 - **16-bit & 32-bit ELF32 `.o` objects** — links standard `elf32-i386` relocatable objects from FASM (`format ELF`), NASM (`-f elf32`), or GNU `as --32` / `gcc -m16` / `gcc -m32`:
-  - 16-bit `.CMD`/`.SYS`: `R_386_16`, `R_386_PC16`, `R_386_8`, `R_386_PC8`, and mixed `.O` + `.o` linking.
+  - 16-bit `.CMD`/`.SYS`: `R_386_16`, `R_386_PC16`, `R_386_32`, `R_386_PC32`, `R_386_PLT32`, `R_386_8`, `R_386_PC8`, and mixed `.O` + `.o` linking (including `gcc -m16` `.code16gcc` objects).
   - 32-bit CP/M-386 `.386`: flat layout at `TPA+0x100` (`.text._start` -> `.text*` -> `.rodata*` -> `.data*` -> `.bss*`/`SHN_COMMON`), auto-synthesizes `__bss_start` and `_end`, supports `R_386_32`, `R_386_PC32`, `R_386_PLT32`, and `R_386_GOT32X` call/jmp relaxation, and prepends the 32-byte `M386` header (replacing `ld` + `objcopy` + `mk386`).
 - **Native `.GEN` & `.PAR` support** — parses TurboDOS `.GEN` module lists and applies `.PAR` byte/word (`(expr)`) parameter patches directly to `Data`/`Code`.
 - **Full `TLINK.CMD` semantics**:
@@ -25,6 +26,11 @@ Verified **12/12 byte-for-byte identical** (`cmp`) against `TLINK.CMD` on the fu
 - `OSMASTFT.SYS` (54,272 B), `OSMASTRS.SYS` (53,504 B), `OSSLAVES.SYS` (17,792 B), `SMPMAIN.SYS` (3,840 B)
 - `TPC3.CMD` (20,736 B), `TDFDISK.CMD` (15,616 B), `CPM386.CMD` (3,456 B), `CD.CMD`, `MKDIR.CMD`, `RMDIR.CMD`, `SMPLIST.CMD`, `SMPRESET.CMD`
 
+Verified **native 16-bit `TLINK86.CMD` on TurboDOS 86 PC SMP AP1 (no `CPM386.CMD`)**:
+- `TLINK86 CDTEST.CMD` -> 896 B, byte-for-byte identical to `CD.CMD` (and executed on AP1).
+- `TLINK86 TESTSLV.SYS` -> 17,792 B (full 10-module `OSSLAVES.SYS` with `STDSLAVE.O` + `.PAR`), byte-for-byte identical to `OSSLAVES.SYS`.
+- **8086 CPU guard** verified in `emu2` (8086 emulator): prints `TLINK86: requires an 80386 or higher processor.` and exits cleanly (`exit_code=0`).
+
 Verified **self-hosted on TurboDOS 86 PC SMP AP1** (`CPM386 TLINK86`):
 - `CPM386 TLINK86 CDTEST.CMD` -> 896 B, byte-for-byte identical to `CD.CMD` (and executed on AP1).
 - `CPM386 TLINK86 TESTSLV.SYS` -> 17,792 B (full 10-module `OSSLAVES.SYS` with `STDSLAVE.O` + `.PAR`), byte-for-byte identical to `OSSLAVES.SYS`.
@@ -33,8 +39,8 @@ Verified **self-hosted on TurboDOS 86 PC SMP AP1** (`CPM386 TLINK86`):
 ## Building
 
 ```bash
-# Build both host 'tlink86' and self-linked CP/M-386 'TLINK86.386'
-# (no GNU ld, objcopy, user.ld, or mk386 required — tlink86 links TLINK86.386 itself!)
+# Build host 'tlink86', self-linked CP/M-386 'TLINK86.386', and native 'TLINK86.CMD'
+# (no GNU ld, objcopy, user.ld, or mk386 required — tlink86 links both targets itself!)
 make
 
 # Host binary only
@@ -52,7 +58,11 @@ tlink86 [-v] [-w] [-I objdir] CD.CMD
 tlink86 -o HELLO16.CMD hello16.o msg16.o
 tlink86 -m 1536 -o TLINK86.386 io_cpm386.o tlink86_386.o
 
-# Self-hosted on a TurboDOS 86 PC SMP AP (Alt-F1..Alt-F11)
+# Native 16-bit TurboDOS 86 (386+ CPU, no CPM386 required)
+0A}tlink86 osslaves.sys
+0A}tlink86 cd.cmd
+
+# Self-hosted CP/M-386 on a TurboDOS 86 PC SMP AP (Alt-F1..Alt-F11)
 0A}cpm386 tlink86 osslaves.sys
 0A}cpm386 tlink86 -m 1536 -o self.386 iocpm386.o tlink386.o
 ```

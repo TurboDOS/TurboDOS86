@@ -1,5 +1,6 @@
 tlink86
 TLINK86.386
+TLINK86.CMD
 *.o
 *.elf
 *.bin
