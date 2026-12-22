@@ -16,7 +16,10 @@ Every documented OS module was checked: the 38 in STDMASTR, the other standard-p
 | `pkg/STD*.PKG` | PACKAGE lists for the six standard packages, in the shipped module order. The slave packages use `DSKTBLS` and `LSTTBLS`. |
 | `build/` | rebuild and compare scripts, Python tools for `.O` files, and the report |
 | `pcsmp/` | PC SMP/V86 multi-CPU TurboDOS 86 for real PCs and QEMU (PXE UNDI & standalone FAT16/SYSLINUX, PC screen or serial consoles, `FATMGR`, `TPC3` MS-DOS 3.30 emulator, and native 32-bit Ring-3 `.386` mode) — see [pcsmp/README.md](pcsmp/README.md), [pcsmp/PROGRAMMERS_GUIDE_386.md](pcsmp/PROGRAMMERS_GUIDE_386.md), and [pcsmp/TPC3.md](pcsmp/TPC3.md) |
-| `tools/tlink86/` | Open-source TurboDOS 86 linker (`tlink86` host, native `TLINK86.CMD` with 8086 CPU guard, self-hosted `TLINK86.386`) and `tdos386.h` C API header — see [tools/tlink86/README.md](tools/tlink86/README.md) |
+| `tools/tlink86/` | Open-source TurboDOS 86 linker (`tlink86` host, native `TLINK86.CMD` with 8086 CPU guard, self-hosted `TLINK86.386` supporting static `.a` archives, dynamic ELF32 section tables, and byte-exact I/O) — see [tools/tlink86/README.md](tools/tlink86/README.md) |
+| `tools/libc386/` | Freestanding C99 runtime library (`crt0_386.o`, `libc386.a`, 14 8.3 headers) — see [LibC386 Programmer's Guide](tools/libc386/PROGRAMMERS_GUIDE.md) |
+| `tools/fasm386/` | Native self-hosting Flat Assembler 1.73.32 (`FASM.386`) — see [FASM.386 Programmer's Guide](tools/fasm386/PROGRAMMERS_GUIDE.md) |
+| `tools/zig386/` | Zig 0.13/0.14 cross-compiling SDK (`tdos386.zig`, `zig build-obj` / `zig cc`) — see [Zig386 Programmer's Guide](tools/zig386/PROGRAMMERS_GUIDE.md) |
 
 ## Rebuilding
 

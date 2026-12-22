@@ -168,6 +168,13 @@ mon_entry:
         or      eax, 0x80000000
         mov     cr0, eax
 
+        ; Enable hardware x87 FPU: clear EM (bit 2), TS (bit 3); set MP (bit 1), NE (bit 5)
+        mov     eax, cr0
+        and     eax, ~0x0C
+        or      eax, 0x22
+        mov     cr0, eax
+        fninit
+
         ; Enable CR4.VME (bit 0) so software INT n dispatches directly in V86
         mov     eax, cr4
         or      al, 0x01

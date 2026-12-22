@@ -102,6 +102,13 @@ static int parse_cpm_fcb(const char *path, u8 fcb[36]) {
 u8 *tl_read_file(const char *path, u32 *out_len) {
     if (parse_cpm_fcb(path, g_fcb) != 0) return NULL;
     if ((bdos(15, (u32)g_fcb) & 0xFF) == 0xFF) return NULL;
+    /* Query byte-exact length via TDOS_GET_LEN (239) if supported */
+    u32 exact_len = 0xFFFFFFFFu;
+    u16 gl = bdos(239, (u32)g_fcb);
+    if (gl != 0xFFFFu && (gl & 0xFFu) == 0u) {
+        exact_len = (u32)g_fcb[32] | ((u32)g_fcb[33] << 8) |
+                    ((u32)g_fcb[34] << 16) | ((u32)g_fcb[35] << 24);
+    }
     g_fcb[32] = 0; /* ensure CR=0 after F_OPEN */
 
     /* Reserve space in heap dynamically as records arrive (F_READRAND=33) */
@@ -123,9 +130,14 @@ u8 *tl_read_file(const char *path, u32 *out_len) {
         rec++;
     }
     bdos(16, (u32)g_fcb);
+    u32 got_len = pos - start;
+    if (exact_len != 0xFFFFFFFFu && exact_len <= got_len) {
+        got_len = exact_len;
+        pos = start + got_len;
+    }
     g_heap[pos] = 0;
     g_heap_pos = (pos + 4u) & ~3u;
-    *out_len = pos - start;
+    *out_len = got_len;
     return g_heap + start;
 }
 
@@ -152,6 +164,12 @@ int tl_write_file(const char *path, const u8 *buf, u32 len) {
         }
         off += 128u;
     }
+    /* Set byte-exact file length via TDOS_SET_LEN (238) if supported */
+    g_fcb[32] = (u8)(len & 0xFF);
+    g_fcb[33] = (u8)((len >> 8) & 0xFF);
+    g_fcb[34] = (u8)((len >> 16) & 0xFF);
+    g_fcb[35] = (u8)((len >> 24) & 0xFF);
+    (void)bdos(238, (u32)g_fcb);
     bdos(16, (u32)g_fcb);
     return 0;
 }

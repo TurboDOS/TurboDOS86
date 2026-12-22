@@ -761,7 +761,8 @@ static int apply_par_file(const char *path) {
 }
 
 /* ---- CP/M-386 (.386) flat 32-bit ELF32 linker ---- */
-#define MAX_386_SECS 128
+#define MAX_386_OBJS 256
+#define MAX_SYMS32   8192
 
 typedef struct {
     const u8 *data;
@@ -770,8 +771,8 @@ typedef struct {
     u16       shentsz;
     u16       shnum;
     u16       shstrndx;
-    u32       sec_vma[MAX_386_SECS];
-    u8        sec_grp[MAX_386_SECS]; /* 0=none, 1=.text._start, 2=.text, 3=.rodata, 4=.data, 5=.bss */
+    u32      *sec_vma;
+    u8       *sec_grp; /* 0=none, 1=.text._start, 2=.text, 3=.rodata, 4=.data, 5=.bss */
     const u8 *syms;
     u32       nsyms;
     u32       syment;
@@ -781,7 +782,19 @@ typedef struct {
 typedef struct {
     const char *name;
     u32         val;
+    u8          weak;
+    u8          defined;
 } sym32_t;
+
+typedef struct {
+    const u8   *data;
+    u32         len;
+    const u8   *syms;
+    u32         nsyms;
+    u32         syment;
+    const char *strtab;
+    u8          loaded;
+} ar_mem_t;
 
 static sym32_t *g_syms32;
 static u32      g_nsyms32;
@@ -793,35 +806,202 @@ static sym32_t *find_sym32(const char *name) {
     return 0;
 }
 
-static void add_sym32(const char *name, u32 val) {
+static void add_sym32(const char *name, u32 val, u8 weak) {
     sym32_t *s = find_sym32(name);
-    if (s) { s->val = val; return; }
-    if (g_nsyms32 < MAX_SYMS) {
-        g_syms32[g_nsyms32].name = name;
-        g_syms32[g_nsyms32].val  = val;
+    if (s) {
+        if (!s->defined || (!weak && s->weak)) {
+            s->val     = val;
+            s->weak    = weak;
+            s->defined = 1;
+        }
+        return;
+    }
+    if (g_nsyms32 < MAX_SYMS32) {
+        g_syms32[g_nsyms32].name    = name;
+        g_syms32[g_nsyms32].val     = val;
+        g_syms32[g_nsyms32].weak    = weak;
+        g_syms32[g_nsyms32].defined = 1;
+        g_nsyms32++;
+    } else {
+        tl_puts("tlink86: 32-bit symbol table overflow\n");
+    }
+}
+
+static void add_undef_sym32(const char *name) {
+    if (find_sym32(name)) return;
+    if (g_nsyms32 < MAX_SYMS32) {
+        g_syms32[g_nsyms32].name    = name;
+        g_syms32[g_nsyms32].val     = 0;
+        g_syms32[g_nsyms32].weak    = 0;
+        g_syms32[g_nsyms32].defined = 0;
         g_nsyms32++;
     }
 }
 
+static int is_elf32_rel(const u8 *buf, u32 len) {
+    return len >= 52u &&
+           buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F' &&
+           buf[4] == 1 && buf[5] == 1 &&
+           rd16(buf + 16) == 1 && rd16(buf + 18) == 3;
+}
+
+static int is_ar_magic(const u8 *buf, u32 len) {
+    static const char magic[8] = "!<arch>\n";
+    if (len < 8u) return 0;
+    for (u32 i = 0; i < 8u; i++) {
+        if (buf[i] != (u8)magic[i]) return 0;
+    }
+    return 1;
+}
+
+static int is_ar_special(const u8 *hdr) {
+    if (hdr[0] == '/' && hdr[1] == ' ') return 1;
+    if (hdr[0] == '/' && hdr[1] == '/' && hdr[2] == ' ') return 1;
+    if (hdr[0] == '/' && hdr[1] == 'S' && hdr[2] == 'Y' && hdr[3] == 'M' &&
+        hdr[4] == '6' && hdr[5] == '4' && hdr[6] == '/' &&
+        (hdr[7] == ' ' || hdr[7] == 0)) return 1;
+    return 0;
+}
+
+static u32 parse_ar_size(const u8 *p) {
+    u32 sz = 0;
+    int i = 0;
+    while (i < 10 && p[i] == ' ') i++;
+    while (i < 10 && p[i] >= '0' && p[i] <= '9') {
+        sz = sz * 10u + (u32)(p[i] - '0');
+        i++;
+    }
+    return sz;
+}
+
+static void find_elf32_symtab(const u8 *fbuf, u32 shoff, u16 shentsz, u16 shnum,
+                              const u8 **out_syms, u32 *out_nsyms, u32 *out_syment,
+                              const char **out_strtab) {
+    *out_syms = 0;
+    *out_nsyms = 0;
+    *out_syment = 16;
+    *out_strtab = "";
+    int sym_idx = -1, str_idx = -1;
+    for (u16 s = 1; s < shnum; s++) {
+        const u8 *sh = fbuf + shoff + (u32)s * shentsz;
+        if (rd32(sh + 4) == 2) {
+            sym_idx = s;
+            str_idx = (int)rd32(sh + 24);
+            break;
+        }
+    }
+    if (sym_idx >= 0 && str_idx >= 0 && str_idx < shnum) {
+        const u8 *sh  = fbuf + shoff + (u32)sym_idx * shentsz;
+        const u8 *str = fbuf + shoff + (u32)str_idx * shentsz;
+        *out_syms   = fbuf + rd32(sh + 16);
+        *out_syment = rd32(sh + 36);
+        if (*out_syment < 16) *out_syment = 16;
+        *out_nsyms  = rd32(sh + 20) / *out_syment;
+        *out_strtab = (const char *)(fbuf + rd32(str + 16));
+    }
+}
+
+static void init_elf386_obj(elf386_obj_t *o, const u8 *fbuf, u32 flen) {
+    o->data     = fbuf;
+    o->len      = flen;
+    o->shoff    = rd32(fbuf + 32);
+    o->shentsz  = rd16(fbuf + 46);
+    o->shnum    = rd16(fbuf + 48);
+    o->shstrndx = rd16(fbuf + 50);
+    o->sec_vma  = (u32 *)tl_alloc((u32)o->shnum * (u32)sizeof(u32));
+    o->sec_grp  = (u8 *)tl_alloc((u32)o->shnum * (u32)sizeof(u8));
+
+    const char *shstr = "";
+    if (o->shstrndx < o->shnum) {
+        const u8 *sh = fbuf + o->shoff + (u32)o->shstrndx * o->shentsz;
+        shstr = (const char *)(fbuf + rd32(sh + 16));
+    }
+
+    for (u16 s = 1; s < o->shnum; s++) {
+        const u8 *sh = fbuf + o->shoff + (u32)s * o->shentsz;
+        u32 sh_name  = rd32(sh + 0);
+        u32 sh_type  = rd32(sh + 4);
+        u32 sh_flags = rd32(sh + 8);
+        u32 sh_size  = rd32(sh + 20);
+        if (!(sh_flags & 2u) || sh_size == 0) continue; /* SHF_ALLOC */
+        const char *sn = shstr + sh_name;
+        if (sh_type == 8) { /* SHT_NOBITS (.bss) */
+            o->sec_grp[s] = 5;
+        } else if (sh_type == 1) { /* SHT_PROGBITS */
+            if (tl_strcmp(sn, ".text._start") == 0) o->sec_grp[s] = 1;
+            else if (sh_flags & 4u) o->sec_grp[s] = 2; /* SHF_EXECINSTR */
+            else if (sh_flags & 1u) o->sec_grp[s] = 4; /* SHF_WRITE (.data) */
+            else o->sec_grp[s] = 3; /* .rodata */
+        }
+    }
+    find_elf32_symtab(fbuf, o->shoff, o->shentsz, o->shnum,
+                      &o->syms, &o->nsyms, &o->syment, &o->strtab);
+}
+
+static void collect_obj386_syms(const elf386_obj_t *o) {
+    if (!o->syms) return;
+    for (u32 k = 1; k < o->nsyms; k++) {
+        const u8 *sy = o->syms + k * o->syment;
+        u32 st_name  = rd32(sy + 0);
+        u8  bind     = (u8)(sy[12] >> 4);
+        u16 st_shndx = rd16(sy + 14);
+        if (bind != 1 && bind != 2) continue;
+        const char *nm = o->strtab + st_name;
+        if (!*nm) continue;
+        if (st_shndx == 0xFFF1 || st_shndx == 0xFFF2 ||
+            (st_shndx > 0 && st_shndx < o->shnum && o->sec_grp[st_shndx])) {
+            add_sym32(nm, 0, (u8)(bind == 2));
+        }
+    }
+    for (u16 s = 1; s < o->shnum; s++) {
+        const u8 *sh = o->data + o->shoff + (u32)s * o->shentsz;
+        if (rd32(sh + 4) != 9) continue; /* SHT_REL */
+        u32 sh_off  = rd32(sh + 16);
+        u32 sh_size = rd32(sh + 20);
+        u32 sh_info = rd32(sh + 28);
+        if (sh_info >= o->shnum || o->sec_grp[sh_info] < 1 || o->sec_grp[sh_info] > 4) continue;
+        for (u32 ro = 0; ro + 8 <= sh_size; ro += 8) {
+            u32 r_info = rd32(o->data + sh_off + ro + 4);
+            u32 r_sym  = r_info >> 8;
+            u8  r_type = (u8)(r_info & 0xFF);
+            if (r_type == 0 || r_sym >= o->nsyms) continue;
+            const u8 *sy = o->syms + r_sym * o->syment;
+            u16 st_shndx = rd16(sy + 14);
+            if (st_shndx == 0) {
+                const char *nm = o->strtab + rd32(sy + 0);
+                if (*nm) add_undef_sym32(nm);
+            }
+        }
+    }
+}
+
 static int link_cpm386(const char *out_name, char **mod_list, int n_mods, u32 min_kb_opt) {
-    elf386_obj_t *objs = (elf386_obj_t *)tl_alloc((u32)n_mods * sizeof(elf386_obj_t));
-    g_syms32  = (sym32_t *)tl_alloc(MAX_SYMS * sizeof(sym32_t));
+    elf386_obj_t *objs = (elf386_obj_t *)tl_alloc(MAX_386_OBJS * (u32)sizeof(elf386_obj_t));
+    int n_objs = 0;
+    g_syms32  = (sym32_t *)tl_alloc(MAX_SYMS32 * (u32)sizeof(sym32_t));
     g_nsyms32 = 0;
 
-    /* Load all ELF32 input objects */
+    const u8 **ar_bufs = (const u8 **)tl_alloc((u32)(n_mods > 0 ? n_mods : 1) * (u32)sizeof(const u8 *));
+    u32 *ar_lens = (u32 *)tl_alloc((u32)(n_mods > 0 ? n_mods : 1) * (u32)sizeof(u32));
+    int n_ars = 0;
+    u32 n_ar_mems_est = 0;
+
+    /* Load all non-archive .o files and collect archive buffers */
     for (int m = 0; m < n_mods; m++) {
-        char path[300];
+        char path[512];
         u32 ml = tl_strlen(mod_list[m]);
         int has_dot = 0;
         for (u32 k = 0; k < ml; k++) if (mod_list[m][k] == '.') has_dot = 1;
         if (g_inc_dir[0]) {
             u32 dl = tl_strlen(g_inc_dir);
+            if (dl + 1u + ml + 3u >= sizeof(path)) return 1;
             tl_memcpy(path, g_inc_dir, dl);
             path[dl] = '/';
             tl_memcpy(path + dl + 1, mod_list[m], ml);
             if (!has_dot) { path[dl+1+ml] = '.'; path[dl+2+ml] = 'o'; path[dl+3+ml] = 0; }
             else path[dl+1+ml] = 0;
         } else {
+            if (ml + 3u >= sizeof(path)) return 1;
             tl_memcpy(path, mod_list[m], ml);
             if (!has_dot) { path[ml] = '.'; path[ml+1] = 'o'; path[ml+2] = 0; }
             else path[ml] = 0;
@@ -834,55 +1014,108 @@ static int link_cpm386(const char *out_name, char **mod_list, int n_mods, u32 mi
             tl_puts("\n");
             return 1;
         }
-        if (flen < 52 || fbuf[0] != 0x7F || fbuf[1] != 'E' || fbuf[2] != 'L' || fbuf[3] != 'F' ||
-            fbuf[4] != 1 || fbuf[5] != 1 || rd16(fbuf + 16) != 1 || rd16(fbuf + 18) != 3) {
+        if (is_ar_magic(fbuf, flen)) {
+            u32 pos = 8u;
+            while (pos + 60u <= flen) {
+                const u8 *hdr = fbuf + pos;
+                if (hdr[0] == 0) break; /* CP/M 128-byte trailing NUL padding */
+                if (hdr[58] != '`' || hdr[59] != '\n') {
+                    tl_puts("tlink86: corrupt archive header: ");
+                    tl_puts(path);
+                    tl_puts("\n");
+                    return 1;
+                }
+                u32 msize = parse_ar_size(hdr + 48);
+                if (pos + 60u + msize > flen) {
+                    tl_puts("tlink86: truncated archive: ");
+                    tl_puts(path);
+                    tl_puts("\n");
+                    return 1;
+                }
+                n_ar_mems_est++;
+                pos += 60u + ((msize + 1u) & ~1u);
+            }
+            ar_bufs[n_ars] = fbuf;
+            ar_lens[n_ars] = flen;
+            n_ars++;
+            continue;
+        }
+        if (!is_elf32_rel(fbuf, flen)) {
             tl_puts("tlink86: .386 requires ELF32 i386 .o: ");
             tl_puts(path);
             tl_puts("\n");
             return 1;
         }
-        elf386_obj_t *o = &objs[m];
-        o->data     = fbuf;
-        o->len      = flen;
-        o->shoff    = rd32(fbuf + 32);
-        o->shentsz  = rd16(fbuf + 46);
-        o->shnum    = rd16(fbuf + 48);
-        o->shstrndx = rd16(fbuf + 50);
-        if (o->shnum > MAX_386_SECS) o->shnum = MAX_386_SECS;
-
-        const char *shstr = "";
-        if (o->shstrndx < o->shnum) {
-            const u8 *sh = fbuf + o->shoff + (u32)o->shstrndx * o->shentsz;
-            shstr = (const char *)(fbuf + rd32(sh + 16));
+        if (n_objs >= MAX_386_OBJS) {
+            tl_puts("tlink86: too many 386 objects\n");
+            return 1;
         }
+        init_elf386_obj(&objs[n_objs], fbuf, flen);
+        collect_obj386_syms(&objs[n_objs]);
+        n_objs++;
+    }
 
-        int sym_idx = -1, str_idx = -1;
-        for (u16 s = 1; s < o->shnum; s++) {
-            const u8 *sh = fbuf + o->shoff + (u32)s * o->shentsz;
-            u32 sh_name  = rd32(sh + 0);
-            u32 sh_type  = rd32(sh + 4);
-            u32 sh_flags = rd32(sh + 8);
-            u32 sh_size  = rd32(sh + 20);
-            if (sh_type == 2) { sym_idx = s; str_idx = (int)rd32(sh + 24); }
-            if (!(sh_flags & 2u) || sh_size == 0) continue; /* SHF_ALLOC */
-            const char *sn = shstr + sh_name;
-            if (sh_type == 8) { /* SHT_NOBITS (.bss) */
-                o->sec_grp[s] = 5;
-            } else if (sh_type == 1) { /* SHT_PROGBITS */
-                if (tl_strcmp(sn, ".text._start") == 0) o->sec_grp[s] = 1;
-                else if (sh_flags & 4u) o->sec_grp[s] = 2; /* SHF_EXECINSTR */
-                else if (sh_flags & 1u) o->sec_grp[s] = 4; /* SHF_WRITE (.data) */
-                else o->sec_grp[s] = 3; /* .rodata */
+    /* Index archive members and run iterative archive resolution */
+    if (n_ar_mems_est > 0) {
+        ar_mem_t *ar_mems = (ar_mem_t *)tl_alloc(n_ar_mems_est * (u32)sizeof(ar_mem_t));
+        u32 n_ar_mems = 0;
+        for (int a = 0; a < n_ars; a++) {
+            const u8 *fbuf = ar_bufs[a];
+            u32 flen = ar_lens[a];
+            u32 pos = 8u;
+            while (pos + 60u <= flen) {
+                const u8 *hdr = fbuf + pos;
+                if (hdr[0] == 0) break; /* CP/M 128-byte trailing NUL padding */
+                u32 msize = parse_ar_size(hdr + 48);
+                const u8 *mdata = fbuf + pos + 60u;
+                pos += 60u + ((msize + 1u) & ~1u);
+                if (is_ar_special(hdr)) continue;
+                if (!is_elf32_rel(mdata, msize)) continue;
+                u32 shoff   = rd32(mdata + 32);
+                u16 shentsz = rd16(mdata + 46);
+                u16 shnum   = rd16(mdata + 48);
+                if (shentsz < 40 || shoff + (u32)shnum * shentsz > msize) continue;
+                ar_mem_t *am = &ar_mems[n_ar_mems++];
+                am->data   = mdata;
+                am->len    = msize;
+                am->loaded = 0;
+                find_elf32_symtab(mdata, shoff, shentsz, shnum,
+                                  &am->syms, &am->nsyms, &am->syment, &am->strtab);
             }
         }
-        if (sym_idx >= 0 && str_idx >= 0 && str_idx < o->shnum) {
-            const u8 *sh  = fbuf + o->shoff + (u32)sym_idx * o->shentsz;
-            const u8 *str = fbuf + o->shoff + (u32)str_idx * o->shentsz;
-            o->syms   = fbuf + rd32(sh + 16);
-            o->syment = rd32(sh + 36);
-            if (o->syment < 16) o->syment = 16;
-            o->nsyms  = rd32(sh + 20) / o->syment;
-            o->strtab = (const char *)(fbuf + rd32(str + 16));
+
+        int changed = 1;
+        while (changed) {
+            changed = 0;
+            for (u32 a = 0; a < n_ar_mems; a++) {
+                ar_mem_t *am = &ar_mems[a];
+                if (am->loaded || !am->syms) continue;
+                int needed = 0;
+                for (u32 k = 1; k < am->nsyms; k++) {
+                    const u8 *sy = am->syms + k * am->syment;
+                    u8  bind     = (u8)(sy[12] >> 4);
+                    u16 st_shndx = rd16(sy + 14);
+                    if ((bind != 1 && bind != 2) || st_shndx == 0) continue;
+                    const char *nm = am->strtab + rd32(sy + 0);
+                    if (!*nm) continue;
+                    sym32_t *gs = find_sym32(nm);
+                    if (gs && !gs->defined) {
+                        needed = 1;
+                        break;
+                    }
+                }
+                if (needed) {
+                    if (n_objs >= MAX_386_OBJS) {
+                        tl_puts("tlink86: too many 386 objects\n");
+                        return 1;
+                    }
+                    init_elf386_obj(&objs[n_objs], am->data, am->len);
+                    collect_obj386_syms(&objs[n_objs]);
+                    n_objs++;
+                    am->loaded = 1;
+                    changed = 1;
+                }
+            }
         }
     }
 
@@ -897,7 +1130,7 @@ static int link_cpm386(const char *out_name, char **mod_list, int n_mods, u32 mi
             vma = (vma + 15u) & ~15u;
             bss_start = vma;
         }
-        for (int m = 0; m < n_mods; m++) {
+        for (int m = 0; m < n_objs; m++) {
             elf386_obj_t *o = &objs[m];
             for (u16 s = 1; s < o->shnum; s++) {
                 if (o->sec_grp[s] != grp) continue;
@@ -913,7 +1146,8 @@ static int link_cpm386(const char *out_name, char **mod_list, int n_mods, u32 mi
     }
 
     /* Pass 2: register defined global/weak symbols & allocate SHN_COMMON in .bss */
-    for (int m = 0; m < n_mods; m++) {
+    g_nsyms32 = 0;
+    for (int m = 0; m < n_objs; m++) {
         elf386_obj_t *o = &objs[m];
         if (!o->syms) continue;
         for (u32 k = 1; k < o->nsyms; k++) {
@@ -926,31 +1160,33 @@ static int link_cpm386(const char *out_name, char **mod_list, int n_mods, u32 mi
             if (bind != 1 && bind != 2) continue;
             const char *nm = o->strtab + st_name;
             if (!*nm) continue;
+            u8 weak = (u8)(bind == 2);
             if (st_shndx == 0xFFF1) { /* SHN_ABS */
-                add_sym32(nm, st_val);
+                add_sym32(nm, st_val, weak);
             } else if (st_shndx == 0xFFF2) { /* SHN_COMMON */
-                if (!find_sym32(nm)) {
+                sym32_t *cs = find_sym32(nm);
+                if (!cs || !cs->defined) {
                     u32 al = (st_val > 1) ? st_val : 4;
                     vma = (vma + al - 1u) & ~(al - 1u);
-                    add_sym32(nm, vma);
+                    add_sym32(nm, vma, weak);
                     vma += st_size;
                 }
             } else if (st_shndx > 0 && st_shndx < o->shnum && o->sec_grp[st_shndx]) {
-                add_sym32(nm, o->sec_vma[st_shndx] + st_val);
+                add_sym32(nm, o->sec_vma[st_shndx] + st_val, weak);
             }
         }
     }
 
     u32 end_vma = (vma + 15u) & ~15u;
-    add_sym32("__bss_start", bss_start);
-    add_sym32("_end", end_vma);
+    add_sym32("__bss_start", bss_start, 0);
+    add_sym32("_end", end_vma, 0);
 
     u32 img_size = img_end - 0x00000100u;
     u32 out_len  = 32u + img_size;
     u8 *out_buf  = (u8 *)tl_alloc(out_len);
 
     /* Copy PROGBITS sections (groups 1..4) into output image */
-    for (int m = 0; m < n_mods; m++) {
+    for (int m = 0; m < n_objs; m++) {
         elf386_obj_t *o = &objs[m];
         for (u16 s = 1; s < o->shnum; s++) {
             if (o->sec_grp[s] < 1 || o->sec_grp[s] > 4) continue;
@@ -963,7 +1199,7 @@ static int link_cpm386(const char *out_name, char **mod_list, int n_mods, u32 mi
 
     /* Pass 3: apply SHT_REL 32-bit relocations */
     int undef_err = 0;
-    for (int m = 0; m < n_mods; m++) {
+    for (int m = 0; m < n_objs; m++) {
         elf386_obj_t *o = &objs[m];
         if (!o->syms) continue;
         for (u16 s = 1; s < o->shnum; s++) {
@@ -980,6 +1216,7 @@ static int link_cpm386(const char *out_name, char **mod_list, int n_mods, u32 mi
                 u32 r_info = rd32(o->data + sh_off + ro + 4);
                 u32 r_sym  = r_info >> 8;
                 u8  r_type = (u8)(r_info & 0xFF);
+                if (r_type == 0) continue; /* R_386_NONE */
                 if (r_sym >= o->nsyms) continue;
                 const u8 *sy = o->syms + r_sym * o->syment;
                 u32 st_name  = rd32(sy + 0);
@@ -990,7 +1227,7 @@ static int link_cpm386(const char *out_name, char **mod_list, int n_mods, u32 mi
                 u32 S = 0;
                 if (st_shndx == 0 || st_shndx == 0xFFF2) {
                     sym32_t *g = find_sym32(nm);
-                    if (!g) {
+                    if (!g || !g->defined) {
                         tl_puts("tlink86: undefined symbol: ");
                         tl_puts(nm);
                         tl_puts("\n");
@@ -1034,7 +1271,7 @@ static int link_cpm386(const char *out_name, char **mod_list, int n_mods, u32 mi
 
     /* Pass 4: write 32-byte CP/M-386 ("M386") header */
     sym32_t *ent = find_sym32("_start");
-    u32 entry_vma = ent ? ent->val : 0x00000100u;
+    u32 entry_vma = (ent && ent->defined) ? ent->val : 0x00000100u;
     u32 min_kb = min_kb_opt ? min_kb_opt : ((end_vma + 65536u + 1023u) >> 10);
 
     wr32(out_buf + 0,  0x3638334Du); /* "M386" */

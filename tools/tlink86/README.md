@@ -11,7 +11,9 @@
 - **TurboDOS `.O` relocatable objects** — full support for single-module `.O` files and multi-module `PACKAGE.CMD` archives (`STDSLAVE.O`, `STDMASTR.O`).
 - **16-bit & 32-bit ELF32 `.o` objects** — links standard `elf32-i386` relocatable objects from FASM (`format ELF`), NASM (`-f elf32`), or GNU `as --32` / `gcc -m16` / `gcc -m32`:
   - 16-bit `.CMD`/`.SYS`: `R_386_16`, `R_386_PC16`, `R_386_32`, `R_386_PC32`, `R_386_PLT32`, `R_386_8`, `R_386_PC8`, and mixed `.O` + `.o` linking (including `gcc -m16` `.code16gcc` objects).
-  - 32-bit CP/M-386 `.386`: flat layout at `TPA+0x100` (`.text._start` -> `.text*` -> `.rodata*` -> `.data*` -> `.bss*`/`SHN_COMMON`), auto-synthesizes `__bss_start` and `_end`, supports `R_386_32`, `R_386_PC32`, `R_386_PLT32`, and `R_386_GOT32X` call/jmp relaxation, and prepends the 32-byte `M386` header (replacing `ld` + `objcopy` + `mk386`).
+  - 32-bit CP/M-386 `.386`: flat layout at `TPA+0x100` (`.text._start` -> `.text*` -> `.rodata*` -> `.data*` -> `.bss*`/`SHN_COMMON`), auto-synthesizes `__bss_start` and `_end`, supports `R_386_32`, `R_386_PC32`, `R_386_PLT32`, `R_386_GOT32X` call/jmp relaxation, dynamic ELF32 section tables (no 128-section cap, supporting Zig/LLVM `-ffunction-sections` objects), `R_386_NONE` handling, `STB_GLOBAL` vs `STB_WEAK` symbol precedence, and prepends the 32-byte `M386` header (replacing `ld` + `objcopy` + `mk386`).
+- **Unix Static Archives (`.a`, `!<arch>\n`)** — iterative selective member resolution supporting libraries like `libc386.a` on both host `tlink86` and native `TLINK86.386`, including CP/M trailing-NUL padding tolerance.
+- **Byte-Exact File I/O in `TLINK86.386`** — robust reads/writes via `TDOS_GET_LEN` (`239`) / `TDOS_SET_LEN` (`238`).
 - **Native `.GEN` & `.PAR` support** — parses TurboDOS `.GEN` module lists and applies `.PAR` byte/word (`(expr)`) parameter patches directly to `Data`/`Code`.
 - **Full `TLINK.CMD` semantics**:
   - 2-byte word alignment per module for `Code` and `Data`.
@@ -67,7 +69,29 @@ tlink86 -m 1536 -o TLINK86.386 io_cpm386.o tlink86_386.o
 0A}tlink86 -m 1536 -o self.386 iocpm386.o tlink386.o
 ```
 
-## 32-Bit Programming Header & API Guide
+## 32-Bit Programming Header & Toolchain Integration
 
 - **[tdos386.h](tdos386.h)** — Freestanding C header defining the Concurrent DOS 386 (`42`–`163`) and TurboDOS-386 (`230`–`241`) `INT 0x30` BDOS numbers, structs, and `tdos_bdos()` inline wrapper.
 - **[TurboDOS 86 32-Bit Mode Programmer's Guide & API Reference](../../pcsmp/PROGRAMMERS_GUIDE_386.md)** — Complete architecture, `M386` header/basepage layout, build guide, and full function-by-function API manual.
+
+### Toolchain & Archive Link Examples
+
+- **LibC386 C Runtime (`libc386.a`)**:
+  ```bash
+  gcc -Os -m32 -ffreestanding -nostdinc -nostdlib -I../libc386/include -c app.c -o app.o
+  tlink86 -o APP.386 ../libc386/crt0_386.o app.o ../libc386/libc386.a
+  ```
+  See the [LibC386 Programmer's Guide](../libc386/PROGRAMMERS_GUIDE.md).
+
+- **Flat Assembler (`FASM.386`, `format ELF`)**:
+  ```text
+  0A}fasm app.asm app.386
+  ```
+  See the [FASM.386 Programmer's Guide](../fasm386/PROGRAMMERS_GUIDE.md).
+
+- **Zig 0.13/0.14 (`zig build-obj`)**:
+  ```bash
+  zig build-obj -target x86-freestanding -mcpu=i386 -OReleaseSmall -fno-PIC -fno-PIE app.zig -femit-bin=app.o
+  tlink86 -o APP.386 app.o
+  ```
+  See the [Zig386 Programmer's Guide](../zig386/PROGRAMMERS_GUIDE.md).
