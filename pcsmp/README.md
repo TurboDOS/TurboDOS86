@@ -140,6 +140,7 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - `CKTANY` hands over frames for the card's address or broadcast only. When both buffers are full it drops the frame, so a slow program never holds up `tdfsd` traffic.
   - The card does not interrupt for sent frames. While it has an IP frame, `IPTX` sets `WAKFLG`, so that the BSP keeps polling instead of halting.
   - `MON32` frees the interface when the program exits or faults, when its AP starts again after `PCSRESET`, and when the CLI returns to its prompt (`REL386`), which covers a program aborted with `^S` `^C`.
+  - [`TCPIP.386`](../tools/tcpip386/README.md) uses it to answer ping.
   - PXE boot (`CKTUND`) and cards driven through UNDI have no interface yet.
 - The APs' TSS I/O bitmap blocks every port: AP code may not use `IN`/`OUT`, and console and disk go through the shared IPC block.
 - BIOS and UNDI calls can reset the BSP's 4 GB `ES` limit. Code that reaches above 1 MB must set it again each time (`FLAT` in `VSERSMP.A`).
@@ -206,8 +207,9 @@ CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img 64
 pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 ```
 
-- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy` and `frames`.
+- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `frames` and `ping`.
 - `--tests frames` (FAT boot only) checks functions 242-244 with `NETECHO.386` on AP 1 and a second host on the VM's network, which the script plays itself (`netpeer.py`): round trips of 60 to 1514 bytes, bursts, the same while the other APs run the load, bad arguments, and that the interface is free after every way a program can end.
+- `--tests ping` (FAT boot only) runs [`TCPIP.386`](../tools/tcpip386/README.md) on AP 1 with the address in its `TCPIP.CFG`, 192.168.0.36, on the VM's private network: ARP, 1000 pings of 56 bytes and 100 of 1400, wrong addresses and checksums, pings during the load on a `tdfsd` drive, and the load with `TCPIP.386` idle. Every ping must be answered.
 - `--base` and `--ether` pick the ports, so that several runs can go on at once. A port in use is an error.
 - It needs `mcopy` (mtools), `gcc` with 32-bit support for `STRES386`, and the TurboDOS `COPY`, `DIR` and `DELETE` commands (`--dist86` or `DIST86`).
 

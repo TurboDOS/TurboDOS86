@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,frames]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,frames,ping]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -14,6 +14,10 @@ after a failure (or with --keep) the directory with all logs stays.
           Ethernet frames to a host in this script (netpeer.py), alone and
           while the other APs run STRES386 and copies over the same card. Then
           the ways in which a program can end: the interface must be free again
+  ping    TCPIP.386 on AP 1 (FAT boot only; build it in tools/tcpip386): ARP
+          and pings, wrong ones, pings while the other APs run STRES386 and
+          copies on a tdfsd drive over the same card, and the full load with
+          TCPIP.386 idle
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
@@ -32,10 +36,11 @@ ap.add_argument('--boot', choices=('fat', 'pxe'), default='fat')
 ap.add_argument('--cpus', type=int, default=4, help='3 to 12 (default 4)')
 ap.add_argument('--tests', default='stress,copy')
 ap.add_argument('--base', type=int, default=4350, help='console port base: master base+1, AP k base+1+k')
-ap.add_argument('--ether', type=int, default=7811, help='tdfsd UDP port; +1 (QEMU), +2 (tdfsd TCP) and for frames +3 and +4 are used too')
+ap.add_argument('--ether', type=int, default=7811, help='tdfsd UDP port; +1 (QEMU), +2 (tdfsd TCP) and for frames and ping +3 and +4 are used too')
 ap.add_argument('--image', default=f'{REPO}/work/pcsmp-serial.img')
 ap.add_argument('--build', default=f'{REPO}/work/pcsmpbuild', help='output directory of pcsmp/build.sh')
 ap.add_argument('--programs', default=f'{REPO}/work/tpc3test', help='output directory of pcsmp/tests/build.sh')
+ap.add_argument('--tcpip', default=f'{REPO}/tools/tcpip386', help='directory with TCPIP.386 and TCPIP.CFG')
 ap.add_argument('--tdfsd', default=os.environ.get('TDFSD', f'{REPO}/../tdfsd/tdfsd'))
 ap.add_argument('--dist86', default=os.environ.get('DIST86', f'{HOME}/src/turbodos86'), help='TurboDOS 86 .CMD files')
 ap.add_argument('--rounds', type=int, default=2, help='copy rounds for each AP')
@@ -43,10 +48,10 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'frames'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, frames')
-if 'frames' in TESTS and A.boot != 'fat': ap.error('frames needs --boot fat (virtio-net)')
-NETTEST = 'frames' in TESTS
+NETTEST = bool({'frames', 'ping'} & set(TESTS))
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'frames', 'ping'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, frames, ping')
+if NETTEST and A.boot != 'fat': ap.error('frames and ping need --boot fat (virtio-net)')
 APS = list(range(1, A.cpus))
 IDS = '0123456789AB'
 FAT = A.boot == 'fat'
@@ -180,6 +185,7 @@ def boot():
     for f in ('COPY', 'DIR', 'DELETE'): shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
     for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
     progs = [f'{A.programs}/STRES386.386'] + [f'{A.programs}/NETECHO.386'] * NETTEST
+    if 'ping' in TESTS: progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
     image = f'{RUN}/disk.img'
     shutil.copyfile(A.image, image)
     for f in progs:
@@ -198,7 +204,7 @@ def boot():
                MAC=f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:{0x5a if FAT else 0x5b:02x}')
     if NETTEST:
         global peer
-        peer = netpeer.Peer(A.ether + 4)
+        peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
         env['PEER'] = str(A.ether + 4)
     procs.append(subprocess.Popen([f'{REPO}/pcsmp/run-serial.sh', A.boot, image], env=env, stdin=subprocess.DEVNULL,
                                   stdout=open(f'{RUN}/qemu.log', 'w'), stderr=subprocess.STDOUT))
@@ -379,11 +385,81 @@ def test_frames(cons):
     round_trips(card, FSIZES, 10, 'AP2 after all that')
     b.send(' '); b.until(PROMPT.search, 60, 'end of NETECHO'); is_free(a, 'AP2 has ended it')
 
+# ---- ping --------------------------------------------------------------------
+def pings(mac, ip, count, size, what, gap=0):
+    times, bad = peer.ping(mac, ip, count, size, os.urandom, gap=gap)
+    n = len(times)
+    say(f'     {what}, {size} bytes: {count} sent, {n} answered, {100 * (count - n) / count:.1f} % lost' +
+        (f', ms: min {times[0]:.2f} median {times[n // 2]:.2f} 99 % {times[n * 99 // 100]:.2f} max {times[-1]:.2f}' if n else ''))
+    return check(not bad, f'{what}: {count} pings of {size} bytes, all answered', f'{len(bad)} bad: ' + '; '.join(bad[:5]))
+
+def test_ping(cons):
+    a, b, ip = cons[1], cons[2], '192.168.0.36'          # tools/tcpip386/TCPIP.CFG
+    say('--- ping: TCPIP.386 on AP1')
+    for n, (text, why) in enumerate((('ADDRESS 192.168.0.300\r\nMASK 255.255.255.0\r\n', 'line 1'),
+                                     ('ADDRESS 192.168.0.36\r\n', 'needed'), ('ADDRESS 192.168.0.255\r\nMASK 255.255.255.0\r\n', 'cannot be used'),
+                                     ('ADDRESS 10.0.0.1\r\nMASK 255.0.255.0\r\n', 'not a network mask'),
+                                     ('ADDRESS 10.0.0.1\r\nMASK 255.0.0.0\r\nGATEWAY 11.0.0.1\r\n', 'not in the network'))):
+        open(f'{RUN}/drives/A/BAD{n}.CFG', 'w', newline='').write(text)
+        o = a.cmd(f'{PROG}TCPIP {NET}:BAD{n}.CFG')
+        check(why in o, f'a bad TCPIP.CFG is refused ({why})', o[-200:])
+    is_free(b, 'after the bad files')
+    peer.drain()
+    o = a.start(f'{PROG}TCPIP', 'ready')
+    check(f'address {ip} mask 255.255.255.0 gateway none' in o, 'TCPIP.386 starts with the address in TCPIP.CFG', o[-300:])
+    said = [f for f in peer.packets(1) if f[12:14] == b'\x08\x06' and f[28:32] == netpeer.quad(ip)]
+    check(said, 'it announces its address (ARP)')
+    m = re.search(r'IN USE BY 1', b.cmd(f'{PROG}NETECHO')); check(m, 'another AP cannot claim the card')
+    o = b.cmd(f'{PROG}TCPIP'); check('AP 1 already uses the card' in o, 'a second TCPIP.386 is refused', o[-200:])
+    macs = peer.who_has(ip)
+    if not check(len(macs) == 1, f'ARP: one answer for {ip}', str([x.hex() for x in macs])): return
+    mac = macs[0]
+    check(said and mac == said[0][6:12] == bytes.fromhex(f'525400{A.ether:04x}5a'), 'it is the address of the card', mac.hex())
+    check(not peer.who_has('192.168.0.37'), 'ARP: no answer for 192.168.0.37')
+    pings(mac, ip, 1000, 56, 'idle machine'); pings(mac, ip, 100, 1400, 'idle machine')
+    pings(mac, ip, 20, 4000, 'idle machine, 3 fragments 5 ms apart', gap=0.005)
+    times, bad = peer.ping(mac, ip, 20, 4000, os.urandom, timeout=0.5)
+    say(f'     for information: {len(times)} of 20 answered with the 3 fragments sent at once (two receive buffers)')
+    for what, kw in (('to another IP address', {'ip': '192.168.0.37'}), ('to the broadcast address', {'ip': '192.168.0.255'}),
+                     ('with a bad ICMP checksum', {'bad': 'icmp'}), ('with a bad IP header checksum', {'bad': 'ip'}),
+                     ('with a length beyond the frame', {'bad': 'length'})):
+        peer.drain()
+        for seq in range(20): peer.echo_request(mac, kw.get('ip', ip), seq, os.urandom(56), kw.get('bad')); time.sleep(0.01)
+        got = [f for f in peer.packets(1) if f[12:14] == b'\x08\0']
+        check(not got, f'no answer to 20 pings {what}', f'{len(got)}: {got[0][:50].hex() if got else ""}')
+    pings(mac, ip, 20, 56, 'after the wrong ones')
+
+    say(f'--- ping: STRES386 and copies on {NET}: on {len(APS) - 1} other APs meanwhile')
+    def load(con): stres(con, NET); copies(con, 'PI')
+    ts, times, sent, bad = parallel([(c, load) for c in cons[2:]]), {56: [], 1400: []}, 0, []
+    while any(t.is_alive() for t in ts):
+        for size, count in ((56, 100), (1400, 10)):
+            t, x = peer.ping(mac, ip, count, size, os.urandom)
+            times[size] += t; bad += x; sent += count
+        time.sleep(0.2)
+    join(ts)
+    for size, t in times.items():
+        t.sort(); n = len(t)
+        if n: say(f'     {size} bytes: {n} answered, ms: min {t[0]:.2f} median {t[n // 2]:.2f} 99 % {t[n * 99 // 100]:.2f} max {t[-1]:.2f}')
+    check(sent and not bad, f'under load: {sent} pings, all answered', f'{len(bad)} bad: ' + '; '.join(bad[:5]))
+
+    say(f'--- ping: the load on {len(APS) - 1} other APs with TCPIP.386 idle')
+    def full(con):
+        for drive in (LOCAL, NET): stres(con, drive)
+        copies(con, 'PJ')
+    join(parallel([(c, full) for c in cons[2:]]))
+    pings(mac, ip, 100, 56, 'after the load')
+    a.send('S'); o = a.until(lambda b: 'no buffer' in b, 30, 'counts'); say('     ' + ' / '.join(l[7:] for l in o.split('\n') if l.startswith('TCPIP:')))
+    a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386')
+    is_free(b, 'TCPIP.386 has ended')
+    times, bad = peer.ping(mac, ip, 3, 56, os.urandom, timeout=0.5)
+    check(len(bad) == 3, 'no answers any more')
+
 def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'frames'):
+        for t in ('stress', 'copy', 'frames', 'ping'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:
