@@ -5,6 +5,7 @@
 ;   O:-P: = tdfsd drives G:-H: over virtio-net (CKTVIO), when in lab / VM
 USRSOM = 0x0D,0x0A,"PC SMP master: COM1; AP consoles on virtio-serial 1..11   "
 AUTUSR = 0x80		; no logon, user 0, privileged
+COMPAT = 0x80		; files open permissive by default (FIFO sharing)
 SRHDRV = 0x01		; search local A: for commands
 SPLDRV = 0x00		; spool to local A: (counts from 0 -> 0=A:)
 OSMLEN = (0x0400)	; 16K dynamic memory
