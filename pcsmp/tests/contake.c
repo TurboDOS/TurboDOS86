@@ -5,6 +5,8 @@
  *  S  print the status of AP n, claim nothing
  *  B  call the functions with bad arguments and check every result
  *  H  claim both, then wait in C_READ, reading nothing (to be aborted with ^S ^C)
+ *  E  no claim: print all 256 byte values between [ and ], then every key as
+ *     two hex digits until Z
  *  X  claim both, then end without a release
  *  F  claim both, then fault */
 #include "tdos386.h"
@@ -107,6 +109,22 @@ static void join(uint32_t ap) {
     }
 }
 
+static void echo(void)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    pc('[');
+    /* function 2 expands tabs; to function 6, FD to FF are commands */
+    for (uint32_t c = 0; c < 256; c++) tdos_bdos(c < 0xFD ? 6 : 2, c);
+    pc(']');
+    for (;;) {
+        uint8_t c = (uint8_t)tdos_bdos(6, 0xFF);        /* 0 also for no key */
+        if (c == 0) continue;
+        if (c == 'Z') break;
+        pc(hex[c >> 4]); pc(hex[c & 15]); pc(' ');
+    }
+    ps("DONE\r\n");
+}
+
 __attribute__((section(".text._start")))
 void _start(void)
 {
@@ -122,6 +140,7 @@ void _start(void)
     }
     if (m == 'S') status(ap);
     else if (m == 'B') bad(ap);
+    else if (m == 'E') echo();
     else if ((r = netctl(1)) != 0) { ps("NO INTERFACE "); pd(r); ps("\r\n"); }
     else if ((r = take(ap)) != 0) { ps("NO CONSOLE "); pd(r); ps("\r\n"); netctl(2); }
     else {

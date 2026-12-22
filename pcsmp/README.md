@@ -143,9 +143,9 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - `CKTANY` hands over frames for the card's address or broadcast only. It copies them to 128 slots above 1 MB as they come, instead of leaving them in the card's ring of 16, which also carries the link frames. When every slot is full it drops the frame, so a slow program never holds up `tdfsd` traffic.
   - The card does not interrupt for sent frames. While it has an IP frame, `IPTX` sets `WAKFLG`, so that the BSP keeps polling instead of halting.
   - `MON32` frees the interface when the program exits or faults, when its AP starts again after `PCSRESET`, and when the CLI returns to its prompt (`REL386`), which covers a program aborted with `^S` `^C`.
-  - [`TCPIP.386`](../tools/tcpip386/README.md) uses it to answer ping.
+  - [`TCPIP.386`](../tools/tcpip386/README.md) uses it to answer ping, and is a Telnet server for the consoles of other APs.
   - PXE boot (`CKTUND`) and cards driven through UNDI have no interface yet.
-- The program that has the network interface can also use the console of other APs ([functions 245-247](PROGRAMMERS_GUIDE_386.md#functions-245247-f5hf7h--console-of-another-ap-tdos_con_ctl-tdos_con_read-tdos_con_write)), which is meant for a Telnet server.
+- The program that has the network interface can also use the console of other APs ([functions 245-247](PROGRAMMERS_GUIDE_386.md#functions-245247-f5hf7h--console-of-another-ap-tdos_con_ctl-tdos_con_read-tdos_con_write)), which the Telnet server in `TCPIP.386` does.
   - A ring has one reader and one writer, so the change of hands has two steps: `MON32` enters the owner, and the console driver lets go at its next poll, when no other use of the rings is under way. Only then does `MON32` touch them. After a release the driver takes them back in the same way.
   - The machine's own console shows a line at each change. In between, keys typed there are lost.
   - A console goes back in every case in which the network interface does.
@@ -214,10 +214,11 @@ CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img 64
 pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 ```
 
-- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `frames`, `share` and `ping`.
+- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `frames`, `share`, `ping` and `telnet`.
 - `--tests frames` (FAT boot only) checks functions 242-244 with `NETECHO.386` on AP 1 and a second host on the VM's network, which the script plays itself (`netpeer.py`): round trips of 60 to 1514 bytes, bursts, the same while the other APs run the load, bad arguments, and that the interface is free after every way a program can end.
 - `--tests share` (FAT boot only) checks functions 245-247 with `CONTAKE.386`: AP 1 uses the console of AP 2 for commands and a long `TYPE`, takes it and gives it back while AP 2 prints (no character may be lost), and AP 2 gets its console back after every way the program can end and after a reset of either AP.
 - `--tests ping` (FAT boot only) runs [`TCPIP.386`](../tools/tcpip386/README.md) on AP 1 with the address in its `TCPIP.CFG`, 192.168.0.36, on the VM's private network: ARP, 1000 pings of 56 bytes and 100 of 1400, wrong addresses and checksums, pings during the load on a `tdfsd` drive, and the load with `TCPIP.386` idle. Every ping must be answered.
+- `--tests telnet` (FAT boot only, at least 4 CPUs) tests the Telnet server of `TCPIP.386` on AP 1, with normal clients through QEMU's user network and hand-made TCP connections from the script: options byte for byte, the menu, all byte values, long output on several sessions, reconnecting, clients that stop reading or vanish, malformed input, too many connections, the load on all other APs, resets, and the start at boot. Pings run all the time and must all be answered.
 - `pctest.py` checks the same change of hands on the PC screen (`CONVC`) through QEMU's monitor. It needs an image made without `CONSOLE=serial`: `pcsmp/mkfatimg.sh work/pcsmp-pc.img`.
 - `--base` and `--ether` pick the ports, so that several runs can go on at once. A port in use is an error.
 - It needs `mcopy` (mtools), `gcc` with 32-bit support for `STRES386`, and the TurboDOS `COPY`, `DIR`, `DELETE` and `TYPE` commands (`--dist86` or `DIST86`).

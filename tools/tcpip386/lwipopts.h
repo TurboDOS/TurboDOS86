@@ -1,4 +1,4 @@
-/* lwIP options for TCPIP.386: no OS, IPv4 with ARP and ICMP only */
+/* lwIP options for TCPIP.386: no OS, IPv4 with ARP, ICMP and TCP */
 #ifndef LWIPOPTS_H
 #define LWIPOPTS_H
 
@@ -13,10 +13,22 @@
 #define LWIP_ICMP               1
 #define LWIP_RAW                0
 #define LWIP_UDP                0
-#define LWIP_TCP                0
+#define LWIP_TCP                1
+
+/* TCP is for the Telnet server (telnet.c) */
+#define TCP_MSS                 1460
+#define TCP_WND                 (2 * TCP_MSS)   /* telnet.c has a buffer of this size for each connection */
+#define TCP_SND_BUF             (4 * TCP_MSS)
+#define TCP_SND_QUEUELEN        16
+#define TCP_QUEUE_OOSEQ         0       /* so that no client can hold receive buffers */
+#define TCP_LISTEN_BACKLOG      1
+#define LWIP_TCP_KEEPALIVE      1
+#define MEMP_NUM_TCP_PCB        24      /* 12 sessions, and those that are opening or closing */
+#define MEMP_NUM_TCP_PCB_LISTEN 1
+#define MEMP_NUM_TCP_SEG        (24 * TCP_SND_QUEUELEN)
 
 #define MEM_ALIGNMENT           4
-#define MEM_SIZE                (64 * 1024)
+#define MEM_SIZE                (256 * 1024)    /* unacknowledged output is here */
 #define PBUF_POOL_SIZE          64
 #define PBUF_POOL_BUFSIZE       1536    /* a whole frame in one buffer */
 #define ARP_QUEUEING            1

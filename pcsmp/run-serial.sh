@@ -13,7 +13,11 @@
 #   port base), TDFSD_ETHER (7011), NET_PORT (TDFSD_ETHER + 110), MAC (the card,
 #   different for each VM on one tdfsd), TFTP (PXE directory, work/tftp-serial),
 #   PEER (fat only: UDP port of a second host on the same network, such as
-#   tests/netpeer.py; QEMU's own port for it is PEER_NET, PEER - 1)
+#   tests/netpeer.py; QEMU's own port for it is PEER_NET, PEER - 1),
+#   TELNET (fat only: TCP port on BIND that QEMU forwards to port 23 of
+#   TELNET_IP, 192.168.0.36, on the VM's network; nothing else gets out or in),
+#   TELNET_PEER (with TELNET: UDP port of the peer that passes the frames
+#   between the forwarding and the network; QEMU's own port is TELNET_PEER - 1)
 set -euo pipefail
 
 PC=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -40,12 +44,22 @@ case $MODE in
         [ -s "$DISK" ] || { echo "usage: $0 fat IMG" >&2; exit 1; }
         ARGS+=(-boot c -netdev "dgram,id=m0,$LINK")
         NIC=m0
-        if [ -n "${PEER:-}" ]; then     # a hub: the card, tdfsd and the peer
+        if [ -n "${PEER:-}${TELNET:-}" ]; then      # a hub: the card, tdfsd and the others
             NIC=hpn
-            ARGS+=(-netdev "dgram,id=p0,local.type=inet,local.host=127.0.0.1,local.port=${PEER_NET:-$((PEER - 1))},remote.type=inet,remote.host=127.0.0.1,remote.port=$PEER"
-                   -netdev hubport,id=hpn,hubid=0 -netdev hubport,id=hpm,hubid=0,netdev=m0
-                   -netdev hubport,id=hpp,hubid=0,netdev=p0)
+            ARGS+=(-netdev hubport,id=hpn,hubid=0 -netdev hubport,id=hpm,hubid=0,netdev=m0)
         fi
+        [ -z "${PEER:-}" ] ||
+            ARGS+=(-netdev "dgram,id=p0,local.type=inet,local.host=127.0.0.1,local.port=${PEER_NET:-$((PEER - 1))},remote.type=inet,remote.host=127.0.0.1,remote.port=$PEER"
+                   -netdev hubport,id=hpp,hubid=0,netdev=p0)
+        # QEMU's user network answers TCP between other hosts with resets, so with
+        # a peer that makes TCP connections it must be on a hub of its own
+        HUB=0
+        [ -z "${TELNET_PEER:-}" ] || { HUB=1
+            ARGS+=(-netdev "dgram,id=q0,local.type=inet,local.host=127.0.0.1,local.port=$((TELNET_PEER - 1)),remote.type=inet,remote.host=127.0.0.1,remote.port=$TELNET_PEER"
+                   -netdev hubport,id=hpq,hubid=1,netdev=q0); }
+        [ -z "${TELNET:-}" ] ||
+            ARGS+=(-netdev "user,id=t0,restrict=on,ipv6=off,net=192.168.0.0/24,host=192.168.0.2,dns=192.168.0.3,dhcpstart=192.168.0.200,hostfwd=tcp:$BIND:$TELNET-${TELNET_IP:-192.168.0.36}:23"
+                   -netdev hubport,id=hpt,hubid=$HUB,netdev=t0)
         ARGS+=(-device "virtio-net-pci,netdev=$NIC,disable-modern=on,mac=${MAC:-52:54:00:12:34:5a}") ;;
     pxe)
         NBP=${NBP:-$PC/../work/pcsmpbuild/bootsmc.0}
@@ -56,7 +70,7 @@ case $MODE in
         ARGS+=(-boot n -netdev "user,id=u0,tftp=$TFTP,bootfile=boot.ipxe" -netdev "dgram,id=m0,$LINK"
                -netdev hubport,id=hpu,hubid=0,netdev=u0 -netdev hubport,id=hpm,hubid=0,netdev=m0
                -netdev hubport,id=hpn,hubid=0 -device e1000e,netdev=hpn,mac=${MAC:-52:54:00:12:34:5b}) ;;
-    *)  sed -n '2,15p' "$0" >&2; exit 1 ;;
+    *)  sed -n '2,21p' "$0" >&2; exit 1 ;;
 esac
 
 echo "Consoles: master telnet $BIND $((BASE + 1)), AP 1..$APS telnet $BIND $((BASE + 2))..$((BASE + 1 + APS))"
