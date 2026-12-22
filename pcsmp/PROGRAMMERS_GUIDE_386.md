@@ -14,7 +14,7 @@ This manual describes the 32-bit flat protected-mode execution environment on Tu
 4. [Developing & Building `.386` Programs](#4-developing--building-386-programs)
 5. [System Call Calling Convention (`INT 0x30`)](#5-system-call-calling-convention-int-0x30)
 6. [Standard CP/M & Concurrent DOS 386 Functions (`0`–`228`)](#6-standard-cpm--concurrent-dos-386-functions-0228)
-7. [TurboDOS-386 Extended Functions (`230`–`241`)](#7-turbodos-386-extended-functions-230241)
+7. [TurboDOS-386 Extended Functions (`230`–`247`)](#7-turbodos-386-extended-functions-230247)
 8. [Worked Examples](#8-worked-examples)
 9. [Fault Handling, Testing & Diagnostics](#9-fault-handling-testing--diagnostics)
 
@@ -164,7 +164,7 @@ All 32-bit OS services are invoked via software interrupt **`INT 0x30`**:
 
 | Register | Direction | Meaning |
 |---|---|---|
-| `EAX` | Entry | Function number (`0`–`241`) |
+| `EAX` | Entry | Function number (`0`–`247`) |
 | `EDX` | Entry | Scalar parameter (8/16/32-bit value) or **flat 32-bit TPA pointer** to FCB / buffer / request structure |
 | `EAX` | Exit | Return value (zero-extended 16-bit result from BDOS/TurboDOS; `0x0000FFFF` on unsupported function or invalid pointer) |
 
@@ -184,7 +184,7 @@ static inline uint32_t tdos_bdos(uint32_t func, uint32_t info) {
 ```
 
 ### Alignment with Concurrent DOS 386
-Where a service matches a standard Digital Research CP/M-86, MP/M-86, CP/M 3, or Concurrent DOS 386 BDOS call (`0`–`46`, `104`, `105`, `108`, `141`, `142`, `150`, `163`), TurboDOS 86 uses the **exact Digital Research function number**. Services unique to TurboDOS (node serial/privilege, full allocation info, FAT12/FAT16 hierarchical directory calls, `TPCSUP` byte-exact file lengths/range locks, and `T-41` multi-processor RPC) reside in `230`–`241`.
+Where a service matches a standard Digital Research CP/M-86, MP/M-86, CP/M 3, or Concurrent DOS 386 BDOS call (`0`–`46`, `104`, `105`, `108`, `141`, `142`, `150`, `163`), TurboDOS 86 uses the **exact Digital Research function number**. Services unique to TurboDOS (node serial/privilege, full allocation info, FAT12/FAT16 hierarchical directory calls, `TPCSUP` byte-exact file lengths/range locks, `T-41` multi-processor RPC, and Ethernet frames) reside in `230`–`244`.
 
 ---
 
@@ -299,7 +299,7 @@ Where a service matches a standard Digital Research CP/M-86, MP/M-86, CP/M 3, or
 
 ---
 
-## 7. TurboDOS-386 Extended Functions (`230`–`241`)
+## 7. TurboDOS-386 Extended Functions (`230`–`247`)
 
 All structures below are defined in [tools/tlink86/tdos386.h](../tools/tlink86/tdos386.h).
 
@@ -478,6 +478,85 @@ All structures below are defined in [tools/tlink86/tdos386.h](../tools/tlink86/t
 
 ---
 
+### Functions 242–244 (`F2h`–`F4h`) — Ethernet Frames (`TDOS_NET_CTL`, `TDOS_NET_RECV`, `TDOS_NET_SEND`)
+
+One program on one AP can use the machine's virtio-net card for IPv4 (`0x0800`) and ARP (`0x0806`) frames, next to the `tdfsd` traffic on the same card and with the same MAC address. `MON32` answers these calls itself, so they return the 32-bit values below and do not pass through TurboDOS.
+
+Every call takes `EDX = ptr` to a 32-byte block, which must lie completely inside the 2 MB TPA, as must the frame it points to.
+
+| Function | Block | Does |
+|---|---|---|
+| `242` `TDOS_NET_CTL` | `tdos_net_t` | `op` 0 = status, 1 = claim, 2 = release. Fills in the clock, MAC address, owner and counters each time (not after `NET_ENONE` or `NET_EPARM`) |
+| `243` `TDOS_NET_RECV` | `tdos_netio_t` | Copies the next frame to `buf` (`len` at least 1514). Returns its length, or 0 for none. With `wait` = 1 it first halts the CPU until a frame, a clock tick (20 ms) or another interrupt |
+| `244` `TDOS_NET_SEND` | `tdos_netio_t` | Sends `len` bytes (14 to 1514) from `buf`. The source address is always replaced with the card's, and short frames are padded with zeros to 60 bytes |
+
+| Result | Value | Meaning |
+|---|---:|---|
+| `NET_ENONE` | -1 | No interface: not a virtio-net card, or a PXE boot |
+| `NET_EBUSY` | -2 | Another AP's program has it (`owner` says which) |
+| `NET_EOWNER` | -3 | This program has not claimed it |
+| `NET_EPARM` | -4 | Bad pointer, length, `op` or frame type |
+| `NET_EFULL` | -5 | The last frame is not sent yet: try again |
+
+- **Claim:** frames that arrive while nobody has claimed the interface are dropped. The claim ends with the program, whether it exits, faults or is aborted, and when its AP is reset.
+- **Lost frames:** there are 128 receive buffers. A frame that finds all of them full is lost and counted in `dropped`, so a program must keep calling `243`. The counters are 16-bit and run on from one program to the next.
+- **While a program waits in `243`**, TurboDOS on its AP does not run. Call function `11` (`C_STAT`) now and then to notice a key.
+
+```c
+static tdos_net_t net;
+static tdos_netio_t io;
+static uint8_t frame[NET_MAXF];
+
+net.op = 1;                                     /* claim */
+if ((int)tdos_bdos(TDOS_NET_CTL, (uint32_t)&net) == 0)
+    while (!(tdos_bdos(11, 0) & 0xFF)) {        /* until a key */
+        io.buf = (uint32_t)frame; io.len = NET_MAXF; io.wait = 1;
+        int len = (int)tdos_bdos(TDOS_NET_RECV, (uint32_t)&io);
+        if (len > 0) handle(frame, len);
+    }
+```
+
+`pcsmp/tests/netecho.c` is a complete example.
+
+### Functions 245–247 (`F5h`–`F7h`) — Console of Another AP (`TDOS_CON_CTL`, `TDOS_CON_READ`, `TDOS_CON_WRITE`)
+
+The program that has claimed the network interface (function `242`) can take the console of other APs away from the machine's screen or serial port: it reads what those APs print and types for them. This is meant for a Telnet server. `MON32` answers these calls itself, with the same rules for pointers as functions 242–244.
+
+| Function | Block | Does |
+|---|---|---|
+| `245` `TDOS_CON_CTL` | `tdos_con_t` | `op` 0 = status, 1 = claim, 2 = release the console of AP `ap`. Fills in `owner`, `ready`, `up` and `self` each time (not after `NET_EPARM`) |
+| `246` `TDOS_CON_READ` | `tdos_conio_t` | Moves what AP `ap` has printed to `buf`, at most `len` bytes. Returns how many, 0 = nothing |
+| `247` `TDOS_CON_WRITE` | `tdos_conio_t` | Gives AP `ap` up to `len` bytes from `buf` as typed. Returns how many it took, 0 = its buffer is full |
+
+| Result | Value | Meaning |
+|---|---:|---|
+| `NET_EBUSY` | -2 | Another AP's program has this console |
+| `NET_EOWNER` | -3 | This program has not claimed the console, or (claim) the network interface |
+| `NET_EPARM` | -4 | Bad pointer, length or `op`, AP not 1 to 11, or a claim of the program's own AP |
+| `CON_EDOWN` | -6 | Claim: that AP is not running |
+| `CON_EWAIT` | -7 | The machine's own console has not let go yet, or the AP is being reset: try again |
+
+- **Claim:** the console driver on the BSP lets go at its next poll, normally within a clock tick. Until then `ready` is 0 and `246` and `247` return `CON_EWAIT`. Status is open to every program.
+- **Lost or held output:** each direction has a buffer of 255 characters. When the program does not read, the AP waits in its next console output and nothing is lost.
+- **End:** consoles go back when the program releases them, releases the network interface, exits, faults or is aborted, and when its AP is reset. A reset of the claimed AP does not end the claim.
+- **The machine's console** shows `[This console is in use by Telnet]` and `[Telnet has released this console]`. Keys typed there in between are lost.
+
+```c
+static tdos_con_t con;
+static tdos_conio_t io;
+
+con.op = 1; con.ap = 2;                         /* claim AP 2; net is claimed already */
+int r = (int)tdos_bdos(TDOS_CON_CTL, (uint32_t)&con);
+while (r == 0 && !con.ready) {                  /* until the driver has let go */
+    con.op = 0;
+    r = (int)tdos_bdos(TDOS_CON_CTL, (uint32_t)&con);
+}
+```
+
+`pcsmp/tests/contake.c` is a complete example.
+
+---
+
 ## 8. Worked Examples
 
 ### 8.1 Minimal Hello World & Node Info (C)
@@ -614,3 +693,5 @@ holdfat w      ; AP 1: writes 64 records, prints READY and waits for a key
 holdfat p      ; AP 2: must print records=64; then press Enter on AP 1
 holdfat c      ; AP 3: must print records=128 good=128
 ```
+
+[holddel.c](tests/holddel.c) (`HOLDDEL.386`) deletes, renames or replaces a file that another AP has open. With `holddel m` waiting on AP 1, run `holddel y` on AP 2 (it deletes the file and makes another), then press Enter on AP 1: AP 1 must report `werr=64` and a non-zero `read0`, and `holddel r y` must show `records=32 A=0 B=32`. After `holddel n` (rename) instead of `y`, AP 1 must report `werr=0` and `read0=0`. The source lists the other cases.

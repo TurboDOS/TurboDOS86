@@ -43,6 +43,8 @@ MAXAP	==	11
 RSTREQ	==	0x48			; reset request of AP k: IPCSEG:RSTREQ+k*64
 					;  0 none, 1 wanted (PCSRESET), 2 under
 					;  way, 3 the AP did not start
+CUSE	==	0xFE50			; + k: bit 1 = MON32 must keep off the console
+					;  rings of AP k (functions 245-247)
 OSSIZE	==	0x6000			; OSSLAVES copy at 0x1E8000 (SMPMAIN)
 
 	LOC	Data#
@@ -57,6 +59,8 @@ POLND:	WORD	0,0,&POLL		; dispatcher poll node (1.43 format)
 RRIDX:	WORD	1			; round-robin AP index (1..ap_count)
 WAKFLG::BYTE	0			; an AP sent a wake-up since the last idle
 DRNTIM::WORD	150			; ticks to wait for busy servers (3 s)
+STLTIM::WORD	250			; an AP that takes nothing from a full ring for
+					;  so many ticks (5 s) hangs: drop messages
 RSTMX:	WORD	1			; one restart at a time (reset_slot)
 	WORD	RSTMX+2
 	WORD	RSTMX+2
@@ -69,6 +73,8 @@ REQOUT:	RES	MAXAP+1			; requests of this session without reply
 PARTRQ:	RES	MAXAP+1			; more of the last request was to come
 AGAIN:	RES	MAXAP+1			; report the AP once more
 	ALIGN
+STLTAI:	RES	2*MAXAP+2		; tail of its full ring, 0xFFFF = not full
+STLSIN:	RES	2*MAXAP+2		; full with that tail since this tick
 MINTIM:	RES	2*MAXAP+2		; not reported before this tick
 MAXTIM:	RES	2*MAXAP+2		; reported at this tick, busy or not
 COPOFF:	WORD	0			; RESTRT: offset in OSSLAVES
@@ -378,7 +384,7 @@ __S2:	MOV	BX,DX
 	CALL	DELAY#
 	POP	DX
 	JMPS	__SGO
-__S3:	CALL	CNTREP			; a reply: one request less
+__S3:
 __S4:
 
 	; AP k RX ring base = 0x0400 + (k-1)*0x1000
@@ -397,15 +403,20 @@ __SW1:	BYTE	0x26,0x8B,0x07		; AX = head
 	AND	AX,=NRINGS-1		; next_head
 	BYTE	0x26,0x3B,0x47,0x02	; CMP next_head, tail
 	JNZ	__SF
-	PUSH	BX
+	; Full. Wait without TXMX: every message to every other AP needs it.
+	CALL	STALL			; AX = ticks to wait
+	JC	__SDRP
 	PUSH	DX
-	XOR	BX,BX
+	PUSH	AX
+	MOV	BX,&TXMX
+	CALL	SIGNAL#
+	POP	BX
 	CALL	DELAY#
 	POP	DX
-	POP	BX
-	JMPS	__SW
+	JMP	__SGO
 
-__SF:	PUSH	AX			; save next_head
+__SF:	CALL	SENT
+	PUSH	AX			; save next_head
 	MOV	AX,CX			; head
 	PUSH	DX
 	MOV	CX,=SLOTSZ
@@ -453,7 +464,8 @@ __SP:	LODS	BYTE
 	XOR	AL,AL
 	RET
 
-__SDRP:	MOV	BX,&TXMX		; dropped: AL = 0, see the top
+__SDRP:	CALL	SENT
+	MOV	BX,&TXMX		; dropped: AL = 0, see the top
 	CALL	SIGNAL#
 	POP	ES
 	POP	DI
@@ -492,6 +504,61 @@ TAGREQ:	MOV	BX,DX
 	JNZ	__X
 	INC	BYTE REQOUT[DI]
 __X:	RET
+
+;------------------------------------------------------------------------------
+;  KOFBX - DI = k of the AP with RX ring BX
+;------------------------------------------------------------------------------
+KOFBX:	MOV	DI,BX
+	SUB	DI,=0x0400
+	BYTE	0xC1,0xEF,0x0C		; SHR DI, 12
+	INC	DI
+	RET
+
+;------------------------------------------------------------------------------
+;  STALL - the RX ring BX is full. CF=1: the AP has taken nothing from it for
+;  STLTIM ticks, so it hangs: drop the message. Otherwise the server would keep
+;  waiting, and for a file from another node the rest of it would fill the
+;  message buffers. CF=0: AX = ticks to wait. ES = IPCSEG. DI destroyed.
+;------------------------------------------------------------------------------
+STALL:	CALL	KOFBX
+	SHL	DI,=1
+	BYTE	0x26,0x8B,0x47,0x02	; tail
+	CMP	AX,STLTAI[DI]
+	JZ	__1
+	MOV	STLTAI[DI],AX
+	MOV	AX,TICCNT#
+	MOV	STLSIN[DI],AX
+__1:	MOV	AX,TICCNT#
+	SUB	AX,STLSIN[DI]
+	CMP	AX,STLTIM
+	JAE	__D
+	OR	AX,AX
+	JZ	__X			; at first only let others run
+	MOV	AX,=1
+__X:	CLC
+	RET
+__D:	MOV	AX,TICCNT#		; keep it old when the counter wraps
+	SUB	AX,STLTIM
+	MOV	STLSIN[DI],AX
+	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  SENT - message DX goes into RX ring BX, or is dropped. DI destroyed.
+;------------------------------------------------------------------------------
+SENT:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	CALL	KOFBX
+	MOV	CX,DI
+	MOV	BX,DX
+	TEST	BYTE 0x0E[BX],=0x80
+	JZ	__X
+	CALL	CNTREP			; a reply: one request less
+__X:	POP	CX
+	POP	BX
+	POP	AX
+	RET
 
 ;------------------------------------------------------------------------------
 ;  CNTREP - reply DX goes to AP CX: count it, if it is the last message of
@@ -611,6 +678,7 @@ RSTGO:	CMP	BYTE APST[BX],=0
 	JNZ	__R
 	MOV	BYTE APST[BX],=1
 	MOV	BYTE AGAIN[BX],=1
+	ES OR	BYTE CUSE[BX],=2	; until RESTRT has cleared the rings
 	PUSH	DX
 	PUSH	BX
 	MOV	CX,BX
@@ -703,6 +771,7 @@ RESTRT:	MOV	BYTE APST[BX],=3
 	ADD	DI,=0xC000
 	MOV	CX,=0x0200
 	REP	STOS	WORD
+	ES AND	BYTE CUSE[BX],=0xFD
 	POPF
 	; AP_SLOT = k at 04F0h of its memory, (k+1) MB
 	PUSHF

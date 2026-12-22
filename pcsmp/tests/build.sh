@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build TPC3TEST.COM + TPC3CHLD.EXE, stage TPC3TEST.BAT, build FPUV86.COM
 # and RINGFUL.CMD and, with gcc and tlink86, STRES386.386, FPU386.386,
-# HOLDFAT.386 and HOLD386.386. smptest.py uses STRES386, HOLD386 and RINGFUL.
+# HOLDFAT.386, HOLDDEL.386, HOLD386.386, NETECHO.386 and CONTAKE.386
 set -euo pipefail
 DIR=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 REPO=$(cd "$DIR/../.." && pwd)
@@ -34,6 +34,21 @@ if [ -x "$REPO/tools/tlink86/tlink86" ] && command -v gcc >/dev/null 2>&1; then
         -I"$REPO/tools/tlink86" -c "$DIR/hold386.c" -o "$OUT/hold386.o"
     "$REPO/tools/tlink86/tlink86" -m 64 -o "$OUT/HOLD386.386" "$OUT/hold386.o"
     rm -f "$OUT/hold386.o"
+    gcc -Os -m32 -march=i386 -ffreestanding -fno-builtin -fno-pic -fno-pie \
+        -fno-stack-protector -nostdlib -Wall -Wextra \
+        -I"$REPO/tools/tlink86" -c "$DIR/holddel.c" -o "$OUT/holddel.o"
+    "$REPO/tools/tlink86/tlink86" -m 64 -o "$OUT/HOLDDEL.386" "$OUT/holddel.o"
+    rm -f "$OUT/holddel.o"
+    gcc -Os -m32 -march=i386 -ffreestanding -fno-builtin -fno-pic -fno-pie \
+        -fno-stack-protector -nostdlib -Wall -Wextra \
+        -I"$REPO/tools/tlink86" -c "$DIR/netecho.c" -o "$OUT/netecho.o"
+    "$REPO/tools/tlink86/tlink86" -m 64 -o "$OUT/NETECHO.386" "$OUT/netecho.o"
+    rm -f "$OUT/netecho.o"
+    gcc -Os -m32 -march=i386 -ffreestanding -fno-builtin -fno-pic -fno-pie \
+        -fno-stack-protector -nostdlib -Wall -Wextra \
+        -I"$REPO/tools/tlink86" -c "$DIR/contake.c" -o "$OUT/contake.o"
+    "$REPO/tools/tlink86/tlink86" -m 64 -o "$OUT/CONTAKE.386" "$OUT/contake.o"
+    rm -f "$OUT/contake.o"
 fi
 ls -la "$OUT"/*.COM "$OUT"/*.EXE "$OUT"/*.BAT
 ls -la "$OUT"/*.386 2>/dev/null || true

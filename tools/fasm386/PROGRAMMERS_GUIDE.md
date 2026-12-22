@@ -189,7 +189,7 @@ _bss_end:
 ### 3.2 Calling `INT 0x30` Directly
 
 All TurboDOS-386 and CP/M-386 system services use `INT 0x30`:
-- **Entry:** `EAX` = function number (`0`–`241`), `EDX` = scalar argument or flat 32-bit TPA offset (`0x00000000`–`0x001FFFFF`).
+- **Entry:** `EAX` = function number (`0`–`244`), `EDX` = scalar argument or flat 32-bit TPA offset (`0x00000000`–`0x001FFFFF`).
 - **Exit:** `EAX` = return value (`0x0000FFFF` on invalid pointer or unsupported function); `EBX`, `ECX`, `EDX`, `ESI`, `EDI`, `EBP`, `ESP`, and all segment registers are preserved.
 - **Termination:** Always exit with `EAX = 0` (`P_TERM`), `INT 0x30`. Do not `ret` from `_start`.
 

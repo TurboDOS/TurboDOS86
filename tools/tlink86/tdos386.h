@@ -37,6 +37,26 @@
 #define TDOS_LOCK_RANGE  240  /* T-46/47: EDX = tdos_lock_t * -> AL (0 ok) */
 #define TDOS_USER_FUNC   241  /* T-41: EDX = tdos_usrfn_t * (local or remote node RPC) */
 
+/* Ethernet frames (PC SMP with a virtio-net card, answered by MON32) */
+#define TDOS_NET_CTL     242  /* EDX = tdos_net_t * -> 0 ok / NET_E* */
+#define TDOS_NET_RECV    243  /* EDX = tdos_netio_t * -> frame length, 0 none, NET_E* */
+#define TDOS_NET_SEND    244  /* EDX = tdos_netio_t * -> 0 ok / NET_E* */
+
+#define NET_ENONE   (-1)      /* no interface */
+#define NET_EBUSY   (-2)      /* another program has it */
+#define NET_EOWNER  (-3)      /* not claimed by this program */
+#define NET_EPARM   (-4)      /* bad pointer, length or frame type */
+#define NET_EFULL   (-5)      /* the last frame is not sent yet: try again */
+#define CON_EDOWN   (-6)      /* that AP is not running */
+#define CON_EWAIT   (-7)      /* its console driver has not let go yet: try again */
+#define NET_MAXF    1514      /* longest frame, without its CRC */
+
+/* The console of another AP, for the program that has the network interface */
+#define TDOS_CON_CTL     245  /* EDX = tdos_con_t * -> 0 ok / NET_E*, CON_E* */
+#define TDOS_CON_READ    246  /* EDX = tdos_conio_t * -> bytes of its output, 0 none, NET_E*, CON_E* */
+#define TDOS_CON_WRITE   247  /* EDX = tdos_conio_t * -> bytes taken as its input, NET_E*, CON_E* */
+#define TDOS_CON_MAX     11   /* APs 1..11 */
+
 /* T-41 routing byte (tdos_usrfn_t.route_ch) */
 #define TDOS_ROUTE_LOCAL   0x00  /* local processor */
 #define TDOS_ROUTE_DRV(d)  ((uint8_t)(0x10u | ((d) & 0x0Fu))) /* drive 0..15 owner */
@@ -95,6 +115,41 @@ typedef struct {
     uint16_t rsvd2;      /* +14: reserved */
     uint32_t buf_ptr;    /* +16: optional Ring-3 ptr to 128-byte in/out buffer (0=none) */
 } tdos_usrfn_t;
+
+typedef struct {
+    uint32_t op;         /* +0:  in: 0 = status, 1 = claim, 2 = release */
+    uint32_t ms;         /* +4:  out: clock in ms, in steps of 20 */
+    uint8_t  mac[6];     /* +8:  out: address of the card */
+    uint16_t owner;      /* +14: out: AP that has the interface, 0 = none */
+    uint16_t received;   /* +16: out: frames received */
+    uint16_t dropped;    /* +18: out: frames lost, every buffer was full */
+    uint16_t sent;       /* +20: out: frames sent */
+    uint16_t rsvd[5];    /* +22 */
+} tdos_net_t;
+
+typedef struct {
+    uint32_t buf;        /* +0:  Ring-3 pointer to the frame */
+    uint32_t len;        /* +4:  its length; receive: buffer size, >= NET_MAXF */
+    uint32_t wait;       /* +8:  receive: 1 = halt until a frame or an interrupt */
+    uint32_t rsvd[5];    /* +12 */
+} tdos_netio_t;
+
+typedef struct {
+    uint32_t op;         /* +0:  in: 0 = status, 1 = claim, 2 = release */
+    uint32_t ap;         /* +4:  in: AP 1..11 whose console it is */
+    uint16_t owner;      /* +8:  out: AP whose program has it, 0 = the machine's own console */
+    uint16_t ready;      /* +10: out: 1 = it is ours and can be read and written */
+    uint16_t up;         /* +12: out: 1 = that AP is running */
+    uint16_t self;       /* +14: out: the AP of the caller */
+    uint16_t rsvd[8];    /* +16 */
+} tdos_con_t;
+
+typedef struct {
+    uint32_t ap;         /* +0:  AP 1..11, claimed before */
+    uint32_t buf;        /* +4:  Ring-3 pointer */
+    uint32_t len;        /* +8:  bytes to write, or size of the buffer; at most 255 pass at once */
+    uint32_t rsvd[5];    /* +12 */
+} tdos_conio_t;
 
 static inline uint32_t tdos_bdos(uint32_t func, uint32_t info) {
     uint32_t ret;

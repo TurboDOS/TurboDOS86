@@ -72,6 +72,10 @@ BUFSEG	==	0x6380			; console buffers, 0xF0 paragraphs each
 BUFPAR	==	0xF0
 IPCSEG	==	0x7000			; shared IPC block
 CONOFF	==	0xC000			; AP console rings
+COWN	==	0xFE40			; + k: AP that has claimed AP k's console,
+					; 0 = none (MON32, functions 245-247)
+CUSE	==	0xFE50			; + k: bit 0 = this driver uses its rings
+					; (bit 1: CKTSMPM, the AP is being reset)
 STROW	==	NROW*NCOL*2		; offset of the status line
 ;
 	LOC	Data#
@@ -86,6 +90,7 @@ RLOCK:	BYTE	0			; 0xFF = a render or switch is running
 PENDSW:	BYTE	0			; switch waiting for RLOCK: console + 1
 KTGT:	BYTE	0			; where KSTOR puts characters
 ACT:	BYTE	0,0,0,0,0,0,0,0,0,0,0,0	; console has new output (not seen)
+HELD:	BYTE	0,0,0,0,0,0,0,0,0,0,0,0	; 0xFF = we have let go of its rings
 ;
 ;	The loaded console's state: STBEG .. STEND, saved per console in SAVES
 ;
@@ -127,6 +132,8 @@ CISPH:	WORD	0			; console input semaphore
 KPOL:	WORD	0,0,&KPOLR		; keyboard poll node (1.43 format)
 CVPOL:	WORD	0,0,&CVPOLR		; AP console poll node
 ;
+MSGTEL:	BYTE	0x0D,0x0A,"[This console is in use by Telnet]",0x0D,0x0A,0
+MSGREL:	BYTE	0x0D,0x0A,"[Telnet has released this console]",0x0D,0x0A,0
 STTXT:	BYTE	" TurboDOS SMP ",0
 STCEL:	BYTE	" 1  2  3  4  5  6  7  8  9 10 11"
 ;
@@ -315,6 +322,16 @@ __V:	MOV	VSEG,AX
 	INC	BL
 	CMP	BL,NCONS
 	JB	__I
+	PUSH	ES			; the rings of APs 1.. are ours
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	BX,=1
+__O:	CMP	BL,NCONS
+	JAE	__P
+	ES MOV	BYTE CUSE[BX],=1
+	INC	BX
+	JMPS	__O
+__P:	POP	ES
 	MOV	CURC,=0
 	MOV	AL,=0
 	CALL	CLOAD
@@ -541,7 +558,12 @@ __N:	STC
 ;
 KSTOR:	CMP	KTGT,=0
 	JZ	__0
-	PUSH	ES			; AP k: IN ring at 7000:C000+(k-1)*400h
+	XOR	BX,BX
+	MOV	BL,KTGT
+	CMP	HELD[BX],=0		; not ours now: the key is lost
+	JZ	__K
+	RET
+__K:	PUSH	ES			; AP k: IN ring at 7000:C000+(k-1)*400h
 	PUSH	DX
 	MOV	AL,KTGT
 	DEC	AL
@@ -659,8 +681,8 @@ __G:	MOV	RLOCK,=0xFF
 	CALL	STADR
 	MOV	AX,PHYSV
 	MOV	[SI],AX			; its VSEG = the screen
-	MOV	DH,1[SI]		; its cursor
-	MOV	DL,2[SI]
+	MOV	DH,2[SI]		; its cursor (ROW, COL after VSEG)
+	MOV	DL,3[SI]
 	MOV	AH,=2
 	MOV	BH,=0
 	INT	0x10
@@ -772,11 +794,72 @@ __A:	MOV	BL,=1
 __L:	CMP	BL,NCONS
 	JAE	__X
 	PUSH	BX
+	CALL	OWNCK
+	JC	__N
 	CALL	APOUT
-	POP	BX
+__N:	POP	BX
 	INC	BL
 	JMPS	__L
 __X:	RET
+;
+;	OWNCK: has a program claimed AP BL's console (Telnet), or released it?
+;	C=0: its rings are ours. A driver must not touch the rings once CUSE is
+;	0, so let go only when no render (RLOCK) and no KPOLR (KBUSY) that the
+;	timer interrupted can still be at work on them.
+;
+OWNCK:	XOR	BH,BH
+	PUSHF
+	CLI
+	PUSH	ES
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	ES MOV	AL,COWN[BX]
+	OR	AL,AL
+	JNZ	__O
+	CMP	HELD[BX],=0
+	JNZ	__B
+	POP	ES			; ours, as nearly always
+	POPF
+	CLC
+	RET
+__O:	CMP	HELD[BX],=0
+	JNZ	__S
+	CMP	KBUSY,=0
+	JNZ	__S
+	CMP	RLOCK,=0
+	JNZ	__S
+	MOV	HELD[BX],=0xFF
+	ES AND	BYTE CUSE[BX],=0xFE
+	MOV	SI,&MSGTEL
+	JMPS	__M
+__B:	CMP	RLOCK,=0
+	JNZ	__S
+	MOV	HELD[BX],=0
+	ES OR	BYTE CUSE[BX],=1
+	MOV	SI,&MSGREL
+__M:	MOV	RLOCK,=0xFF
+	POP	ES
+	POPF
+	PUSH	SI
+	MOV	AL,BL
+	CALL	CLOAD
+	MOV	STATE,=0		; end a sequence cut off half way
+	POP	SI
+__L:	MOV	CL,[SI]
+	OR	CL,CL
+	JZ	__E
+	PUSH	SI
+	CALL	COUT
+	POP	SI
+	INC	SI
+	JMPS	__L
+__E:	CALL	APEND
+	STC
+	RET
+__S:	POP	ES
+	POPF
+	STC
+	RET
 ;
 ;	APOUT: AP BL's OUT ring into console BL
 ;
@@ -796,7 +879,11 @@ APOUT:	MOV	AL,BL
 	JNZ	__G
 	RET
 __G:	MOV	RLOCK,=0xFF
-	PUSH	SI
+	CMP	HELD[BX],=0		; let go since OWNCK (a pass in between)?
+	JZ	__H
+	MOV	RLOCK,=0
+	RET
+__H:	PUSH	SI
 	MOV	AL,BL
 	PUSH	AX
 	CALL	CLOAD
@@ -828,7 +915,10 @@ __L:	PUSH	ES
 	JNZ	__L
 	PUSH	ES
 __E:	POP	ES
-	MOV	AL,CURC
+;
+;	APEND: end of a render into AP console CURC
+;
+APEND:	MOV	AL,CURC
 	CALL	CSAVE
 	MOV	AL,CURC
 	CMP	AL,ACTIVE

@@ -8,6 +8,7 @@
 ;              (Caches the probe result after the first call.)
 ;    SAV386::  Copies 36-byte opened FCB from DS:BX into internal PRGFCB
 ;              (called by CMDINT before PARSEF reuses CMDFCB).
+;    REL386::  Tells MON32 that no .386 program runs any more.
 ;    RUN386::  Loads the .386 image from PRGFCB, copies the 0xA4-byte basepage
 ;              tail (0x5C..0xFF) from DS:DX, runs Ring-3 via MON32 INT 0x30,
 ;              and returns cleanly when the program exits or faults.
@@ -22,6 +23,20 @@ M386_MAG ==	0x334D			; "M3"
 M386_MH  ==	0x3638			; "86"
 
 	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  REL386 - The CLI is back at its prompt, so no .386 program runs. MON32 frees
+;  what one that was aborted (^C) still held: the network interface. A program
+;  that ends or faults frees it in MON32 itself. All registers kept.
+;------------------------------------------------------------------------------
+REL386::
+	CMP	CAP386,=1		; never probed: nothing can have run
+	JNE	__X
+	PUSH	AX
+	MOV	AX,=0xC307
+	INT	0x30
+	POP	AX
+__X:	RET
 
 ;------------------------------------------------------------------------------
 ;  CHK386 - Probe whether this node supports native .386 execution via MON32
