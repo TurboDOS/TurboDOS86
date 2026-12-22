@@ -1611,6 +1611,7 @@ __OK:	RET
 DOOPN:	CALL	CPYNAM
 	CALL	ISWILD
 	JZ	__NF
+	CALL	FLUSHAL		; ALLOCF reloads the size from disk
 	XOR	CX,CX
 	MOV	AL,=0
 	CALL	FINDNM
@@ -1774,6 +1775,7 @@ __L:	PUSH	DX
 	MOV	BX,WOFF
 	MOV	BYTE SECBUF[BX],=0xE5
 	MOV	CDIRTY,=1
+	CALL	FORGOF
 	MOV	AX,WFSTCL
 	CALL	FREECH
 	INC	DX
@@ -2054,6 +2056,34 @@ FLUSHOF:
 	MOV	CDIRTY,=1
 	MOV	BYTE 3[DI],=0
 __X:	RET
+
+;  FLUSHAL - write every unwritten open-file length to its directory entry
+FLUSHAL:
+	MOV	DI,&OFTAB
+	MOV	CX,=MAXOF
+__L:	PUSH	CX
+	CALL	FLUSHOF
+	POP	CX
+	ADD	DI,=OFSZ
+	LOOP	__L
+	RET
+
+;  FORGOF - the entry at WDRV/WDIRCL/WDIRIX was deleted: never flush to it
+FORGOF:	MOV	DL,WDRV
+	MOV	AX,WDIRCL
+	MOV	BX,WDIRIX
+	MOV	DI,&OFTAB
+	MOV	CX,=MAXOF
+__L:	CMP	1[DI],DL
+	JNZ	__N
+	CMP	8[DI],AX
+	JNZ	__N
+	CMP	10[DI],BX
+	JNZ	__N
+	MOV	BYTE 3[DI],=0
+__N:	ADD	DI,=OFSZ
+	LOOP	__L
+	RET
 
 ;------------------------------------------------------------------------------
 ;  DORW - Read/Write Sequential (0/1) and Random (2/3)

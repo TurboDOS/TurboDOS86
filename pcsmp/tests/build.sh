@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build TPC3TEST.COM + TPC3CHLD.EXE, stage TPC3TEST.BAT, build FPUV86.COM
-# and, with gcc and tlink86, STRES386.386 and FPU386.386
+# and, with gcc and tlink86, STRES386.386, FPU386.386
+# and HOLDFAT.386
 set -euo pipefail
 DIR=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 REPO=$(cd "$DIR/../.." && pwd)
@@ -22,6 +23,11 @@ if [ -x "$REPO/tools/tlink86/tlink86" ] && command -v gcc >/dev/null 2>&1; then
         -I"$REPO/tools/tlink86" -c "$DIR/fpu386.c" -o "$OUT/fpu386.o"
     "$REPO/tools/tlink86/tlink86" -m 64 -o "$OUT/FPU386.386" "$OUT/fpu386.o"
     rm -f "$OUT/fpu386.o"
+    gcc -Os -m32 -march=i386 -ffreestanding -fno-builtin -fno-pic -fno-pie \
+        -fno-stack-protector -nostdlib -Wall -Wextra \
+        -I"$REPO/tools/tlink86" -c "$DIR/holdfat.c" -o "$OUT/holdfat.o"
+    "$REPO/tools/tlink86/tlink86" -m 64 -o "$OUT/HOLDFAT.386" "$OUT/holdfat.o"
+    rm -f "$OUT/holdfat.o"
 fi
 ls -la "$OUT"/*.COM "$OUT"/*.EXE "$OUT"/*.BAT
 ls -la "$OUT"/*.386 2>/dev/null || true
