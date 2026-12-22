@@ -59,10 +59,15 @@ tlink86 -o HELLO16.CMD hello16.o msg16.o
 tlink86 -m 1536 -o TLINK86.386 io_cpm386.o tlink86_386.o
 
 # Native 16-bit TurboDOS 86 (386+ CPU, no CPM386 required)
-0A}tlink86 osslaves.sys
-0A}tlink86 cd.cmd
+0A}tlink86.cmd osslaves.sys
+0A}tlink86.cmd cd.cmd
 
-# Self-hosted CP/M-386 on a TurboDOS 86 PC SMP AP (Alt-F1..Alt-F11)
-0A}cpm386 tlink86 osslaves.sys
-0A}cpm386 tlink86 -m 1536 -o self.386 iocpm386.o tlink386.o
+# Native 32-bit .386 on a TurboDOS 86 PC SMP AP (Alt-F1..Alt-F11; CMDINT38 picks .386 first!)
+0A}tlink86 osslaves.sys
+0A}tlink86 -m 1536 -o self.386 iocpm386.o tlink386.o
 ```
+
+## 32-Bit Programming Header & API Guide
+
+- **[tdos386.h](tdos386.h)** — Freestanding C header defining the Concurrent DOS 386 (`42`–`163`) and TurboDOS-386 (`230`–`241`) `INT 0x30` BDOS numbers, structs, and `tdos_bdos()` inline wrapper.
+- **[TurboDOS 86 32-Bit Mode Programmer's Guide & API Reference](../../pcsmp/PROGRAMMERS_GUIDE_386.md)** — Complete architecture, `M386` header/basepage layout, build guide, and full function-by-function API manual.

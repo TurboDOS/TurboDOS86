@@ -15,6 +15,9 @@ Every documented OS module was checked: the 38 in STDMASTR, the other standard-p
 | `*.A` | module sources; lines changed by the verification fixes are tagged `[fixed]` |
 | `pkg/STD*.PKG` | PACKAGE lists for the six standard packages, in the shipped module order. The slave packages use `DSKTBLS` and `LSTTBLS`. |
 | `build/` | rebuild and compare scripts, Python tools for `.O` files, and the report |
+| `pcsmp/` | PC SMP/V86 multi-CPU TurboDOS 86 (PXE UNDI & standalone FAT16/SYSLINUX, `FATMGR`, `TPC3` MS-DOS 3.30 emulator, and native 32-bit Ring-3 `.386` mode) — see [pcsmp/README.md](pcsmp/README.md), [pcsmp/PROGRAMMERS_GUIDE_386.md](pcsmp/PROGRAMMERS_GUIDE_386.md), and [pcsmp/TPC3.md](pcsmp/TPC3.md) |
+| `smp/` | 8-CPU QEMU SMP/V86 prototype — see [smp/README.md](smp/README.md) and [smp/ARCHITECTURE.md](smp/ARCHITECTURE.md) |
+| `tools/tlink86/` | Open-source TurboDOS 86 linker (`tlink86` host, native `TLINK86.CMD` with 8086 CPU guard, self-hosted `TLINK86.386`) and `tdos386.h` C API header — see [tools/tlink86/README.md](tools/tlink86/README.md) |
 
 ## Rebuilding
 

@@ -117,7 +117,9 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - `BL=6`: `GETATTR`/`SETATTR` (`DOATTR`, raw FAT attributes + DOS time/date/size)
   - `BL=7`: cross-directory `RENAME` (`DOMVRN`)
 
-## CP/M-386 (`.386`) Ring-3 Execution (`MON32` + `CPM386.CMD`)
+## Native 32-Bit `.386` Mode & CLI Dispatch (`MON32` + `LOD386` + `CMDINT38`)
+
+> **Full reference:** See [PROGRAMMERS_GUIDE_386.md](PROGRAMMERS_GUIDE_386.md) for the complete 32-bit Programmer's Guide, `M386` binary format, `tlink86` build instructions, and full `INT 0x30` API reference (`0`–`241`).
 
 Each PC SMP Application Processor (`Alt-F1..Alt-F11`) runs under `MON32`
 (`pcsmp/mon32.asm`), which maps a private 2 MB Ring-3 TPA per AP at linear
@@ -125,19 +127,16 @@ Each PC SMP Application Processor (`Alt-F1..Alt-F11`) runs under `MON32`
 backed by DPL=3 code/data GDT selectors `0x1B`/`0x23` and an `INT 0x30`
 gate (`IRBM[0x30] = 1`, `IDT[0x30]` DPL=3).
 
-`CPM386.CMD` (`pcsmp/CPM386.A`) loads standard [CP/M-386](https://github.com/johnsonjh/cpm386)
-`.386` executables (`M386` v1 32-byte header), initializes the 256-byte
-basepage (`0x5C`/`0x6C` FCBs and `0x80` command tail), runs the program in
-hardware Ring 3 (`IOPL=0`, I/O ports blocked), and thunks `INT 0x30` BDOS
-calls (`C-0..C-40`, `C-105`, `C-108`, `C-163`, `C-221`, `C-228`) to
-TurboDOS 86 (`INT 0xE0`/`INT 0xDF`) across local FAT16, CP/M, and `tdfsd`
-network drives. CPU exceptions (`#DE`, `#UD`, `#GP`, `#PF`, etc.) are caught
-by `MON32`, reported by `CPM386.CMD`, and unwound cleanly back to the AP's
-TurboDOS prompt without affecting the BSP or other APs.
+- **Resident native execution (`LOD386.A` + `CMDINT38.A`):** Linked directly into `OSSLAVES.SYS` (and `CMDINT38.A` into `OSMASTRS.SYS`/`OSMASTFT.SYS`). Typing a command with no extension searches **`.386` -> `.CMD` -> `.EXE`** per drive on 386 APs, and **`.CMD` -> `.EXE`** on the BSP master / 16-bit nodes (where `CHK386#` resolves to `UndCode#` -> `0`, and explicit `.386` prints `386 execution not supported`). Matched `.EXE` files launch transparently via `TPC3.CMD`, while `.COM` stays unambiguous for Z80/`TZ80` nodes (or explicit `TPC3 <name>`).
+- **16-bit MP/M & CDOS support (`MPMSUP`):** Linked into `OSSLAVES.SYS`, `OSMASTRS.SYS`, and `OSMASTFT.SYS` (`INT 0xE0` `134`–`142`, `153`, `159`–`161`).
+- **Concurrent DOS 386 & TurboDOS-386 `INT 0x30` API (`tools/tlink86/tdos386.h`):** Both resident `LOD386.A` and transient `CPM386.CMD` (`pcsmp/CPM386.A`) implement standard CP/M & Concurrent DOS 386 BDOS calls (`0`–`40`, `42`/`43` `F_LOCK`/`F_UNLOCK`, `46` `DRV_SPACE`, `104`/`105` `T_SET`/`T_GET`, `108` `P_CODE`, `141` `P_DELAY`, `142` `P_DISPATCH`, `150` `P_CLI`, `163` `S_OSVER`, `221`, `228`) plus TurboDOS-386 extensions `230`–`241` (`TDOS_NODE_INFO`, `TDOS_ALLOC_INFO`, `TDOS_CHDIR`/`GETCWD`/`MKDIR`/`RMDIR`, `TPCSUP` byte-exact file lengths & byte-range locks, and `241` `TDOS_USER_FUNC` for network-routable `T-41` RPC across processors).
+- **Hardware fault isolation:** CPU exceptions (`#DE`, `#UD`, `#GP`, `#PF`, etc.) are caught by `MON32`, reported with vector/EIP/Err/CR2, and unwound cleanly back to the AP's `0A}` prompt without affecting the BSP or other APs.
+- **Automated stress suite:** `pcsmp/tests/stress386.c` (`STRES386.386`, built via `pcsmp/tests/build.sh`) exercises 12 API/file suites (64 KB sequential, 16 KB scrambled random, 8 simultaneous open files, byte-exact lengths, nested FAT16 subdirs, `T-41` RPC, 512 KB Ring-3 TPA integrity, and 3-AP concurrent SMP contention).
 
-```
-0A}CPM386 HELLO
-0A}CPM386 VER
-0A}CPM386 LS A:*.386
-0A}CPM386 HD HELLO.386
+```text
+0A}tlink86 -m 256 -o hello.386 hello.o    ; runs TLINK86.386 natively on APs
+0A}hello                                  ; runs HELLO.386 natively (no CPM386 prefix)
+0A}tlink86.cmd cd.cmd                     ; explicit .cmd forces 16-bit binary
+0A}edit readme.txt                        ; .EXE launches transparently via TPC3.CMD
+0A}cpm386 hello                           ; transient loader still supported
 ```
