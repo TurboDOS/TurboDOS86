@@ -1780,6 +1780,7 @@ DODEL:	MOV	BX,WPCB
 	CMP	BYTE 0x6E[BX],=0
 	JNZ	__NF
 	CALL	CPYNAM
+	CALL	FLUSHAL			; FREECH needs the first cluster on disk
 	XOR	CX,CX
 	XOR	DX,DX			; deleted count
 __L:	PUSH	DX
