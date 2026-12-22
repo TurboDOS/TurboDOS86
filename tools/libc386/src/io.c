@@ -207,8 +207,8 @@ static int bdos_get_len(uint8_t fcb[36], uint32_t *len) {
     return ok;
 }
 
-/* Does len end within the last of recs 128-byte records? FATMGR's F_SIZE
- * keeps only the low 16 bits of the count for files of 8 MB and more. */
+/* Does len end within the last of recs 128-byte records? Older
+ * FATMGRs give only the low 16 bits of the count for files of 8 MB and more. */
 static int len_fits(uint32_t len, uint32_t recs) {
     uint32_t need = (len >> 7) + ((len & 127U) != 0U);
     return need == recs || (need > 0xFFFFU && (need & 0xFFFFU) == recs);
