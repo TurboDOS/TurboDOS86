@@ -128,6 +128,10 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - **AP to BSP:** V86 code cannot reach the Local APIC, so `CKTSMP` calls `INT 0x30` with `AX=0xC306` and `MON32` sends vector `0xF6`. `WAKISR` in `CKTSMPM` acknowledges it.
   - Each side also sets a flag, and the next idle returns at once if it is set. Without it, a wake-up that comes between the poll and the `HLT` would be lost. The masters therefore link `IDLSMU` instead of `IDLEPC`.
   - The console rings (`CONSMP`) send no wake-up: they are still polled at the clock tick.
+- `CKTANY` uses the virtio-net card's PCI interrupt (`VIOISR`), taken from PCI register `3Ch`. Polled only, it moved one 128-byte record per 55 ms tick.
+  - The line can be shared: an interrupt that is not ours goes to the old vector. After 200 of those in a row, and only if the BIOS did not use the line, `VIOISR` masks it and the driver goes on polled.
+  - QEMU often puts `virtio-net` and `virtio-serial` on the same line. `VSERSMP` is polled and never reads its interrupt status, so it sets `avail.flags = 1` (no interrupts) on every queue. Another virtio driver on this machine must do the same or handle its interrupt.
+  - A DATA frame that comes while the last one is still in `SLOT` stays in the receive ring instead of being dropped, which would cost tdfsd's resend time.
 - The APs' TSS I/O bitmap blocks every port: AP code may not use `IN`/`OUT`, and console and disk go through the shared IPC block.
 - BIOS and UNDI calls can reset the BSP's 4 GB `ES` limit. Code that reaches above 1 MB must set it again each time (`FLAT` in `VSERSMP.A`).
 
