@@ -62,3 +62,37 @@ int64_t __moddi3(int64_t a, int64_t b) {
     (void)__udivmoddi4(ua, ub, &rem);
     return neg ? (int64_t)(0ULL - rem) : (int64_t)rem;
 }
+
+/* Signed quotient and remainder in one call: gcc 13 emits this for a / and
+ * % of the same int64_t operands. */
+int64_t __divmoddi4(int64_t a, int64_t b, int64_t *rem) {
+    uint64_t ua = (a < 0) ? (0ULL - (uint64_t)a) : (uint64_t)a;
+    uint64_t ub = (b < 0) ? (0ULL - (uint64_t)b) : (uint64_t)b;
+    uint64_t r = 0;
+    uint64_t q = __udivmoddi4(ua, ub, &r);
+    if (rem) *rem = (int64_t)((a < 0) ? (0ULL - r) : r);
+    return (int64_t)(((a < 0) != (b < 0)) ? (0ULL - q) : q);
+}
+
+/* Bit counting. Written without loops or builtins that gcc could turn back
+ * into a call to one of these helpers. */
+int __popcountsi2(uint32_t x) {
+    x -= (x >> 1) & 0x55555555U;
+    x = (x & 0x33333333U) + ((x >> 2) & 0x33333333U);
+    x = (x + (x >> 4)) & 0x0F0F0F0FU;
+    return (int)((x * 0x01010101U) >> 24);
+}
+
+int __popcountdi2(uint64_t x) {
+    return __popcountsi2((uint32_t)x) + __popcountsi2((uint32_t)(x >> 32));
+}
+
+int __ctzdi2(uint64_t x) { /* undefined for 0, as in libgcc */
+    uint32_t lo = (uint32_t)x;
+    return lo ? __builtin_ctz(lo) : 32 + __builtin_ctz((uint32_t)(x >> 32));
+}
+
+int __clzdi2(uint64_t x) { /* undefined for 0, as in libgcc */
+    uint32_t hi = (uint32_t)(x >> 32);
+    return hi ? __builtin_clz(hi) : 32 + __builtin_clz((uint32_t)x);
+}

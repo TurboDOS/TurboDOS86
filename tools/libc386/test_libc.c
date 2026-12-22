@@ -6,6 +6,9 @@
 #include <errno.h>
 #include <setjmp.h>
 #include <limits.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <tdos386.h>
 
 static int g_fails = 0;
 
@@ -91,6 +94,9 @@ static void test_snprintf(void) {
     check(strcmp(buf, "-1234567890123 9876543210987 4096 0x1234") == 0,
           "snprintf ll/z/p");
 
+    snprintf(buf, sizeof(buf), "[%#x][%#o][%#.0o][%#04x][%#x]", 0, 0, 0, 0, 5);
+    check(strcmp(buf, "[0][0][0][0000][0x5]") == 0, "snprintf # flag");
+
     char small[5];
     n = snprintf(small, sizeof(small), "ABCDEFGH");
     check(n == 8 && strcmp(small, "ABCD") == 0, "snprintf truncation");
@@ -132,6 +138,18 @@ static void test_div64(void) {
     volatile int64_t sb = 1234567LL;
     check(sa / sb == -810000LL, "sdiv64");
     check(sa % sb == -730000LL, "smod64");
+
+    /* / and % of the same operands: gcc 13 calls __divmoddi4 */
+    volatile int64_t da = -100000000007LL;
+    volatile int64_t db = 1000LL;
+    int64_t x = da, y = db;
+    int64_t q = x / y, r = x % y;
+    check(q == -100000000LL && r == -7LL, "divmod64");
+
+    volatile uint64_t bits = 0x00F0000000000100ULL;
+    check(__builtin_popcountll(bits) == 5, "popcount64");
+    check(__builtin_ctzll(bits) == 8, "ctz64");
+    check(__builtin_clzll(bits) == 8, "clz64");
 }
 
 static void test_file_io(void) {
@@ -176,6 +194,51 @@ static void test_file_io(void) {
     check(fopen(fname, "rb") == NULL, "deleted file gone");
 }
 
+static void test_streams(void) {
+    const char *fname = "LIBCTS2.TMP";
+    char rbuf[16];
+
+    FILE *f = fopen(fname, "wb");
+    check(f != NULL, "fopen wb");
+    if (!f) return;
+    check(fputs("0123456789", f) == 0 && fclose(f) == 0, "write 10 bytes");
+
+    f = fopen(fname, "rb");
+    check(f != NULL, "reopen rb");
+    if (!f) return;
+    check(fseek(f, 5L, SEEK_SET) == 0 && ungetc('q', f) == 'q', "ungetc");
+    check(ftell(f) == 4L, "ftell counts ungetc");
+    check(fgetc(f) == 'q' && fgetc(f) == '5', "read after ungetc");
+    check(fseek(f, -100L, SEEK_CUR) != 0, "fseek before start fails");
+    check(ftell(f) == 6L && fgetc(f) == '6', "failed fseek keeps position");
+    check(fclose(f) == 0, "fclose rb");
+
+    f = fopen(fname, "ab");
+    check(f != NULL, "fopen ab");
+    if (!f) return;
+    check(ftell(f) == 10L, "append ftell at open");
+    check(fseek(f, 0L, SEEK_SET) == 0 && fputs("abc", f) == 0, "append write");
+    check(ftell(f) == 13L, "append ftell after write");
+    check(fclose(f) == 0, "fclose ab");
+
+    int fd = open(fname, O_RDWR | O_APPEND);
+    check(fd >= 0, "open O_APPEND");
+    if (fd >= 0) {
+        check(read(fd, rbuf, 3) == 3 && memcmp(rbuf, "012", 3) == 0,
+              "O_APPEND reads from 0");
+        check(write(fd, "Z", 1) == 1 && lseek(fd, 0L, SEEK_CUR) == 14L,
+              "O_APPEND writes at end");
+        check(close(fd) == 0, "close O_APPEND");
+    }
+
+    /* A name without a drive letter is on the default drive. */
+    char other[] = "A:LIBCTS3.TMP";
+    if ((tdos_bdos(25U /* DRV_GET */, 0U) & 0xFFU) == 0U) other[0] = 'B';
+    errno = 0;
+    check(rename(fname, other) != 0 && errno == EXDEV, "rename across drives");
+    check(remove(fname) == 0, "unlink second temp file");
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -186,6 +249,7 @@ int main(int argc, char **argv) {
     test_qsort_strtol();
     test_div64();
     test_file_io();
+    test_streams();
 
     if (g_fails == 0) {
         printf("LIBC386_TEST:PASS\n");

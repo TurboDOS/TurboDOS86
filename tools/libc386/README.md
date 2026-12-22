@@ -11,9 +11,9 @@
   - POSIX/CP/M file & directory I/O (`open`, `read`, `write`, `close`, `lseek`, `unlink`, `rename`, `chdir`, `getcwd`, `rmdir`)
   - `stdlib` & `string`/`ctype` (`strtol`/`strtoul`/`strtoll`/`strtoull`, `qsort`, `bsearch`, `exit`, `_exit`, `abort`, `memcpy`, `strcasecmp`, etc.)
   - Non-local jumps (`setjmp`, `longjmp`)
-  - 64-bit integer compiler-rt helpers (`__udivmoddi4`, `__udivdi3`, `__umoddi3`, `__divdi3`, `__moddi3`)
+  - 64-bit integer compiler-rt helpers (`__udivmoddi4`, `__udivdi3`, `__umoddi3`, `__divdi3`, `__moddi3`, `__divmoddi4`, `__popcountsi2`, `__popcountdi2`, `__ctzdi2`, `__clzdi2`)
 - **`include/`** — 14 self-contained 8.3 C99/POSIX/TurboDOS headers (`ctype.h`, `errno.h`, `fcntl.h`, `limits.h`, `setjmp.h`, `stdarg.h`, `stdbool.h`, `stddef.h`, `stdint.h`, `stdio.h`, `stdlib.h`, `string.h`, `tdos386.h`, `unistd.h`) ready to copy directly to `A:\INC\` on FAT16.
-- **`test_libc.c`** — Self-test suite (`TSTLIBC.386`) exercising the allocator, `setjmp`/`longjmp`, `snprintf`, `qsort`/`bsearch`/`strtol`, 64-bit division, and byte-exact file I/O.
+- **`test_libc.c`** — Self-test suite (`TSTLIBC.386`) exercising the allocator, `setjmp`/`longjmp`, `snprintf`, `qsort`/`bsearch`/`strtol`, 64-bit division and bit counting, byte-exact file I/O, and stream/append behaviour.
 
 ## Building `libc386` (Host)
 
@@ -60,7 +60,8 @@ Copy `crt0_386.o` (`CRT0_386.O`), `libc386.a` (`LIBC386.A`), and `include/*.h` (
 ## Memory & I/O Highlights
 
 - **TPA Map:** Loads at `0x00000100`, zeros `.bss` (`__bss_start`..`_end`), and places a 16-byte-aligned free-list heap from `_end` up to `0x001E8000` (96 KB stack headroom below initial `ESP = 0x001FFFF0`).
-- **Byte-Exact Files:** Uses `TDOS_OPEN_LEN` (`236`) / `TDOS_MAKE_LEN` (`237`) / `TDOS_GET_LEN` (`239`) with `F_SIZE` (`35`) fallback on non-FAT drives, read-modify-write for partial 128-byte CP/M records, and `TDOS_SET_LEN` (`238`) before `F_CLOSE` (`16`) on modified files.
+- **Byte-Exact Files:** Uses `TDOS_OPEN_LEN` (`236`) / `TDOS_MAKE_LEN` (`237`) / `TDOS_GET_LEN` (`239`) with `F_SIZE` (`35`) fallback on non-FAT drives, read-modify-write for partial 128-byte CP/M records, and `TDOS_SET_LEN` (`238`) before `F_CLOSE` (`16`) on modified files. A length from `TDOS_GET_LEN` / `TDOS_OPEN_LEN` is used only if it ends within the last record counted by `F_SIZE`; otherwise the size is the record length.
+- **Errors:** `close()` / `fclose()` report a failed `TDOS_SET_LEN` on drives that keep exact lengths. A failed write keeps the unwritten bytes of a stream buffered for a later flush. `exit(-1)` sets return code `0xFF`, because function 108 reads `0xFFFF` as a query.
 - **Paths:** Supports `D:NAME.EXT` and `dir/file` or `\dir\file` prefixes via `TDOS_GETCWD` (`233`) / `TDOS_CHDIR` (`232`), restoring the previous directory after open/create/unlink/rename.
 
 ## Documentation

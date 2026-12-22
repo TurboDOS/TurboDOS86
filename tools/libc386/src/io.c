@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <tdos386.h>
+#include "libc_int.h"
 
 #define MAX_FDS 16
 
@@ -17,15 +18,16 @@ typedef struct {
     uint8_t  writable;
     uint8_t  append;
     uint8_t  dirty;
+    uint8_t  exact;       /* drive keeps byte-exact lengths (T-49 works) */
     uint8_t  fcb[36];
     uint32_t pos;
     uint32_t size;
 } fd_slot_t;
 
 static fd_slot_t g_fds[MAX_FDS] = {
-    { 1, 1, 1, 0, 0, 0, {0}, 0, 0 }, /* fd 0: stdin */
-    { 1, 1, 0, 1, 0, 0, {0}, 0, 0 }, /* fd 1: stdout */
-    { 1, 1, 0, 1, 0, 0, {0}, 0, 0 }  /* fd 2: stderr */
+    { 1, 1, 1, 0, 0, 0, 0, {0}, 0, 0 }, /* fd 0: stdin */
+    { 1, 1, 0, 1, 0, 0, 0, {0}, 0, 0 }, /* fd 1: stdout */
+    { 1, 1, 0, 1, 0, 0, 0, {0}, 0, 0 }  /* fd 2: stderr */
 };
 
 static uint8_t g_dma[128];
@@ -193,7 +195,30 @@ static void leave_dir(const tdos_cwd_t *saved, int have_saved) {
     (void)tdos_bdos(TDOS_CHDIR, (uint32_t)buf);
 }
 
-static int bdos_open_existing(uint8_t fcb[36], int ro, uint32_t *out_size) {
+/* T-49 into FCB bytes 32-35; the FCB's own CR/R0-R2 are preserved.
+ * Returns nonzero if the drive answered (the value may still be garbage). */
+static int bdos_get_len(uint8_t fcb[36], uint32_t *len) {
+    uint8_t saved[4];
+    memcpy(saved, fcb + 32, 4U);
+    uint32_t rc = tdos_bdos(TDOS_GET_LEN, (uint32_t)fcb);
+    int ok = rc != 0xFFFFU && (rc & 0xFFU) == 0U;
+    if (ok) *len = fcb_get_len32(fcb);
+    memcpy(fcb + 32, saved, 4U);
+    return ok;
+}
+
+/* Does len end within the last of recs 128-byte records? FATMGR's F_SIZE
+ * keeps only the low 16 bits of the count for files of 8 MB and more. */
+static int len_fits(uint32_t len, uint32_t recs) {
+    uint32_t need = (len >> 7) + ((len & 127U) != 0U);
+    return need == recs || (need > 0xFFFFU && (need & 0xFFFFU) == recs);
+}
+
+/* Returns 0 ok, -1 not found, -2 opened but the size could not be found. */
+static int bdos_open_existing(uint8_t fcb[36], int ro, uint32_t *out_size,
+                              uint8_t *exact) {
+    int have_open_len = 0;
+    uint32_t open_len = 0U;
     fcb[32] = ro ? 1U : 0U;
     uint32_t rc = tdos_bdos(TDOS_OPEN_LEN, (uint32_t)fcb);
     if (rc == 0xFFFFU) {
@@ -202,42 +227,44 @@ static int bdos_open_existing(uint8_t fcb[36], int ro, uint32_t *out_size) {
         if ((rc & 0xFFU) == 0xFFU) return -1;
     } else if ((rc & 0xFFU) != 0U) {
         return -1;
+    } else {
+        open_len = fcb_get_len32(fcb);
+        have_open_len = open_len != 0U;
     }
 
-    /* Query exact byte length via T-49 (TDOS_GET_LEN); fall back to F_SIZE * 128 */
-    uint8_t saved_cr = fcb[32];
-    uint8_t saved_r0 = fcb[33];
-    uint8_t saved_r1 = fcb[34];
-    uint8_t saved_r2 = fcb[35];
-    uint32_t grc = tdos_bdos(TDOS_GET_LEN, (uint32_t)fcb);
-    if ((grc & 0xFFU) == 0U && grc != 0xFFFFU) {
-        *out_size = fcb_get_len32(fcb);
-    } else {
-        fcb[32] = saved_cr;
-        fcb[33] = saved_r0;
-        fcb[34] = saved_r1;
-        fcb[35] = saved_r2;
-        if (rc != 0xFFFFU && (saved_cr | saved_r0 | saved_r1 | saved_r2) != 0U) {
-            *out_size = ((uint32_t)saved_cr)
-                      | ((uint32_t)saved_r0 << 8)
-                      | ((uint32_t)saved_r1 << 16)
-                      | ((uint32_t)saved_r2 << 24);
+    uint32_t get_len = 0U;
+    int have_get_len = bdos_get_len(fcb, &get_len);
+    *exact = have_get_len ? 1U : 0U;
+
+    /* A byte length is believed only if it agrees with F_SIZE: without a
+     * recorded length, T-49 can return uninitialised bytes. */
+    fcb[33] = 0U;
+    fcb[34] = 0U;
+    fcb[35] = 0U;
+    if ((tdos_bdos(35U /* F_SIZE */, (uint32_t)fcb) & 0xFFU) != 0xFFU) {
+        uint32_t recs = (uint32_t)fcb[33]
+                      | ((uint32_t)fcb[34] << 8)
+                      | ((uint32_t)fcb[35] << 16);
+        if (have_get_len && len_fits(get_len, recs)) {
+            *out_size = get_len;
+        } else if (have_open_len && len_fits(open_len, recs)) {
+            *out_size = open_len;
         } else {
-            fcb[33] = 0U;
-            fcb[34] = 0U;
-            fcb[35] = 0U;
-            (void)tdos_bdos(35U /* F_SIZE */, (uint32_t)fcb);
-            uint32_t recs = (uint32_t)fcb[33]
-                          | ((uint32_t)fcb[34] << 8)
-                          | ((uint32_t)fcb[35] << 16);
             *out_size = recs * 128U;
         }
+    } else if (have_get_len) {
+        *out_size = get_len;
+    } else if (have_open_len) {
+        *out_size = open_len;
+    } else {
+        (void)tdos_bdos(16U /* F_CLOSE */, (uint32_t)fcb);
+        return -2;
     }
     fcb[32] = 0U;
     return 0;
 }
 
-static int bdos_make_new(uint8_t fcb[36]) {
+static int bdos_make_new(uint8_t fcb[36], uint8_t *exact) {
     uint32_t rc = tdos_bdos(TDOS_MAKE_LEN, (uint32_t)fcb);
     if (rc == 0xFFFFU) {
         rc = tdos_bdos(22U /* F_MAKE */, (uint32_t)fcb);
@@ -245,7 +272,9 @@ static int bdos_make_new(uint8_t fcb[36]) {
     } else if ((rc & 0xFFU) != 0U) {
         return -1;
     }
+    uint32_t len = 0U;
     fcb[32] = 0U;
+    *exact = bdos_get_len(fcb, &len) ? 1U : 0U;
     return 0;
 }
 
@@ -304,7 +333,7 @@ int open(const char *path, int flags, ...) {
         memcpy(del_fcb, pp.fcb, 36U);
         (void)tdos_bdos(19U /* F_DELETE */, (uint32_t)del_fcb);
         memcpy(slot->fcb, pp.fcb, 36U);
-        if (bdos_make_new(slot->fcb) != 0) {
+        if (bdos_make_new(slot->fcb, &slot->exact) != 0) {
             leave_dir(&saved, have_saved);
             errno = EIO;
             return -1;
@@ -314,14 +343,20 @@ int open(const char *path, int flags, ...) {
     } else {
         uint32_t sz = 0U;
         int ro_open = (!writable && !(flags & O_TRUNC)) ? 1 : 0;
-        if (bdos_open_existing(slot->fcb, ro_open, &sz) == 0) {
+        int orc = bdos_open_existing(slot->fcb, ro_open, &sz, &slot->exact);
+        if (orc == -2) {
+            leave_dir(&saved, have_saved);
+            errno = EIO;
+            return -1;
+        }
+        if (orc == 0) {
             if (writable && (flags & O_TRUNC)) {
                 (void)tdos_bdos(16U /* F_CLOSE */, (uint32_t)slot->fcb);
                 uint8_t del_fcb[36];
                 memcpy(del_fcb, pp.fcb, 36U);
                 (void)tdos_bdos(19U /* F_DELETE */, (uint32_t)del_fcb);
                 memcpy(slot->fcb, pp.fcb, 36U);
-                if (bdos_make_new(slot->fcb) != 0) {
+                if (bdos_make_new(slot->fcb, &slot->exact) != 0) {
                     leave_dir(&saved, have_saved);
                     errno = EIO;
                     return -1;
@@ -339,7 +374,7 @@ int open(const char *path, int flags, ...) {
                 return -1;
             }
             memcpy(slot->fcb, pp.fcb, 36U);
-            if (bdos_make_new(slot->fcb) != 0) {
+            if (bdos_make_new(slot->fcb, &slot->exact) != 0) {
                 leave_dir(&saved, have_saved);
                 errno = EIO;
                 return -1;
@@ -356,7 +391,7 @@ int open(const char *path, int flags, ...) {
     slot->readable = readable;
     slot->writable = writable;
     slot->append = (flags & O_APPEND) ? 1U : 0U;
-    slot->pos = slot->append ? slot->size : 0U;
+    slot->pos = 0U; /* also with O_APPEND: only writes go to the end */
     register_io_cleanup();
     return fd;
 }
@@ -371,13 +406,16 @@ int close(int fd) {
         slot->used = 0U;
         return 0;
     }
+    int len_failed = 0;
     if (slot->dirty) {
         fcb_set_len32(slot->fcb, slot->size);
-        (void)tdos_bdos(TDOS_SET_LEN, (uint32_t)slot->fcb);
+        uint32_t lrc = tdos_bdos(TDOS_SET_LEN, (uint32_t)slot->fcb);
+        /* Not an error where exact lengths are unsupported. */
+        len_failed = slot->exact && lrc != 0xFFFFU && (lrc & 0xFFU) != 0U;
     }
     uint32_t rc = tdos_bdos(16U /* F_CLOSE */, (uint32_t)slot->fcb);
     slot->used = 0U;
-    if ((rc & 0xFFU) == 0xFFU) {
+    if (len_failed || (rc & 0xFFU) == 0xFFU) {
         errno = EIO;
         return -1;
     }
@@ -445,8 +483,11 @@ static int write_record_rmw(fd_slot_t *slot, uint32_t rec, uint32_t off,
     if (off != 0U || len < 128U) {
         if (rec_base < slot->size) {
             fcb_set_rand(slot->fcb, rec);
-            if ((tdos_bdos(33U /* F_READRAND */, (uint32_t)slot->fcb) & 0xFFU) != 0U) {
+            uint32_t rc = tdos_bdos(33U /* F_READRAND */, (uint32_t)slot->fcb) & 0xFFU;
+            if (rc == 1U || rc == 4U) { /* hole: unwritten data or extent */
                 memset(g_dma, 0, 128U);
+            } else if (rc != 0U) {
+                return -1; /* do not overwrite what could not be read */
             } else if (slot->size - rec_base < 128U) {
                 uint32_t valid = slot->size - rec_base;
                 memset(g_dma + valid, 0, 128U - valid);
@@ -539,6 +580,13 @@ ssize_t write(int fd, const void *buf, size_t count) {
     return (ssize_t)done;
 }
 
+long __libc_append_end(int fd) {
+    if (fd < 0 || fd >= MAX_FDS || !g_fds[fd].used || !g_fds[fd].append) {
+        return -1L;
+    }
+    return (long)g_fds[fd].size;
+}
+
 off_t lseek(int fd, off_t offset, int whence) {
     if (fd < 0 || fd >= MAX_FDS || !g_fds[fd].used) {
         errno = EBADF;
@@ -590,12 +638,18 @@ int rename(const char *oldpath, const char *newpath) {
     if (parse_path(oldpath, &op) != 0) return -1;
     if (parse_path(newpath, &np) != 0) return -1;
 
-    if (op.drv != np.drv && op.drv != 0 && np.drv != 0) {
-        errno = EXDEV;
-        return -1;
+    if (op.drv != np.drv) {
+        /* A name without a drive letter means the default drive. */
+        uint8_t cur = (uint8_t)((tdos_bdos(25U /* DRV_GET */, 0U) & 0xFFU) + 1U);
+        if ((op.drv ? op.drv : cur) != (np.drv ? np.drv : cur)) {
+            errno = EXDEV;
+            return -1;
+        }
     }
+    /* dir_buf starts with "X:" when a drive was given; compare past it. */
     if (op.has_dir != np.has_dir ||
-        (op.has_dir && strcasecmp(op.dir_buf, np.dir_buf) != 0)) {
+        (op.has_dir && strcasecmp(op.dir_buf + (op.drv ? 2 : 0),
+                                  np.dir_buf + (np.drv ? 2 : 0)) != 0)) {
         errno = EXDEV;
         return -1;
     }
