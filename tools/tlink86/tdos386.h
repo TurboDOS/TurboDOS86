@@ -1,0 +1,89 @@
+/*
+ * tdos386.h - TurboDOS-386 Extended BDOS API (INT 0x30, functions 230..243)
+ *
+ * Supported natively by resident LOD386.A (in OSSLAVES.SYS) and transient
+ * CPM386.CMD on TurboDOS 86 PC SMP Application Processors.
+ */
+#ifndef TDOS386_H
+#define TDOS386_H
+
+#include <stdint.h>
+
+/* Extended BDOS function numbers (INT 0x30: EAX = func, EDX = info) */
+#define TDOS_DELAY       230  /* T-2:  EDX = ticks (0 = yield) -> 0 */
+#define TDOS_NODE_INFO   231  /* T-12: EDX = tdos_nodeinfo_t * -> 0 ok / 0xFFFF err */
+#define TDOS_SEND_CMD    232  /* T-18: EDX = ASCIIZ cmd (or 0 to cancel) -> AL */
+#define TDOS_ALLOC_INFO  233  /* T-19: EDX = tdos_allocinfo_t * -> 0 ok / 0xFFFF err */
+#define TDOS_CHDIR       234  /* T-41 FATDIR BL=0: EDX = ASCIIZ path -> 0 ok / 0xFF err */
+#define TDOS_GETCWD      235  /* T-41 FATDIR BL=1: EDX = tdos_cwd_t * -> 0 ok / 0xFF err */
+#define TDOS_MKDIR       236  /* T-41 FATDIR BL=3: EDX = ASCIIZ path -> 0 ok / 0xFF err */
+#define TDOS_RMDIR       237  /* T-41 FATDIR BL=4: EDX = ASCIIZ path -> 0 ok / 0xFF err */
+#define TDOS_OPEN_LEN    238  /* T-44: EDX = fcb[36] (CR=1 RO, else RW; out CR..R2=len) */
+#define TDOS_MAKE_LEN    239  /* T-45: EDX = fcb[36] -> AL (0 ok) */
+#define TDOS_SET_LEN     240  /* T-48: EDX = fcb[36] (in CR..R2=32-bit byte len) -> AL */
+#define TDOS_GET_LEN     241  /* T-49: EDX = fcb[36] (out CR..R2=32-bit byte len) -> AL */
+#define TDOS_LOCK_RANGE  242  /* T-46/47: EDX = tdos_lock_t * -> AL (0 ok) */
+#define TDOS_USER_FUNC   243  /* T-41: EDX = tdos_usrfn_t * (local or remote node RPC) */
+
+/* T-41 routing byte (tdos_usrfn_t.route_ch) */
+#define TDOS_ROUTE_LOCAL   0x00  /* local processor */
+#define TDOS_ROUTE_DRV(d)  ((uint8_t)(0x10u | ((d) & 0x0Fu))) /* drive 0..15 owner */
+#define TDOS_ROUTE_PTR(p)  ((uint8_t)(0x20u | ((p) & 0x0Fu))) /* printer 0..15 owner */
+#define TDOS_ROUTE_QUE(q)  ((uint8_t)(0x30u | ((q) & 0x0Fu))) /* queue 0..15 owner */
+#define TDOS_ROUTE_NODE    0xFE  /* explicit 16-bit network address in dx */
+#define TDOS_ROUTE_SERVER  0xFF  /* default destination server (master) */
+
+typedef struct {
+    uint16_t origin;     /* +0: TurboDOS origin number */
+    uint16_t unit;       /* +2: TurboDOS unit / serial number */
+    uint8_t  version;    /* +4: OS version (e.g. 0x14 = 1.4) */
+    uint8_t  priv;       /* +5: privilege flags (0x80 = privileged) */
+    uint16_t rsvd;       /* +6 */
+} tdos_nodeinfo_t;
+
+typedef struct {
+    uint8_t  drv;        /* +0: in: drive 0..15 (0xFF = current logged drive) */
+    uint8_t  blksiz;     /* +1: out: block size code (0=1K, 1=2K, 2=4K, 3=8K, 4=16K) */
+    uint8_t  dirblks;    /* +2: out: directory blocks */
+    uint8_t  rsvd;       /* +3 */
+    uint16_t total_blks; /* +4: out: total allocation blocks */
+    uint16_t free_blks;  /* +6: out: free allocation blocks (0xFFFF if unknown) */
+} tdos_allocinfo_t;
+
+typedef struct {
+    uint8_t  drv;        /* +0: in: 0=default, 1..16=A..P; out: 1..16=A..P */
+    uint8_t  rsvd[3];    /* +1..3 */
+    char     path[124];  /* +4: out: NUL-terminated path (e.g. "\" or "\SUB") */
+} tdos_cwd_t;
+
+typedef struct {
+    uint32_t fcb_ptr;    /* +0:  Ring-3 pointer to 36-byte FCB */
+    uint32_t offset;     /* +4:  32-bit byte offset */
+    uint32_t length;     /* +8:  32-bit byte length */
+    uint32_t unlock;     /* +12: 0 = lock (T-46), non-zero = unlock (T-47) */
+} tdos_lock_t;
+
+typedef struct {
+    uint8_t  route_ch;   /* +0:  CH routing byte (TDOS_ROUTE_*) */
+    uint8_t  func_bl;    /* +1:  BL user function (0 = lookup 8B name in buf) */
+    uint8_t  arg_bh;     /* +2:  BH extra user arg */
+    uint8_t  rsvd;       /* +3:  reserved */
+    uint16_t dx;         /* +4:  DX input (or 16-bit node addr if route_ch==0xFE) */
+    uint16_t ax_out;     /* +6:  returned AX */
+    uint16_t bx_out;     /* +8:  returned BX */
+    uint16_t cx_out;     /* +10: returned CX */
+    uint16_t dx_out;     /* +12: returned DX */
+    uint16_t rsvd2;      /* +14: reserved */
+    uint32_t buf_ptr;    /* +16: optional Ring-3 ptr to 128-byte in/out buffer (0=none) */
+} tdos_usrfn_t;
+
+static inline uint32_t tdos_bdos(uint32_t func, uint32_t info) {
+    uint32_t ret;
+    __asm__ volatile ("int $0x30"
+                      : "=a"(ret)
+                      : "a"(func), "d"(info)
+                      : "memory", "cc");
+    return ret;
+}
+
+#endif /* TDOS386_H */
