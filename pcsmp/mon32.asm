@@ -365,7 +365,7 @@ exc_common:
         cld
         ; Only unwind if from Ring-3 (VM==0 && (CS & 3)==3)
         test    dword [esp + 48], 0x00020000
-        jnz     .hang
+        jnz     .v86
         mov     eax, [esp + 44]
         and     eax, 3
         cmp     eax, 3
@@ -389,7 +389,16 @@ exc_common:
         mov     [edi + 0x1C], eax               ; fault err
         mov     eax, [esp + 52]
         mov     [edi + 0x20], eax               ; fault ESP
+        fninit                                  ; program is over: clean FPU
         jmp     return_to_v86
+        ; From V86 only a pending x87 error (#MF) is survivable: clear it and
+        ; rerun the waiting instruction. IRETD reloads ES, DS, FS and GS.
+.v86:   cmp     dword [esp + 32], 16
+        jne     .hang
+        fnclex
+        popad
+        add     esp, 8                          ; discard vector and error code
+        iretd
 .hang:  cli
         hlt
         jmp     .hang
@@ -573,6 +582,12 @@ int30_isr:
         jnz     .from_v86
 
         ; --- Ring-3 CP/M-386 BDOS syscall ---
+        ; Function 0 (P_TERM, tested on AX as the loaders do) ends the program:
+        ; leave a clean FPU. Every other call keeps the program's FPU state.
+        cmp     word [esp + 0x1C], 0
+        jne     .r3_live
+        fninit
+.r3_live:
         ; Save 13 dwords (52 bytes) into R3_SAVE
         mov     esi, esp
         lea     edi, [ebp + OFF_R3SAVE]
@@ -713,6 +728,7 @@ int30_isr:
 
 .fn_start:
         ; Save V86 state & runptr, enter fresh Ring-3 at entry_eip / init_esp
+        fninit                                  ; every program starts clean
         mov     [ebp + OFF_RUNPTR], ebx
         mov     word [esp + 0x1C], 0            ; V86 AX=0 upon return
         mov     esi, esp

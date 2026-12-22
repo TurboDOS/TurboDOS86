@@ -1,5 +1,6 @@
 #!/bin/bash
-# Build TPC3TEST.COM + TPC3CHLD.EXE and stage TPC3TEST.BAT
+# Build TPC3TEST.COM + TPC3CHLD.EXE, stage TPC3TEST.BAT, build FPUV86.COM
+# and, with gcc and tlink86, STRES386.386 and FPU386.386
 set -euo pipefail
 DIR=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 REPO=$(cd "$DIR/../.." && pwd)
@@ -9,11 +10,18 @@ mkdir -p "$OUT"
 "$NASM" -f bin -o "$OUT/TPC3TEST.COM" "$DIR/tpc3test.asm"
 "$NASM" -f bin -o "$OUT/TPC3CHLD.EXE" "$DIR/tpc3chld.asm"
 cp "$DIR/TPC3TEST.BAT" "$OUT/TPC3TEST.BAT"
+"$NASM" -f bin -o "$OUT/FPUV86.COM" "$DIR/fpuv86.asm"
 if [ -x "$REPO/tools/tlink86/tlink86" ] && command -v gcc >/dev/null 2>&1; then
     gcc -Os -m32 -march=i386 -ffreestanding -fno-builtin -fno-pic -fno-pie \
         -fno-stack-protector -nostdlib -Wall -Wextra \
         -I"$REPO/tools/tlink86" -c "$DIR/stress386.c" -o "$OUT/stress386.o"
     "$REPO/tools/tlink86/tlink86" -m 1024 -o "$OUT/STRES386.386" "$OUT/stress386.o"
     rm -f "$OUT/stress386.o"
+    gcc -Os -m32 -march=i386 -mhard-float -ffreestanding -fno-builtin -fno-pic -fno-pie \
+        -fno-stack-protector -nostdlib -Wall -Wextra \
+        -I"$REPO/tools/tlink86" -c "$DIR/fpu386.c" -o "$OUT/fpu386.o"
+    "$REPO/tools/tlink86/tlink86" -m 64 -o "$OUT/FPU386.386" "$OUT/fpu386.o"
+    rm -f "$OUT/fpu386.o"
 fi
-ls -la "$OUT/TPC3TEST.COM" "$OUT/TPC3CHLD.EXE" "$OUT/TPC3TEST.BAT" "$OUT/STRES386.386" 2>/dev/null || ls -la "$OUT/TPC3TEST.COM" "$OUT/TPC3CHLD.EXE" "$OUT/TPC3TEST.BAT"
+ls -la "$OUT"/*.COM "$OUT"/*.EXE "$OUT"/*.BAT
+ls -la "$OUT"/*.386 2>/dev/null || true
