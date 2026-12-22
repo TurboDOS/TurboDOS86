@@ -98,7 +98,7 @@ WAKISR:	PUSH	DS
 ;  WAKAP - send the wake-up interrupt to AP k (CX = k). AX, BX destroyed.
 ;  Interrupts stay off between the two ICR writes.
 ;------------------------------------------------------------------------------
-WAKAP:	PUSHF
+WAKAP::	PUSHF
 	PUSH	ES
 	BYTE	0x66,0x57			; PUSH EDI
 	MOV	AX,=IPCSEG
