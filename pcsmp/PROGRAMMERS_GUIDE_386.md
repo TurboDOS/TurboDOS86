@@ -694,4 +694,4 @@ holdfat p      ; AP 2: must print records=64; then press Enter on AP 1
 holdfat c      ; AP 3: must print records=128 good=128
 ```
 
-[holddel.c](tests/holddel.c) (`HOLDDEL.386`) deletes, renames or replaces a file that another AP has open. With `holddel m` waiting on AP 1, run `holddel y` on AP 2 (it deletes the file and makes another), then press Enter on AP 1: AP 1 must report `werr=64` and a non-zero `read0`, and `holddel r y` must show `records=32 A=0 B=32`. After `holddel n` (rename) instead of `y`, AP 1 must report `werr=0` and `read0=0`. The source lists the other cases.
+[holddel.c](tests/holddel.c) (`HOLDDEL.386`) deletes, renames or replaces a file that another AP has open. With `holddel m` waiting on AP 1, run `holddel y` on AP 2 (it deletes the file and makes another), then press Enter on AP 1: AP 1 must report `werr=64` and a non-zero `read0`, and `holddel r y` must show `records=32 A=0 B=32`. After `holddel n` (rename) instead of `y`, AP 1 must report `werr=0` and `read0=0`. `holddel l` deletes its own open file: it must report `DEL rc=0`, and `fsck.fat -n` on the disk image must then find no lost clusters. The source lists the other cases.

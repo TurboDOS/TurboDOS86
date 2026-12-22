@@ -2,6 +2,8 @@
  * on FAT A:.  X = HOLDX.TMP, and so on.
  *  W  make X, write 64 records of A, READY, wait for a key, close
  *  M  as W, but after the key write 64 more, read record 0, close
+ *  P  READY, wait for a key, delete X (nothing is opened in between)
+ *  L  make X, write 64 records of A, delete it while it is open
  *  D  delete X            Y  delete X, make Y with 32 records of B
  *  S  delete X, make X again with 32 records of B
  *  N  rename X to R       Z  make Z with 32 records of C
@@ -45,6 +47,12 @@ void _start(void)
             ps("\r\nCLOSE rc="); pd(f(16)); ps("\r\n");
         }
     } else if (m=='D') { init('X'); ps("DEL rc="); pd(f(19)); ps("\r\n"); }
+    else if (m=='P') { ps("READY\r\n"); tdos_bdos(1,0); init('X'); ps("\r\nDEL rc="); pd(f(19)); ps("\r\n"); }
+    else if (m=='L') {
+        init('X'); f(19); init('X');
+        if (f(22)==0xFF) ps("MAKE FAILED\r\n");
+        else { ps("WROTE werr="); pd(wr(1,0,64)); init('X'); ps(" DEL rc="); pd(f(19)); ps("\r\n"); }
+    }
     else if (m=='Y' || m=='S') { init('X'); ps("DEL rc="); pd(f(19)); ps("\r\n"); put(m=='S'?'X':'Y',2); }
     else if (m=='N') { init('X'); name(fcb+17,'R'); ps("REN rc="); pd(f(23)); ps("\r\n"); }
     else if (m=='Z') put('Z',3);
