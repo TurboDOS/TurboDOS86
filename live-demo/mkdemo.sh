@@ -120,7 +120,7 @@ fi
 for u in TPA.CMD USER.CMD; do
     [ -f "$LAB/drives/A/$u" ] && mcopy -o -i "$TMP_PART" "$LAB/drives/A/$u" "::/$u"
 done
-for u in PCSLIST.CMD PCSRESET.CMD TDFDISK.CMD CD.CMD MKDIR.CMD RMDIR.CMD TPC3.CMD; do
+for u in PCSLIST.CMD PCSRESET.CMD TDFDISK.CMD CD.CMD MKDIR.CMD RMDIR.CMD CPM386.CMD TPC3.CMD; do
     [ -f "$WORK/$u" ] && mcopy -o -i "$TMP_PART" "$WORK/$u" "::/$u"
 done
 
@@ -163,7 +163,7 @@ for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$REPO/smp/DSPCHRID.A" "$REPO/smp/IDL
     fi
 done
 # Pre-create .GEN files for rebuilding utilities natively inside TurboDOS 86
-for u in CD MKDIR RMDIR SMPLIST SMPRESET TDFDISK; do
+for u in CD MKDIR RMDIR CPM386 SMPLIST SMPRESET TDFDISK; do
     printf '%s\r\n' "$u" > "$TMP_STAGE/build/$u.GEN"
 done
 printf 'TPC3,TPC3FS,TPC3SH\r\n' > "$TMP_STAGE/build/TPC3.GEN"

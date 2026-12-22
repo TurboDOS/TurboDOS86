@@ -1,0 +1,704 @@
+; pcsmp/mon32.asm - 32-bit V86 + Ring-3 CP/M-386 Monitor for PC SMP APs.
+; Loaded at physical/linear 0x00100000 by SMPMAIN.
+;
+; Per-AP private structures at struct_base = 0x00110000 + k * 0x4000 (k=1..11):
+;   +0x0000..+0x0FFF  Page Directory (PD)
+;   +0x1000..+0x1FFF  Page Table 0 (PT0: 0x00000..0xFFFFF V86 + IPC, 0x100000..0x3FFFFF mon)
+;   +0x2000..+0x2108  TSS (0x68) + IRBM (0x20, bit 0x30 set) + IOPB (0x81 of 0xFF)
+;   +0x2140..+0x216F  GDT (6 entries: NULL, 08=KCODE, 10=KDATA, 18=UCODE, 20=UDATA, 28=TSS)
+;   +0x2180..+0x2185  GDTR
+;   +0x2200..+0x29FF  IDT (256 entries)
+;   +0x2A00..+0x2A07  IDTR
+;   +0x2A08..+0x2A0B  Linear pointer to V86 CPM386_RUN param block
+;   +0x2A10..+0x2A53  V86_SAVE (17 dwords: PUSHAD + V86 IRETD frame)
+;   +0x2A60..+0x2A93  R3_SAVE  (13 dwords: PUSHAD + Ring-3 IRETD frame)
+;   +0x2AA0..+0x2FFF  Ring-0 stack (ESP0 = struct_base + 0x3000)
+;   +0x3000..+0x3FFF  Page Table 1 (PT1: linear 0x00400000..0x005FFFFF -> AP k's 2 MB Ring-3 TPA
+;                     at physical 0x01000000 + (k-1)*0x00200000)
+
+        bits 32
+        org 0x00100000
+
+IPC_PHYS    equ 0x00070000
+IPC_V86     equ 0x000F0000
+LAPIC       equ 0xFEE00000
+TPA_LIN     equ 0x00400000
+TPA_LEN     equ 0x00200000      ; 2 MB per AP (512 pages)
+TPA_PHYS0   equ 0x01000000      ; physical base for AP 1 (16 MB)
+
+OFF_TSS     equ 0x2000
+OFF_GDT     equ 0x2140
+OFF_GDTR    equ 0x2180
+OFF_IDT     equ 0x2200
+OFF_IDTR    equ 0x2A00
+OFF_RUNPTR  equ 0x2A08
+OFF_V86SAVE equ 0x2A10
+OFF_R3SAVE  equ 0x2A60
+OFF_ESP0    equ 0x3000
+OFF_PT1     equ 0x3000
+
+; =============================================================================
+;  Entry point at 0x00100000 (from 16-bit trampoline TRMP0)
+; =============================================================================
+mon_entry:
+        mov     ax, 0x10
+        mov     ds, ax
+        mov     es, ax
+        mov     ss, ax
+        mov     fs, ax
+        mov     gs, ax
+
+        ; Read Local APIC ID into EBX
+        mov     eax, [LAPIC + 0x20]
+        shr     eax, 24
+        mov     ebx, eax
+
+        ; Acquire spinlock at IPC_PHYS + 0x10
+        mov     al, 1
+.lock:  xchg    al, [IPC_PHYS + 0x10]
+        test    al, al
+        jnz     .lock
+
+        ; Claim slot k: reuse reset_slot (+0x1C) if non-zero, else ++ap_count (+0x06)
+        movzx   ecx, word [IPC_PHYS + 0x1C]
+        test    ecx, ecx
+        jz      .claim
+        mov     word [IPC_PHYS + 0x1C], 0
+        jmp     .gotk
+.claim: movzx   ecx, word [IPC_PHYS + 0x06]
+        inc     ecx
+        mov     word [IPC_PHYS + 0x06], cx
+.gotk:  mov     byte [IPC_PHYS + 0x10], 0       ; release spinlock
+
+        ; Park extra CPUs beyond ap_max (+0x08)
+        cmp     ecx, [IPC_PHYS + 0x08]
+        jbe     .okap
+        cli
+.park:  hlt
+        jmp     .park
+.okap:
+        ; struct_base = 0x00110000 + k * 0x4000, ESP = struct_base + OFF_ESP0
+        mov     esi, ecx
+        shl     esi, 14
+        add     esi, 0x00110000
+        lea     esp, [esi + OFF_ESP0]
+
+        ; slot_ptr = IPC_PHYS + 0x20 + k * 64
+        mov     edi, ecx
+        shl     edi, 6
+        add     edi, IPC_PHYS + 0x20
+
+        ; Fill slot header
+        mov     [edi + 0x00], bl                ; apic_id
+        mov     byte [edi + 0x01], 1            ; online
+        lea     eax, [ecx + 1]
+        shl     eax, 20                         ; slice_base = (k+1) * 1 MB
+        mov     [edi + 0x04], eax               ; slice_base
+        mov     dword [edi + 0x08], 0x00100000  ; slice_len = 1 MB
+        mov     word [edi + 0x1C], 0xF000       ; ipc_seg
+
+        push    ecx                             ; [esp+12] = k
+        push    esi                             ; [esp+8]  = struct_base
+        push    edi                             ; [esp+4]  = slot_ptr
+        push    eax                             ; [esp+0]  = slice_base
+
+        ; Zero PD (4 KB) + PT0 (4 KB)
+        mov     edi, esi
+        xor     eax, eax
+        mov     ecx, 0x0800
+        cld
+        rep     stosd
+
+        ; Zero PT1 (4 KB at struct_base + OFF_PT1)
+        lea     edi, [esi + OFF_PT1]
+        mov     ecx, 0x0400
+        rep     stosd
+
+        ; PT0[0..255]: 0x00000..0xFFFFF -> slice_base | U|W|P
+        mov     edx, [esp]                      ; slice_base
+        lea     edi, [esi + 0x1000]
+        mov     eax, edx
+        or      al, 0x07
+        mov     ecx, 256
+.p1:    stosd
+        add     eax, 0x1000
+        loop    .p1
+
+        ; PT0[240..255]: alias 0xF0000..0xFFFFF -> IPC_PHYS (64 KB) | U|W|P
+        lea     edi, [esi + 0x13C0]
+        mov     eax, IPC_PHYS | 0x07
+        mov     ecx, 16
+.p2:    stosd
+        add     eax, 0x1000
+        loop    .p2
+
+        ; PT0[256..1023]: identity 0x100000..0x3FFFFF | W|P (supervisor only)
+        lea     edi, [esi + 0x1400]
+        mov     eax, 0x00100003
+        mov     ecx, 768
+.p3:    stosd
+        add     eax, 0x1000
+        loop    .p3
+
+        ; PT1[0..511]: linear 0x00400000..0x005FFFFF -> TPA_PHYS0 + (k-1)*2MB | U|W|P
+        mov     eax, [esp + 12]                 ; k (1..11)
+        dec     eax
+        shl     eax, 21                         ; (k-1) * 0x00200000
+        add     eax, TPA_PHYS0 | 0x07
+        lea     edi, [esi + OFF_PT1]
+        mov     ecx, 512
+.p4:    stosd
+        add     eax, 0x1000
+        loop    .p4
+
+        ; PDE[0] = PT0 | U|W|P, PDE[1] = PT1 | U|W|P
+        lea     eax, [esi + 0x1007]
+        mov     [esi + 0x00], eax
+        lea     eax, [esi + OFF_PT1 + 7]
+        mov     [esi + 0x04], eax
+
+        ; Shared APIC PT at 0x0010F000 (0xFEE00000, PCD|PWT|W|P)
+        mov     dword [0x0010F800], 0xFEE0001B
+        mov     dword [esi + 0x0FEC], 0x0010F003
+
+        ; Enable paging (CR3 = struct_base, CR0.PG = 1)
+        mov     eax, esi
+        mov     cr3, eax
+        mov     eax, cr0
+        or      eax, 0x80000000
+        mov     cr0, eax
+
+        ; Enable CR4.VME (bit 0) so software INT n dispatches directly in V86
+        mov     eax, cr4
+        or      al, 0x01
+        mov     cr4, eax
+
+        ; Init per-AP TSS at ESI + OFF_TSS
+        ;   0x00..0x67: TSS (104 bytes)
+        ;   0x68..0x87: IRBM (32 bytes, all 0 except bit 0x30 = 1!)
+        ;   0x88..0x108: IOPB (128 bytes + terminator, all 0xFF = block all I/O)
+        lea     edi, [esi + OFF_TSS]
+        xor     eax, eax
+        mov     ecx, 34                         ; 136 bytes (TSS + IRBM)
+        rep     stosd
+        mov     eax, 0xFFFFFFFF
+        mov     ecx, 33                         ; 132 bytes (IOPB + terminator)
+        rep     stosd
+        lea     eax, [esi + OFF_ESP0]
+        mov     [esi + OFF_TSS + 0x04], eax     ; TSS.ESP0
+        mov     dword [esi + OFF_TSS + 0x08], 0x10 ; TSS.SS0
+        mov     word [esi + OFF_TSS + 0x66], 0x0088 ; TSS.IOPB_BASE
+        mov     byte [esi + OFF_TSS + 0x108], 0xFF  ; IOPB terminator
+        ; Set IRBM bit 0x30 (byte 6, bit 0) -> V86 INT 0x30 traps to IDT[0x30]!
+        mov     byte [esi + OFF_TSS + 0x68 + 6], 0x01
+
+        ; Per-AP GDT at ESI + OFF_GDT (6 entries = 48 bytes)
+        lea     edi, [esi + OFF_GDT]
+        ; 0x00: NULL
+        mov     dword [edi + 0x00], 0
+        mov     dword [edi + 0x04], 0
+        ; 0x08: KCODE (base 0, limit 4G, DPL0 RX 32-bit)
+        mov     dword [edi + 0x08], 0x0000FFFF
+        mov     dword [edi + 0x0C], 0x00CF9A00
+        ; 0x10: KDATA (base 0, limit 4G, DPL0 RW 32-bit)
+        mov     dword [edi + 0x10], 0x0000FFFF
+        mov     dword [edi + 0x14], 0x00CF9200
+        ; 0x18: UCODE (base 0x00400000, limit 0x001FF = 2MB, DPL3 RX 32-bit) -> RPL3 0x1B
+        mov     dword [edi + 0x18], 0x000001FF
+        mov     dword [edi + 0x1C], 0x00C0FA40
+        ; 0x20: UDATA (base 0x00400000, limit 0x001FF = 2MB, DPL3 RW 32-bit) -> RPL3 0x23
+        mov     dword [edi + 0x20], 0x000001FF
+        mov     dword [edi + 0x24], 0x00C0F240
+        ; 0x28: TSS (base = ESI + OFF_TSS, limit = 0x0108, type 0x89)
+        lea     eax, [esi + OFF_TSS]
+        mov     word [edi + 0x28], 0x0108
+        mov     word [edi + 0x2A], ax
+        shr     eax, 16
+        mov     byte [edi + 0x2C], al
+        mov     byte [edi + 0x2D], 0x89
+        mov     byte [edi + 0x2E], 0x00
+        mov     byte [edi + 0x2F], ah
+
+        ; Load GDTR and TR (selector 0x28)
+        mov     word [esi + OFF_GDTR], 0x002F
+        mov     [esi + OFF_GDTR + 2], edi
+        lgdt    [esi + OFF_GDTR]
+        mov     ax, 0x28
+        ltr     ax
+
+        ; Zero per-AP IDT at ESI + OFF_IDT (256 entries = 2048 bytes)
+        lea     edi, [esi + OFF_IDT]
+        xor     eax, eax
+        mov     ecx, 512
+        rep     stosd
+
+        ; Install exception handlers 0..19 (DPL0 0x8E)
+        xor     ecx, ecx
+.idte:  mov     eax, [exc_table + ecx*4]
+        mov     dl, 0x8E
+        call    set_idt
+        inc     ecx
+        cmp     ecx, 20
+        jb      .idte
+
+        ; Vector 0x30: INT30ISR (DPL3 0xEE — both V86 hypercall and Ring-3 BDOS!)
+        mov     ecx, 0x30
+        mov     eax, int30_isr
+        mov     dl, 0xEE
+        call    set_idt
+
+        ; Vector 0x40: TMRISR (Local APIC timer, DPL0 0x8E)
+        mov     ecx, 0x40
+        mov     eax, tmr_isr
+        mov     dl, 0x8E
+        call    set_idt
+
+        ; Load IDTR
+        lea     eax, [esi + OFF_IDT]
+        mov     word [esi + OFF_IDTR], 0x07FF
+        mov     [esi + OFF_IDTR + 2], eax
+        lidt    [esi + OFF_IDTR]
+
+        ; Enable Local APIC (SVR = 0x1FF) + periodic timer (vec 0x40, div 16, 50 Hz)
+        mov     dword [LAPIC + 0xF0], 0x000001FF
+        mov     dword [LAPIC + 0x3E0], 0x00000003
+        mov     dword [LAPIC + 0x320], 0x00020040
+        mov     eax, [IPC_V86 + 0x0C]           ; calibrated count (paging on: IPC alias)
+        mov     [LAPIC + 0x380], eax
+
+        ; Pop saved registers; set EAX = 0 (boot drive A: for SYSNIT!)
+        pop     eax                             ; discard slice_base
+        pop     edi                             ; slot_ptr
+        pop     esi                             ; struct_base
+        pop     ebx                             ; k
+        xor     eax, eax
+
+        ; Enter V86 mode at CS:IP = 0050:0000 (TurboDOS SYSNIT)
+        push    dword 0x00                      ; GS
+        push    dword 0x00                      ; FS
+        push    dword 0x50                      ; DS
+        push    dword 0x50                      ; ES
+        push    dword 0x50                      ; SS
+        push    dword 0x00000040                ; ESP
+        push    dword 0x00023002                ; EFLAGS (VM=1, IOPL=3, IF=0)
+        push    dword 0x50                      ; CS
+        push    dword 0x00                      ; EIP
+        iretd
+
+; Helper: set IDT[ECX] = handler EAX, type DL (ESI = struct_base)
+set_idt:
+        push    edi
+        lea     edi, [esi + OFF_IDT + ecx*8]
+        mov     [edi + 0], ax
+        mov     word [edi + 2], 0x0008
+        mov     byte [edi + 4], 0
+        mov     [edi + 5], dl
+        push    eax
+        shr     eax, 16
+        mov     [edi + 6], ax
+        pop     eax
+        pop     edi
+        ret
+
+; =============================================================================
+;  Exception stubs 0..19 (vector 13 goes to gp_isr)
+; =============================================================================
+%macro EXC_NOERR 1
+exc_%1:
+        push    dword 0
+        push    dword %1
+        jmp     exc_common
+%endmacro
+
+%macro EXC_ERR 1
+exc_%1:
+        push    dword %1
+        jmp     exc_common
+%endmacro
+
+        EXC_NOERR 0
+        EXC_NOERR 1
+        EXC_NOERR 2
+        EXC_NOERR 3
+        EXC_NOERR 4
+        EXC_NOERR 5
+        EXC_NOERR 6
+        EXC_NOERR 7
+        EXC_ERR   8
+        EXC_NOERR 9
+        EXC_ERR   10
+        EXC_ERR   11
+        EXC_ERR   12
+        ; 13 is gp_isr
+        EXC_ERR   14
+        EXC_NOERR 15
+        EXC_NOERR 16
+        EXC_ERR   17
+        EXC_NOERR 18
+        EXC_NOERR 19
+
+exc_table:
+        dd exc_0, exc_1, exc_2, exc_3, exc_4, exc_5, exc_6, exc_7
+        dd exc_8, exc_9, exc_10, exc_11, exc_12, gp_isr, exc_14, exc_15
+        dd exc_16, exc_17, exc_18, exc_19
+
+; Common exception handler (stack: [esp+0]=vec, [4]=err, [8]=eip, [12]=cs, [16]=eflags, [20]=uesp, [24]=uss)
+exc_common:
+        pushad
+        ; Now: [esp+0..28]=PUSHAD (EAX at +28), [32]=vec, [36]=err, [40]=eip, [44]=cs, [48]=eflags, [52]=uesp
+        mov     ax, 0x10
+        mov     ds, ax
+        mov     es, ax
+        cld
+        ; Only unwind if from Ring-3 (VM==0 && (CS & 3)==3)
+        test    dword [esp + 48], 0x00020000
+        jnz     .hang
+        mov     eax, [esp + 44]
+        and     eax, 3
+        cmp     eax, 3
+        jne     .hang
+        ; Derive struct_base = ESP & ~0x3FFF
+        mov     ebp, esp
+        and     ebp, 0xFFFFC000
+        mov     edi, [ebp + OFF_RUNPTR]
+        test    edi, edi
+        jz      .hang
+        mov     word [edi + 0x0C], 2            ; exit_type = CPU_FAULT
+        mov     eax, [esp + 32]
+        mov     word [edi + 0x0E], ax           ; fault_vec
+        mov     eax, [esp + 28]
+        mov     [edi + 0x10], eax               ; fault EAX
+        mov     eax, cr2
+        mov     [edi + 0x14], eax               ; CR2
+        mov     eax, [esp + 40]
+        mov     [edi + 0x18], eax               ; fault EIP
+        mov     eax, [esp + 36]
+        mov     [edi + 0x1C], eax               ; fault err
+        mov     eax, [esp + 52]
+        mov     [edi + 0x20], eax               ; fault ESP
+        jmp     return_to_v86
+.hang:  cli
+        hlt
+        jmp     .hang
+
+; =============================================================================
+;  GPISR - #GP handler (vector 13):
+;    - If from Ring-3 (VM==0): forward to exc_common as vector 13.
+;    - If from V86 (VM==1): reflect INT n, trap HLT (0xF4), skip CLTS (0F 06).
+; =============================================================================
+gp_isr:
+        test    dword [esp + 12], 0x00020000    ; EFLAGS.VM?
+        jnz     .from_v86
+        push    dword 13
+        jmp     exc_common
+.from_v86:
+        add     esp, 4                          ; discard error code
+        push    ds
+        push    eax
+        push    ebx
+        push    ecx
+        push    edi
+        mov     ax, 0x10
+        mov     ds, ax
+        ; After 5 pushes (20 bytes): [esp+20]=EIP, [24]=CS, [28]=EFLAGS, [32]=ESP, [36]=SS
+        mov     eax, [esp + 24]
+        shl     eax, 4
+        add     eax, [esp + 20]
+        ; INT n (0xCD nn)?
+        cmp     byte [eax], 0xCD
+        jne     .chk_hlt
+        movzx   ecx, byte [eax + 1]
+        add     dword [esp + 20], 2
+        mov     ecx, [ecx*4]
+        call    v86_reflect_ecx
+        jmp     .gpx
+.chk_hlt:
+        cmp     byte [eax], 0xF4                ; HLT?
+        jne     .chk_clts
+        inc     dword [esp + 20]
+        ; slot_ptr = IPC_V86 + 0x20 + (((ESP - 0x110000) >> 14) << 6)
+        mov     ebx, esp
+        sub     ebx, 0x00110000
+        shr     ebx, 14
+        shl     ebx, 6
+        lea     edi, [ebx + IPC_V86 + 0x20]
+        inc     dword [edi + 0x10]              ; slot.hlts++
+        sti
+        hlt
+        cli
+        ; Reflect vector 0x08 if V86 IF=1 and IVT[8] != 0
+        test    dword [esp + 28], 0x00000200
+        jz      .gpx
+        mov     ecx, [0x00000020]
+        test    ecx, ecx
+        jz      .gpx
+        call    v86_reflect_ecx
+        jmp     .gpx
+.chk_clts:
+        cmp     word [eax], 0x060F              ; CLTS (used by TPA.CMD)?
+        jne     .gphlt
+        add     dword [esp + 20], 2
+.gpx:   pop     edi
+        pop     ecx
+        pop     ebx
+        pop     eax
+        pop     ds
+        iretd
+.gphlt: hlt
+        jmp     .gphlt
+
+; Helper: reflect ECX (CS:IP) onto V86 stack.
+; Called with 4-byte return addr on top of the 5-push GP/TMR frame (+4 offset!).
+v86_reflect_ecx:
+        mov     eax, [esp + 40]                 ; SS
+        shl     eax, 4
+        mov     ebx, [esp + 36]                 ; ESP
+        sub     ebx, 6
+        and     ebx, 0x0000FFFF
+        mov     [esp + 36], ebx
+        add     ebx, eax
+        mov     eax, [esp + 24]                 ; old EIP
+        mov     [ebx + 0], ax
+        mov     eax, [esp + 28]                 ; old CS
+        mov     [ebx + 2], ax
+        mov     eax, [esp + 32]                 ; old EFLAGS
+        mov     [ebx + 4], ax
+        and     dword [esp + 32], ~0x00000200   ; clear IF
+        movzx   eax, cx
+        mov     [esp + 24], eax                 ; new EIP
+        shr     ecx, 16
+        mov     [esp + 28], ecx                 ; new CS
+        ret
+
+; =============================================================================
+;  TMRISR - Local APIC periodic timer ISR (vector 0x40)
+; =============================================================================
+tmr_isr:
+        push    ds
+        push    eax
+        push    ebx
+        push    ecx
+        push    edi
+        mov     ax, 0x10
+        mov     ds, ax
+        mov     ebx, esp
+        sub     ebx, 0x00110000
+        shr     ebx, 14
+        shl     ebx, 6
+        lea     edi, [ebx + IPC_V86 + 0x20]
+        inc     dword [edi + 0x0C]              ; slot.ticks++
+        mov     dword [LAPIC + 0xB0], 0         ; EOI
+        ; Reflect vector 0x08 only if interrupted from V86 (VM=1) AND IF=1
+        mov     eax, [esp + 28]
+        and     eax, 0x00020200
+        cmp     eax, 0x00020200
+        jne     .tmx
+        mov     ecx, [0x00000020]
+        test    ecx, ecx
+        jz      .tmx
+        call    v86_reflect_ecx
+.tmx:   pop     edi
+        pop     ecx
+        pop     ebx
+        pop     eax
+        pop     ds
+        iretd
+
+; =============================================================================
+;  INT30ISR - Vector 0x30 (DPL=3):
+;    - From Ring-3 (VM==0): CP/M-386 BDOS syscall -> save Ring-3 state,
+;      report func/info to V86 CPM386_RUN, resume V86 CPM386.CMD.
+;    - From V86 (VM==1): CPM386.CMD hypercall (AH=0xC3, AL=0..5, DS:SI=param).
+; =============================================================================
+int30_isr:
+        pushad
+        ; Stack:
+        ;   [+00] EDI  [+04] ESI  [+08] EBP  [+0C] ESP_orig
+        ;   [+10] EBX  [+14] EDX  [+18] ECX  [+1C] EAX
+        ;   [+20] EIP  [+24] CS   [+28] EFLAGS [+2C] ESP [+30] SS
+        ;   (if VM==1): [+34] ES  [+38] DS  [+3C] FS  [+40] GS
+        mov     ax, 0x10
+        mov     ds, ax
+        mov     es, ax
+        cld
+        mov     ebp, esp
+        and     ebp, 0xFFFFC000                 ; struct_base
+        test    dword [esp + 0x28], 0x00020000  ; EFLAGS.VM?
+        jnz     .from_v86
+
+        ; --- Ring-3 CP/M-386 BDOS syscall ---
+        ; Save 13 dwords (52 bytes) into R3_SAVE
+        mov     esi, esp
+        lea     edi, [ebp + OFF_R3SAVE]
+        mov     ecx, 13
+        rep     movsd
+        ; Fill V86 CPM386_RUN struct
+        mov     edi, [ebp + OFF_RUNPTR]
+        mov     word [edi + 0x0C], 1            ; exit_type = BDOS_SYSCALL
+        mov     word [edi + 0x0E], 0x30
+        mov     eax, [esp + 0x1C]               ; user EAX (func)
+        mov     [edi + 0x10], eax
+        mov     eax, [esp + 0x14]               ; user EDX (info)
+        mov     [edi + 0x14], eax
+        mov     eax, [esp + 0x20]               ; user EIP
+        mov     [edi + 0x18], eax
+        mov     dword [edi + 0x1C], 0
+        mov     eax, [esp + 0x2C]               ; user ESP
+        mov     [edi + 0x20], eax
+        jmp     return_to_v86
+
+.from_v86:
+        ; Verify magic AH == 0xC3
+        cmp     byte [esp + 0x1D], 0xC3
+        jne     .v86_ret
+        ; Compute linear pointer to V86 [DS:SI] in EBX
+        movzx   eax, word [esp + 0x38]          ; V86 DS
+        shl     eax, 4
+        movzx   ebx, word [esp + 0x04]          ; V86 SI
+        add     ebx, eax
+        mov     al, [esp + 0x1C]                ; subfunction
+
+        cmp     al, 0
+        je      .fn_probe
+        cmp     al, 1
+        je      .fn_zero
+        cmp     al, 2
+        je      .fn_copy_in
+        cmp     al, 3
+        je      .fn_copy_out
+        cmp     al, 4
+        je      .fn_start
+        cmp     al, 5
+        je      .fn_resume
+        mov     word [esp + 0x1C], 0xFFFF
+        jmp     .v86_ret
+
+.fn_probe:
+        mov     word [esp + 0x1C], 0x3386       ; AX = magic
+        mov     word [esp + 0x10], 0x0020       ; BX = 32 * 64 KB = 2048 KB
+        mov     word [esp + 0x18], 0x0000       ; CX = low16(TPA_LEN)
+        mov     word [esp + 0x14], 0x0020       ; DX = high16(TPA_LEN)
+        jmp     .v86_ret
+
+.fn_zero:
+        ; [EBX+0] = DWORD tpa_off, [EBX+4] = DWORD len
+        mov     edi, [ebx + 0]
+        mov     ecx, [ebx + 4]
+        cmp     edi, TPA_LEN
+        ja      .fn_err
+        mov     eax, TPA_LEN
+        sub     eax, edi
+        cmp     ecx, eax
+        ja      .fn_err
+        add     edi, TPA_LIN
+        xor     eax, eax
+        rep     stosb
+        mov     word [esp + 0x1C], 0
+        jmp     .v86_ret
+
+.fn_copy_in:
+        ; [EBX+0]=DWORD tpa_off, [EBX+4]=WORD v86_off, [EBX+6]=WORD v86_seg, [EBX+8]=WORD len
+        mov     edi, [ebx + 0]
+        movzx   ecx, word [ebx + 8]
+        cmp     edi, TPA_LEN
+        ja      .fn_err
+        mov     eax, TPA_LEN
+        sub     eax, edi
+        cmp     ecx, eax
+        ja      .fn_err
+        add     edi, TPA_LIN
+        movzx   esi, word [ebx + 6]
+        shl     esi, 4
+        movzx   eax, word [ebx + 4]
+        add     esi, eax
+        rep     movsb
+        mov     word [esp + 0x1C], 0
+        jmp     .v86_ret
+
+.fn_copy_out:
+        ; [EBX+0]=DWORD tpa_off, [EBX+4]=WORD v86_off, [EBX+6]=WORD v86_seg, [EBX+8]=WORD len
+        mov     esi, [ebx + 0]
+        movzx   ecx, word [ebx + 8]
+        cmp     esi, TPA_LEN
+        ja      .fn_err
+        mov     eax, TPA_LEN
+        sub     eax, esi
+        cmp     ecx, eax
+        ja      .fn_err
+        add     esi, TPA_LIN
+        movzx   edi, word [ebx + 6]
+        shl     edi, 4
+        movzx   eax, word [ebx + 4]
+        add     edi, eax
+        rep     movsb
+        mov     word [esp + 0x1C], 0
+        jmp     .v86_ret
+
+.fn_err:
+        mov     word [esp + 0x1C], 0xFFFF
+.v86_ret:
+        popad
+        iretd
+
+.fn_start:
+        ; Save V86 state & runptr, enter fresh Ring-3 at entry_eip / init_esp
+        mov     [ebp + OFF_RUNPTR], ebx
+        mov     word [esp + 0x1C], 0            ; V86 AX=0 upon return
+        mov     esi, esp
+        lea     edi, [ebp + OFF_V86SAVE]
+        mov     ecx, 17
+        rep     movsd
+        mov     eax, [ebx + 0]                  ; entry_eip
+        mov     edx, [ebx + 4]                  ; init_esp
+        lea     esp, [ebp + OFF_ESP0]
+        push    dword 0x23                      ; SS = UDATA|RPL3
+        push    edx                             ; ESP
+        push    dword 0x00000202                ; EFLAGS (IF=1, IOPL=0, VM=0)
+        push    dword 0x1B                      ; CS = UCODE|RPL3
+        push    eax                             ; EIP
+        mov     ax, 0x23
+        mov     ds, ax
+        mov     es, ax
+        mov     fs, ax
+        mov     gs, ax
+        xor     eax, eax
+        xor     ebx, ebx
+        xor     ecx, ecx
+        xor     edx, edx
+        xor     esi, esi
+        xor     edi, edi
+        xor     ebp, ebp
+        iretd
+
+.fn_resume:
+        ; Save V86 state & runptr, update Ring-3 EAX with bdos_ret, resume Ring-3
+        mov     [ebp + OFF_RUNPTR], ebx
+        mov     word [esp + 0x1C], 0
+        mov     esi, esp
+        lea     edi, [ebp + OFF_V86SAVE]
+        mov     ecx, 17
+        rep     movsd
+        mov     eax, [ebx + 8]                  ; bdos_ret
+        mov     [ebp + OFF_R3SAVE + 0x1C], eax  ; saved Ring-3 EAX
+        lea     esp, [ebp + OFF_ESP0 - 52]
+        lea     esi, [ebp + OFF_R3SAVE]
+        mov     edi, esp
+        mov     ecx, 13
+        rep     movsd
+        mov     ax, 0x23
+        mov     ds, ax
+        mov     es, ax
+        mov     fs, ax
+        mov     gs, ax
+        popad
+        iretd
+
+; Unwind Ring-0 stack and return to saved V86 context
+return_to_v86:
+        lea     esp, [ebp + OFF_ESP0 - 68]
+        lea     esi, [ebp + OFF_V86SAVE]
+        mov     edi, esp
+        mov     ecx, 17
+        rep     movsd
+        popad
+        iretd

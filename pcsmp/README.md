@@ -116,3 +116,28 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - `BL=5`: `FINDFIRST`/`FINDNEXT` (`DOFIND`, stateless via `dir_cl` in `M_REC+22..23`)
   - `BL=6`: `GETATTR`/`SETATTR` (`DOATTR`, raw FAT attributes + DOS time/date/size)
   - `BL=7`: cross-directory `RENAME` (`DOMVRN`)
+
+## CP/M-386 (`.386`) Ring-3 Execution (`MON32` + `CPM386.CMD`)
+
+Each PC SMP Application Processor (`Alt-F1..Alt-F11`) runs under `MON32`
+(`pcsmp/mon32.asm`), which maps a private 2 MB Ring-3 TPA per AP at linear
+`0x00400000..0x005FFFFF` (physical `0x01000000 + (k-1) * 0x00200000`),
+backed by DPL=3 code/data GDT selectors `0x1B`/`0x23` and an `INT 0x30`
+gate (`IRBM[0x30] = 1`, `IDT[0x30]` DPL=3).
+
+`CPM386.CMD` (`pcsmp/CPM386.A`) loads standard [CP/M-386](https://github.com/johnsonjh/cpm386)
+`.386` executables (`M386` v1 32-byte header), initializes the 256-byte
+basepage (`0x5C`/`0x6C` FCBs and `0x80` command tail), runs the program in
+hardware Ring 3 (`IOPL=0`, I/O ports blocked), and thunks `INT 0x30` BDOS
+calls (`C-0..C-40`, `C-105`, `C-108`, `C-163`, `C-221`, `C-228`) to
+TurboDOS 86 (`INT 0xE0`/`INT 0xDF`) across local FAT16, CP/M, and `tdfsd`
+network drives. CPU exceptions (`#DE`, `#UD`, `#GP`, `#PF`, etc.) are caught
+by `MON32`, reported by `CPM386.CMD`, and unwound cleanly back to the AP's
+TurboDOS prompt without affecting the BSP or other APs.
+
+```
+0A}CPM386 HELLO
+0A}CPM386 VER
+0A}CPM386 LS A:*.386
+0A}CPM386 HD HELLO.386
+```

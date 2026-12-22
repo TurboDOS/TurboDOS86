@@ -35,12 +35,13 @@ rm -rf "$WORK" && mkdir -p "$WORK"
 
 emu() { EMU2_CPM_LIST=- script -qec "$EMU $*" /dev/null < /dev/null | tr -d '\r'; }
 
-# Generated sources: SMPMAIN.A (from the QEMU SMPMAIN + blobs) and CONVC.A
+# Generated sources: SMPMAIN.A (from the QEMU SMPMAIN + blobs + mon32) and CONVC.A
 "$NASM" -f bin -o "$WORK/blobs.bin" -l "$WORK/blobs.lst" "$PC/blobs.asm"
+"$NASM" -f bin -o "$WORK/mon32.bin" -l "$WORK/mon32.lst" "$PC/mon32.asm"
 SMP_MAIN_SRC="$REPO/smp/SMPMAIN.A"
 [ -f "$SMP_MAIN_SRC" ] || SMP_MAIN_SRC="$LAB/smp/SMPMAIN.A"
 tr -d '\r' < "$SMP_MAIN_SRC" > "$WORK/SMPMAIN.qemu.A"
-python3 "$PC/mksmpmain.py" "$WORK/SMPMAIN.qemu.A" "$WORK/blobs.bin" "$WORK/blobs.lst" "$PC/SMPMAIN.A"
+python3 "$PC/mksmpmain.py" "$WORK/SMPMAIN.qemu.A" "$WORK/blobs.bin" "$WORK/blobs.lst" "$WORK/mon32.bin" "$PC/SMPMAIN.A"
 CONANS_SRC="$PC/CONANS.A"
 [ -f "$CONANS_SRC" ] || CONANS_SRC="$LAB/tdfsd/turbodos/CONANS.A"
 python3 "$PC/mkconvc.py" "$CONANS_SRC" "$PC/CONVC.A" > /dev/null
@@ -61,7 +62,7 @@ done
 cp "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$WORK"/
 
 cd "$WORK"
-for m in DSPCHRID IDLEPC CKTUND CKTVIO CKTANY NETREQ CKTSMPM DSKBIO FATMGR FILMGR TPCSUP CONVC NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP SMPMAIN SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR TPC3 TPC3FS TPC3SH; do
+for m in DSPCHRID IDLEPC CKTUND CKTVIO CKTANY NETREQ CKTSMPM DSKBIO FATMGR FILMGR TPCSUP CONVC NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP SMPMAIN SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR CPM386 TPC3 TPC3FS TPC3SH; do
     out=$(emu TASM.CMD $m.A)
     echo "$out" | grep -q "No errors" || { echo "TASM FAILED on $m.A"; echo "$out" | grep -B2 -A1 "\^" | head -n 40; echo "$out" | tail -n 5; exit 1; }
     o=$(ls | grep -i "^${m}\.o$" | head -n 1)
@@ -84,7 +85,7 @@ for s in SMPMAIN OSSLAVES OSMASTRS OSMASTFT; do
     [ -n "$sf" ] || { echo "TLINK FAILED on $s.SYS"; echo "$tout"; exit 1; }
     [ "$sf" = "$s.SYS" ] || mv "$sf" "$s.SYS"
 done
-for u in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR; do
+for u in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR CPM386; do
     echo "$u" > $u.GEN
     tout=$(emu TLINK.CMD $u.CMD)
     uc=$(ls | grep -i "^${u}\.cmd$" | head -n 1)

@@ -5,47 +5,37 @@ trampoline + 32-bit V86 monitor from the QEMU SMPMAIN with the IPC block
 moved to 0x70000 and an AP-count cap."""
 import re, subprocess, sys
 
-src_smpmain, blobs_bin, blobs_lst, out = sys.argv[1:5]
+src_smpmain, blobs_bin, blobs_lst, mon32_bin, out = sys.argv[1:6]
 old = open(src_smpmain).read()
 
-# --- trampoline + monitor from the QEMU SMPMAIN -----------------------------
-tail = old[old.index(";==============================================================================\n;  TRMP0"):]
-tail = tail.replace("\tEND\tSTART", "")
+# --- trampoline from the QEMU SMPMAIN (TRMP0..TRMP1 only) -------------------
+trmp = old[old.index(";==============================================================================\n;  TRMP0"):old.index(";==============================================================================\n;  MON32")]
 
 def rep(s, a, b, n=1):
     c = s.count(a)
     assert c == n, f"expected {n} x {a!r}, found {c}"
     return s.replace(a, b)
 
-tail = rep(tail, ";  TRMP0 - 16-bit AP real-mode trampoline, copied to linear 0x00008000",
+trmp = rep(trmp, ";  TRMP0 - 16-bit AP real-mode trampoline, copied to linear 0x00008000",
                  ";  TRMP0 - 16-bit AP real-mode trampoline, copied to linear 0x0006F000")
-tail = rep(tail, "\tMOV\tAX,=0x9F00\n", "\tMOV\tAX,=0x6F00\n")
-tail = rep(tail, "\tBYTE\t0x0F,0x01,0x16,0x20,0x00\t; LGDT [0x9F00:0x0020]", "\tBYTE\t0x0F,0x01,0x16,0x20,0x00\t; LGDT [0x6F00:0x0020]")
-tail = rep(tail, "\tWORD\t0xF028,0x0009\n", "\tWORD\t0xF028,0x0006\n")
-# IPC block 0x00080000 -> 0x00070000
-tail = rep(tail, "__LK:\tBYTE\t0x86,0x05,0x10,0x00,0x08,0x00", "__LK:\tBYTE\t0x86,0x05,0x10,0x00,0x07,0x00")
-tail = rep(tail, "\t; Acquire spinlock at 0x00080010", "\t; Acquire spinlock at 0x00070010")
-tail = rep(tail, "0x0F,0xB7,0x0D,0x1C,0x00,0x08,0x00\t; MOVZX ECX, WORD [0x0008001C]", "0x0F,0xB7,0x0D,0x1C,0x00,0x07,0x00\t; MOVZX ECX, WORD [0x0007001C]")
-tail = rep(tail, "0x66,0xC7,0x05,0x1C,0x00,0x08,0x00,0x00,0x00 ; WORD [0x0008001C] = 0", "0x66,0xC7,0x05,0x1C,0x00,0x07,0x00,0x00,0x00 ; WORD [0x0007001C] = 0")
-tail = rep(tail, "0x0F,0xB7,0x0D,0x06,0x00,0x08,0x00\t; MOVZX ECX, WORD [0x00080006]", "0x0F,0xB7,0x0D,0x06,0x00,0x07,0x00\t; MOVZX ECX, WORD [0x00070006]")
-tail = rep(tail, "0x66,0x89,0x0D,0x06,0x00,0x08,0x00\t; WORD [0x00080006] = CX", "0x66,0x89,0x0D,0x06,0x00,0x07,0x00\t; WORD [0x00070006] = CX")
-tail = rep(tail, "\tBYTE\t0xC6,0x05,0x10,0x00,0x08,0x00,0x00\t; release spinlock\n",
-    "\tBYTE\t0xC6,0x05,0x10,0x00,0x07,0x00,0x00\t; release spinlock\n"
-    "\t; More CPUs woke than SMPMAIN listed (ap_max at 0x00070008): park this one\n"
-    "\tBYTE\t0x3B,0x0D,0x08,0x00,0x07,0x00\t; CMP ECX, [0x00070008]\n"
-    "\tBYTE\t0x76,0x04\t\t\t; JBE +4\n"
-    "\tBYTE\t0xFA\t\t\t\t; CLI\n"
-    "\tBYTE\t0xF4\t\t\t\t; HLT\n"
-    "\tBYTE\t0xEB,0xFD\t\t\t; JMP $-1 (HLT)\n")
-tail = rep(tail, "\t; slot_ptr = 0x00080020 + k * 64", "\t; slot_ptr = 0x00070020 + k * 64")
-tail = rep(tail, "\tBYTE\t0x81,0xC7,0x20,0x00,0x08,0x00\n", "\tBYTE\t0x81,0xC7,0x20,0x00,0x07,0x00\n")
-tail = rep(tail, "\t; Alias 0xF0000..0xF7FFF -> shared IPC phys 0x00080000\n\tBYTE\t0x8D,0xBE,0xC0,0x13,0x00,0x00\n\tBYTE\t0xB8,0x07,0x00,0x08,0x00\n\tBYTE\t0xB9,0x08,0x00,0x00,0x00\n",
-                 "\t; Alias 0xF0000..0xFFFFF -> shared IPC phys 0x00070000 (64 KB)\n\tBYTE\t0x8D,0xBE,0xC0,0x13,0x00,0x00\n\tBYTE\t0xB8,0x07,0x00,0x07,0x00\n\tBYTE\t0xB9,0x10,0x00,0x00,0x00\n")
-# timer initial count calibrated by the BSP (IPC + 0x0C) instead of a constant
-tail = rep(tail, "\tBYTE\t0xC7,0x05,0x80,0x03,0xE0,0xFE,0x00,0x00,0x10,0x00\n",
-                 "\tBYTE\t0xA1,0x0C,0x00,0x0F,0x00\t\t; MOV EAX, [0x000F000C] (calibrated; paging on: IPC alias)\n\tBYTE\t0xA3,0x80,0x03,0xE0,0xFE\t\t; MOV [0xFEE00380], EAX\n")
-tail = rep(tail, "\t; Enable Local APIC (SVR = 0x1FF) + periodic timer (vec 0x40, div 16, ~50 Hz)",
-                 "\t; Enable Local APIC (SVR = 0x1FF) + periodic timer (vec 0x40, div 16, 50 Hz from\n\t; the count SMPMAIN calibrated against the BIOS tick)")
+trmp = rep(trmp, "\tMOV\tAX,=0x9F00\n", "\tMOV\tAX,=0x6F00\n")
+trmp = rep(trmp, "\tBYTE\t0x0F,0x01,0x16,0x20,0x00\t; LGDT [0x9F00:0x0020]", "\tBYTE\t0x0F,0x01,0x16,0x20,0x00\t; LGDT [0x6F00:0x0020]")
+trmp = rep(trmp, "\tWORD\t0xF028,0x0009\n", "\tWORD\t0xF028,0x0006\n")
+
+# --- MON32 from NASM binary (mon32.asm, org 0x00100000) ---------------------
+mbin = open(mon32_bin, "rb").read()
+mlines = [
+    ";==============================================================================",
+    ";  MON32 - 32-bit V86 + Ring-3 CP/M-386 Monitor (source: mon32.asm, NASM)",
+    ";  Copied to linear 0x00100000.",
+    ";==============================================================================",
+    "MON32::",
+]
+for j in range(0, len(mbin), 12):
+    chunk = mbin[j:min(j + 12, len(mbin))]
+    mlines.append("\tBYTE\t" + ",".join(f"0x{b:02X}" for b in chunk))
+mlines.append("MONEND::")
+tail = trmp + "\n".join(mlines) + "\n"
 
 # --- the NASM leaf routines as BYTE lines -----------------------------------
 blob = open(blobs_bin, "rb").read()
@@ -172,17 +162,7 @@ __M:
 	REP	MOVS	BYTE
 	POP	ES
 
-	; Patch runtime IDT handler offsets relative to MON32
-	MOV	AX,&GPISR
-	SUB	AX,&MON32
-	MOV	BX,&GPOFF
-	MOV	[BX],AX
-	MOV	AX,&TMRISR
-	SUB	AX,&MON32
-	MOV	BX,&TMROFF
-	MOV	[BX],AX
-
-	; Copy the 32-bit V86 monitor to physical 0x00100000
+	; Copy the 32-bit V86 + Ring-3 monitor to physical 0x00100000
 	MOV	SI,&MON32
 	MOV	CX,&MONEND
 	SUB	CX,SI

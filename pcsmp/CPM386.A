@@ -1,0 +1,1046 @@
+;==============================================================================
+;  CPM386.A - CP/M-386 (.386) 32-bit Ring-3 loader & BDOS thunk for TurboDOS 86
+;  Runs on any PC SMP Application Processor (Alt-F1..Alt-F11) via the MON32
+;  INT 0x30 Ring-3 execution gate.
+;
+;  Usage:  CPM386 <program>[.386] [arguments...]
+;
+;  100% TurboDOS TASM.CMD source (all non-local symbols <= 8 chars).
+;==============================================================================
+	MODULE	"CPM386"
+
+TPA_MAXH ==	0x0020			; 2 MB TPA (high word of 0x00200000)
+INITSP_L ==	0xFFF0			; initial Ring-3 ESP = 0x001FFFF0
+INITSP_H ==	0x001F
+M386_MAG ==	0x334D			; "M3"
+M386_MH  ==	0x3638			; "86"
+
+	LOC	Code#
+
+START::
+	; TurboDOS .CMD starts with CS=DS=ES=SS, SP=top of stack,
+	; 005Ch=FCB1, 006Ch=FCB2, 0080h=command tail.
+	CLD
+
+	; --- 1. Check that we are running on a PC SMP AP with MON32 gate ---
+	PUSH	ES
+	MOV	AX,=0xF000
+	MOV	ES,AX
+	XOR	BX,BX
+	ES CMP	WORD [BX],=0x4454	; "TD"
+	JNE	__NOAP
+	ES CMP	WORD 2[BX],=0x534F	; "OS"
+	JNE	__NOAP
+	ES CMP	WORD 4[BX],=0x0003	; version 3 (PC SMP)
+	JNE	__NOAP
+	XOR	AX,AX
+	MOV	ES,AX
+	MOV	BX,=0x04F0
+	ES CMP	WORD [BX],=0		; AP_SLOT != 0
+	JE	__NOAP
+	POP	ES
+
+	; Probe MON32 INT 0x30 Ring-3 gate (AH=0xC3, AL=0)
+	MOV	AX,=0xC300
+	INT	0x30
+	CMP	AX,=0x3386
+	JE	__APOK
+	MOV	DX,&S_NOGAT
+	JMP	DIE
+
+__NOAP:	POP	ES
+	MOV	DX,&S_NOAP
+	JMP	DIE
+
+__APOK:
+	; --- 2. Parse program name from FCB1 (005Ch) and remaining tail ---
+	MOV	SI,=0x005C
+	CMP	BYTE 1[SI],=0x20	; blank filename?
+	JNE	__HAVEF
+	MOV	DX,&S_USAGE
+	JMP	DIE
+
+__HAVEF:
+	; Copy FCB1 (16 bytes) into PRGFCB, zero rest (36 bytes total)
+	MOV	DI,&PRGFCB
+	MOV	CX,=18
+	XOR	AX,AX
+	REP STOS WORD
+	MOV	SI,=0x005C
+	MOV	DI,&PRGFCB
+	MOV	CX,=12
+	REP MOVS BYTE
+	; Default extension to "386" if blank
+	CMP	BYTE PRGFCB+9,=0x20
+	JNE	__EXTOK
+	MOV	BYTE PRGFCB+9,='3'
+	MOV	BYTE PRGFCB+10,='8'
+	MOV	BYTE PRGFCB+11,='6'
+__EXTOK:
+	; Extract remaining tail after first token in 0080h into PTAIL
+	CALL	MKTAIL
+
+	; --- 3. Open .386 file (fallback to A: if default drive & not found) ---
+	MOV	DX,&DMABUF
+	MOV	CL,=26
+	INT	0xE0
+	MOV	DX,&PRGFCB
+	MOV	CL,=15
+	INT	0xE0
+	CMP	AL,=0xFF
+	JNE	__OPENED
+	CMP	BYTE PRGFCB,=0
+	JNE	__NOFIL
+	MOV	BYTE PRGFCB,=1		; try A:
+	MOV	DX,&PRGFCB
+	MOV	CL,=15
+	INT	0xE0
+	CMP	AL,=0xFF
+	JNE	__OPENED
+__NOFIL:
+	MOV	DX,&S_NOFIL
+	JMP	DIE
+
+__OPENED:
+	; --- 4. Read first 128-byte record & validate 32-byte M386 header ---
+	MOV	DX,&PRGFCB
+	MOV	CL,=20
+	INT	0xE0
+	TEST	AL,AL
+	JZ	__HDRRD
+	MOV	DX,&S_RDERR
+	JMP	DIE
+
+__HDRRD:
+	CMP	WORD DMABUF+0,=M386_MAG
+	JNE	__BADHD
+	CMP	WORD DMABUF+2,=M386_MH
+	JNE	__BADHD
+	CMP	BYTE DMABUF+4,=1	; version 1
+	JNE	__BADHD
+	MOV	AL,DMABUF+5		; hdr_size
+	CMP	AL,=32
+	JB	__BADHD
+	CMP	AL,=128
+	JAE	__BADHD
+	XOR	AH,AH
+	MOV	HDRSZ,AX
+
+	; Save load_off, img_size, entry_off
+	MOV	AX,WORD DMABUF+8
+	MOV	LOFF_L,AX
+	MOV	AX,WORD DMABUF+10
+	MOV	LOFF_H,AX
+	MOV	AX,WORD DMABUF+12
+	MOV	ISIZ_L,AX
+	MOV	AX,WORD DMABUF+14
+	MOV	ISIZ_H,AX
+	MOV	AX,WORD DMABUF+16
+	MOV	ENTR_L,AX
+	MOV	AX,WORD DMABUF+18
+	MOV	ENTR_H,AX
+
+	; Basic bounds check: load_off + img_size < 0x001F0000 (1984 KB)
+	MOV	AX,LOFF_L
+	MOV	DX,LOFF_H
+	ADD	AX,ISIZ_L
+	ADC	DX,ISIZ_H
+	CMP	DX,=0x001F
+	JAE	__TOOBIG
+	; Check min_kb <= 2048
+	CMP	WORD DMABUF+22,=0
+	JNE	__TOOBIG
+	CMP	WORD DMABUF+20,=2048
+	JA	__TOOBIG
+	JMPS	__HDROK
+
+__BADHD:
+	MOV	DX,&S_BADHD
+	JMP	DIE
+__TOOBIG:
+	MOV	DX,&S_BIG
+	JMP	DIE
+
+__HDROK:
+	; --- 5. Zero first 1 MB of Ring-3 TPA (clean basepage + BSS) ---
+	MOV	WORD ZPARM+0,=0x0000
+	MOV	WORD ZPARM+2,=0x0000
+	MOV	WORD ZPARM+4,=0x0000
+	MOV	WORD ZPARM+6,=0x0010	; 1 MB (0x00100000)
+	MOV	SI,&ZPARM
+	MOV	AX,=0xC301		; MEM_ZERO
+	INT	0x30
+
+	; --- 6. Stream image into Ring-3 TPA at load_off ---
+	MOV	AX,LOFF_L
+	MOV	CURL_L,AX
+	MOV	AX,LOFF_H
+	MOV	CURL_H,AX
+	MOV	AX,ISIZ_L
+	MOV	REM_L,AX
+	MOV	AX,ISIZ_H
+	MOV	REM_H,AX
+
+	; First chunk: DMABUF + HDRSZ, len = min(128 - HDRSZ, REM)
+	MOV	CX,=128
+	SUB	CX,HDRSZ
+	CALL	CLMREM			; CX = min(CX, REM)
+	JZ	__LDDON
+	MOV	AX,&DMABUF
+	ADD	AX,HDRSZ
+	CALL	CPIN16			; copy CX bytes from DS:AX to TPA CURL
+	CALL	ADVCUR
+
+__LDLP:
+	MOV	AX,REM_L
+	OR	AX,REM_H
+	JZ	__LDDON
+	MOV	DX,&PRGFCB
+	MOV	CL,=20
+	INT	0xE0
+	TEST	AL,AL
+	JZ	__LDGOT
+	; EOF mid-image: remaining bytes already zeroed
+	JMPS	__LDDON
+__LDGOT:
+	MOV	CX,=128
+	CALL	CLMREM
+	MOV	AX,&DMABUF
+	CALL	CPIN16
+	CALL	ADVCUR
+	JMPS	__LDLP
+
+__LDDON:
+	MOV	DX,&PRGFCB
+	MOV	CL,=16			; close .386 file
+	INT	0xE0
+
+	; --- 7. Build 256-byte CP/M-386 basepage and copy to TPA 0x00000000 ---
+	CALL	MKBASE
+	MOV	WORD CPARM+0,=0x0000
+	MOV	WORD CPARM+2,=0x0000
+	MOV	WORD CPARM+4,&BPBUF
+	MOV	WORD CPARM+6,DS
+	MOV	WORD CPARM+8,=256
+	MOV	SI,&CPARM
+	MOV	AX,=0xC302		; COPY_IN
+	INT	0x30
+
+	; Default CP/M DMA = 0x00000080
+	MOV	WORD UDMA_L,=0x0080
+	MOV	WORD UDMA_H,=0x0000
+	MOV	WORD PRGCOD,=0
+
+	; --- 8. Launch Ring-3 program via MON32 EXEC_START ---
+	MOV	AX,ENTR_L
+	MOV	WORD RUNBLK+0,AX
+	MOV	AX,ENTR_H
+	MOV	WORD RUNBLK+2,AX
+	MOV	WORD RUNBLK+4,=INITSP_L
+	MOV	WORD RUNBLK+6,=INITSP_H
+	MOV	WORD RUNBLK+8,=0
+	MOV	WORD RUNBLK+10,=0
+
+	MOV	SI,&RUNBLK
+	MOV	AX,=0xC304		; EXEC_START
+	INT	0x30
+
+	; --- 9. Main syscall / fault dispatch loop ---
+__RUNLP:
+	MOV	AX,WORD RUNBLK+12	; exit_type
+	CMP	AX,=1			; BDOS_SYSCALL?
+	JE	__SYSC
+	CMP	AX,=2			; CPU_FAULT?
+	JE	__FAULT
+	; Unknown exit
+	MOV	DX,&S_UNKN
+	JMP	DIE
+
+__SYSC:
+	MOV	AX,WORD RUNBLK+16	; bdos_func (low 16)
+	TEST	AX,AX			; func 0 = P_TERM?
+	JZ	__EXIT
+	CALL	DOBDOS			; returns 16-bit result in AX
+	MOV	WORD RUNBLK+8,AX	; bdos_ret (zero-extended to 32-bit)
+	MOV	WORD RUNBLK+10,=0
+	MOV	SI,&RUNBLK
+	MOV	AX,=0xC305		; EXEC_RESUME
+	INT	0x30
+	JMPS	__RUNLP
+
+__EXIT:
+	MOV	CL,=0
+	INT	0xE0
+	RET
+
+__FAULT:
+	MOV	DX,&S_FLT1
+	CALL	PRSTR
+	MOV	AL,BYTE RUNBLK+14	; fault_vec
+	CALL	PRH8
+	MOV	DX,&S_FLT2
+	CALL	PRSTR
+	MOV	AX,WORD RUNBLK+26	; fault_eip hi
+	CALL	PRH16
+	MOV	AX,WORD RUNBLK+24	; fault_eip lo
+	CALL	PRH16
+	MOV	DX,&S_FLT3
+	CALL	PRSTR
+	MOV	AX,WORD RUNBLK+30	; fault_err hi
+	CALL	PRH16
+	MOV	AX,WORD RUNBLK+28	; fault_err lo
+	CALL	PRH16
+	MOV	DX,&S_FLT4
+	CALL	PRSTR
+	MOV	AX,WORD RUNBLK+22	; CR2 hi
+	CALL	PRH16
+	MOV	AX,WORD RUNBLK+20	; CR2 lo
+	CALL	PRH16
+	MOV	DX,&S_CRLF
+	CALL	PRSTR
+	JMPS	__EXIT
+
+DIE:
+	CALL	PRSTR
+	MOV	CL,=0
+	INT	0xE0
+	RET
+
+;------------------------------------------------------------------------------
+;  DOBDOS - Thunk CP/M-386 BDOS call (AX = func, RUNBLK+20 = 32-bit info)
+;  Returns UWORD result in AX.
+;------------------------------------------------------------------------------
+DOBDOS:
+	MOV	SI,&BDSTBL
+__DLUP:	MOV	BX,[SI]
+	CMP	BX,=0xFFFF
+	JE	__DNTF
+	CMP	AX,BX
+	JE	__DFND
+	ADD	SI,=4
+	JMPS	__DLUP
+__DFND:	MOV	BX,2[SI]
+	PUSH	BX
+	RET
+__DNTF:	MOV	AX,=0xFFFF
+	RET
+
+	LOC	Data#
+BDSTBL:
+	WORD	1,&__B_S0		; C_READ
+	WORD	2,&__B_S1		; C_WRITE
+	WORD	3,&__B_S0		; A_READ
+	WORD	4,&__B_S1		; A_WRITE
+	WORD	5,&__B_S1		; L_WRITE
+	WORD	6,&__B_S1		; C_RAWIO
+	WORD	9,&__B_09		; C_WRITESTR
+	WORD	10,&__B_10		; C_READSTR
+	WORD	11,&__B_S0		; C_STAT
+	WORD	12,&__B_12		; S_BDOSVER
+	WORD	13,&__B_S0		; DRV_ALLRESET
+	WORD	14,&__B_S1		; DRV_SET
+	WORD	15,&__B_15		; F_OPEN
+	WORD	16,&__B_FCB		; F_CLOSE
+	WORD	17,&__B_17		; F_SFIRST
+	WORD	18,&__B_18		; F_SNEXT
+	WORD	19,&__B_FCB		; F_DELETE
+	WORD	20,&__B_RD		; F_READ
+	WORD	21,&__B_WR		; F_WRITE
+	WORD	22,&__B_FCB		; F_MAKE
+	WORD	23,&__B_FCB		; F_RENAME
+	WORD	24,&__B_S0		; DRV_LOGINVEC
+	WORD	25,&__B_S0		; DRV_GET
+	WORD	26,&__B_26		; F_DMAOFF
+	WORD	28,&__B_S0		; DRV_SETRO
+	WORD	29,&__B_S0		; DRV_ROVEC
+	WORD	30,&__B_FCB		; F_ATTRIB
+	WORD	31,&__B_31		; DRV_DPB
+	WORD	32,&__B_S1		; F_USERNUM
+	WORD	33,&__B_RD		; F_READRAND
+	WORD	34,&__B_WR		; F_WRITERAND
+	WORD	35,&__B_FCB		; F_SIZE
+	WORD	36,&__B_FCB		; F_RANDREC
+	WORD	37,&__B_S2		; DRV_RESET
+	WORD	40,&__B_WR		; F_WRITEZF
+	WORD	105,&__B_105		; T_GET (binary hms)
+	WORD	108,&__B_108		; P_CODE
+	WORD	163,&__B_163		; S_OSVER (CP/M-386)
+	WORD	221,&__B_221		; BDOS_CON_CLEAR
+	WORD	228,&__B_228		; BDOS_MEM_LAYOUT
+	WORD	0xFFFF,0
+	LOC	Code#
+
+; Scalar 0-arg (CL = func)
+__B_S0:
+	MOV	CL,AL
+	XOR	DX,DX
+	INT	0xE0
+	RET
+
+; Scalar 8-bit arg (CL = func, DL = info & 0xFF)
+__B_S1:
+	MOV	CL,AL
+	MOV	DL,BYTE RUNBLK+20
+	XOR	DH,DH
+	INT	0xE0
+	RET
+
+; Scalar 16-bit arg (CL = func, DX = info & 0xFFFF)
+__B_S2:
+	MOV	CL,AL
+	MOV	DX,WORD RUNBLK+20
+	INT	0xE0
+	RET
+
+; Func 12: S_BDOSVER -> 0x2022 (CP/M-386 / CP/M-68K 2.2)
+__B_12:
+	MOV	AX,=0x2022
+	RET
+
+; Func 163 (0xA3): S_OSVER -> 0x2001 (CP/M-386 0.1)
+__B_163:
+	MOV	AX,=0x2001
+	RET
+
+; Func 26: F_DMAOFF -> save 32-bit user DMA pointer
+__B_26:
+	MOV	AX,WORD RUNBLK+20
+	MOV	UDMA_L,AX
+	MOV	AX,WORD RUNBLK+22
+	MOV	UDMA_H,AX
+	XOR	AX,AX
+	RET
+
+; Func 9: C_WRITESTR ('$' terminated string at TPA info)
+__B_09:
+	MOV	AX,WORD RUNBLK+20
+	MOV	CURL_L,AX
+	MOV	AX,WORD RUNBLK+22
+	MOV	CURL_H,AX
+__B9L:
+	MOV	AX,&DMABUF
+	MOV	CX,=128
+	CALL	CPOU16			; copy 128 bytes from TPA CURL -> DMABUF
+	TEST	AX,AX
+	JNZ	__B9D
+	MOV	SI,&DMABUF
+	MOV	CX,=128
+__B9C:
+	LODS	BYTE
+	CMP	AL,='$'
+	JE	__B9D
+	PUSH	CX
+	PUSH	SI
+	MOV	DL,AL
+	MOV	CL,=2
+	INT	0xE0
+	POP	SI
+	POP	CX
+	LOOP	__B9C
+	MOV	AX,CURL_L
+	ADD	AX,=128
+	MOV	CURL_L,AX
+	JNC	__B9L
+	INC	CURL_H
+	JMPS	__B9L
+__B9D:
+	XOR	AX,AX
+	RET
+
+; Func 10: C_READSTR (conbuf at TPA info: [0]=maxlen, [1]=retlen, [2..]=chars)
+__B_10:
+	MOV	AX,WORD RUNBLK+20
+	MOV	CURL_L,AX
+	MOV	AX,WORD RUNBLK+22
+	MOV	CURL_H,AX
+	MOV	AX,&DMABUF
+	MOV	CX,=2
+	CALL	CPOU16
+	TEST	AX,AX
+	JNZ	__B10E
+	MOV	AL,DMABUF
+	CMP	AL,=125
+	JBE	__B10K
+	MOV	AL,=125
+	MOV	DMABUF,AL
+__B10K:
+	MOV	DX,&DMABUF
+	MOV	CL,=10
+	INT	0xE0
+	MOV	CL,DMABUF+1
+	XOR	CH,CH
+	ADD	CX,=2
+	MOV	AX,&DMABUF
+	CALL	CPIN16
+	XOR	AX,AX
+	RET
+__B10E:
+	MOV	AX,=0xFFFF
+	RET
+
+; Func 15: F_OPEN (handle CP/M-386 LRBC request cur_rec==0xFF cleanly)
+__B_15:
+	CALL	GETFCB
+	TEST	AX,AX
+	JNZ	__B_ERR
+	CMP	BYTE FCBBUF+32,=0xFF
+	JNE	__B15C
+	MOV	BYTE FCBBUF+32,=0
+__B15C:
+	MOV	DX,&FCBBUF
+	MOV	CL,=15
+	INT	0xE0
+	PUSH	AX
+	CALL	PUTFCB
+	POP	AX
+	RET
+
+; Generic FCB-in / FCB-out call (16, 19, 22, 23, 30, 35, 36)
+__B_FCB:
+	PUSH	AX
+	CALL	GETFCB
+	TEST	AX,AX
+	JNZ	__B_FBE
+	POP	AX
+	MOV	CL,AL
+	MOV	DX,&FCBBUF
+	INT	0xE0
+	PUSH	AX
+	CALL	PUTFCB
+	POP	AX
+	RET
+__B_FBE:
+	POP	CX
+__B_ERR:
+	MOV	AX,=0xFFFF
+	RET
+
+; Func 17: F_SFIRST
+__B_17:
+	CALL	GETFCB
+	TEST	AX,AX
+	JNZ	__B_ERR
+	CALL	SETDMA
+	MOV	DX,&FCBBUF
+	MOV	CL,=17
+	INT	0xE0
+	CMP	AL,=0xFF
+	JE	__B17X
+	PUSH	AX
+	CALL	PUTDMA
+	POP	AX
+__B17X:
+	RET
+
+; Func 18: F_SNEXT
+__B_18:
+	CALL	SETDMA
+	MOV	DX,&FCBBUF
+	MOV	CL,=18
+	INT	0xE0
+	CMP	AL,=0xFF
+	JE	__B18X
+	PUSH	AX
+	CALL	PUTDMA
+	POP	AX
+__B18X:
+	RET
+
+; Func 20 / 33: F_READ / F_READRAND
+__B_RD:
+	PUSH	AX
+	CALL	GETFCB
+	TEST	AX,AX
+	JNZ	__B_FBE
+	CALL	SETDMA
+	POP	AX
+	MOV	CL,AL
+	MOV	DX,&FCBBUF
+	INT	0xE0
+	PUSH	AX
+	CALL	PUTFCB
+	POP	AX
+	TEST	AL,AL
+	JNZ	__B_RDX
+	PUSH	AX
+	CALL	PUTDMA
+	POP	AX
+__B_RDX:
+	RET
+
+; Func 21 / 34 / 40: F_WRITE / F_WRITERAND / F_WRITEZF
+__B_WR:
+	PUSH	AX
+	CALL	GETFCB
+	TEST	AX,AX
+	JNZ	__B_FBE
+	CALL	GETDMA
+	TEST	AX,AX
+	JNZ	__B_FBE
+	CALL	SETDMA
+	POP	AX
+	MOV	CL,AL
+	MOV	DX,&FCBBUF
+	INT	0xE0
+	PUSH	AX
+	CALL	PUTFCB
+	POP	AX
+	RET
+
+; Func 31: DRV_DPB (copy 16-byte DPB into caller TPA buffer)
+__B_31:
+	PUSH	ES
+	MOV	CL,=31
+	INT	0xE0			; ES:BX = DPB ptr
+	MOV	SI,BX
+	MOV	DI,&DMABUF
+	MOV	CX,=16
+__D31L:
+	ES MOV	AL,[SI]
+	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__D31L
+	POP	ES
+	MOV	AX,WORD RUNBLK+20
+	MOV	CURL_L,AX
+	MOV	AX,WORD RUNBLK+22
+	MOV	CURL_H,AX
+	MOV	AX,&DMABUF
+	MOV	CX,=16
+	CALL	CPIN16
+	XOR	AX,AX
+	RET
+
+; Func 105: T_GET (CP/M-386 binary {word days, byte hr, byte min, byte sec})
+__B_105:
+	MOV	CL,=10			; TurboDOS T-10 GETTOD
+	INT	0xDF			; AX=days, DH=hr(BCD), DL=min(BCD), BL=sec(BCD)
+	MOV	WORD DMABUF+0,AX
+	MOV	AL,DH
+	CALL	BCD2BN
+	MOV	BYTE DMABUF+2,AL
+	MOV	AL,DL
+	CALL	BCD2BN
+	MOV	BYTE DMABUF+3,AL
+	MOV	AL,BL
+	CALL	BCD2BN
+	MOV	BYTE DMABUF+4,AL
+	MOV	AX,WORD RUNBLK+20
+	MOV	CURL_L,AX
+	MOV	AX,WORD RUNBLK+22
+	MOV	CURL_H,AX
+	MOV	AX,&DMABUF
+	MOV	CX,=5
+	CALL	CPIN16
+	XOR	AX,AX
+	RET
+
+; Func 108: P_CODE (info == 0xFFFF -> get, else set)
+__B_108:
+	MOV	AX,WORD RUNBLK+20
+	CMP	AX,=0xFFFF
+	JE	__B108G
+	MOV	PRGCOD,AX
+	XOR	AX,AX
+	RET
+__B108G:
+	MOV	AX,PRGCOD
+	RET
+
+; Func 221: BDOS_CON_CLEAR (send ANSI clear screen)
+__B_221:
+	MOV	DX,&S_CLS
+	CALL	PRSTR
+	XOR	AX,AX
+	RET
+
+; Func 228: BDOS_MEM_LAYOUT (fill 36-byte struct cpm_memlayout)
+__B_228:
+	MOV	DI,&DMABUF
+	MOV	CX,=18
+	XOR	AX,AX
+	REP STOS WORD
+	; tpa_base (+20) = 0x00400000
+	MOV	WORD DMABUF+22,=0x0040
+	; tpa_top (+24) = 0x005F0000
+	MOV	WORD DMABUF+26,=0x005F
+	; stack_top (+28) = 0x00600000
+	MOV	WORD DMABUF+30,=0x0060
+	MOV	AX,WORD RUNBLK+20
+	MOV	CURL_L,AX
+	MOV	AX,WORD RUNBLK+22
+	MOV	CURL_H,AX
+	MOV	AX,&DMABUF
+	MOV	CX,=36
+	CALL	CPIN16
+	XOR	AX,AX
+	RET
+
+;------------------------------------------------------------------------------
+;  Helpers: FCB/DMA copy between V86 and Ring-3 TPA
+;------------------------------------------------------------------------------
+SETDMA:
+	MOV	DX,&DMABUF
+	MOV	CL,=26
+	INT	0xE0
+	RET
+
+GETFCB:
+	MOV	AX,WORD RUNBLK+20
+	MOV	CURL_L,AX
+	MOV	AX,WORD RUNBLK+22
+	MOV	CURL_H,AX
+	MOV	AX,&FCBBUF
+	MOV	CX,=36
+	JMP	CPOU16
+
+PUTFCB:
+	MOV	AX,WORD RUNBLK+20
+	MOV	CURL_L,AX
+	MOV	AX,WORD RUNBLK+22
+	MOV	CURL_H,AX
+	MOV	AX,&FCBBUF
+	MOV	CX,=36
+	JMP	CPIN16
+
+GETDMA:
+	MOV	AX,UDMA_L
+	MOV	CURL_L,AX
+	MOV	AX,UDMA_H
+	MOV	CURL_H,AX
+	MOV	AX,&DMABUF
+	MOV	CX,=128
+	JMP	CPOU16
+
+PUTDMA:
+	MOV	AX,UDMA_L
+	MOV	CURL_L,AX
+	MOV	AX,UDMA_H
+	MOV	CURL_H,AX
+	MOV	AX,&DMABUF
+	MOV	CX,=128
+	JMP	CPIN16
+
+; Copy CX bytes from DS:AX to TPA CURL_H:CURL_L
+CPIN16:
+	MOV	BX,CURL_L
+	MOV	WORD CPARM+0,BX
+	MOV	BX,CURL_H
+	MOV	WORD CPARM+2,BX
+	MOV	WORD CPARM+4,AX
+	MOV	WORD CPARM+6,DS
+	MOV	WORD CPARM+8,CX
+	MOV	SI,&CPARM
+	MOV	AX,=0xC302		; COPY_IN
+	INT	0x30
+	RET
+
+; Copy CX bytes from TPA CURL_H:CURL_L to DS:AX
+CPOU16:
+	MOV	BX,CURL_L
+	MOV	WORD CPARM+0,BX
+	MOV	BX,CURL_H
+	MOV	WORD CPARM+2,BX
+	MOV	WORD CPARM+4,AX
+	MOV	WORD CPARM+6,DS
+	MOV	WORD CPARM+8,CX
+	MOV	SI,&CPARM
+	MOV	AX,=0xC303		; COPY_OUT
+	INT	0x30
+	RET
+
+; Clamp CX = min(CX, REM_H:REM_L); sets ZF if CX == 0
+CLMREM:
+	CMP	REM_H,=0
+	JNE	__CLOK
+	CMP	CX,REM_L
+	JBE	__CLOK
+	MOV	CX,REM_L
+__CLOK:
+	TEST	CX,CX
+	RET
+
+; Advance CURL by CX, subtract CX from REM
+ADVCUR:
+	ADD	CURL_L,CX
+	ADC	CURL_H,=0
+	SUB	REM_L,CX
+	SBB	REM_H,=0
+	RET
+
+; Convert packed BCD in AL to binary in AL
+BCD2BN:
+	MOV	AH,AL
+	AND	AL,=0x0F
+	MOV	CL,=4
+	SHR	AH,CL
+	MOV	CH,AH
+	SHL	AH,=1			; *2
+	ADD	AL,AH
+	MOV	CL,=3
+	SHL	CH,CL			; *8
+	ADD	AL,CH
+	RET
+
+;------------------------------------------------------------------------------
+;  MKTAIL - Extract command tail after first token (program name) into PTAIL
+;------------------------------------------------------------------------------
+MKTAIL:
+	MOV	SI,=0x0080
+	LODS	BYTE			; AL = total tail len
+	XOR	CH,CH
+	MOV	CL,AL
+	; Skip leading spaces
+__MT1:	JCXZ	__MTEM
+	MOV	AL,[SI]
+	CMP	AL,=0x20
+	JNE	__MT2
+	INC	SI
+	DEC	CX
+	JMPS	__MT1
+	; Skip first token (program name)
+__MT2:	JCXZ	__MTEM
+	MOV	AL,[SI]
+	CMP	AL,=0x20
+	JE	__MT3
+	CMP	AL,=0x09
+	JE	__MT3
+	INC	SI
+	DEC	CX
+	JMPS	__MT2
+	; Skip spaces before program arguments
+__MT3:	JCXZ	__MTEM
+	MOV	AL,[SI]
+	CMP	AL,=0x20
+	JE	__MT3S
+	CMP	AL,=0x09
+	JNE	__MT4
+__MT3S:	INC	SI
+	DEC	CX
+	JMPS	__MT3
+__MT4:
+	CMP	CX,=125
+	JBE	__MT5
+	MOV	CX,=125
+__MT5:
+	MOV	PTAIL,CL
+	MOV	DI,&PTAIL+1
+	REP MOVS BYTE
+	MOV	BYTE [DI],=0
+	RET
+__MTEM:
+	MOV	BYTE PTAIL,=0
+	MOV	BYTE PTAIL+1,=0
+	RET
+
+;------------------------------------------------------------------------------
+;  MKBASE - Build 256-byte CP/M-386 basepage in BPBUF (0x5C, 0x6C, 0x80)
+;------------------------------------------------------------------------------
+MKBASE:
+	MOV	DI,&BPBUF
+	MOV	CX,=128
+	XOR	AX,AX
+	REP STOS WORD
+	; Copy PTAIL into BPBUF+0x80
+	MOV	CL,PTAIL
+	XOR	CH,CH
+	MOV	BPBUF+0x80,CL
+	JCXZ	__MBNO
+	MOV	SI,&PTAIL+1
+	MOV	DI,&BPBUF+0x81
+	REP MOVS BYTE
+	MOV	BYTE [DI],=0
+	; Parse arg1 into BPBUF+0x5C and arg2 into BPBUF+0x6C
+	MOV	SI,&PTAIL+1
+	MOV	DI,&BPBUF+0x5C
+	CALL	PRSFCB
+	MOV	DI,&BPBUF+0x6C
+	CALL	PRSFCB
+	RET
+__MBNO:
+	; Blank FCB1/FCB2 names
+	MOV	DI,&BPBUF+0x5D
+	MOV	CX,=11
+	MOV	AL,=0x20
+	REP STOS BYTE
+	MOV	DI,&BPBUF+0x6D
+	MOV	CX,=11
+	REP STOS BYTE
+	RET
+
+; Parse one CP/M filename token from [SI] into FCB at [DI] (12 bytes)
+PRSFCB:
+	; Init FCB drive=0, name/ext=spaces
+	PUSH	DI
+	MOV	BYTE [DI],=0
+	INC	DI
+	MOV	CX,=11
+	MOV	AL,=0x20
+	REP STOS BYTE
+	POP	DI
+	; Skip spaces
+__PF0:	MOV	AL,[SI]
+	TEST	AL,AL
+	JZ	__PFD
+	CMP	AL,=0x20
+	JE	__PF0S
+	CMP	AL,=0x09
+	JNE	__PF1
+__PF0S:	INC	SI
+	JMPS	__PF0
+__PF1:
+	; Check drive prefix "X:"
+	CMP	BYTE 1[SI],=':'
+	JNE	__PFN
+	MOV	AL,[SI]
+	CALL	UPCASE
+	SUB	AL,='A'
+	JB	__PFN
+	CMP	AL,=16
+	JAE	__PFN
+	INC	AL
+	MOV	[DI],AL
+	ADD	SI,=2
+__PFN:
+	INC	DI			; DI -> fname[0]
+	MOV	CX,=8
+__PFNL:	MOV	AL,[SI]
+	CALL	ISSEP
+	JC	__PFNX
+	CMP	AL,='.'
+	JE	__PFE
+	INC	SI
+	CMP	AL,='*'
+	JE	__PFNW
+	CALL	UPCASE
+	TEST	CX,CX
+	JZ	__PFNL
+	MOV	[DI],AL
+	INC	DI
+	DEC	CX
+	JMPS	__PFNL
+__PFNW:	MOV	AL,='?'
+	REP STOS BYTE
+	JMPS	__PFNL
+__PFE:	INC	SI			; skip '.'
+	ADD	DI,CX			; DI -> ftype[0]
+	MOV	CX,=3
+__PFEL:	MOV	AL,[SI]
+	CALL	ISSEP
+	JC	__PFD
+	INC	SI
+	CMP	AL,='*'
+	JE	__PFEW
+	CALL	UPCASE
+	TEST	CX,CX
+	JZ	__PFEL
+	MOV	[DI],AL
+	INC	DI
+	DEC	CX
+	JMPS	__PFEL
+__PFEW:	MOV	AL,='?'
+	REP STOS BYTE
+	JMPS	__PFEL
+__PFNX:
+__PFD:	RET
+
+UPCASE:
+	CMP	AL,='a'
+	JB	__UCX
+	CMP	AL,='z'
+	JA	__UCX
+	SUB	AL,=0x20
+__UCX:	RET
+
+ISSEP:
+	TEST	AL,AL
+	JZ	__ISY
+	CMP	AL,=0x20
+	JE	__ISY
+	CMP	AL,=0x09
+	JE	__ISY
+	CMP	AL,='/'
+	JE	__ISY
+	CLC
+	RET
+__ISY:	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  Console print helpers
+;------------------------------------------------------------------------------
+PRSTR:
+	MOV	CL,=9
+	INT	0xE0
+	RET
+
+PRH16:
+	PUSH	AX
+	MOV	AL,AH
+	CALL	PRH8
+	POP	AX
+PRH8:
+	PUSH	AX
+	PUSH	CX
+	MOV	CL,=4
+	SHR	AL,CL
+	POP	CX
+	CALL	__HN
+	POP	AX
+	AND	AL,=0x0F
+__HN:	ADD	AL,=0x30
+	CMP	AL,=0x3A
+	JB	__HO
+	ADD	AL,=7
+__HO:	PUSH	DX
+	MOV	DL,AL
+	MOV	CL,=2
+	INT	0xE0
+	POP	DX
+	RET
+
+;------------------------------------------------------------------------------
+;  Messages & Data
+;------------------------------------------------------------------------------
+	LOC	Data#
+S_USAGE: BYTE	"Usage: CPM386 <program>[.386] [args...]",0x0D,0x0A,"$"
+S_NOAP:  BYTE	"CPM386 requires a PC SMP AP (switch to Alt-F1..Alt-F11).",0x0D,0x0A,"$"
+S_NOGAT: BYTE	"MON32 Ring-3 gate not present.",0x0D,0x0A,"$"
+S_NOFIL: BYTE	"CPM386: file not found.",0x0D,0x0A,"$"
+S_RDERR: BYTE	"CPM386: read error.",0x0D,0x0A,"$"
+S_BADHD: BYTE	"CPM386: invalid .386 header (expected M386 v1).",0x0D,0x0A,"$"
+S_BIG:   BYTE	"CPM386: program exceeds 2 MB TPA.",0x0D,0x0A,"$"
+S_UNKN:  BYTE	"CPM386: unexpected MON32 exit.",0x0D,0x0A,"$"
+S_FLT1:  BYTE	0x0D,0x0A,"CP/M-386 exception $"
+S_FLT2:  BYTE	"h at EIP=$"
+S_FLT3:  BYTE	" Err=$"
+S_FLT4:  BYTE	" CR2=$"
+S_CRLF:  BYTE	0x0D,0x0A,"$"
+S_CLS:   BYTE	0x1B,"[2J",0x1B,"[H$"
+
+HDRSZ:	WORD	0
+LOFF_L:	WORD	0
+LOFF_H:	WORD	0
+ISIZ_L:	WORD	0
+ISIZ_H:	WORD	0
+ENTR_L:	WORD	0
+ENTR_H:	WORD	0
+CURL_L:	WORD	0
+CURL_H:	WORD	0
+REM_L:	WORD	0
+REM_H:	WORD	0
+UDMA_L:	WORD	0x0080
+UDMA_H:	WORD	0
+PRGCOD:	WORD	0
+
+ZPARM:	RES	8
+CPARM:	RES	10
+RUNBLK:	RES	48
+PRGFCB:	RES	36
+FCBBUF:	RES	36
+DMABUF:	RES	128
+PTAIL:	RES	128
+BPBUF:	RES	256
+
+	END	START
