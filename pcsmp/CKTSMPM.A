@@ -25,6 +25,10 @@
 ;       with MSGLEN 0. If a server was busy or in the middle of a
 ;       conversation in step 2, steps 2 and 3 are done once more.
 ;    4. RESTRT clears the rings, copies OSSLAVES again and starts the AP.
+;  An AP that takes nothing from its full ring for STLTIM ticks hangs. It has
+;  lost a message then, so it must not go on: it gets steps 1 to 3 without a
+;  request (HUNG), a line on the master's console, and stays stopped (APST = 4)
+;  until PCSRESET asks for step 4. Replies to it are dropped.
 ;  SEND never returns AL=-1 for a stopped AP: NETMGR makes a crash notice of
 ;  each -1, and one that is served late would close the files of the new
 ;  session.
@@ -60,24 +64,31 @@ RRIDX:	WORD	1			; round-robin AP index (1..ap_count)
 WAKFLG::BYTE	0			; an AP sent a wake-up since the last idle
 DRNTIM::WORD	55			; ticks (18.2 Hz) to wait for busy servers, 3 s
 STLTIM::WORD	27			; an AP that takes nothing from a full ring for
-					;  so many ticks (1.5 s) hangs: drop messages.
-					;  tdfsd gives up on a message after 3 s
+					;  so many ticks (1.5 s) hangs. tdfsd gives
+					;  up on a message after 3 s
 RSTMX:	WORD	1			; one restart at a time (reset_slot)
 	WORD	RSTMX+2
 	WORD	RSTMX+2
 ; per AP, index k (0 is not used)
 APST:	RES	MAXAP+1			; 0 runs, 1 stopped, servers finish,
-					;  2 reported to TurboDOS, 3 restarting
+					;  2 reported to TurboDOS, 3 restarting,
+					;  4 hung, waits for PCSRESET
+HUNG:	RES	MAXAP+1			; it took no messages, not yet reported
 SESS:	BYTE	0x20,0x20,0x20,0x20,0x20,0x20	; session, 0x20..0xC0
 	BYTE	0x20,0x20,0x20,0x20,0x20,0x20
 REQOUT:	RES	MAXAP+1			; requests of this session without reply
 PARTRQ:	RES	MAXAP+1			; more of the last request was to come
 AGAIN:	RES	MAXAP+1			; report the AP once more
 	ALIGN
-STLTAI:	RES	2*MAXAP+2		; tail of its full ring, 0xFFFF = not full
+STLTAI:	WORD	0xFFFF,0xFFFF,0xFFFF,0xFFFF	; tail of its full ring,
+	WORD	0xFFFF,0xFFFF,0xFFFF,0xFFFF	;  0xFFFF = not full
+	WORD	0xFFFF,0xFFFF,0xFFFF,0xFFFF
 STLSIN:	RES	2*MAXAP+2		; full with that tail since this tick
 MINTIM:	RES	2*MAXAP+2		; not reported before this tick
 MAXTIM:	RES	2*MAXAP+2		; reported at this tick, busy or not
+HNGMSG:	BYTE	13,10,"AP ",1," stopped: it took no messages. "
+	BYTE	"PCSRESET ",1," starts it again.",13,10,0
+	ALIGN
 COPOFF:	WORD	0			; RESTRT: offset in OSSLAVES
 	ALIGN
 FGDT:	WORD	0,0,0,0			; flat GDT for FLAT
@@ -376,7 +387,8 @@ __S2:	MOV	BX,DX
 	TEST	BYTE 0x0E[BX],=0x80	; MSGFCD bit 7: reply?
 	JNZ	__S3
 	MOV	BX,CX			; a request to an AP that is stopped
-	CMP	BYTE APST[BX],=0	;  waits until it runs again
+	MOV	AL,APST[BX]		;  waits until it runs again
+	OR	AL,HUNG[BX]
 	JZ	__S4
 	PUSH	DX
 	MOV	BX,&TXMX
@@ -406,7 +418,6 @@ __SW1:	BYTE	0x26,0x8B,0x07		; AX = head
 	JNZ	__SF
 	; Full. Wait without TXMX: every message to every other AP needs it.
 	CALL	STALL			; AX = ticks to wait
-	JC	__SDRP
 	PUSH	DX
 	PUSH	AX
 	MOV	BX,&TXMX
@@ -417,6 +428,9 @@ __SW1:	BYTE	0x26,0x8B,0x07		; AX = head
 	JMP	__SGO
 
 __SF:	CALL	SENT
+	CALL	KOFBX
+	SHL	DI,=1
+	MOV	WORD STLTAI[DI],=0xFFFF	; the next full ring starts a new time
 	PUSH	AX			; save next_head
 	MOV	AX,CX			; head
 	PUSH	DX
@@ -516,12 +530,14 @@ KOFBX:	MOV	DI,BX
 	RET
 
 ;------------------------------------------------------------------------------
-;  STALL - the RX ring BX is full. CF=1: the AP has taken nothing from it for
-;  STLTIM ticks, so it hangs: drop the message. Otherwise the server would keep
+;  STALL - the RX ring BX is full: AX = ticks to wait before the next try. If the
+;  AP has taken nothing from it for STLTIM ticks, it hangs: HUNG is set, and
+;  the next try drops the message (LIVE). Otherwise the server would keep
 ;  waiting, and for a file from another node the rest of it would fill the
-;  message buffers. CF=0: AX = ticks to wait. ES = IPCSEG. DI destroyed.
+;  message buffers. ES = IPCSEG. DI destroyed.
 ;------------------------------------------------------------------------------
 STALL:	CALL	KOFBX
+	PUSH	DI
 	SHL	DI,=1
 	BYTE	0x26,0x8B,0x47,0x02	; tail
 	CMP	AX,STLTAI[DI]
@@ -531,18 +547,14 @@ STALL:	CALL	KOFBX
 	MOV	STLSIN[DI],AX
 __1:	MOV	AX,TICCNT#
 	SUB	AX,STLSIN[DI]
+	POP	DI
 	CMP	AX,STLTIM
-	JAE	__D
-	OR	AX,AX
+	JB	__2
+	MOV	BYTE HUNG[DI],=1	; POLL sees it and wakes RECV
+__2:	OR	AX,AX
 	JZ	__X			; at first only let others run
 	MOV	AX,=1
-__X:	CLC
-	RET
-__D:	MOV	AX,TICCNT#		; keep it old when the counter wraps
-	SUB	AX,STLTIM
-	MOV	STLSIN[DI],AX
-	STC
-	RET
+__X:	RET
 
 ;------------------------------------------------------------------------------
 ;  SENT - message DX goes into RX ring BX, or is dropped. DI destroyed.
@@ -593,7 +605,8 @@ LIVE:	PUSH	BX
 	SUB	DI,=0x0400
 	BYTE	0xC1,0xEF,0x0C		; SHR DI, 12
 	INC	DI			; k
-	CMP	BYTE APST[DI],=0
+	MOV	AL,APST[DI]
+	OR	AL,HUNG[DI]
 	JNZ	__N
 	MOV	BX,DX
 	TEST	BYTE 0x0E[BX],=0x80
@@ -644,13 +657,18 @@ __L:	INC	BX
 	CMP	BX,=MAXAP
 	JA	__N
 	MOV	AL,APST[BX]
-	CMP	AL,=0
-	JNZ	__1
-	ES CMP	BYTE [DI],=1		; reset wanted?
+	CMP	AL,=1
+	JZ	__1
+	JB	__0
+	CMP	AL,=4
+	JNZ	__L
+	JMPS	__3
+__0:	CMP	BYTE HUNG[BX],=0
+	JNZ	__Y
+__3:	ES CMP	BYTE [DI],=1		; reset wanted?
 	JNZ	__L
 	JMPS	__Y
-__1:	CMP	AL,=1
-	JNZ	__L
+__1:
 	SHL	BX,=1
 	MOV	AX,TICCNT#
 	SUB	AX,MAXTIM[BX]
@@ -675,8 +693,8 @@ __N:	POP	DI
 ;  RSTGO - next step for AP BX (from RSTCHK). CF=1: report it to TurboDOS,
 ;  BX = k. Otherwise it has been stopped now. AX, CX, DI destroyed.
 ;------------------------------------------------------------------------------
-RSTGO:	CMP	BYTE APST[BX],=0
-	JNZ	__R
+RSTGO:	CMP	BYTE APST[BX],=1	; 0 or 4: stop it
+	JZ	__R
 	MOV	BYTE APST[BX],=1
 	MOV	BYTE AGAIN[BX],=1
 	ES OR	BYTE CUSE[BX],=2	; until RESTRT has cleared the rings
@@ -689,10 +707,14 @@ RSTGO:	CMP	BYTE APST[BX],=0
 	POP	DX
 	MOV	DI,BX
 	BYTE	0xC1,0xE7,0x06		; SHL DI, 6
+	MOV	AX,=3			; status table: hung
+	ES CMP	BYTE RSTREQ[DI],=1
+	JNZ	__H
 	ES MOV	BYTE RSTREQ[DI],=2
-	MOV	DI,BX
+	MOV	AX,=2			; status table: being reset
+__H:	MOV	DI,BX
 	BYTE	0xC1,0xE7,0x04		; SHL DI, 4
-	ES MOV	WORD 0x0330[DI],=2	; status table: being reset
+	ES MOV	0x0330[DI],AX
 	MOV	AX,=0
 	CALL	RSTTIM
 	CLC
@@ -718,7 +740,8 @@ RSTTIM:	PUSH	BX
 
 ;------------------------------------------------------------------------------
 ;  RECOVD - TurboDOS has finished the recovery of an AP: message BX with
-;  MSGLEN 0. Restart the AP, or report it once more.
+;  MSGLEN 0. Restart the AP, or report it once more. One that hung and that
+;  nobody has asked to reset stays stopped. ES destroyed.
 ;------------------------------------------------------------------------------
 RECOVD:	MOV	BL,5[BX]		; MSGDID low byte = k
 	XOR	BH,BH
@@ -727,13 +750,66 @@ RECOVD:	MOV	BL,5[BX]		; MSGDID low byte = k
 	CMP	BYTE APST[BX],=2
 	JNZ	__X
 	CMP	BYTE AGAIN[BX],=0
-	JZ	RESTRT
-	MOV	BYTE AGAIN[BX],=0
+	JNZ	__A
+	CMP	BYTE HUNG[BX],=0
+	JZ	__G
+	MOV	BYTE HUNG[BX],=0
+	CALL	SAYHNG
+__G:	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	DI,BX
+	BYTE	0xC1,0xE7,0x06		; SHL DI, 6
+	ES CMP	BYTE RSTREQ[DI],=0
+	JZ	__K
+	JMP	RESTRT
+__K:	MOV	BYTE APST[BX],=4
+	RET
+__A:	MOV	BYTE AGAIN[BX],=0
 	MOV	BYTE PARTRQ[BX],=0
 	MOV	AX,=5			; time for the aborted servers
 	CALL	RSTTIM
 	MOV	BYTE APST[BX],=1
 __X:	RET
+
+;------------------------------------------------------------------------------
+;  SAYHNG - HNGMSG for AP BX on the master's console. SI = process area. BX, SI
+;  kept.
+;------------------------------------------------------------------------------
+SAYHNG:	PUSH	BX
+	MOV	BX,&RSTMX		; one line at a time
+	CALL	WAIT#
+	POP	BX
+	MOV	DI,&HNGMSG
+__L:	MOV	CL,[DI]
+	INC	DI
+	CMP	CL,=1
+	JA	__C
+	JB	__X
+	MOV	CL,BL			; the number of the AP, 1..11
+	CMP	CL,=10
+	JB	__1
+	MOV	CL,='1'
+	CALL	__P
+	MOV	CL,BL
+	SUB	CL,=10
+__1:	ADD	CL,='0'
+__C:	CALL	__P
+	JMPS	__L
+__X:	PUSH	BX
+	MOV	BX,&RSTMX
+	CALL	SIGNAL#
+	POP	BX
+	RET
+__P:	PUSH	BX
+	PUSH	SI
+	PUSH	DI
+	MOV	CH,=0
+	MOV	DL,=2
+	CALL	CONDRA#
+	POP	DI
+	POP	SI
+	POP	BX
+	RET
 
 ;------------------------------------------------------------------------------
 ;  RESTRT - start AP BX again. Runs in the server process that sent the
@@ -823,6 +899,10 @@ __S:	MOV	SESS[BX],AL
 	MOV	BYTE REQOUT[BX],=0
 	MOV	BYTE PARTRQ[BX],=0
 	ES MOV	0x1C,BX
+	MOV	DI,BX
+	SHL	DI,=1
+	MOV	WORD STLTAI[DI],=0xFFFF
+	MOV	BYTE HUNG[BX],=0
 	MOV	BYTE APST[BX],=0
 	MOV	CX,=100			; wait up to 5 s for it to start
 __W:	PUSH	CX
