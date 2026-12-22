@@ -14,7 +14,7 @@ This manual describes the 32-bit flat protected-mode execution environment on Tu
 4. [Developing & Building `.386` Programs](#4-developing--building-386-programs)
 5. [System Call Calling Convention (`INT 0x30`)](#5-system-call-calling-convention-int-0x30)
 6. [Standard CP/M & Concurrent DOS 386 Functions (`0`–`228`)](#6-standard-cpm--concurrent-dos-386-functions-0228)
-7. [TurboDOS-386 Extended Functions (`230`–`244`)](#7-turbodos-386-extended-functions-230244)
+7. [TurboDOS-386 Extended Functions (`230`–`247`)](#7-turbodos-386-extended-functions-230247)
 8. [Worked Examples](#8-worked-examples)
 9. [Fault Handling, Testing & Diagnostics](#9-fault-handling-testing--diagnostics)
 
@@ -164,7 +164,7 @@ All 32-bit OS services are invoked via software interrupt **`INT 0x30`**:
 
 | Register | Direction | Meaning |
 |---|---|---|
-| `EAX` | Entry | Function number (`0`–`244`) |
+| `EAX` | Entry | Function number (`0`–`247`) |
 | `EDX` | Entry | Scalar parameter (8/16/32-bit value) or **flat 32-bit TPA pointer** to FCB / buffer / request structure |
 | `EAX` | Exit | Return value (zero-extended 16-bit result from BDOS/TurboDOS; `0x0000FFFF` on unsupported function or invalid pointer) |
 
@@ -299,7 +299,7 @@ Where a service matches a standard Digital Research CP/M-86, MP/M-86, CP/M 3, or
 
 ---
 
-## 7. TurboDOS-386 Extended Functions (`230`–`244`)
+## 7. TurboDOS-386 Extended Functions (`230`–`247`)
 
 All structures below are defined in [tools/tlink86/tdos386.h](../tools/tlink86/tdos386.h).
 
@@ -517,6 +517,43 @@ if ((int)tdos_bdos(TDOS_NET_CTL, (uint32_t)&net) == 0)
 ```
 
 `pcsmp/tests/netecho.c` is a complete example.
+
+### Functions 245–247 (`F5h`–`F7h`) — Console of Another AP (`TDOS_CON_CTL`, `TDOS_CON_READ`, `TDOS_CON_WRITE`)
+
+The program that has claimed the network interface (function `242`) can take the console of other APs away from the machine's screen or serial port: it reads what those APs print and types for them. This is meant for a Telnet server. `MON32` answers these calls itself, with the same rules for pointers as functions 242–244.
+
+| Function | Block | Does |
+|---|---|---|
+| `245` `TDOS_CON_CTL` | `tdos_con_t` | `op` 0 = status, 1 = claim, 2 = release the console of AP `ap`. Fills in `owner`, `ready`, `up` and `self` each time (not after `NET_EPARM`) |
+| `246` `TDOS_CON_READ` | `tdos_conio_t` | Moves what AP `ap` has printed to `buf`, at most `len` bytes. Returns how many, 0 = nothing |
+| `247` `TDOS_CON_WRITE` | `tdos_conio_t` | Gives AP `ap` up to `len` bytes from `buf` as typed. Returns how many it took, 0 = its buffer is full |
+
+| Result | Value | Meaning |
+|---|---:|---|
+| `NET_EBUSY` | -2 | Another AP's program has this console |
+| `NET_EOWNER` | -3 | This program has not claimed the console, or (claim) the network interface |
+| `NET_EPARM` | -4 | Bad pointer, length or `op`, AP not 1 to 11, or a claim of the program's own AP |
+| `CON_EDOWN` | -6 | Claim: that AP is not running |
+| `CON_EWAIT` | -7 | The machine's own console has not let go yet, or the AP is being reset: try again |
+
+- **Claim:** the console driver on the BSP lets go at its next poll, normally within a clock tick. Until then `ready` is 0 and `246` and `247` return `CON_EWAIT`. Status is open to every program.
+- **Lost or held output:** each direction has a buffer of 255 characters. When the program does not read, the AP waits in its next console output and nothing is lost.
+- **End:** consoles go back when the program releases them, releases the network interface, exits, faults or is aborted, and when its AP is reset. A reset of the claimed AP does not end the claim.
+- **The machine's console** shows `[This console is in use by Telnet]` and `[Telnet has released this console]`. Keys typed there in between are lost.
+
+```c
+static tdos_con_t con;
+static tdos_conio_t io;
+
+con.op = 1; con.ap = 2;                         /* claim AP 2; net is claimed already */
+int r = (int)tdos_bdos(TDOS_CON_CTL, (uint32_t)&con);
+while (r == 0 && !con.ready) {                  /* until the driver has let go */
+    con.op = 0;
+    r = (int)tdos_bdos(TDOS_CON_CTL, (uint32_t)&con);
+}
+```
+
+`pcsmp/tests/contake.c` is a complete example.
 
 ---
 

@@ -19,6 +19,7 @@
 	MODULE	"SMPRESET"
 
 IPCSEG	==	0x7000			; PC SMP: IPC at phys 0x70000
+CUSE	==	0xFE50			; + k: not 0 = keep off the console rings of AP k
 
 	LOC	Data#
 
@@ -103,6 +104,11 @@ __KOK:	; Read APIC ID from MON32 slot table: 0x8000:0020 + k*64
 	; 0. Send directed INIT FIRST so AP k halts cleanly before we touch its RAM!
 	; Use CLI so BSP IRQ0/VPOLL cannot race with ICR_HI/ICR_LO writes.
 	CLI
+	; A program on another AP may be using this console (MON32 functions
+	; 245-247): keep it off the rings until they are zeroed below. A call
+	; under way ends long before the 20 ms are over.
+	MOV	BX,APNUM
+	ES OR	BYTE CUSE[BX],=2
 	XOR	AX,AX
 	MOV	ES,AX
 	BYTE	0x66,0xBF,0x10,0x03,0xE0,0xFE	; ICR hi = APICID << 24
@@ -147,6 +153,8 @@ __KOK:	; Read APIC ID from MON32 slot table: 0x8000:0020 + k*64
 	MOV	CX,=512
 	XOR	AX,AX
 	REP	STOS	WORD
+	MOV	BX,APNUM
+	ES AND	BYTE CUSE[BX],=0xFD
 
 	; 4. Store reset_slot = k at 0x8000:001C
 	MOV	AX,APNUM

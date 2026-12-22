@@ -47,7 +47,15 @@
 #define NET_EOWNER  (-3)      /* not claimed by this program */
 #define NET_EPARM   (-4)      /* bad pointer, length or frame type */
 #define NET_EFULL   (-5)      /* the last frame is not sent yet: try again */
+#define CON_EDOWN   (-6)      /* that AP is not running */
+#define CON_EWAIT   (-7)      /* its console driver has not let go yet: try again */
 #define NET_MAXF    1514      /* longest frame, without its CRC */
+
+/* The console of another AP, for the program that has the network interface */
+#define TDOS_CON_CTL     245  /* EDX = tdos_con_t * -> 0 ok / NET_E*, CON_E* */
+#define TDOS_CON_READ    246  /* EDX = tdos_conio_t * -> bytes of its output, 0 none, NET_E*, CON_E* */
+#define TDOS_CON_WRITE   247  /* EDX = tdos_conio_t * -> bytes taken as its input, NET_E*, CON_E* */
+#define TDOS_CON_MAX     11   /* APs 1..11 */
 
 /* T-41 routing byte (tdos_usrfn_t.route_ch) */
 #define TDOS_ROUTE_LOCAL   0x00  /* local processor */
@@ -125,6 +133,23 @@ typedef struct {
     uint32_t wait;       /* +8:  receive: 1 = halt until a frame or an interrupt */
     uint32_t rsvd[5];    /* +12 */
 } tdos_netio_t;
+
+typedef struct {
+    uint32_t op;         /* +0:  in: 0 = status, 1 = claim, 2 = release */
+    uint32_t ap;         /* +4:  in: AP 1..11 whose console it is */
+    uint16_t owner;      /* +8:  out: AP whose program has it, 0 = the machine's own console */
+    uint16_t ready;      /* +10: out: 1 = it is ours and can be read and written */
+    uint16_t up;         /* +12: out: 1 = that AP is running */
+    uint16_t self;       /* +14: out: the AP of the caller */
+    uint16_t rsvd[8];    /* +16 */
+} tdos_con_t;
+
+typedef struct {
+    uint32_t ap;         /* +0:  AP 1..11, claimed before */
+    uint32_t buf;        /* +4:  Ring-3 pointer */
+    uint32_t len;        /* +8:  bytes to write, or size of the buffer; at most 255 pass at once */
+    uint32_t rsvd[5];    /* +12 */
+} tdos_conio_t;
 
 static inline uint32_t tdos_bdos(uint32_t func, uint32_t info) {
     uint32_t ret;

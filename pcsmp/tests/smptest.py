@@ -48,10 +48,10 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-NETTEST = bool({'frames', 'ping'} & set(TESTS))
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'frames', 'ping'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, frames, ping')
-if NETTEST and A.boot != 'fat': ap.error('frames and ping need --boot fat (virtio-net)')
+NETTEST = bool({'frames', 'share', 'ping'} & set(TESTS))
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'frames', 'share', 'ping'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, frames, share, ping')
+if NETTEST and A.boot != 'fat': ap.error('frames, share and ping need --boot fat (virtio-net)')
 APS = list(range(1, A.cpus))
 IDS = '0123456789AB'
 FAT = A.boot == 'fat'
@@ -182,9 +182,9 @@ def boot():
         if not port_free(socket.SOCK_DGRAM, p): raise SystemExit(f'UDP port {p} is in use')
     drives = {d: f'{RUN}/drives/{d}' for d in 'ABCDEFGHIJ'}
     for d in list(drives.values()) + [f'{RUN}/drives/spool']: os.makedirs(d)
-    for f in ('COPY', 'DIR', 'DELETE'): shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
+    for f in ('COPY', 'DIR', 'DELETE', 'TYPE'): shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
     for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
-    progs = [f'{A.programs}/STRES386.386'] + [f'{A.programs}/NETECHO.386'] * NETTEST
+    progs = [f'{A.programs}/STRES386.386'] + [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
     if 'ping' in TESTS: progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
     image = f'{RUN}/disk.img'
     shutil.copyfile(A.image, image)
@@ -413,6 +413,91 @@ def test_frames(cons):
     round_trips(card, FSIZES, 10, 'AP2 after all that')
     b.send(' '); b.until(PROMPT.search, 60, 'end of NETECHO'); is_free(a, 'AP2 has ended it')
 
+# ---- share: the console of one AP used by a program on another -----------------
+INUSE, FREED = '[This console is in use by Telnet]', '[Telnet has released this console]'
+
+def con_status(con, k):
+    m = re.search(r'CON ap=(\d+) result=(-?\d+) owner=(\d+) ready=(\d+) up=(\d+) self=(\d+)', con.cmd(f'{PROG}CONTAKE S {k}'))
+    return m and tuple(int(m[i]) for i in range(2, 7))
+
+def gets_back(con, what):
+    """After a release the console must say so and be its own again."""
+    try:
+        con.until(lambda s: FREED in s, 30, 'the line after a release')
+        con.send('\r'); con.until(PROMPT.search, 30, 'prompt after a release')
+        o = con.cmd(f'DIR {PROG}CONTAKE.386')
+    except Hang as e: return check(False, f'{con.name} has its console back: {what}', str(e))
+    return check('1 FILE' in o, f'{con.name} has its console back: {what}', o[-200:])
+
+def is_taken(con): return con.until(lambda s: INUSE in s, 30, 'the line that Telnet has the console')
+
+def test_share(cons):
+    a, b, c = cons[1], cons[2], cons[-1]
+    say('--- share: a program on AP1 uses the console of AP2')
+    s = con_status(a, 2); check(s == (0, 0, 0, 1, 1), 'the status of AP2: running, not claimed', str(s))
+    s = con_status(a, 12); check(s and s[0] == -4, 'there is no AP 12', str(s))
+    if A.cpus < 12:
+        s = con_status(a, 11); check(s == (0, 0, 0, 0, 1), 'AP 11 is not running', str(s))
+        o = a.cmd(f'{PROG}CONTAKE 11'); check('NO CONSOLE -6' in o, 'its console is refused', o[-100:])
+    o = a.cmd(f'{PROG}CONTAKE 1'); check('NO CONSOLE -4' in o, "the program's own console is refused", o[-100:])
+    b.flush(); o = a.cmd(f'{PROG}CONTAKE B 2')
+    check('ARGS bad=0' in o, 'bad pointers, lengths and AP numbers are refused', o[-300:]); gets_back(b, 'CONTAKE B has ended')
+
+    b.flush(); a.start(f'{PROG}CONTAKE 2', 'TAKEN 2'); is_taken(b)
+    s = con_status(c, 2) if c is not b else (0, 1, 0, 1, c.k)
+    check(s == (0, 1, 0, 1, c.k), 'another AP sees who has it', str(s))
+    if c is not b:
+        o = c.cmd(f'{PROG}CONTAKE 2'); check('NO INTERFACE -2' in o, 'and cannot have it', o[-100:])
+    b.send('NOTHERE\r')
+    a.send('\r'); a.until(PROMPT.search, 30, "AP2's prompt on AP1")
+    o = a.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o and 'NOTHERE' not in o, "AP1 types a command to AP2 and gets the answer", o[-200:])
+    m = re.search(r'RESULT id=\w PASS=(\d+) FAIL=(\d+)', a.cmd(f'{PROG}STRES386 2 FAT', 900))
+    check(m and m[2] == '0', 'STRES386 on AP2, shown on AP1', m[0] if m else 'no result')
+    text = ''.join(f'{i:06d} {"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop"[i % 30:]}\r\n' for i in range(3000))
+    open(f'{host(SRC)}/LINES.TXT', 'w', newline='').write(text)
+    want = text.replace('\r', '')
+    t = time.time(); o = a.cmd(f'TYPE {SRC}:LINES.TXT'); t = time.time() - t
+    check(want in o, f'TYPE of {len(text)} bytes on AP2 comes complete to AP1', f'{len(o)} bytes'); say(f'     {len(text) / t:.0f} bytes a second')
+    check(not b.read(1), 'nothing of that is shown on the console of AP2')
+    a.send('\x1d'); a.until(PROMPT.search, 30, "AP1's own prompt"); gets_back(b, 'AP1 released it')
+
+    say('--- share: AP2 prints 3000 lines; AP1 takes its console and gives it back all the time')
+    b.flush(); a.flush(); b.send(f'TYPE {SRC}:LINES.TXT\r')
+    parts, own, end = [], '', time.time() + 300
+    while time.time() < end and not PROMPT.search(own) and not (parts and PROMPT.search(parts[-1])):
+        a.send(f'{PROG}CONTAKE 2\r'); time.sleep(0.4 + os.urandom(1)[0] / 500); a.send('\x1d')
+        o = a.until(PROMPT.search, 60, 'CONTAKE 2'); m = re.search(r'TAKEN 2\n(.*)\nRELEASED\n', o, re.S)
+        if not m: check(False, 'CONTAKE 2 takes the console and gives it back', o[-300:]); break
+        parts.append(m[1])
+        while True:
+            x = b.read(0.3 + os.urandom(1)[0] / 500); own += x
+            if not x or len(parts) * (len(INUSE) + 2) > 0 and own.count(FREED) >= len(parts): break
+    own += b.until(lambda s: True, 5, 'rest')
+    # the pieces in the order they were printed: AP2's console, AP1's, AP2's ...
+    pieces, whole = re.split('\n' + re.escape(INUSE) + '\n|\n' + re.escape(FREED) + '\n', own), ''
+    seen = re.findall(re.escape(INUSE) + '|' + re.escape(FREED), own)
+    good = seen == [INUSE, FREED] * len(parts)
+    if check(good, f'both lines each time, {len(parts)} times', f'{len(seen)} lines'):
+        for n, p in enumerate(parts): whole += pieces[2 * n] + p
+        whole += pieces[-1]
+        n = next((i for i, (x, y) in enumerate(zip(whole[whole.find("000000 A"):], want)) if x != y), None)
+        check(want in whole and not any(pieces[1::2]), 'the pieces from both consoles are the whole file, nothing lost, twice or out of order',
+              f'first difference at {n}: {whole[whole.find("000000 A"):][(n or 0) - 60:(n or 0) + 60]!r}')
+
+    say('--- share: ways to end')
+    for how, text in (('X', 'the program ended without a release'), ('F', 'the program faulted')):
+        b.flush(); a.cmd(f'{PROG}CONTAKE {how} 2'); gets_back(b, text)
+    b.flush(); a.start(f'{PROG}CONTAKE H 2', 'WAITING'); is_taken(b)
+    a.send('\x13\x03'); a.until(PROMPT.search, 60, 'prompt after ^S ^C'); gets_back(b, 'the program was aborted with ^S ^C')
+    for n in range(3):
+        b.flush(); a.start(f'{PROG}CONTAKE 2', 'TAKEN 2'); is_taken(b)
+        cons[0].cmd('PCSRESET 1', 120); a.until(PROMPT.search, 120, 'prompt after the reset'); gets_back(b, "the program's AP was reset")
+    a.start(f'{PROG}CONTAKE 2', 'TAKEN 2'); a.flush()
+    cons[0].cmd('PCSRESET 2', 120)
+    o = a.until(PROMPT.search, 120, "AP2's prompt on AP1"); check('TurboDOS' in o, 'AP2 is reset meanwhile: its sign-on comes to AP1', o[-300:])
+    o = a.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, 'and it can still be used', o[-200:])
+    b.flush(); a.send('\x1d'); a.until(PROMPT.search, 30, "AP1's own prompt"); gets_back(b, 'after its reset')
+
 # ---- ping --------------------------------------------------------------------
 def pings(mac, ip, count, size, what, gap=0):
     times, bad = peer.ping(mac, ip, count, size, os.urandom, gap=gap)
@@ -487,7 +572,7 @@ def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'frames', 'ping'):
+        for t in ('stress', 'copy', 'frames', 'share', 'ping'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:
