@@ -184,7 +184,7 @@ for p in STDSLAVE STDMASTR; do
         tr -d '\r' < "$REPO/pkg/$p.PKG" | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/;s/,CMDINT,/,CMDINT38,/;s/$/\r/' > "$TMP_STAGE/build/$p.PKG"
     fi
 done
-for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$REPO/smp/DSPCHRID.A" "$REPO/smp/IDLEPC.A" "$REPO/smp/CKTVIO.A" "$REPO/NETREQ.A"; do
+for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$REPO/NETREQ.A"; do
     [ -f "$f" ] || continue
     b=$(basename "$f")
     # Only include 8.3 filenames
@@ -235,7 +235,7 @@ for f in "$REPO"/*.A; do
         cp "$f" "$TMP_STAGE/src/$board/$rest"
     fi
 done
-for f in "$REPO/smp"/*.A "$REPO/smp"/*.GEN "$REPO/smp"/*.PAR; do
+for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR; do
     [ -f "$f" ] || continue
     b=$(basename "$f")
     if echo "$b" | grep -qE '^[A-Za-z0-9_-]{1,8}\.[A-Za-z0-9]{1,3}$'; then

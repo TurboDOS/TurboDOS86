@@ -1,7 +1,8 @@
 ;
-;	CONPC.A - TurboDOS console driver for a PC 16550 UART (COM1),
-;	polled, 115200 baud 8N1.  The receive interrupt (IRQ CONIRQ) only
-;	wakes the CPU from the idle HLT, see WAKIRQ in NITPC.
+;	CONBSM.A - serial console of the PC SMP master (OSMASTRC, OSMASTFC):
+;	a PC 16550 UART (COM1), polled, 115200 baud 8N1. CONNIT also starts
+;	VSERSMP, which gives each AP a virtio-serial port. The receive
+;	interrupt (CONIRQ, 0-7) only wakes the CPU from the idle HLT.
 ;
 ;	CONDR_ CH=console number (ignored), DL=function:
 ;	  0 status: AL=-1 and CL=char if a character is waiting (not consumed)
@@ -10,7 +11,7 @@
 ;	  8/9 enter/leave error-message mode: CR LF
 ;	  10 conditional output: AL=-1 if CL was sent, AL=0 if the UART was busy
 ;
-	MODULE	"CONPC"
+	MODULE	"CONBSM"
 ;
 CONIO	==	0x3F8			; COM1 base
 RBR	==	0			; receive buffer
@@ -22,6 +23,8 @@ FCR	==	2			; FIFO control
 LCR	==	3			; line control
 MCR	==	4			; modem control
 LSR	==	5			; line status
+PIC1	==	0x20
+PIC1M	==	0x21
 ;
 	LOC	Data#
 ;
@@ -62,15 +65,51 @@ CONNIT::
 	MOV	AL,=0x0B		; DTR, RTS, OUT2 (IRQ enable on a PC)
 	OUT	DX,AL
 	MOV	LOOKF,=0
-	MOV	AL,CONIRQ
-	JMP	WAKIRQ#
+	CALL	WAKIRQ
+	JMP	VSERIN#			; the AP ports (virtio-serial)
+;
+; let IRQ CONIRQ end the idle HLT: vector it to WAKISR and unmask it
+;
+WAKIRQ:	MOV	CL,CONIRQ
+	CMP	CL,=8
+	JAE	__R
+	PUSHF
+	CLI
+	XOR	BH,BH
+	MOV	BL,CL
+	ADD	BL,=8			; vector 8 + IRQ
+	SHL	BX,=1
+	SHL	BX,=1
+	PUSH	ES
+	XOR	AX,AX
+	MOV	ES,AX
+	MOV	AX,&WAKISR
+	ES MOV	[BX],AX
+	MOV	AX,CS
+	ES MOV	2[BX],AX
+	POP	ES
+	MOV	AH,=1
+	SHL	AH,CL
+	NOT	AH
+	IN	AL,=PIC1M
+	AND	AL,AH
+	OUT	=PIC1M,AL
+	POPF
+__R:	RET
+;
+WAKISR:	PUSH	AX
+	MOV	AL,=0x20		; end of interrupt; PEEK reads the UART
+	OUT	=PIC1,AL
+	POP	AX
+	IRET
 ;
 CONDR_::
 	TEST	DL,DL
 	JZ	CSTAT
 	CMP	DL,=2
-	JZ	COUT
-	CMP	DL,=1
+	JNZ	__D2
+	JMP	COUT
+__D2:	CMP	DL,=1
 	JZ	CIN
 	CMP	DL,=10
 	JNZ	__1
@@ -83,10 +122,19 @@ __2:	JMP	CCRLF
 __3:	XOR	AL,AL
 	RET
 ;
-; status: AL=-1, CL=char if one is waiting
+; status: AL=-1, CL=char if one is waiting (yield to dispatcher if idle so
+; foreground polling on the BSP master cannot starve AP slaves!)
 ;
 CSTAT:	CALL	PEEK
-	MOV	CL,LOOKC
+	TEST	AL,AL
+	JNZ	__CSX
+	PUSH	CX
+	XOR	BX,BX
+	CALL	DELAY#
+	POP	CX
+	XOR	AL,AL
+	RET
+__CSX:	MOV	CL,LOOKC
 	RET
 ;
 ; PEEK: AL=-1 if a character is in LOOKC (reading the UART if needed)

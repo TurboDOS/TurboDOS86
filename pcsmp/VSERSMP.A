@@ -1,22 +1,33 @@
 ;==============================================================================
-;  VSERSMP.A - Above-1 MB unreal-mode legacy virtio-serial-pci multiport driver.
+;  VSERSMP.A - virtio-serial-pci multiport driver: one serial port per AP.
 ;
-;  Bridges QEMU virtio-serial-pci ports 1..7 (1AF4:1003, disable-modern=on)
-;  directly to each AP's CONSMP virtual console rings in shared IPC memory
-;  (0x8000:7400 + (k-1)*0x100).  Uses ZERO conventional RAM below 1 MB for
-;  virtqueues or buffers: all queues live at physical 0x00150000+ using the
-;  flat 4 GB unreal-mode ES descriptor established by SMPMAIN.A.
+;  Serial-console systems (OSMASTRC, OSMASTFC): bridges QEMU virtio-serial-pci
+;  ports 1..11 (1AF4:1003, disable-modern=on) to the CONSMP console rings
+;  in the shared IPC block (0x7000:C000 + (k-1)*0x400), so each AP console is
+;  a QEMU chardev, for example a telnet port. The PC-console systems use CONVC
+;  instead, which shows the same rings on the screen.
 ;
-;  Memory layout (above 1 MB, physical):
-;    0x00150000 + q*0x8000   queue q (0..17, 32 KB each, supports QSIZE<=1024)
+;  Uses no RAM below 1 MB for virtqueues or buffers. The queues follow the
+;  RAM slice of AP 11 (end 0xD00000), the buffers sit below the pristine
+;  OSSLAVES.SYS (0x1E8000). Newer QEMU gives legacy devices 1024-entry
+;  queues, so 26 queues need 832 KB and do not fit below 0x1E8000.
+;  Both are reached through a flat 4 GB ES (unreal mode). BIOS and UNDI
+;  calls that switch to protected mode reset that limit, so FLAT sets it again
+;  on every entry, with interrupts off until the work is done.
+;
+;  Memory layout (physical):
+;    0x00D00000 + q*0x8000   queue q (0..25, 32 KB each, QSIZE <= 1024)
 ;      q = 2: control RX (c_ivq)
 ;      q = 3: control TX (c_ovq)
-;      q = 2*(p+1):   port p (1..7) RX
-;      q = 2*(p+1)+1: port p (1..7) TX
+;      q = 2*(p+1):   port p (1..11) RX
+;      q = 2*(p+1)+1: port p (1..11) TX
 ;    0x001E0000 + i*16       control RX buffers (4 x 8 B)
 ;    0x001E0100              control TX buffer (8 B)
 ;    0x001E0200 + p*64       port p RX buffer (64 B)
-;    0x001E0600 + p*64       port p TX buffer (64 B)
+;    0x001E1000 + p*256      port p TX buffer (256 B)
+;
+;  VSERIN is called by CONNIT in CONBSM. Without the device, or with fewer
+;  ports than APs, the APs that have no port run without a console.
 ;
 ;  Assembles purely with TurboDOS TASM.CMD (all symbols <= 6 chars).
 ;==============================================================================
@@ -30,10 +41,12 @@ VQSEL	==	0x0E
 VQNOTE	==	0x10
 VSTAT	==	0x12
 
-IPCSEG	==	0x8000
-CONOFF	==	0x7400
-RINGMK	==	63
-MAXP	==	7
+VMAXP	==	0x18			; config: max_nr_ports (low word)
+
+IPCSEG	==	0x7000
+CONOFF	==	0xC000
+RINGMK	==	255
+MAXP	==	11
 
 ; Control events (virtio_console_control)
 E_DRDY	==	0			; DEVICE_READY (guest -> device)
@@ -44,28 +57,35 @@ E_POPN	==	6			; PORT_OPEN (both directions)
 	LOC	Data#
 
 VBASE:	WORD	0			; BAR0 I/O base (0 = absent)
-APCNT:	WORD	0			; online AP count (<= 7)
+APCNT:	WORD	0			; APs with a port (<= 11)
 POLND:	WORD	0,0,&VPOLL		; dispatcher poll node (1.43 format)
 
-; Per-queue metadata (index 0..17)
-QMSK:	RES	36			; 18 x WORD (QSIZE - 1)
-QAVO:	RES	36			; 18 x WORD (avail offset)
-QUSO:	RES	36			; 18 x WORD (used offset)
-QAVI:	RES	36			; 18 x WORD (next avail idx)
-QUSI:	RES	36			; 18 x WORD (last seen used idx)
-TXBSY:	RES	8			; per-port TX in-flight flag (0..7)
+; Per-queue metadata (index 0..25)
+QMSK:	RES	52			; 26 x WORD (QSIZE - 1)
+QAVO:	RES	52			; 26 x WORD (avail offset)
+QUSO:	RES	52			; 26 x WORD (used offset)
+QAVI:	RES	52			; 26 x WORD (next avail idx)
+QUSI:	RES	52			; 26 x WORD (last seen used idx)
+TXBSY:	RES	12			; per-port TX in-flight flag (0..11)
+VFLAG:	WORD	0			; FLAGS of the caller (interrupt state)
 VBUSY:	BYTE	0			; re-entrancy guard for VPOLL
-PTEMP:	BYTE	0			; scratch port index (1..7)
+PTEMP:	BYTE	0			; scratch port index (1..11)
 TXLEN:	WORD	0			; scratch TX byte count
 CTMP:	WORD	0,0,0,0			; 8-byte control msg scratch
-BTMP:	RES	64			; 64-byte data bounce scratch
+BTMP:	RES	256			; data bounce scratch (RX 64, TX 255)
+FGDTR:	WORD	15			; GDT for FLAT: null, flat data
+	WORD	0,0
+FGDT:	WORD	0,0,0,0
+	WORD	0xFFFF,0x0000,0x9200,0x00CF
 
 	LOC	Code#
 
 VSERIN::
 	PUSH	ES
+	PUSHF
+	POP	VFLAG
 	CLD
-	; Read AP count from IPC header (0x8000:0006)
+	; Read AP count from IPC header (0x7000:0006)
 	MOV	AX,=IPCSEG
 	MOV	ES,AX
 	BYTE	0x26,0x8B,0x06,0x06,0x00
@@ -124,9 +144,20 @@ __MP:	MOV	DX,VBASE
 	XOR	AX,AX
 	OUT	DX,AX
 
+	; The device has ports 0..max_nr_ports-1: serve no AP beyond them
+	MOV	DX,VBASE
+	ADD	DX,=VMAXP
+	IN	AX,DX
+	DEC	AX
+	JNZ	__MP1
+	JMP	__BAD
+__MP1:	CMP	AX,APCNT
+	JAE	__MP2
+	MOV	APCNT,AX
+__MP2:
+
 	; Flat unreal-mode ES (seg=0, shadow limit=4 GB)
-	XOR	AX,AX
-	MOV	ES,AX
+	CALL	FLAT
 
 	; Setup control RX (q=2) and control TX (q=3)
 	MOV	BX,=2
@@ -154,19 +185,21 @@ __QS:	CMP	CX,APCNT
 	JMPS	__QS
 
 __QBD:	POP	CX
-__BAD:	MOV	AL,=0x80
+__BAD:	PUSH	VFLAG
+	POPF
+	MOV	AL,=0x80
 	CALL	VSTATW
 	MOV	VBASE,=0
 	JMP	__NO
 
-__QOK:	; Post 4 control RX buffers (desc 0..3 -> 0x00198000 + i*16)
+__QOK:	; Post 4 control RX buffers (desc 0..3 -> 0x001E0000 + i*16)
 	XOR	CX,CX
 __CRB:	PUSH	CX
-	; buf phys = 0x00198000 + CX*16
+	; buf phys = 0x001E0000 + CX*16
 	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
 	MOV	AX,CX
 	BYTE	0x66,0xC1,0xE0,0x04		; SHL EAX, 4
-	BYTE	0x66,0x05,0x00,0x00,0x1E,0x00	; ADD EAX, 0x00198000
+	BYTE	0x66,0x05,0x00,0x00,0x1E,0x00	; ADD EAX, 0x001E0000
 	MOV	BX,=2
 	MOV	DX,=8				; len = 8
 	MOV	SI,=2				; flags = WRITE
@@ -178,7 +211,7 @@ __CRB:	PUSH	CX
 	CMP	CX,=4
 	JB	__CRB
 
-	; Post 1 RX buffer per port p = 1..APCNT (desc 0 -> 0x00198200 + p*64)
+	; Post 1 RX buffer per port p = 1..APCNT (desc 0 -> 0x001E0200 + p*64)
 	MOV	CX,=1
 __PRB:	CMP	CX,APCNT
 	JA	__PROK
@@ -228,7 +261,8 @@ __OPN:	CMP	CX,APCNT
 	CALL	SNDCTL
 	INC	CX
 	JMPS	__OPN
-__OPND:
+__OPND:	PUSH	VFLAG
+	POPF
 	; Register poll node with dispatcher
 	MOV	DX,&POLND
 	CALL	LNKPOL#
@@ -240,18 +274,44 @@ VSTATW:	MOV	DX,VBASE
 	OUT	DX,AL
 	RET
 
+;------------------------------------------------------------------------------
+;  FLAT - interrupts off, ES = 0 with a 4 GB limit (as UNREAL in SMPMAIN)
+;------------------------------------------------------------------------------
+FLAT:	CLI
+	PUSH	BX
+	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
+	MOV	AX,DS
+	BYTE	0x66,0xC1,0xE0,0x04		; SHL EAX, 4
+	BYTE	0x66,0x31,0xDB			; XOR EBX, EBX
+	MOV	BX,&FGDT
+	BYTE	0x66,0x01,0xD8			; ADD EAX, EBX
+	MOV	BX,&FGDTR
+	BYTE	0x66,0x89,0x47,0x02		; MOV [BX+2], EAX
+	BYTE	0x0F,0x01,0x17			; LGDT [BX]
+	BYTE	0x0F,0x20,0xC0			; MOV EAX, CR0
+	OR	AL,=0x01
+	BYTE	0x0F,0x22,0xC0			; MOV CR0, EAX
+	MOV	BX,=0x08
+	MOV	ES,BX
+	AND	AL,=0xFE
+	BYTE	0x0F,0x22,0xC0
+	XOR	BX,BX
+	MOV	ES,BX				; base 0, limit stays 4 GB
+	POP	BX
+	RET
+
 VNOTE:	MOV	DX,VBASE
 	ADD	DX,=VQNOTE
 	OUT	DX,AX
 	RET
 
 ;------------------------------------------------------------------------------
-;  QBASE - compute EAX = 0x00150000 + BX * 0x8000
+;  QBASE - compute EAX = 0x00D00000 + BX * 0x8000
 ;------------------------------------------------------------------------------
 QBASE:	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
 	MOV	AX,BX
 	BYTE	0x66,0xC1,0xE0,0x0F		; SHL EAX, 15 (* 0x8000)
-	BYTE	0x66,0x05,0x00,0x00,0x15,0x00	; ADD EAX, 0x00150000
+	BYTE	0x66,0x05,0x00,0x00,0xD0,0x00	; ADD EAX, 0x00D00000
 	RET
 
 ;------------------------------------------------------------------------------
@@ -265,7 +325,7 @@ QSET:	PUSH	AX
 	PUSH	DI
 	PUSH	BX
 
-	; Zero 16 KB at QBASE(BX) using 32-bit STOSD
+	; Zero 32 KB at QBASE(BX) using 32-bit STOSD
 	CALL	QBASE
 	BYTE	0x66,0x89,0xC7			; MOV EDI, EAX
 	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
@@ -308,12 +368,12 @@ __QZ:	BYTE	0x67,0x26,0x66,0x89,0x07	; MOV ES:[EDI], EAX
 	MOV	WORD QAVI[SI],=0
 	MOV	WORD QUSI[SI],=0
 
-	; Program PFN = 0x0150 + BX * 8
+	; Program PFN = 0x0D00 + BX * 8
 	MOV	AX,BX
 	SHL	AX,=1
 	SHL	AX,=1
 	SHL	AX,=1
-	ADD	AX,=0x0150
+	ADD	AX,=0x0D00
 	MOV	DX,VBASE
 	ADD	DX,=VQPFN
 	OUT	DX,AX
@@ -491,7 +551,7 @@ __SWC:	MOV	BX,=3
 	RET
 
 ;------------------------------------------------------------------------------
-;  POPRX - post 64-byte RX buffer for port PTEMP (1..7)
+;  POPRX - post 64-byte RX buffer for port PTEMP (1..11)
 ;------------------------------------------------------------------------------
 POPRX:	PUSH	AX
 	PUSH	BX
@@ -501,7 +561,7 @@ POPRX:	PUSH	AX
 	BYTE	0x66,0x31,0xC0
 	MOV	AL,PTEMP
 	BYTE	0x66,0xC1,0xE0,0x06		; p * 64
-	BYTE	0x66,0x05,0x00,0x02,0x1E,0x00	; 0x00198200 + p*64
+	BYTE	0x66,0x05,0x00,0x02,0x1E,0x00	; 0x001E0200 + p*64
 	XOR	BH,BH
 	MOV	BL,PTEMP
 	INC	BX
@@ -533,14 +593,14 @@ __VP1:	MOV	BYTE VBUSY,=1
 	PUSH	ES
 	PUSH	SI
 	PUSH	DI
-	XOR	AX,AX
-	MOV	ES,AX				; flat unreal-mode ES=0
+	PUSHF
+	CALL	FLAT				; flat ES=0, interrupts off
 
 	; 1. Drain control RX (q=2)
 __CTL:	MOV	BX,=2
 	CALL	POPUS
 	JC	__PRX
-	; Read 8-byte control msg from 0x00198000 + CX*16 into CTMP
+	; Read 8-byte control msg from 0x001E0000 + CX*16 into CTMP
 	BYTE	0x66,0x31,0xC0
 	MOV	AX,CX
 	BYTE	0x66,0xC1,0xE0,0x04
@@ -608,7 +668,7 @@ __CHK_R:; 2b. Check RX completion on q = 2*(p+1)
 	JNC	__RXHIT
 	JMP	__CHK_T
 __RXHIT:
-	; Copy DX bytes from 0x00198200 + p*64 into BTMP
+	; Copy DX bytes from 0x001E0200 + p*64 into BTMP
 	CMP	DX,=64
 	JBE	__RLOK
 	MOV	DX,=64
@@ -628,13 +688,13 @@ __RC1:	BYTE	0x67,0x26,0x8A,0x06		; AL = ES:[ESI]
 	INC	DI
 	LOOP	__RC1
 
-	; Push BTMP[0..TXLEN-1] into AP p's CONSMP IN ring (0x8000:0x7400+(p-1)*0x100)
+	; Push BTMP[0..TXLEN-1] into AP p CONSMP IN ring (0x7000:0xC000+(p-1)*0x400)
 	MOV	AX,=IPCSEG
 	MOV	ES,AX
 	XOR	AX,AX
 	MOV	AL,PTEMP
 	DEC	AX
-	BYTE	0xC1,0xE0,0x08
+	BYTE	0xC1,0xE0,0x0A			; SHL AX, 10 (* 0x400)
 	ADD	AX,=CONOFF
 	MOV	BX,AX				; BX = IN ring base
 	MOV	SI,&BTMP
@@ -664,7 +724,7 @@ __RRE:	CALL	POPRX
 	SHL	AX,=1
 	CALL	VNOTE
 
-__CHK_T:; 2c. Drain AP p's CONSMP OUT ring -> virtio-serial TX if not busy
+__CHK_T:; 2c. Drain AP p CONSMP OUT ring -> virtio-serial TX if not busy
 	XOR	BH,BH
 	MOV	BL,PTEMP
 	CMP	BYTE TXBSY[BX],=0
@@ -675,8 +735,8 @@ __TGO:	MOV	AX,=IPCSEG
 	XOR	AX,AX
 	MOV	AL,PTEMP
 	DEC	AX
-	BYTE	0xC1,0xE0,0x08
-	ADD	AX,=CONOFF+0x80
+	BYTE	0xC1,0xE0,0x0A			; SHL AX, 10 (* 0x400)
+	ADD	AX,=CONOFF+0x200
 	MOV	BX,AX				; BX = OUT ring base
 	MOV	DI,&BTMP
 	XOR	CX,CX
@@ -695,7 +755,7 @@ __TP1:	CMP	AX,DX
 	INC	DX
 	AND	DX,=RINGMK
 	INC	CX
-	CMP	CX,=64
+	CMP	CX,=256
 	JB	__TP1
 __TP2:	TEST	CX,CX
 	JZ	__TP3
@@ -704,12 +764,12 @@ __TP3:	XOR	AX,AX
 	MOV	ES,AX				; restore flat ES=0
 	TEST	CX,CX
 	JZ	__PNXT
-	; Copy BTMP[0..CX-1] -> 0x00198600 + p*64
+	; Copy BTMP[0..CX-1] -> 0x001E1000 + p*256
 	MOV	TXLEN,CX
 	BYTE	0x66,0x31,0xC0
 	MOV	AL,PTEMP
-	BYTE	0x66,0xC1,0xE0,0x06
-	BYTE	0x66,0x05,0x00,0x06,0x1E,0x00
+	BYTE	0x66,0xC1,0xE0,0x08		; p * 256
+	BYTE	0x66,0x05,0x00,0x10,0x1E,0x00
 	BYTE	0x66,0x89,0xC7			; EDI = TX buf
 	BYTE	0x66,0x57			; save EDI
 	MOV	SI,&BTMP
@@ -736,7 +796,8 @@ __TC1:	MOV	AL,[SI]
 __PNXT:	INC	BYTE PTEMP
 	JMP	__PLP
 
-__VPX:	POP	DI
+__VPX:	POPF
+	POP	DI
 	POP	SI
 	POP	ES
 	MOV	BYTE VBUSY,=0

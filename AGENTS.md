@@ -22,6 +22,7 @@ NETSVC.A and NETMGR.A, and tdfsd's printing follows DSPOOL.A.
 | `build/build-modules.sh OUTDIR "MODS"` | the same for any list of modules |
 | `build/build-packages.sh` | package all six STDxxxx and compare (needs the two above first) |
 | `build/tools/` | `tobj.py` (.O parser), `compare.py`, `serialize.py` (stamp origin/unit), `fix_sources.py`, `joinlabels.py`, `addloc.py` |
+| `pcsmp/` | multi-CPU TurboDOS for PCs and QEMU (it replaced the older `smp/` directory). The console is chosen by `.GEN`/`.PAR` set: PC screen or serial. See `pcsmp/README.md` |
 | `build/REPORT.md` | results, the defect list, and the `.O` format |
 
 ## Build and verify
