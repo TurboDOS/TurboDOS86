@@ -33,7 +33,7 @@ fn call(func: u8, info: u32) u32 {
         tdos.F_MAKE => m.len = 0,
         tdos.F_DELETE => m.deletes += 1,
         tdos.F_SIZE => {
-            fcb.setRandomRecord((m.len + 127) / 128);
+            fcb.setRandomRecord(((m.len + 127) / 128) & 0xFFFF); // as FATMGR
             return m.size_rc;
         },
         tdos.TDOS_GET_LEN => fcb.setByteLen(if (m.exact) m.len else m.garbage),
@@ -98,6 +98,12 @@ test "TDOS_GET_LEN is taken only inside the last record" {
     reset(.{ .len = 0, .exact = false, .garbage = 7 });
     f = try tdos.File.open("A");
     try expectEqual(@as(u32, 0), f.byte_len);
+}
+
+test "exact length of a file over 8 MB survives a 16-bit F_SIZE" {
+    reset(.{ .len = 9_000_001 });
+    var f = try tdos.File.open("A");
+    try expectEqual(@as(u32, 9_000_001), f.byte_len);
 }
 
 test "open fails when F_SIZE fails" {

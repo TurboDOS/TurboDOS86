@@ -640,19 +640,22 @@ pub const File = struct {
 
     /// Length from `F_SIZE`, refined by `TDOS_GET_LEN`. Drives without exact
     /// lengths can answer the latter with uninitialized bytes, so it counts only
-    /// if it ends in the last 128-byte record.
+    /// if it ends in the last 128-byte record. FATMGR's `F_SIZE` keeps only the
+    /// low 16 bits of the record count for files of 8 MB and more.
     fn refreshSize(self: *File) FileError!u32 {
         var sz_fcb = self.fcb;
         sz_fcb.cr = 0;
         sz_fcb.setRandomRecord(0);
         if ((bdos(F_SIZE, @intFromPtr(&sz_fcb)) & 0xFF) != 0) return error.ReadError;
-        const max: u32 = sz_fcb.getRandomRecord() *| 128;
+        const recs = sz_fcb.getRandomRecord();
+        const max: u32 = recs *| 128;
 
         var tmp = self.fcb;
         tmp.setByteLen(0);
         if ((bdos(TDOS_GET_LEN, @intFromPtr(&tmp)) & 0xFF) == 0) {
             const len = tmp.getByteLen();
-            if (len <= max and max - len < 128) {
+            const need = (len >> 7) + @intFromBool((len & 127) != 0);
+            if (need == recs or (need > 0xFFFF and (need & 0xFFFF) == recs)) {
                 self.byte_len = len;
                 self.exact_len_supported = true;
                 return len;
