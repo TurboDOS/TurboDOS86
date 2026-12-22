@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
 """Generate pcsmp/SMPMAIN.A: new real-mode boot code for a PXE-booted PC,
 the NASM-assembled leaf routines (blobs.asm) as BYTE lines, and the
-trampoline + 32-bit V86 monitor from the QEMU SMPMAIN with the IPC block
-moved to 0x70000 and an AP-count cap."""
-import re, subprocess, sys
+the AP trampoline and the 32-bit V86 monitor (mon32.asm)."""
+import re, sys
 
-src_smpmain, blobs_bin, blobs_lst, mon32_bin, out = sys.argv[1:6]
-old = open(src_smpmain).read()
+blobs_bin, blobs_lst, mon32_bin, out = sys.argv[1:5]
 
-# --- trampoline from the QEMU SMPMAIN (TRMP0..TRMP1 only) -------------------
-trmp = old[old.index(";==============================================================================\n;  TRMP0"):old.index(";==============================================================================\n;  MON32")]
+# --- trampoline: real mode at the SIPI vector -> 32-bit monitor -------------
+TRMP = r""";==============================================================================
+;  TRMP0 - 16-bit AP real-mode trampoline, copied to linear 0x0006F000
+;==============================================================================
+TRMP0::
+	CLI
+	MOV	AX,=0x6F00
+	MOV	DS,AX
+	BYTE	0x0F,0x01,0x16,0x20,0x00	; LGDT [0x6F00:0x0020]
+	BYTE	0x0F,0x20,0xC0			; MOV EAX, CR0
+	BYTE	0x0C,0x01			; OR AL, 1
+	BYTE	0x0F,0x22,0xC0			; MOV CR0, EAX
+	BYTE	0x66,0xEA,0x00,0x00,0x10,0x00,0x08,0x00
+	RES	0x20-0x1B
+	WORD	0x0017
+	WORD	0xF028,0x0006
+	WORD	0
+	WORD	0,0,0,0
+	WORD	0xFFFF,0x0000,0x9A00,0x00CF
+	WORD	0xFFFF,0x0000,0x9200,0x00CF
+TRMP1::
 
-def rep(s, a, b, n=1):
-    c = s.count(a)
-    assert c == n, f"expected {n} x {a!r}, found {c}"
-    return s.replace(a, b)
-
-trmp = rep(trmp, ";  TRMP0 - 16-bit AP real-mode trampoline, copied to linear 0x00008000",
-                 ";  TRMP0 - 16-bit AP real-mode trampoline, copied to linear 0x0006F000")
-trmp = rep(trmp, "\tMOV\tAX,=0x9F00\n", "\tMOV\tAX,=0x6F00\n")
-trmp = rep(trmp, "\tBYTE\t0x0F,0x01,0x16,0x20,0x00\t; LGDT [0x9F00:0x0020]", "\tBYTE\t0x0F,0x01,0x16,0x20,0x00\t; LGDT [0x6F00:0x0020]")
-trmp = rep(trmp, "\tWORD\t0xF028,0x0009\n", "\tWORD\t0xF028,0x0006\n")
+"""
 
 # --- MON32 from NASM binary (mon32.asm, org 0x00100000) ---------------------
 mbin = open(mon32_bin, "rb").read()
@@ -35,7 +43,7 @@ for j in range(0, len(mbin), 12):
     chunk = mbin[j:min(j + 12, len(mbin))]
     mlines.append("\tBYTE\t" + ",".join(f"0x{b:02X}" for b in chunk))
 mlines.append("MONEND::")
-tail = trmp + "\n".join(mlines) + "\n"
+tail = TRMP + "\n".join(mlines) + "\n"
 
 # --- the NASM leaf routines as BYTE lines -----------------------------------
 blob = open(blobs_bin, "rb").read()

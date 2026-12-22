@@ -3,12 +3,14 @@
 # with a SYSLINUX dual-boot menu for:
 #   1. TurboDOS 86 SMP (standalone FAT16: TDOSBOOT.BIN + OSSLAVEF.SYS)
 #   2. FreeDOS 1.4 (KERNEL.SYS + COMMAND.COM via chain.c32)
+#   3. TurboDOS 86 SMP with serial consoles (TDOSBOOT.BIN + OSSLAVFC.SYS)
 #
 # Requires: syslinux, syslinux-common, mtools, dosfstools (mkfs.vfat), python3.
 # Runs completely unprivileged (no sudo / no loop mount needed!).
 #
 # Usage:
 #   ./pcsmp/mkfatimg.sh [output.img] [size_mb]
+#   CONSOLE=serial ./pcsmp/mkfatimg.sh ...   make entry 3 the default
 set -euo pipefail
 
 PC=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -20,6 +22,12 @@ LAB="${LAB:-$HOME/src/turbodos-lab}"
 DIST86="${DIST86:-$HOME/src/turbodos86}"
 FD14="${FD14:-$LAB/images/fd14.img}"
 
+case "${CONSOLE:-pc}" in
+    pc)     PCDEF="  MENU DEFAULT"; SERDEF="" ;;
+    serial) PCDEF=""; SERDEF="  MENU DEFAULT" ;;
+    *) echo "CONSOLE must be pc or serial" >&2; exit 1 ;;
+esac
+
 SYSLINUX_MBR="${SYSLINUX_MBR:-/usr/lib/syslinux/mbr/mbr.bin}"
 SYSLINUX_MOD="${SYSLINUX_MOD:-/usr/lib/syslinux/modules/bios}"
 
@@ -28,7 +36,7 @@ for bin in syslinux mcopy mmd mattrib; do
 done
 MKFS_VFAT=$(command -v mkfs.vfat 2>/dev/null || echo /sbin/mkfs.vfat)
 [ -x "$MKFS_VFAT" ] || { echo "Missing mkfs.vfat (apt install dosfstools)" >&2; exit 1; }
-[ -f "$WORK/OSSLAVEF.SYS" ] && [ -f "$WORK/TDOSBOOT.BIN" ] || { echo "Run pcsmp/build.sh first to build OSSLAVEF.SYS and TDOSBOOT.BIN" >&2; exit 1; }
+[ -f "$WORK/OSSLAVEF.SYS" ] && [ -f "$WORK/OSSLAVFC.SYS" ] && [ -f "$WORK/TDOSBOOT.BIN" ] || { echo "Run pcsmp/build.sh first to build OSSLAVEF.SYS, OSSLAVFC.SYS and TDOSBOOT.BIN" >&2; exit 1; }
 [ -f "$SYSLINUX_MBR" ] || { echo "Missing $SYSLINUX_MBR" >&2; exit 1; }
 
 PART_START=2048
@@ -66,7 +74,7 @@ for mod in menu.c32 chain.c32 libcom32.c32 libutil.c32; do
     [ -f "$SYSLINUX_MOD/$mod" ] && mcopy -i "$TMP_PART" "$SYSLINUX_MOD/$mod" "::/$mod"
 done
 
-cat > "$TMP_STAGE/SYSLINUX.CFG" <<'EOF'
+cat > "$TMP_STAGE/SYSLINUX.CFG" <<EOF
 DEFAULT menu.c32
 PROMPT 0
 TIMEOUT 50
@@ -75,7 +83,7 @@ MENU TITLE TurboDOS 86 SMP / FreeDOS Boot Menu
 
 LABEL turbodos
   MENU LABEL ^1. TurboDOS 86 SMP (Standalone FAT16)
-  MENU DEFAULT
+$PCDEF
   LINUX /TDOSBOOT.BIN
   INITRD /OSSLAVEF.SYS
 
@@ -83,12 +91,19 @@ LABEL freedos
   MENU LABEL ^2. FreeDOS 1.4
   COM32 chain.c32
   APPEND freedos=/KERNEL.SYS
+
+LABEL serial
+  MENU LABEL ^3. TurboDOS 86 SMP (Serial consoles: COM1 + virtio-serial)
+$SERDEF
+  LINUX /TDOSBOOT.BIN
+  INITRD /OSSLAVFC.SYS
 EOF
 mcopy -i "$TMP_PART" "$TMP_STAGE/SYSLINUX.CFG" "::/SYSLINUX.CFG"
 
 # 4. Copy TurboDOS 86 SMP boot files & utilities
 mcopy -i "$TMP_PART" "$WORK/TDOSBOOT.BIN" "::/TDOSBOOT.BIN"
 mcopy -i "$TMP_PART" "$WORK/OSSLAVEF.SYS" "::/OSSLAVEF.SYS"
+mcopy -i "$TMP_PART" "$WORK/OSSLAVFC.SYS" "::/OSSLAVFC.SYS"
 for u in PCSLIST.CMD PCSRESET.CMD TDFDISK.CMD CD.CMD MKDIR.CMD RMDIR.CMD CPM386.CMD TPC3.CMD; do
     [ -f "$WORK/$u" ] && mcopy -i "$TMP_PART" "$WORK/$u" "::/$u"
 done

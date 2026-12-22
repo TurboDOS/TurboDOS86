@@ -1,4 +1,4 @@
-# TurboDOS 86 PC SMP (PXE UNDI + Virtual Consoles)
+# TurboDOS 86 PC SMP (PXE UNDI, PC Screen or Serial Consoles)
 
 Runs TurboDOS 86 1.43 across all cores of a real x86 PC booted over PXE (`bootsmp.0`):
 
@@ -6,7 +6,7 @@ Runs TurboDOS 86 1.43 across all cores of a real x86 PC booted over PXE (`bootsm
   - **Circuit 01 (`CKTDRA`)**: `CKTUND` — PXE UNDI link to `tdfsd` (drives `A:`–`J:`).
   - **Circuit 02 (`CKTDRB`)**: `CKTSMPM` — shared-memory SPSC rings to AP `1..11`.
   - **Local disk (`DSKDRA`)**: `DSKBIO` — BIOS `INT 13h` EDD driver for CP/M partitions (`0x2E`, `0xD8`, `0x52`, `0xDB`), exposing 8 MB slices as `K:`–`N:`, plus FAT12/FAT16 partitions (`0x01`, `0x04`, `0x06`, `0x0E`) as `O:`–`P:` via `FATMGR`.
-  - **Virtual consoles (`CONDRA`)**: `CONVC` — VGA text mode + ANSI emulation with 12 consoles switched by `Alt-F1`..`Alt-F11` (AP `1..11`) and `Alt-F12` (BSP master), plus a row-25 status bar (`*` marks consoles with new output).
+  - **Consoles (`CONDRA`)**: `CONVC` on the PC screen, or `CONBSM` + `VSERSMP` on serial ports (see [Console Choice](#console-choice)). `CONVC` — VGA text mode + ANSI emulation with 12 consoles switched by `Alt-F1`..`Alt-F11` (AP `1..11`) and `Alt-F12` (BSP master), plus a row-25 status bar (`*` marks consoles with new output).
   - **Server processes**: `NMBSVC = 11` (one per AP slave).
 - **APs (CPU `1..N`, capped at 11)** run `OSSLAVEP.SYS` → `OSSLAVES.SYS` in **Virtual 8086 mode (`VM=1`, `IOPL=3`, `CR4.VME=1`)** with per-CPU paging (`CR3`), blocked TSS IOPB (`0xFF`), `CONSMP` IPC console rings, and **`~958 KB` private RAM** each.
 
@@ -23,11 +23,38 @@ Outputs:
   - `+0x0000`: `SMPMAIN.SYS` (≤ 8 KB, relocates itself to `6000:0000`)
   - `+0x2000`: `OSSLAVES.SYS` (≤ 24 KB, copied to `0x001E8000` and each AP slice `+0x0500`)
   - `+0x8000`: `OSMASTRS.SYS` (≤ 60 KB, moved to `0050:0000` for the BSP)
+- `work/pcsmpbuild/OSSLAVEC.SYS`, `OSSLAVFC.SYS`, `bootsmc.0` — the same boot images and PXE NBP with serial consoles
 - `images/bootsmp.0` — PXE NBP (`tdfsd/boot/bootser.asm -DUNDI -DSUFX="'P'"`)
 - `work/OSSLAVEF.SYS` & `work/TDOSBOOT.BIN` — standalone FAT16 SMP image (`OSMASTFT.SYS` + `OSSLAVES.SYS` + `SMPMAIN.SYS`) and SYSLINUX real-mode bzImage loader
 - `drives/A/PCSLIST.CMD`, `PCSRESET.CMD`, `TDFDISK.CMD`, `CD.CMD`, `TPC3.CMD`
 
 On a real PC (needs ≥ 16 MB RAM for 11 APs), press **F8** at `pxe01`'s PXE prompt and choose **"TurboDOS 86 SMP: master + one slave per CPU (Alt-F1..F11, Alt-F12)"**.
+
+## Console Choice
+
+The console is chosen by the master's `.GEN`/`.PAR` set. Everything else, including `OSSLAVES` on the APs, is the same.
+
+| Boot | PC screen (`CONVC`) | Serial (`CONBSM` + `VSERSMP`) |
+|---|---|---|
+| PXE (`A:`–`J:` = `tdfsd`) | `OSMASTRS.GEN`/`.PAR` → `OSSLAVEP.SYS`, `bootsmp.0` | `OSMASTRC.GEN`/`.PAR` → `OSSLAVEC.SYS`, `bootsmc.0` |
+| FAT16 (`A:`–`D:` local) | `OSMASTFT.GEN`/`.PAR` → `OSSLAVEF.SYS` | `OSMASTFC.GEN`/`.PAR` → `OSSLAVFC.SYS` |
+
+With serial consoles the master is on `COM1` (115200 8N1) and AP `k` is on port `k` of a QEMU `virtio-serial-pci` device (`disable-modern=on`), so every CPU can be reached over telnet. `run-serial.sh` starts such a VM:
+
+```bash
+pcsmp/build.sh
+CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img
+CPUS=4 pcsmp/run-serial.sh fat work/pcsmp-serial.img
+telnet 127.0.0.1 2351      # master
+telnet 127.0.0.1 2352      # AP 1; AP k is 2351 + k
+```
+
+`run-serial.sh pxe` boots over PXE instead; copy `OSSLAVEC.SYS` into `tdfsd`'s `sysdir` first. A sample server configuration is in `tdfsd.conf.example`.
+
+- `max_ports` must be the number of APs + 1 (port 0 is reserved). APs without a port run without a console.
+- On a real PC only the master has a serial console: there is no virtio-serial device, so the APs have no console.
+- Keep the PAR files of a pair in step: they differ only in the sign-on text.
+- Use a default `virtio-blk-pci` or an IDE disk. SeaBIOS cannot boot from a virtio disk with `disable-modern=on` on current QEMU, which gives legacy devices 1024-entry queues.
 
 ## Standalone FAT16 & Dual-Boot (SYSLINUX + FreeDOS)
 
@@ -45,6 +72,7 @@ Host requirements: `syslinux`, `syslinux-common`, `mtools`, `dosfstools`, `sfdis
 1. **SYSLINUX** boots from the active FAT16 LBA (`0x0E`) partition and presents `SYSLINUX.CFG` (`menu.c32`):
    - **1. TurboDOS 86 SMP (Standalone FAT16)**: loads `TDOSBOOT.BIN` (Linux `bzImage` protocol 2.02 stub) with `INITRD OSSLAVEF.SYS`.
    - **2. FreeDOS 1.4**: chainloads `KERNEL.SYS` directly via `chain.c32 freedos=/KERNEL.SYS`.
+   - **3. TurboDOS 86 SMP (Serial consoles)**: `TDOSBOOT.BIN` with `INITRD OSSLAVFC.SYS`. It is the default when the image is made with `CONSOLE=serial`.
 2. **`TDOSBOOT.BIN`** (`pcsmp/tdosboot.asm`) relocates itself from `1000:0000` (SYSLINUX 6 setup load address) to `5000:0000`, enables Fast A20 and unreal mode, copies `OSSLAVEF.SYS` from `ramdisk_image` (`[0x0218]`, `ramdisk_size` `[0x021C]`) down to `0050:0000`, and jumps to `0050:0000`.
 3. **`SMPMAIN.SYS`** brings up all AP cores (`1..N`) with `OSSLAVES.SYS` and starts **`OSMASTFT.SYS`** (`OSMASTFT.GEN` / `OSMASTFT.PAR`) on the BSP:
    - `NMBCKT = 2`, `CKTAST = (0x0100),(CKTDRA)` (`CKTVIO` virtio-net -> `tdfsd`) and `(0x0200),(CKTDRB)` (`CKTSMPM` -> AP slaves), `DEFDID = (0x0200)` (no boot stall when standalone without virtio-net or `tdfsd`).
@@ -75,8 +103,11 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 | `0x80000` – `INT 12h` | Free / PXE UNDI stack |
 | `0x100000` | `MON32` (32-bit V86 monitor) |
 | `0x110000 + k*0x4000` | Per-AP page directory/tables, IDT, TSS |
+| `0x1E0000` – `0x1E1BFF` | `VSERSMP` buffers (serial consoles only) |
 | `0x1E8000` | Pristine `OSSLAVES.SYS` copy (used by `PCSRESET`) |
 | `0x200000 + (k-1)*1MB` | AP `k` private 1 MB RAM (`k = 1..11`) |
+| `0xD00000` – `0xDCFFFF` | `VSERSMP` virtqueues `0..25` (32 KB each, serial consoles only) |
+| `0x1000000 + (k-1)*2MB` | AP `k` 32-bit Ring-3 TPA |
 
 ### Shared IPC Layout (`0x7000:xxxx` / `0xF000:xxxx`)
 
@@ -84,7 +115,15 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 - `0x0020 + k*64`: `MON32` per-AP slot counters
 - `0x0340 + (k-1)*16`: `CKTSMP`/`CKTSMPM` status table (`state`, `node`, `com`, `ticks`, `ap_rx`, `ap_tx`, `bsp_tx`, `bsp_rx`)
 - `0x0400 + (k-1)*0x1000`: SPSC packet rings (`RX` at `+0x000`, `TX` at `+0x800`)
-- `0xC000 + (k-1)*0x0400`: `CONSMP`/`CONVC` console rings (256-byte `IN` at `+0x000`, 256-byte `OUT` at `+0x200`)
+- `0xC000 + (k-1)*0x0400`: `CONSMP` console rings, served by `CONVC` or `VSERSMP` (256-byte `IN` at `+0x000`, 256-byte `OUT` at `+0x200`)
+
+### Implementation notes
+
+- `STDMASTR` with `NETREQ` needs `MSGFMT`; without it the `T0` request reads address `0000:0000` and overwrites the BSP's interrupt vectors. Loading programs from another node needs `NETLOD`.
+- With several server processes (`NMBSVC`), a circuit driver must set `TXMSG` only after it holds the `TXMX` semaphore ([tdfsd PR 10](https://github.com/TurboDOS/tdfsd/pull/10)).
+- `CKTSMP`/`CKTSMPM` call `SIGNAL#` only while the `RXSPH` count is not positive, so the 8-bit semaphore count cannot wrap.
+- The APs' TSS I/O bitmap blocks every port: AP code may not use `IN`/`OUT`, and console and disk go through the shared IPC block.
+- BIOS and UNDI calls can reset the BSP's 4 GB `ES` limit. Code that reaches above 1 MB must set it again each time (`FLAT` in `VSERSMP.A`).
 
 ## Utilities
 

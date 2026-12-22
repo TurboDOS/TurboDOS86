@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the PC SMP TurboDOS 86 (PXE boot, BSP master + one V86 slave per AP,
-# virtual consoles Alt-F1..F12). Uses ONLY TurboDOS TASM.CMD, PACKAGE.CMD and
+# PC screen or serial consoles). Uses ONLY TurboDOS TASM.CMD, PACKAGE.CMD and
 # TLINK.CMD under emu2 for TurboDOS code; NASM only for the PXE loader and the
 # BYTE lines of blobs.asm.
 #
@@ -9,7 +9,10 @@
 #                   +0x0000 SMPMAIN.SYS  (<= 8 KB, relocates itself to 6000:0)
 #                   +0x2000 OSSLAVES.SYS (<= 24 KB, copied to every AP slice)
 #                   +0x8000 OSMASTRS.SYS (<= 60 KB, moved to 0050:0 for the BSP)
-#   bootsmp.0     PXE NBP (bootser.asm -DUNDI, suffix P)
+#   OSSLAVEF.SYS  the same for booting from FAT16 (OSMASTFT, see mkfatimg.sh)
+#   OSSLAVEC.SYS, OSSLAVFC.SYS  the same two with serial consoles (OSMASTRC,
+#                   OSMASTFC): master on COM1, APs on virtio-serial ports
+#   bootsmp.0, bootsmc.0  PXE NBPs (bootser.asm -DUNDI, suffix P and C)
 #   PCSLIST.CMD, PCSRESET.CMD  status / AP reset tools for this system
 set -euo pipefail
 PC=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -35,13 +38,10 @@ rm -rf "$WORK" && mkdir -p "$WORK"
 
 emu() { EMU2_CPM_LIST=- script -qec "$EMU $*" /dev/null < /dev/null | tr -d '\r'; }
 
-# Generated sources: SMPMAIN.A (from the QEMU SMPMAIN + blobs + mon32) and CONVC.A
+# Generated sources: SMPMAIN.A (blobs + trampoline + mon32) and CONVC.A
 "$NASM" -f bin -o "$WORK/blobs.bin" -l "$WORK/blobs.lst" "$PC/blobs.asm"
 "$NASM" -f bin -o "$WORK/mon32.bin" -l "$WORK/mon32.lst" "$PC/mon32.asm"
-SMP_MAIN_SRC="$REPO/smp/SMPMAIN.A"
-[ -f "$SMP_MAIN_SRC" ] || SMP_MAIN_SRC="$LAB/smp/SMPMAIN.A"
-tr -d '\r' < "$SMP_MAIN_SRC" > "$WORK/SMPMAIN.qemu.A"
-python3 "$PC/mksmpmain.py" "$WORK/SMPMAIN.qemu.A" "$WORK/blobs.bin" "$WORK/blobs.lst" "$WORK/mon32.bin" "$PC/SMPMAIN.A"
+python3 "$PC/mksmpmain.py" "$WORK/blobs.bin" "$WORK/blobs.lst" "$WORK/mon32.bin" "$PC/SMPMAIN.A"
 CONANS_SRC="$PC/CONANS.A"
 [ -f "$CONANS_SRC" ] || CONANS_SRC="$LAB/tdfsd/turbodos/CONANS.A"
 python3 "$PC/mkconvc.py" "$CONANS_SRC" "$PC/CONVC.A" > /dev/null
@@ -52,7 +52,6 @@ cp "$DIST86"/LSTTBLS.O "$WORK"/LSTTBL.O
 for f in DSPCHRID.A IDLEPC.A CKTUND.A CKTVIO.A NETREQ.A; do
     if [ -f "$PC/$f" ]; then cp "$PC/$f" "$WORK/"
     elif [ -f "$REPO/$f" ]; then cp "$REPO/$f" "$WORK/"
-    elif [ -f "$REPO/smp/$f" ]; then cp "$REPO/smp/$f" "$WORK/"
     elif [ -f "$HOME/src/TurboDOS86/$f" ]; then cp "$HOME/src/TurboDOS86/$f" "$WORK/"
     elif [ -f "$LAB/src86/$f" ]; then cp "$LAB/src86/$f" "$WORK/"
     elif [ -f "$LAB/tdfsd/turbodos/$f" ]; then cp "$LAB/tdfsd/turbodos/$f" "$WORK/"
@@ -62,7 +61,7 @@ done
 cp "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$WORK"/
 
 cd "$WORK"
-for m in DSPCHRID IDLEPC CKTUND CKTVIO CKTANY NETREQ CKTSMPM DSKBIO FATMGR FILMGR TPCSUP CONVC NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP CMDINT38 LOD386 SMPMAIN SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR CPM386 TPC3 TPC3FS TPC3SH; do
+for m in DSPCHRID IDLEPC CKTUND CKTVIO CKTANY NETREQ CKTSMPM DSKBIO FATMGR FILMGR TPCSUP CONVC CONBSM VSERSMP NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP CMDINT38 LOD386 SMPMAIN SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR CPM386 TPC3 TPC3FS TPC3SH; do
     out=$(emu TASM.CMD $m.A)
     echo "$out" | grep -q "No errors" || { echo "TASM FAILED on $m.A"; echo "$out" | grep -B2 -A1 "\^" | head -n 40; echo "$out" | tail -n 5; exit 1; }
     o=$(ls | grep -i "^${m}\.o$" | head -n 1)
@@ -78,7 +77,7 @@ for p in STDSLAVE STDMASTR; do
 done
 
 echo "SMPMAIN" > SMPMAIN.GEN
-for s in SMPMAIN OSSLAVES OSMASTRS OSMASTFT; do
+for s in SMPMAIN OSSLAVES OSMASTRS OSMASTFT OSMASTRC OSMASTFC; do
     tout=$(emu TLINK.CMD $s.SYS)
     if echo "$tout" | grep -qiE "rror|undefined|violation"; then echo "$tout" | grep -iE "rror|undefined|violation|\^"; fi
     sf=$(ls | grep -i "^${s}\.sys$" | head -n 1)
@@ -106,9 +105,12 @@ chk SMPMAIN.SYS 8192
 chk OSSLAVES.SYS 24576
 chk OSMASTRS.SYS 61440
 chk OSMASTFT.SYS 61440
+chk OSMASTRC.SYS 61440
+chk OSMASTFC.SYS 61440
 
 python3 - <<'EOF'
-for outname, mst in (("OSSLAVEP.SYS", "OSMASTRS.SYS"), ("OSSLAVEF.SYS", "OSMASTFT.SYS")):
+for outname, mst in (("OSSLAVEP.SYS", "OSMASTRS.SYS"), ("OSSLAVEF.SYS", "OSMASTFT.SYS"),
+                     ("OSSLAVEC.SYS", "OSMASTRC.SYS"), ("OSSLAVFC.SYS", "OSMASTFC.SYS")):
     img = bytearray(0x8000)
     for off, name in ((0, "SMPMAIN.SYS"), (0x2000, "OSSLAVES.SYS")):
         d = open(name, "rb").read()
@@ -123,8 +125,9 @@ EOF
 echo "TDOSBOOT.BIN: $(stat -c %s "$WORK/TDOSBOOT.BIN") bytes"
 
 if [ -f "$LAB/tdfsd/boot/bootser.asm" ]; then
-    (cd "$LAB/tdfsd" && "$NASM" -f bin -DUNDI -DSUFX="'P'" -o "$WORK/bootsmp.0" boot/bootser.asm)
-    echo "bootsmp.0: $(stat -c %s bootsmp.0) bytes"
+    (cd "$LAB/tdfsd" && "$NASM" -f bin -DUNDI -DSUFX="'P'" -o "$WORK/bootsmp.0" boot/bootser.asm \
+        && "$NASM" -f bin -DUNDI -DSUFX="'C'" -o "$WORK/bootsmc.0" boot/bootser.asm)
+    echo "bootsmp.0, bootsmc.0: $(stat -c %s bootsmp.0) bytes each"
 else
-    echo "bootsmp.0: skipped (tdfsd/boot/bootser.asm not found; set LAB=... if needed)"
+    echo "bootsmp.0, bootsmc.0: skipped (tdfsd/boot/bootser.asm not found; set LAB=... if needed)"
 fi

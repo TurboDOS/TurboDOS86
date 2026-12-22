@@ -1,7 +1,7 @@
-# Sample tdfsd configuration for TurboDOS 86 SMP / V86
+# Sample tdfsd configuration for PC SMP
 #
 # Usage:
-#   tdfsd -c smp/samples/tdfsd.conf.example
+#   tdfsd -c pcsmp/tdfsd.conf.example
 #
 # Adjust the drive paths below to match your local Linux directories.
 node     = 0x0101
