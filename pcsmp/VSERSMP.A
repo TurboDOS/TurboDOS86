@@ -40,6 +40,7 @@ VQSIZE	==	0x0C
 VQSEL	==	0x0E
 VQNOTE	==	0x10
 VSTAT	==	0x12
+VISR	==	0x13			; interrupt status; reading it clears the IRQ
 
 VMAXP	==	0x18			; config: max_nr_ports (low word)
 
@@ -263,6 +264,9 @@ __OPN:	CMP	CX,APCNT
 	JMPS	__OPN
 __OPND:	PUSH	VFLAG
 	POPF
+	MOV	DX,VBASE		; drop an interrupt left from the setup
+	ADD	DX,=VISR
+	IN	AL,DX
 	; Register poll node with dispatcher
 	MOV	DX,&POLND
 	CALL	LNKPOL#
@@ -380,6 +384,16 @@ __QZ:	BYTE	0x67,0x26,0x66,0x89,0x07	; MOV ES:[EDI], EAX
 	ADD	DX,=2
 	XOR	AX,AX
 	OUT	DX,AX
+
+	; avail.flags = 1: no interrupts, this driver is polled. The IRQ line
+	; may be shared with the network card, which does use it (CKTANY).
+	CALL	QBASE
+	BYTE	0x66,0x31,0xD2			; XOR EDX, EDX
+	MOV	DX,QAVO[SI]
+	BYTE	0x66,0x01,0xD0			; ADD EAX, EDX
+	BYTE	0x66,0x89,0xC7			; MOV EDI, EAX
+	MOV	AX,=1
+	BYTE	0x67,0x26,0x89,0x07		; MOV ES:[EDI], AX
 
 	POP	BX
 	POP	DI

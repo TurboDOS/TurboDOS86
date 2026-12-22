@@ -218,6 +218,10 @@ __SP:	LODS	BYTE
 	MOV	BX,STBASE
 	BYTE	0x26,0xFF,0x47,0x0A	; INC WORD ES:[BX+10]
 
+	; Wake the BSP: MON32 sends it an interrupt (INT 30h, AH=C3 AL=6)
+	MOV	AX,=0xC306
+	INT	0x30
+
 	MOV	BX,&TXMX
 	CALL	SIGNAL#
 	POP	ES

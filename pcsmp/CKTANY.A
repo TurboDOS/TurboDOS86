@@ -8,6 +8,10 @@
 ;	     into NETMSG#, registers no poll routine, and fails SEND immediately
 ;	     so local FAT16 + SMP continue normal operation with zero stall.
 ;
+;	Both cards interrupt the BSP when a frame arrives, so an idle CPU does
+;	not wait for the next clock tick (VIOISR, UNDISR). Without a usable
+;	IRQ the driver is polled at each tick.
+;
 ;	Speaks the tdfsd link protocol in raw Ethernet frames (EtherType 0x88B5).
 ;	Timing comes from PCTICK# (18.2 Hz, module NITSMU).
 ;
@@ -51,6 +55,7 @@ VQSIZE	==	0x0C
 VQSEL	==	0x0E
 VQNOTE	==	0x10
 VSTAT	==	0x12
+VISR	==	0x13			; interrupt status; reading it clears the IRQ
 VMAC	==	0x14
 RXQSEG	==	0x8800			; queue 0: desc +0, avail RXAVO, used RXUSO
 TXQSEG	==	0x9000			; queue 1: desc +0, avail TXAVO, used TXUSO
@@ -116,6 +121,10 @@ TXUSO:	WORD	0
 RXSEEN:	WORD	0
 RXAVL:	WORD	0
 TXAVL:	WORD	0
+VDEV:	WORD	0			; PCI bus, device/function
+OLDIRQ:	WORD	0,0			; the vector we replaced (shared IRQ)
+VIOOWN:	BYTE	0			; 0xFF = the BIOS already used this IRQ
+VIOSTR:	BYTE	0			; interrupts in a row that were not ours
 ;
 ; Shared Ethernet & link state
 MYMAC:	RES	6
@@ -428,7 +437,18 @@ UNDISR:	PUSH	AX
 	PUSH	DS
 	CALL	GETSDS#
 	MOV	IRQPND,=0xFF
-	MOV	CL,NICIRQ
+	CALL	MSKIRQ
+	CALL	EOIIRQ
+	POP	DS
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	IRET
+;
+;	MSKIRQ: mask NICIRQ at the 8259.  EOIIRQ: acknowledge it.
+;
+MSKIRQ:	MOV	CL,NICIRQ
 	MOV	AH,=1
 	CMP	CL,=8
 	JAE	__S
@@ -436,17 +456,99 @@ UNDISR:	PUSH	AX
 	IN	AL,=0x21
 	OR	AL,AH
 	OUT	=0x21,AL
-	JMPS	__E
+	RET
 __S:	SUB	CL,=8
 	SHL	AH,CL
 	IN	AL,=0xA1
 	OR	AL,AH
 	OUT	=0xA1,AL
-	MOV	AL,=0x20
+	RET
+;
+EOIIRQ:	MOV	AL,=0x20
+	CMP	NICIRQ,=8
+	JB	__M
 	OUT	=0xA0,AL
-__E:	MOV	AL,=0x20
-	OUT	=0x20,AL
-	POP	DS
+__M:	OUT	=0x20,AL
+	RET
+;
+;	VIOIRQ: take the virtio card's interrupt. PCI register 3Ch is the IRQ
+;	the BIOS gave it. The line may be shared, so keep the old vector.
+;	(Called with interrupts off.)
+;
+VIOIRQ:	PUSH	ES
+	MOV	NICIRQ,=0xFF
+	MOV	AX,=0xB108
+	MOV	BX,VDEV
+	MOV	DI,=0x3C
+	INT	=0x1A
+	JC	__X
+	CMP	CL,=3
+	JB	__X
+	CMP	CL,=15
+	JA	__X
+	MOV	NICIRQ,CL
+	IN	AL,=0xA1		; does the BIOS have it on already?
+	MOV	AH,AL
+	IN	AL,=0x21
+	SHR	AX,CL
+	TEST	AL,=1
+	JNZ	__V0
+	MOV	VIOOWN,=0xFF
+__V0:	XOR	BH,BH
+	MOV	BL,CL
+	ADD	BL,=8
+	CMP	CL,=8
+	JB	__V
+	ADD	BL,=0x60		; IRQ 8-15: vectors 0x70-0x77
+__V:	SHL	BX,=1
+	SHL	BX,=1
+	XOR	AX,AX
+	MOV	ES,AX
+	ES MOV	AX,[BX]
+	MOV	OLDIRQ,AX
+	ES MOV	AX,2[BX]
+	MOV	OLDIRQ+2,AX
+	MOV	AX,&VIOISR
+	ES MOV	[BX],AX
+	MOV	AX,CS
+	ES MOV	2[BX],AX
+	CALL	UNMIRQ
+__X:	POP	ES
+	RET
+;
+;	VIOISR: the virtio card's interrupt. Reading VISR drops the line. The
+;	interrupt ends the HLT and the poll routine does the work; WAKFLG
+;	covers one that came between the poll and the HLT (IDLSMU).
+;	One that is not ours goes to the old vector. If the BIOS did not use
+;	the line, nobody can quiet the other card: after 200 in a row mask it,
+;	and go on polled.
+;
+VIOISR:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	DS
+	CALL	GETSDS#
+	MOV	DX,VBASE
+	ADD	DX,=VISR
+	IN	AL,DX
+	TEST	AL,AL
+	JZ	__NO
+	MOV	BYTE WAKFLG#,=0xFF
+	MOV	VIOSTR,=0
+	JMPS	__E
+__NO:	CMP	VIOOWN,=0
+	JNZ	__OLD
+	INC	VIOSTR
+	CMP	VIOSTR,=200
+	JB	__OLD
+	CALL	MSKIRQ
+__E:	CALL	EOIIRQ
+	JMPS	__X
+__OLD:	PUSHF
+	BYTE	0xFF,0x1E		; CALL FAR [OLDIRQ]
+	WORD	&OLDIRQ
+__X:	POP	DS
 	POP	DX
 	POP	CX
 	POP	BX
@@ -466,7 +568,8 @@ VIOINI:	PUSH	ES
 	INT	=0x1A
 	JNC	__F
 	JMP	__NO
-__F:	PUSH	BX
+__F:	MOV	VDEV,BX
+	PUSH	BX
 	MOV	AX,=0xB109		; BAR 0 (I/O)
 	MOV	DI,=0x10
 	INT	=0x1A
@@ -516,6 +619,10 @@ __BAD:	MOV	AL,=0x80
 __Q:	MOV	TXMSK,AX
 	MOV	TXAVO,CX
 	MOV	TXUSO,DX
+	MOV	AX,=TXQSEG		; no interrupts for sent frames
+	MOV	ES,AX
+	MOV	DI,CX
+	ES MOV	WORD [DI],=1
 	MOV	DX,VBASE
 	ADD	DX,=VMAC
 	MOV	AX,DS
@@ -576,6 +683,7 @@ __TB:	MOV	DI,BX
 	XOR	AX,AX
 	CALL	VNOTE
 	MOV	NICMOD,=2
+	CALL	VIOIRQ
 __NO:	POP	ES
 	RET
 ;
@@ -962,7 +1070,18 @@ __G:	MOV	DI,RXSEEN
 	ADD	DI,RXUSO
 	ES MOV	BX,4[DI]
 	ES MOV	CX,8[DI]
-	INC	RXSEEN
+	MOV	AX,=RXBLEN/16
+	MUL	BX
+	ADD	AX,=RXBSEG
+	CMP	SLOTF,=0		; SLOT full: leave a DATA frame in the ring
+	JZ	__TK			; (as RXDEQ does); dropping it would cost
+	MOV	ES,AX			; tdfsd's resend time
+	MOV	DI,=VHDR+16
+	ES CMP	BYTE [DI],=F_DATA
+	JNZ	__TK
+	POP	ES
+	RET				; ZF=1
+__TK:	INC	RXSEEN
 	POP	ES
 	PUSH	BX
 	SUB	CX,=VHDR

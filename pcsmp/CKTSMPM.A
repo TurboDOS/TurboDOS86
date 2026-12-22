@@ -17,6 +17,8 @@
 IPCSEG	==	0x7000			; PC SMP: IPC at phys 0x70000 (64 KB)
 NRINGS	==	8
 SLOTSZ	==	192
+WAKVEC	==	0xF6			; interrupt the APs send to the BSP
+APWVEC	==	0x41			; interrupt the BSP sends to an AP (MON32)
 
 	LOC	Data#
 
@@ -28,12 +30,129 @@ TXMX:	WORD	1			; one sender at a time
 	WORD	TXMX+2
 POLND:	WORD	0,0,&POLL		; dispatcher poll node (1.43 format)
 RRIDX:	WORD	1			; round-robin AP index (1..ap_count)
+WAKFLG::BYTE	0			; an AP sent a wake-up since the last idle
+	ALIGN
+FGDT:	WORD	0,0,0,0			; flat GDT for FLAT
+	WORD	0xFFFF,0x0000,0x9200,0x00CF
+FGDTR:	WORD	15			; limit = 2 descriptors - 1
+	WORD	0,0			; linear base (set by FLAT)
 
 	LOC	Code#
 
 CKTINB::
 	MOV	DX,&POLND
 	CALL	LNKPOL#
+	; Wake-up interrupt from the APs: vector WAKVEC -> WAKISR
+	PUSHF
+	CLI
+	PUSH	ES
+	XOR	AX,AX
+	MOV	ES,AX
+	MOV	BX,=WAKVEC*4
+	MOV	AX,&WAKISR
+	ES MOV	[BX],AX
+	MOV	AX,CS
+	ES MOV	2[BX],AX
+	; IPC slot 0 describes the BSP: APIC ID at +0x20, then the vector at
+	; +0x21 (MON32 sends nothing while that is 0)
+	CALL	FLAT
+	BYTE	0x66,0x57			; PUSH EDI
+	BYTE	0x66,0xBF,0x20,0x00,0xE0,0xFE	; MOV EDI, 0xFEE00020
+	BYTE	0x67,0x26,0x66,0x8B,0x07	; MOV EAX, ES:[EDI]
+	BYTE	0x66,0x5F			; POP EDI
+	BYTE	0x66,0xC1,0xE8,0x18		; SHR EAX, 24
+	MOV	BX,=IPCSEG
+	MOV	ES,BX
+	MOV	BX,=0x0020
+	ES MOV	[BX],AL
+	MOV	AL,=WAKVEC
+	ES MOV	1[BX],AL
+	POP	ES
+	POPF
+	RET
+
+;------------------------------------------------------------------------------
+;  WAKISR - an AP put a message in its TX ring. The interrupt ends the HLT of
+;  the idle routine, and the dispatcher then calls POLL. WAKFLG tells IDLE
+;  (IDLSMU) about one that came when the BSP was not halted.
+;------------------------------------------------------------------------------
+WAKISR:	PUSH	DS
+	PUSH	ES
+	BYTE	0x66,0x50			; PUSH EAX
+	BYTE	0x66,0x53			; PUSH EBX
+	BYTE	0x66,0x57			; PUSH EDI
+	CALL	GETSDS#
+	MOV	BYTE WAKFLG,=0xFF
+	CALL	FLAT
+	BYTE	0x66,0xBF,0xB0,0x00,0xE0,0xFE	; MOV EDI, 0xFEE000B0 (EOI)
+	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
+	BYTE	0x67,0x26,0x66,0x89,0x07	; MOV ES:[EDI], EAX
+	BYTE	0x66,0x5F			; POP EDI
+	BYTE	0x66,0x5B			; POP EBX
+	BYTE	0x66,0x58			; POP EAX
+	POP	ES
+	POP	DS
+	IRET
+
+;------------------------------------------------------------------------------
+;  WAKAP - send the wake-up interrupt to AP k (CX = k). AX, BX destroyed.
+;  Interrupts stay off between the two ICR writes.
+;------------------------------------------------------------------------------
+WAKAP:	PUSHF
+	PUSH	ES
+	BYTE	0x66,0x57			; PUSH EDI
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	BX,CX
+	BYTE	0xC1,0xE3,0x06			; SHL BX, 6
+	ES MOV	BL,0x20[BX]			; slot k: APIC ID
+	CALL	FLAT				; interrupts off, ES flat, BX kept
+	PUSH	CX
+	XOR	CX,CX
+	BYTE	0x66,0xBF,0x00,0x03,0xE0,0xFE	; MOV EDI, 0xFEE00300 (ICR low)
+__W:	BYTE	0x67,0x26,0x66,0x8B,0x07	; MOV EAX, ES:[EDI]
+	TEST	AX,=0x1000			; previous one still pending?
+	JZ	__S
+	LOOP	__W
+__S:	POP	CX
+	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
+	MOV	AH,BL
+	BYTE	0x66,0xC1,0xE0,0x10		; SHL EAX, 16: APIC ID << 24
+	BYTE	0x67,0x26,0x66,0x89,0x47,0x10	; MOV ES:[EDI+10h], EAX (ICR high)
+	BYTE	0x66,0x31,0xC0
+	MOV	AX,=0x4000+APWVEC		; fixed, physical, assert
+	BYTE	0x67,0x26,0x66,0x89,0x07	; MOV ES:[EDI], EAX (sends it)
+	BYTE	0x66,0x5F			; POP EDI
+	POP	ES
+	POPF
+	RET
+
+;------------------------------------------------------------------------------
+;  FLAT - ES = 0 with a 4 GB limit (as in VSERSMP). Returns with interrupts
+;  off; the caller restores them. DS = system data. EAX and the high half of
+;  EBX destroyed.
+;------------------------------------------------------------------------------
+FLAT:	CLI
+	PUSH	BX
+	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
+	MOV	AX,DS
+	BYTE	0x66,0xC1,0xE0,0x04		; SHL EAX, 4
+	BYTE	0x66,0x31,0xDB			; XOR EBX, EBX
+	MOV	BX,&FGDT
+	BYTE	0x66,0x01,0xD8			; ADD EAX, EBX
+	MOV	BX,&FGDTR
+	BYTE	0x66,0x89,0x47,0x02		; MOV [BX+2], EAX
+	BYTE	0x0F,0x01,0x17			; LGDT [BX]
+	BYTE	0x0F,0x20,0xC0			; MOV EAX, CR0
+	OR	AL,=0x01
+	BYTE	0x0F,0x22,0xC0			; MOV CR0, EAX
+	MOV	BX,=0x08
+	MOV	ES,BX
+	AND	AL,=0xFE
+	BYTE	0x0F,0x22,0xC0
+	XOR	BX,BX
+	MOV	ES,BX				; base 0, limit stays 4 GB
+	POP	BX
 	RET
 
 CKTDRB::
@@ -224,6 +343,11 @@ __SP:	LODS	BYTE
 	BYTE	0xC1,0xEB,0x08		; SHR BX, 8 -> (k-1)*16
 	ADD	BX,=0x0340
 	BYTE	0x26,0xFF,0x47,0x0C	; INC WORD ES:[BX+12]
+	; Wake AP k: k = (BX - 0x0340) / 16 + 1
+	MOV	CX,BX
+	SUB	CX,=0x0340-16
+	BYTE	0xC1,0xE9,0x04		; SHR CX, 4
+	CALL	WAKAP
 
 	MOV	BX,&TXMX
 	CALL	SIGNAL#
