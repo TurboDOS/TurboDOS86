@@ -68,18 +68,19 @@ __RL:	CMP	BX,CX
 	JBE	__R1
 	MOV	BX,=1
 __R1:	; AP k = BX -> TX ring base = 0x0C00 + (k-1)*0x1000
+	; Use DI (never clobber SI before WAIT# — DSPCHR needs SI = process area!)
 	MOV	AX,BX
 	DEC	AX
 	BYTE	0xC1,0xE0,0x0C			; SHL AX, 12
 	ADD	AX,=0x0C00
-	MOV	SI,AX				; SI = ring base
-	BYTE	0x26,0x8B,0x04			; AX = head
-	BYTE	0x26,0x3B,0x44,0x02		; CMP AX, tail
+	MOV	DI,AX				; DI = ring base
+	BYTE	0x26,0x8B,0x05			; AX = head (ES:[DI])
+	BYTE	0x26,0x3B,0x45,0x02		; CMP AX, tail (ES:[DI+2])
 	JNZ	__RHIT
 	INC	BX
 	POP	AX				; attempts remaining
 	DEC	AX
-	JZ	__RW				; none ready: wait again
+	JZ	__RW				; none ready: wait again (SI preserved)
 	PUSH	AX
 	BYTE	0x26,0x8B,0x0E,0x06,0x00	; reload ap_count
 	JMPS	__RL
@@ -88,6 +89,7 @@ __RHIT:	POP	AX				; discard attempts
 	; Save next round-robin index
 	INC	BX
 	MOV	RRIDX,BX
+	MOV	SI,DI				; SI = ring base (safe: won't loop to __RW)
 
 	; Source slot = SI + 4 + tail * 192
 	BYTE	0x26,0x8B,0x44,0x02		; AX = tail

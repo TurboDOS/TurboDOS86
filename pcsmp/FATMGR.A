@@ -105,6 +105,9 @@ WBYT:	WORD	0			; byte offset inside 512B sector
 WRES:	BYTE	0
 WSAV:	WORD	0			; temp
 WCNT:	WORD	0
+SFCLS:	WORD	0			; SETFAT private: target cluster
+SFVAL:	WORD	0			; SETFAT private: value to write
+SFNFC:	BYTE	0			; SETFAT private: nfats count
 WPATH:	RES	64			; buffer for GETCWD path building
 
 	LOC	Code#
@@ -979,18 +982,18 @@ __ERR:	POP	SI
 	STC
 	RET
 
-;  SETFAT - set FAT entry AX to DX (writes all FAT copies)
+;  SETFAT - set FAT entry AX to DX (writes all FAT copies; preserves WRES/WCNT/WSAV)
 SETFAT:	PUSH	AX
 	PUSH	BX
 	PUSH	CX
 	PUSH	SI
 	PUSH	DI
-	MOV	WSAV,AX
-	MOV	WCNT,DX
+	MOV	SFCLS,AX
+	MOV	SFVAL,DX
 	MOV	AL,WDRV
 	CALL	DRVPTR
 	MOV	AL,3[BX]
-	MOV	WRES,AL			; nfats
+	MOV	SFNFC,AL		; nfats
 	MOV	DI,=0			; fat copy index 0..nfats-1
 __FL:	MOV	AL,WDRV
 	CALL	DRVPTR
@@ -1002,7 +1005,7 @@ __FL:	MOV	AL,WDRV
 	TEST	AL,AL
 	JZ	__F12
 	; FAT16
-	MOV	AX,WSAV
+	MOV	AX,SFCLS
 	XOR	DX,DX
 	SHL	AX,=1
 	RCL	DX,=1
@@ -1019,13 +1022,13 @@ __S1:	ADD	AX,SI
 	CALL	GETSEC
 	JC	__E1
 	MOV	BX,WBYT
-	MOV	AX,WCNT
+	MOV	AX,SFVAL
 	MOV	SECBUF[BX],AX
 	MOV	CDIRTY,=1
 	JMP	__NX
 __E1:	JMP	__ERR
 __F12:	; FAT12
-	MOV	AX,WSAV
+	MOV	AX,SFCLS
 	MOV	CX,AX
 	SHR	CX,=1
 	ADD	AX,CX
@@ -1040,9 +1043,9 @@ __F12:	; FAT12
 	CALL	GETSEC
 	JC	__E1
 	MOV	BX,WBYT
-	MOV	AX,WCNT
+	MOV	AX,SFVAL
 	AND	AX,=0x0FFF
-	TEST	WORD WSAV,=1
+	TEST	WORD SFCLS,=1
 	JZ	__EV
 	MOV	CL,=4
 	SHL	AX,CL
@@ -1088,7 +1091,7 @@ __EBH:	AND	BYTE SECBUF+1[BX],=0xF0
 	MOV	CDIRTY,=1
 __NX:	INC	DI
 	MOV	AX,DI
-	CMP	AL,WRES
+	CMP	AL,SFNFC
 	JAE	__OK
 	JMP	__FL
 __OK:	POP	DI
@@ -1882,9 +1885,24 @@ __NF:	MOV	AL,=0xFF
 
 ;------------------------------------------------------------------------------
 ;  Open File Table (DI = slot)
+;  Match by (WDRV, WDIRCL, WDIRIX) — never by WFCBO/WFCBS alone, since NETSVC
+;  reuses the same server packet FCB address across different open files!
 ;------------------------------------------------------------------------------
-ALLOCF:	CALL	FINDOF
-	JNC	__FILL
+ALLOCF:	MOV	DL,WDRV
+	MOV	AX,WDIRCL
+	MOV	BX,WDIRIX
+	MOV	DI,&OFTAB
+	MOV	CX,=MAXOF
+__AL:	CMP	BYTE [DI],=0
+	JZ	__AN
+	CMP	1[DI],DL
+	JNZ	__AN
+	CMP	8[DI],AX
+	JNZ	__AN
+	CMP	10[DI],BX
+	JZ	__FILL
+__AN:	ADD	DI,=OFSZ
+	LOOP	__AL
 	MOV	DI,&OFTAB
 	MOV	CX,=MAXOF
 __L:	CMP	BYTE [DI],=0
@@ -2007,12 +2025,14 @@ FLUSHOF:
 	JZ	__X
 	CMP	BYTE 3[DI],=0
 	JZ	__X
+	PUSH	WORD WCWD
 	PUSH	DI
 	MOV	AX,8[DI]
 	MOV	WCWD,AX
 	MOV	CX,10[DI]
 	CALL	DIRAT
 	POP	DI
+	POP	WORD WCWD
 	JC	__X
 	MOV	BX,WOFF
 	MOV	AX,12[DI]
