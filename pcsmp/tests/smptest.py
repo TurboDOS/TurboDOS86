@@ -355,6 +355,22 @@ def reset(cons, k, by=0):
     con.until(PROMPT.search, 120, 'prompt after the reset')
     check(True, f'AP{k} is back at its prompt')
 
+def hung_lines(k):
+    return len(re.findall(rf'AP {k} stopped: it took no messages', open(f'{RUN}/console-00.log', errors='replace').read()))
+
+def hung_checks(cons, k, watch, lines):
+    """CKTSMPM has stopped AP k, says so, and still serves the others."""
+    for c in (cons[watch], cons[0]):
+        for d in ('A', NET):
+            t = time.time()
+            try: o = c.cmd(f'{PROG if c.k else "A:"}DIR {d}:NOSUCH.FIL', 20)
+            except Hang as e: check(False, f'{c.name} answers while AP{k} hangs', str(e)); return
+        check(time.time() - t < 10, f'{c.name} answers while AP{k} hangs')
+    o = cons[0].cmd('PCSLIST')
+    check(re.search(rf'\n\s*{k}\s+HUNG', o), f'PCSLIST shows AP{k} as HUNG', o)
+    con = cons[0]; con.cmd('PCSLIST')           # the console log is complete now
+    check(hung_lines(k) == lines, f'one line about AP{k} on the console of the master', f'{hung_lines(k)}, not {lines}')
+
 def reset_one(cons, k, watch):
     con, other = cons[k], cons[watch]
     for drive in (CPM, NET, LOCAL):
@@ -385,7 +401,9 @@ def reset_one(cons, k, watch):
             probe(other, drive, 3, FREE, f'files and locks are free after a reset during I/O on {w}')
         say(f'--- reset AP{k} while it hangs with a full receive ring, file on {drive}:')
         con.cmd('A:')
+        lines = hung_lines(k)
         con.start(f'{PROG}RINGFUL {drive}', 'HUNG'); time.sleep(3)
+        hung_checks(cons, k, watch, lines + 1)
         reset(cons, k)
         join(parallel([(other, lambda c: copies(c, 'RF', SIZES[:4])), (con, lambda c: copies(c, 'RF', SIZES[:4]))]))
         for i in (1, 2, 3): con.cmd(f'{drive}:'); con.cmd(f'{PROG}HOLD386 D {i}')
@@ -394,6 +412,8 @@ def reset_one(cons, k, watch):
 
 def test_reset(cons):
     targets = [1] if len(APS) < 3 else [1, APS[-1]]
+    o = cons[0].cmd(f'A:COPY A:BIGFILE.DAT {CPM}:BIGFILE.DAT ;N', 120)   # for RINGFUL; the drive is empty
+    check('copied' in o, f'BIGFILE.DAT is on {CPM}:', o)
     for k in targets:
         watch = 2
         done = threading.Event()

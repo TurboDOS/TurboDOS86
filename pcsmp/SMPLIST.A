@@ -56,9 +56,17 @@ __LP:	PUSH	CX
 
 	; AP number (2 chars)
 	MOV	AX,SI
+	CMP	AL,=10
+	JB	__N1
+	MOV	AL,=1				; 10 and 11, as PCSRESET takes them
 	CALL	PRHEX1
+	MOV	AX,SI
+	SUB	AL,=10
+	CALL	PRHEX1
+	JMPS	__N2
+__N1:	CALL	PRHEX1
 	CALL	PRSP
-	CALL	PRSP
+__N2:	CALL	PRSP
 	CALL	PRSP
 
 	PUSH	ES

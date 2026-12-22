@@ -155,7 +155,12 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 ## Utilities
 
 - **`PCSLIST.CMD`** (runs on BSP or any AP): displays the live AP status table (`STATE`, `NODE`, `TICKS`, `AP_RX`, `AP_TX`, `BSP_TX`, `BSP_RX`).
-- **`PCSRESET.CMD <1..11>`** (runs on BSP): hot-resets a single hung AP (`INIT`–`SIPI`–`SIPI`, clears its IPC/console rings, restores pristine `OSSLAVES.SYS`).
+- **`PCSRESET.CMD <1..11>`** (runs on BSP or any AP): restarts one AP, also one that hangs. The circuit driver `CKTSMPM` does the work: it stops the AP with `INIT`, reports it to TurboDOS as crashed, so that its files and locks are closed, then clears its rings, copies `OSSLAVES.SYS` again and starts it.
+- **An AP that hangs** and takes nothing from its full receive ring for 1.5 seconds is stopped by `CKTSMPM` on its own. TurboDOS closes its files, the master's console shows `AP 3 stopped: it took no messages. PCSRESET 3 starts it again.`, and `PCSLIST` shows `HUNG` until then. The other APs keep working. Things to know:
+  - An AP that hangs while nothing is sent to it is not noticed.
+  - A healthy AP is stopped too if the host does not run its virtual CPU for that long while a file is being sent to it. A pause of the whole VM does not count.
+  - Patch points in the master's `.PAR` file, in ticks of 1/18.2 s: `STLTIM` (27) is this limit and must stay below the 3 seconds after which `tdfsd` drops a message. `DRNTIM` (55) is how long a reset waits for requests of the AP that are still being served.
+- **Message buffers of the master**: TurboDOS never gives them back to its free memory, so `MAXMBS` (40) limits them to 7.6 KB of the 24 KB (`OSMLEN`).
 - **`TDFDISK.CMD`** (runs on BSP `Alt-F12` only): interactive MBR partitioning utility for BIOS drives `0x80`–`0x83`.
   - Directly manages CP/M partitions (`0x2E` RomWBW hd1k, `0xD8` CP/M-86, `0x52` CP/M-80, `0xDB` CP/M / CCP/M-86) in 2048-sector-aligned whole 8 MB slices (up to 16 slices per partition).
   - Also allows creating (`5) Hex`), retyping (`T`), and deleting (`D`) non-CP/M partitions with explicit warnings; `C)lear` (directory wipe with `0xE5`) is restricted to CP/M partitions. Refuses GPT (`0xEE`) disks.
