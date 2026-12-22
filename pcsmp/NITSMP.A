@@ -61,6 +61,19 @@ __SCOM:	; Store COM base in per-AP IPC status table: 0xF000:0240 + (k-1)*16 + 0x
 __COK:	MOV	WORD CONBAS#,BX
 	MOV	BYTE CONIRQ#,=0xFF
 
+	; Warm-start autoload file of this AP: WARMSTnn.AUT, nn = slot 01..11,
+	; instead of WARMSTRT.AUT, so that one AP can be a batch worker.
+	TEST	AX,AX
+	JZ	__NAL
+	MOV	AH,='0'
+	CMP	AL,=10
+	JB	__AL1
+	INC	AH
+	SUB	AL,=10
+__AL1:	ADD	AL,='0'
+	MOV	BYTE WARMFN#+7,AH	; name characters 7 and 8 (0 = drive)
+	MOV	BYTE WARMFN#+8,AL
+__NAL:
 	CALL	CONNIT#			; console UART (COM2)
 	CALL	CKTINA#			; SMP shared-memory circuit driver A
 	RET

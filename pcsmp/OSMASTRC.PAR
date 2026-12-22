@@ -1,6 +1,7 @@
 ; OSMASTRC.PAR - OSMASTRS.PAR with the serial-console sign-on
 USRSOM = 0x0D,0x0A,"PC SMP master: COM1; AP consoles on virtio-serial 1..11   "
 AUTUSR = 0x80		; no logon, user 0, privileged
+COMPAT = 0x80		; files open permissive by default (FIFO sharing)
 SRHDRV = 0x01		; search A: for commands
 SPLDRV = 0x01		; spool to B: (counts from 0)
 OSMLEN = (0x0400)	; 16K dynamic memory
