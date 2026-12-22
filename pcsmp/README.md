@@ -122,6 +122,8 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - `0xEC00`: interface present `+0`, MAC address `+2`, owner AP `+8`, frames received `+9` and taken `+10`, frame to send `+11`, length to send `+16`, counts of frames received `+18`, dropped `+20` and sent `+22`
   - `0xEC40`–`0xF83F`: free
   - `0xF840`: 10-byte virtio header and the frame to send. The card reads it from here.
+- `0xFE40 + k`: the AP whose `.386` program has claimed the console of AP `k`, 0 = none. Only `MON32` writes it (`INT 0x30` functions 245-247).
+- `0xFE50 + k`: not 0 = `MON32` must keep off the console rings of AP `k`. Bit 0: `CONVC` or `VSERSMP` uses them. Bit 1: `SMPRESET` is clearing them.
 
 ### Implementation notes
 
@@ -143,6 +145,10 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - `MON32` frees the interface when the program exits or faults, when its AP starts again after `PCSRESET`, and when the CLI returns to its prompt (`REL386`), which covers a program aborted with `^S` `^C`.
   - [`TCPIP.386`](../tools/tcpip386/README.md) uses it to answer ping.
   - PXE boot (`CKTUND`) and cards driven through UNDI have no interface yet.
+- The program that has the network interface can also use the console of other APs ([functions 245-247](PROGRAMMERS_GUIDE_386.md#functions-245247-f5hf7h--console-of-another-ap-tdos_con_ctl-tdos_con_read-tdos_con_write)), which is meant for a Telnet server.
+  - A ring has one reader and one writer, so the change of hands has two steps: `MON32` enters the owner, and the console driver lets go at its next poll, when no other use of the rings is under way. Only then does `MON32` touch them. After a release the driver takes them back in the same way.
+  - The machine's own console shows a line at each change. In between, keys typed there are lost.
+  - A console goes back in every case in which the network interface does.
 - The APs' TSS I/O bitmap blocks every port: AP code may not use `IN`/`OUT`, and console and disk go through the shared IPC block.
 - BIOS and UNDI calls can reset the BSP's 4 GB `ES` limit. Code that reaches above 1 MB must set it again each time (`FLAT` in `VSERSMP.A`).
 
@@ -208,11 +214,13 @@ CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img 64
 pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 ```
 
-- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `frames` and `ping`.
+- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `frames`, `share` and `ping`.
 - `--tests frames` (FAT boot only) checks functions 242-244 with `NETECHO.386` on AP 1 and a second host on the VM's network, which the script plays itself (`netpeer.py`): round trips of 60 to 1514 bytes, bursts, the same while the other APs run the load, bad arguments, and that the interface is free after every way a program can end.
+- `--tests share` (FAT boot only) checks functions 245-247 with `CONTAKE.386`: AP 1 uses the console of AP 2 for commands and a long `TYPE`, takes it and gives it back while AP 2 prints (no character may be lost), and AP 2 gets its console back after every way the program can end and after a reset of either AP.
 - `--tests ping` (FAT boot only) runs [`TCPIP.386`](../tools/tcpip386/README.md) on AP 1 with the address in its `TCPIP.CFG`, 192.168.0.36, on the VM's private network: ARP, 1000 pings of 56 bytes and 100 of 1400, wrong addresses and checksums, pings during the load on a `tdfsd` drive, and the load with `TCPIP.386` idle. Every ping must be answered.
+- `pctest.py` checks the same change of hands on the PC screen (`CONVC`) through QEMU's monitor. It needs an image made without `CONSOLE=serial`: `pcsmp/mkfatimg.sh work/pcsmp-pc.img`.
 - `--base` and `--ether` pick the ports, so that several runs can go on at once. A port in use is an error.
-- It needs `mcopy` (mtools), `gcc` with 32-bit support for `STRES386`, and the TurboDOS `COPY`, `DIR` and `DELETE` commands (`--dist86` or `DIST86`).
+- It needs `mcopy` (mtools), `gcc` with 32-bit support for `STRES386`, and the TurboDOS `COPY`, `DIR`, `DELETE` and `TYPE` commands (`--dist86` or `DIST86`).
 
 ## FAT12/FAT16 Filesystem Support (`FATMGR.A` + `TPCSUP.A`)
 

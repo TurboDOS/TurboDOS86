@@ -86,7 +86,7 @@ tlink86 -m 1536 -o TLINK86.386 io_cpm386.o tlink86_386.o
 
 ## 32-Bit Programming Header & Toolchain Integration
 
-- **[tdos386.h](tdos386.h)** — Freestanding C header defining the Concurrent DOS 386 (`42`–`163`) and TurboDOS-386 (`230`–`244`) `INT 0x30` BDOS numbers, structs, and `tdos_bdos()` inline wrapper.
+- **[tdos386.h](tdos386.h)** — Freestanding C header defining the Concurrent DOS 386 (`42`–`163`) and TurboDOS-386 (`230`–`247`) `INT 0x30` BDOS numbers, structs, and `tdos_bdos()` inline wrapper.
 - **[TurboDOS 86 32-Bit Mode Programmer's Guide & API Reference](../../pcsmp/PROGRAMMERS_GUIDE_386.md)** — Complete architecture, `M386` header/basepage layout, build guide, and full function-by-function API manual.
 
 ### Toolchain & Archive Link Examples

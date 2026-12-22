@@ -48,6 +48,20 @@ NET_TBUF    equ NET + 0xC40 + 10 ; frame to send, after a 10-byte virtio header
 NET_BLEN    equ 1536
 NET_MAXF    equ 1514            ; longest Ethernet frame, without its CRC
 
+; Console rings of one AP for a program on another (functions 245-247). One
+; byte per AP k in each table. CON_OWN: AP whose program has claimed console k,
+; 0 = none; written here. CON_USE: 1 = the console driver on the BSP (CONVC or
+; VSERSMP) uses the rings of AP k; written by that driver. It clears the byte
+; when it sees an owner and sets it when the owner is gone. SMPRESET sets bit 1
+; while it resets AP k and clears the rings. The rings are used
+; here only with our AP in CON_OWN and CON_USE = 0.
+CON_OFF     equ 0xFE40
+CON_OWN     equ IPC_V86 + CON_OFF
+CON_USE     equ IPC_V86 + CON_OFF + 0x10
+CON_RINGS   equ IPC_V86 + 0xC000 ; + (k-1)*0x400: IN +0, OUT +0x200, each head,
+                                ; tail (words) and 256 bytes
+CON_MAX     equ 11
+
 OFF_TSS     equ 0x2000
 OFF_GDT     equ 0x2140
 OFF_GDTR    equ 0x2180
@@ -104,6 +118,13 @@ mon_entry:
         jne     .nonet
         mov     byte [IPC_PHYS + NET_OFF + 8], 0
 .nonet:
+        ; and the consoles that program had claimed
+        mov     eax, CON_MAX
+.ncon:  cmp     [IPC_PHYS + CON_OFF + eax], cl
+        jne     .nconx
+        mov     byte [IPC_PHYS + CON_OFF + eax], 0
+.nconx: dec     eax
+        jnz     .ncon
         ; struct_base = 0x00110000 + k * 0x4000, ESP = struct_base + OFF_ESP0
         mov     esi, ecx
         shl     esi, 14
@@ -620,8 +641,8 @@ int30_isr:
 .r3_live:
         mov     eax, [esp + 0x1C]
         sub     eax, 242
-        cmp     eax, 2
-        jbe     net_call                        ; 242-244 never leave Ring-0
+        cmp     eax, 5
+        jbe     net_call                        ; 242-247 never leave Ring-0
         ; Save 13 dwords (52 bytes) into R3_SAVE
         mov     esi, esp
         lea     edi, [ebp + OFF_R3SAVE]
@@ -818,19 +839,22 @@ return_to_v86:
 ; =============================================================================
 ;  WAKE_BSP - send the wake-up interrupt to the BSP. EBP = struct_base.
 ;  EAX, EBX, ECX, EDX destroyed.
+;  WAKE_CPU - the same to the CPU with APIC ID EAX, vector EDX.
 ; =============================================================================
 wake_bsp:
         ; Slot 0 is the BSP: +0x20 APIC ID, +0x21 vector (0 = not ready yet).
-        ; IF=0 here, so nothing else on this CPU can use the ICR meanwhile.
+        movzx   eax, byte [IPC_V86 + 0x20]
         movzx   edx, byte [IPC_V86 + 0x21]
         test    edx, edx
-        jz      .wkx
+        jnz     wake_cpu
+        ret
+wake_cpu:
+        ; IF=0 here, so nothing else on this CPU can use the ICR meanwhile.
         mov     ecx, 100000
 .wkb:   test    dword [LAPIC + 0x300], 0x1000   ; previous IPI still pending?
         jz      .wks
         loop    .wkb
-.wks:   movzx   eax, byte [IPC_V86 + 0x20]
-        shl     eax, 24
+.wks:   shl     eax, 24
         mov     [LAPIC + 0x310], eax            ; ICR high: destination
         or      edx, 0x4000                     ; fixed, physical, assert
         mov     [LAPIC + 0x300], edx
@@ -842,14 +866,22 @@ wake_bsp:
 .wkx:   ret
 
 ; =============================================================================
-;  NET_RELEASE - free the network interface if this AP's program has it.
-;  EBP = struct_base. All other registers kept.
+;  NET_RELEASE - free the network interface if this AP's program has it, and
+;  every console it has claimed. EBP = struct_base. All other registers kept.
 ; =============================================================================
 net_release:
         push    eax
+        push    ecx
         mov     eax, ebp
         sub     eax, 0x00110000
         shr     eax, 14                         ; AL = k
+        mov     ecx, CON_MAX
+.con:   cmp     [CON_OWN + ecx], al
+        jne     .conx
+        mov     byte [CON_OWN + ecx], 0
+.conx:  dec     ecx
+        jnz     .con
+        pop     ecx
         cmp     [NET_OWNER], al
         jne     .x
         mov     byte [NET_OWNER], 0
@@ -876,6 +908,8 @@ net_call:
         mov     ebx, ebp
         sub     ebx, 0x00110000
         shr     ebx, 14                         ; BL = k
+        cmp     eax, 3
+        jae     con_call
         test    eax, eax
         jz      .ctl
         cmp     [NET_OWNER], bl
@@ -1004,3 +1038,150 @@ net_call:
         mov     es, ax
         popad
         iretd
+
+; =============================================================================
+;  CON_CALL - functions 245 (control), 246 (read) and 247 (write): the console
+;  of another AP for the program that has the network interface. From net_call:
+;  EAX = function - 242, EBX = our AP, ESI = the program's 32-byte block.
+; =============================================================================
+CON_EDOWN   equ -6              ; that AP is not running
+CON_EWAIT   equ -7              ; the console driver has not let go yet
+
+con_call:
+        ; --- the AP: 1..CON_MAX, and not our own ---
+        mov     ecx, [esi + 4]                  ; 245: ap
+        cmp     eax, 3
+        je      .ap
+        mov     ecx, [esi + 0]                  ; 246, 247: ap
+.ap:    cmp     ecx, CON_MAX
+        ja      net_call.eparm
+        test    ecx, ecx
+        jz      net_call.eparm
+        cmp     eax, 3
+        je      .ctl
+        cmp     [CON_OWN + ecx], bl
+        jne     net_call.eowner
+        cmp     byte [CON_USE + ecx], 0
+        jne     .ewait
+        mov     edi, ecx                        ; EDI = the AP's rings
+        dec     edi
+        shl     edi, 10
+        add     edi, CON_RINGS
+        mov     ebx, [esi + 4]                  ; EBX = buffer, EDX = length
+        mov     edx, [esi + 8]
+        cmp     edx, TPA_LEN
+        ja      net_call.eparm
+        push    eax
+        mov     eax, TPA_LEN
+        sub     eax, edx
+        cmp     ebx, eax
+        pop     eax
+        ja      net_call.eparm
+        add     ebx, TPA_LIN
+        add     edx, ebx                        ; EDX = end of the buffer
+        push    ebx
+        cmp     eax, 4
+        jne     .write
+
+        ; --- 246: from its OUT ring ---
+        add     edi, 0x200
+        movzx   eax, byte [edi + 2]             ; tail
+.rd:    cmp     ebx, edx
+        je      .rdx
+        cmp     al, [edi + 0]                   ; head
+        je      .rdx
+        mov     ah, [edi + 4 + eax]
+        mov     [ebx], ah
+        xor     ah, ah
+        inc     al
+        inc     ebx
+        jmp     .rd
+.rdx:   mov     [edi + 2], ax
+        pop     eax
+        sub     ebx, eax
+        mov     eax, ebx                        ; result: how many
+        jmp     net_call.ret
+
+        ; --- 247: into its IN ring, then wake that AP ---
+.write: push    ecx
+        movzx   eax, byte [edi + 0]             ; head
+.wr:    cmp     ebx, edx
+        je      .wrx
+        mov     cl, al
+        inc     cl
+        cmp     cl, [edi + 2]                   ; tail: full?
+        je      .wrx
+        mov     ah, [ebx]
+        push    ecx
+        movzx   ecx, al
+        mov     [edi + 4 + ecx], ah
+        pop     ecx
+        xor     ah, ah
+        mov     al, cl
+        inc     ebx
+        jmp     .wr
+.wrx:   mov     [edi + 0], ax
+        pop     ecx
+        pop     eax
+        sub     ebx, eax
+        jz      .none
+        push    ebx
+        shl     ecx, 6
+        movzx   eax, byte [ecx + IPC_V86 + 0x20] ; its APIC ID
+        mov     edx, 0x41
+        call    wake_cpu
+        pop     ebx
+.none:  mov     eax, ebx
+        jmp     net_call.ret
+
+        ; --- 245: [ESI+0] 0 = status, 1 = claim, 2 = release; [+4] the AP ---
+.ctl:   mov     edx, [esi + 0]
+        cmp     edx, 2
+        ja      net_call.eparm
+        mov     edi, ecx
+        shl     edi, 6                          ; EDI = offset of its slot
+        xor     eax, eax
+        test    edx, edx
+        jz      .stat
+        dec     edx
+        jz      .claim
+        cmp     [CON_OWN + ecx], bl             ; release
+        jne     .notus
+        mov     byte [CON_OWN + ecx], 0
+        jmp     .stat
+.notus: mov     eax, NET_EOWNER
+        jmp     .stat
+.claim: cmp     cl, bl
+        je      net_call.eparm
+        cmp     [NET_OWNER], bl
+        jne     .notus
+        cmp     byte [edi + IPC_V86 + 0x21], 1  ; slot.online
+        mov     eax, CON_EDOWN
+        jne     .stat
+        xor     eax, eax
+        lock cmpxchg [CON_OWN + ecx], bl
+        jz      .new
+        cmp     al, bl                          ; ours already
+        mov     eax, NET_EBUSY
+        jne     .stat
+.new:   push    ebx
+        push    ecx
+        call    wake_bsp                        ; the driver should see it now
+        pop     ecx
+        pop     ebx
+        xor     eax, eax
+.stat:  movzx   edx, byte [CON_OWN + ecx]
+        mov     [esi + 8], dx                   ; owner
+        xor     edx, edx
+        cmp     byte [CON_USE + ecx], 0
+        jne     .busy
+        cmp     [CON_OWN + ecx], bl
+        jne     .busy
+        inc     edx
+.busy:  mov     [esi + 10], dx                  ; ready
+        movzx   edx, byte [edi + IPC_V86 + 0x21]
+        mov     [esi + 12], dx                  ; up
+        mov     [esi + 14], bx                  ; our own AP
+        jmp     net_call.ret
+.ewait: mov     eax, CON_EWAIT
+        jmp     net_call.ret

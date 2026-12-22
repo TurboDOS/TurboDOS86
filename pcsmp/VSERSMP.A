@@ -46,6 +46,9 @@ VMAXP	==	0x18			; config: max_nr_ports (low word)
 
 IPCSEG	==	0x7000
 CONOFF	==	0xC000
+COWN	==	0xFE40			; + k: AP that has claimed AP k's console,
+					; 0 = none (MON32, functions 245-247)
+CUSE	==	0xFE50			; + k: 1 = this driver uses its rings
 RINGMK	==	255
 MAXP	==	11
 
@@ -72,6 +75,10 @@ VFLAG:	WORD	0			; FLAGS of the caller (interrupt state)
 VBUSY:	BYTE	0			; re-entrancy guard for VPOLL
 PTEMP:	BYTE	0			; scratch port index (1..11)
 TXLEN:	WORD	0			; scratch TX byte count
+HELD:	RES	12			; per port: 0xFF = we have let go of the rings
+MSGP:	RES	24			; per port: line to send first, 0 = none
+MSGTEL:	BYTE	0x0D,0x0A,"[This console is in use by Telnet]",0x0D,0x0A,0
+MSGREL:	BYTE	0x0D,0x0A,"[Telnet has released this console]",0x0D,0x0A,0
 CTMP:	WORD	0,0,0,0			; 8-byte control msg scratch
 BTMP:	RES	256			; data bounce scratch (RX 64, TX 255)
 FGDTR:	WORD	15			; GDT for FLAT: null, flat data
@@ -262,7 +269,13 @@ __OPN:	CMP	CX,APCNT
 	CALL	SNDCTL
 	INC	CX
 	JMPS	__OPN
-__OPND:	PUSH	VFLAG
+__OPND:	MOV	AX,=IPCSEG		; the rings of APs 1..APCNT are ours
+	MOV	ES,AX
+	MOV	BX,APCNT
+__OPU:	ES MOV	BYTE CUSE[BX],=1
+	DEC	BX
+	JNZ	__OPU
+	PUSH	VFLAG
 	POPF
 	MOV	DX,VBASE		; drop an interrupt left from the setup
 	ADD	DX,=VISR
@@ -593,6 +606,38 @@ POPRX:	PUSH	AX
 	RET
 
 ;------------------------------------------------------------------------------
+;  OWNCK - has a program claimed the console of AP PTEMP (Telnet), or released
+;  it? Interrupts are off all through VPOLL, so no use of the rings is under
+;  way here. ES = 0 (flat) on return; AX kept, BX and DI destroyed.
+;------------------------------------------------------------------------------
+OWNCK:	PUSH	AX
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	XOR	BX,BX
+	MOV	BL,PTEMP
+	MOV	DI,BX
+	SHL	DI,=1
+	ES MOV	AL,COWN[BX]
+	TEST	AL,AL
+	JZ	__FR
+	CMP	BYTE HELD[BX],=0
+	JNZ	__X
+	MOV	BYTE HELD[BX],=0xFF			; let go
+	ES MOV	BYTE CUSE[BX],=0
+	MOV	AX,&MSGTEL
+	JMPS	__M
+__FR:	CMP	BYTE HELD[BX],=0
+	JZ	__X
+	MOV	BYTE HELD[BX],=0			; ours again
+	ES MOV	BYTE CUSE[BX],=1
+	MOV	AX,&MSGREL
+__M:	MOV	MSGP[DI],AX
+__X:	XOR	AX,AX
+	MOV	ES,AX
+	POP	AX
+	RET
+
+;------------------------------------------------------------------------------
 ;  VPOLL - dispatcher poll: handle control RX, port RX->CONSMP, CONSMP->port TX
 ;------------------------------------------------------------------------------
 VPOLL:	MOV	AX,VBASE
@@ -660,7 +705,8 @@ __PLP:	MOV	AL,PTEMP
 	CMP	AX,APCNT
 	JBE	__POK
 	JMP	__VPX
-__POK:	; 2a. Check TX completion on q = 2*(p+1)+1
+__POK:	CALL	OWNCK
+	; 2a. Check TX completion on q = 2*(p+1)+1
 	MOV	BX,AX
 	MOV	SI,AX
 	CMP	BYTE TXBSY[SI],=0
@@ -702,6 +748,11 @@ __RC1:	BYTE	0x67,0x26,0x8A,0x06		; AL = ES:[ESI]
 	INC	DI
 	LOOP	__RC1
 
+	; Not our rings now: what comes from this port is lost
+	XOR	BX,BX
+	MOV	BL,PTEMP
+	CMP	BYTE HELD[BX],=0
+	JNZ	__RRE
 	; Push BTMP[0..TXLEN-1] into AP p CONSMP IN ring (0x7000:0xC000+(p-1)*0x400)
 	MOV	AX,=IPCSEG
 	MOV	ES,AX
@@ -744,7 +795,26 @@ __CHK_T:; 2c. Drain AP p CONSMP OUT ring -> virtio-serial TX if not busy
 	CMP	BYTE TXBSY[BX],=0
 	JZ	__TGO
 	JMP	__PNXT
-__TGO:	MOV	AX,=IPCSEG
+__TGO:	MOV	DI,BX				; a line about Telnet goes first
+	SHL	DI,=1
+	MOV	SI,MSGP[DI]
+	TEST	SI,SI
+	JZ	__TOWN
+	MOV	WORD MSGP[DI],=0
+	MOV	DI,&BTMP
+	XOR	CX,CX
+__TM:	MOV	AL,[SI]
+	TEST	AL,AL
+	JZ	__TCP
+	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	INC	CX
+	JMPS	__TM
+__TOWN:	CMP	BYTE HELD[BX],=0
+	JZ	__TOUR
+	JMP	__PNXT
+__TOUR:	MOV	AX,=IPCSEG
 	MOV	ES,AX
 	XOR	AX,AX
 	MOV	AL,PTEMP
@@ -778,7 +848,7 @@ __TP3:	XOR	AX,AX
 	MOV	ES,AX				; restore flat ES=0
 	TEST	CX,CX
 	JZ	__PNXT
-	; Copy BTMP[0..CX-1] -> 0x001E1000 + p*256
+__TCP:	; Copy BTMP[0..CX-1] -> 0x001E1000 + p*256
 	MOV	TXLEN,CX
 	BYTE	0x66,0x31,0xC0
 	MOV	AL,PTEMP
