@@ -8,4 +8,5 @@ IDLEPC		; STI; HLT idle routine (trapped cleanly by V86 monitor)
 MSTSMP		; memory table (0x0050 - 0xF000 = ~958 KB private RAM)
 NETSVC		; serve requests from other machines
 USRSUP		; T-function 41 dispatcher
+LOD386		; native CP/M-386 (.386) resident loader & BDOS thunk
 PATCH		; patch space
