@@ -10,7 +10,8 @@
 #                                 be in tdfsd's sysdir: A:-J: tdfsd); HD is an
 #                                 optional disk with CP/M or FAT partitions
 # Environment: CPUS (4), MEM (64), BIND (127.0.0.1), BASE (2350, the console
-# port base), TDFSD_ETHER (7011), NET_PORT (TDFSD_ETHER + 110)
+#   port base), TDFSD_ETHER (7011), NET_PORT (TDFSD_ETHER + 110), MAC (the card,
+#   different for each VM on one tdfsd), TFTP (PXE directory, work/tftp-serial)
 set -euo pipefail
 
 PC=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -36,16 +37,16 @@ case $MODE in
     fat)
         [ -s "$DISK" ] || { echo "usage: $0 fat IMG" >&2; exit 1; }
         ARGS+=(-boot c -netdev "dgram,id=n0,$LINK"
-               -device "virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:12:34:5a") ;;
+               -device "virtio-net-pci,netdev=n0,disable-modern=on,mac=${MAC:-52:54:00:12:34:5a}") ;;
     pxe)
         NBP=${NBP:-$PC/../work/pcsmpbuild/bootsmc.0}
         [ -s "$NBP" ] || { echo "missing $NBP: run pcsmp/build.sh" >&2; exit 1; }
-        TFTP=$PC/../work/tftp-serial
+        TFTP=${TFTP:-$PC/../work/tftp-serial}
         mkdir -p "$TFTP"; cp "$NBP" "$TFTP/bootsmc.0"
         printf '#!ipxe\nchain bootsmc.0\n' > "$TFTP/boot.ipxe"
         ARGS+=(-boot n -netdev "user,id=u0,tftp=$TFTP,bootfile=boot.ipxe" -netdev "dgram,id=m0,$LINK"
                -netdev hubport,id=hpu,hubid=0,netdev=u0 -netdev hubport,id=hpm,hubid=0,netdev=m0
-               -netdev hubport,id=hpn,hubid=0 -device e1000e,netdev=hpn,mac=52:54:00:12:34:5b) ;;
+               -netdev hubport,id=hpn,hubid=0 -device e1000e,netdev=hpn,mac=${MAC:-52:54:00:12:34:5b}) ;;
     *)  sed -n '2,15p' "$0" >&2; exit 1 ;;
 esac
 
