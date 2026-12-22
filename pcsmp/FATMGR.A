@@ -52,7 +52,11 @@ DRVSZ	==	24
 ;   +16 curix (word: cached cluster index 0..)
 ;   +18 sizlo (word)
 ;   +20 sizhi (word)
-OFSZ	==	22
+;   +22 serial (word: the entry's creation-time field, see CREENT)
+;
+; An opened FCB holds its file as FCB+16 = 0xFA71, +18 dircl, +20 dirix,
+; +22 serial. The serial tells a file from a later one in the same entry.
+OFSZ	==	24
 
 ; CWD table entry (34 bytes per node: node(2) + 16*cwd_clus(32)):
 CWDSZ	==	34
@@ -92,6 +96,8 @@ WDIRIX:	WORD	0			; found entry's index in dir
 WFSTCL:	WORD	0			; found entry's first cluster
 WSIZLO:	WORD	0
 WSIZHI:	WORD	0
+WSER:	WORD	0			; found entry's serial
+WFSER:	WORD	0			; serial the caller's FCB holds
 WNAM:	RES	11			; 8.3 uppercase template/name
 WNAM2:	RES	11			; second 8.3 name (rename)
 WOFF:	WORD	0			; byte offset in directory sector
@@ -1412,6 +1418,8 @@ __CK:	CALL	MATCHN
 	MOV	WSIZLO,AX
 	MOV	AX,SECBUF+30[BX]
 	MOV	WSIZHI,AX
+	MOV	AX,SECBUF+14[BX]
+	MOV	WSER,AX
 	CLC
 	RET
 __NX:	INC	CX
@@ -1630,6 +1638,8 @@ __UOK:	CALL	ALLOCF
 	ES MOV	18[BX],AX
 	MOV	AX,WDIRIX
 	ES MOV	20[BX],AX
+	MOV	AX,WSER
+	ES MOV	22[BX],AX
 	ES MOV	BYTE 12[BX],=0
 	ES MOV	BYTE 13[BX],=0
 	ES MOV	BYTE 14[BX],=0
@@ -1675,6 +1685,8 @@ DOMAK:	MOV	BX,WPCB
 	ES MOV	18[BX],AX
 	MOV	AX,WDIRIX
 	ES MOV	20[BX],AX
+	MOV	AX,WSER
+	ES MOV	22[BX],AX
 	ES MOV	BYTE 12[BX],=0
 	ES MOV	BYTE 13[BX],=0
 	ES MOV	BYTE 14[BX],=0
@@ -1730,6 +1742,9 @@ __FL2:	POP	CX
 	JMPS	__FULL
 __PUT:	MOV	WDIRIX,CX
 	MOV	BX,WOFF
+	MOV	AX,SECBUF+14[BX]	; a deleted entry keeps its serial: go one
+	INC	AX			; up, so that handles on the old file fail
+	MOV	WSER,AX			; (creation date stays 0 = no date)
 	PUSH	DS
 	POP	ES
 	LEA	DI,SECBUF[BX]
@@ -1744,6 +1759,8 @@ __PUT:	MOV	WDIRIX,CX
 	MOV	CX,=10
 	ADD	DI,=12
 	REP	STOS	WORD
+	MOV	AX,WSER
+	MOV	SECBUF+14[BX],AX
 	MOV	CDIRTY,=1
 	MOV	AX,WCWD
 	MOV	WDIRCL,AX
@@ -1928,6 +1945,8 @@ __RR:	MOV	OFRR,AX
 	MOV	DI,AX
 	CALL	FLUSHOF
 __FILL:	MOV	BYTE [DI],=1
+	MOV	AX,WSER
+	MOV	22[DI],AX
 	MOV	AL,WDRV
 	MOV	1[DI],AL
 	MOV	AL,WATTR
@@ -1955,6 +1974,8 @@ FINDOF:	MOV	ES,WFCBS
 	MOV	BX,WFCBO
 	ES CMP	WORD 16[BX],=0xFA71
 	JNZ	__BYFCB
+	ES MOV	AX,22[BX]
+	MOV	WFSER,AX
 	ES MOV	AX,18[BX]
 	ES MOV	BX,20[BX]
 	MOV	DL,WDRV
@@ -1967,6 +1988,11 @@ __HL:	CMP	BYTE [DI],=0
 	CMP	8[DI],AX
 	JNZ	__HN
 	CMP	10[DI],BX
+	JNZ	__HN
+	PUSH	AX
+	MOV	AX,22[DI]
+	CMP	AX,WFSER
+	POP	AX
 	JNZ	__HN
 	CLC
 	RET
@@ -2012,6 +2038,17 @@ REOPENF:
 	MOV	WDIRCL,AX
 	MOV	WDIRIX,CX
 	MOV	BX,WOFF
+	MOV	AL,SECBUF[BX]
+	TEST	AL,AL
+	JZ	__RPOP			; never used
+	CMP	AL,=0xE5
+	JZ	__RPOP			; deleted
+	MOV	ES,WFCBS
+	MOV	DI,WFCBO
+	MOV	AX,SECBUF+14[BX]
+	ES CMP	AX,22[DI]
+	JNZ	__RPOP			; another file has the entry now
+	MOV	WSER,AX
 	MOV	AL,SECBUF+11[BX]
 	MOV	WATTR,AL
 	MOV	AX,SECBUF+26[BX]
@@ -2068,7 +2105,8 @@ __L:	PUSH	CX
 	LOOP	__L
 	RET
 
-;  FORGOF - the entry at WDRV/WDIRCL/WDIRIX was deleted: never flush to it
+;  FORGOF - the entry at WDRV/WDIRCL/WDIRIX was deleted: free its slot, so
+;  that nothing is flushed to it and reads and writes fail in REOPENF
 FORGOF:	MOV	DL,WDRV
 	MOV	AX,WDIRCL
 	MOV	BX,WDIRIX
@@ -2081,6 +2119,7 @@ __L:	CMP	1[DI],DL
 	CMP	10[DI],BX
 	JNZ	__N
 	MOV	BYTE 3[DI],=0
+	MOV	BYTE [DI],=0
 __N:	ADD	DI,=OFSZ
 	LOOP	__L
 	RET
@@ -2094,9 +2133,14 @@ DORW:	MOV	WRES,AL
 	CALL	REOPENF
 	JNC	__HAVE
 	; Re-open transparently if caller copied FCB (preserve EX, S1, S2, RC)
+	; but not an FCB with a handle: its file is deleted or moved
 	MOV	ES,WFCBS
 	MOV	BX,WFCBO
-	ES PUSH	WORD 12[BX]
+	ES CMP	WORD 16[BX],=0xFA71
+	JNZ	__BYNM
+	MOV	AL,=0xFF
+	RET
+__BYNM:	ES PUSH	WORD 12[BX]
 	ES PUSH	WORD 14[BX]
 	PUSH	WORD WRES
 	CALL	DOOPN
@@ -3207,6 +3251,7 @@ DOMVRN:	MOV	DI,CX
 	RET
 __S1:	PUSH	ES
 	PUSH	DI
+	CALL	FLUSHAL			; the entry moves: write open lengths first
 	XOR	CX,CX
 	MOV	AL,=1
 	CALL	FINDNM
@@ -3271,21 +3316,28 @@ __MOV:	; Different directory: CREENT in WCWD, copy WPATH+11..31, delete src
 	RET
 __M1:	MOV	BX,WOFF
 	MOV	SI,=11
-__CP:	MOV	AL,WPATH[SI]
+__CP:	CMP	SI,=14			; keep the new entry's own serial
+	JZ	__CPN
+	CMP	SI,=15
+	JZ	__CPN
+	MOV	AL,WPATH[SI]
 	MOV	SECBUF[BX+SI],AL
-	INC	SI
+__CPN:	INC	SI
 	CMP	SI,=32
 	JB	__CP
 	MOV	CDIRTY,=1
 	; Delete src entry
 	POP	CX			; src_ix
 	POP	AX			; src_cl
+	MOV	WDIRCL,AX
+	MOV	WDIRIX,CX
 	PUSH	WCWD			; save dst_cl
 	MOV	WCWD,AX
 	CALL	DIRAT
 	MOV	BX,WOFF
 	MOV	BYTE SECBUF[BX],=0xE5
 	MOV	CDIRTY,=1
+	CALL	FORGOF			; handles on the old entry are stale
 	POP	DX			; dst_cl
 	; If moving a directory, update ".." fstcl to dst_cl
 	TEST	BYTE WPATH+11,=0x10
