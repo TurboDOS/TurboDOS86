@@ -360,7 +360,8 @@ def test_frames(cons):
     if check(last, 'NETECHO ends at a key and has released the interface', o[-300:]):
         diff = [(int(last[i + 1]) - int(first[i])) & 0xFFFF for i in (1, 2, 3)]
         say(f'     received {diff[0]}, dropped {diff[1]}, sent {diff[2]}')
-        check(diff[0] == diff[2] == int(last[1]), 'every frame taken in was sent back', f'{diff}, echoed {last[1]}')
+        # the counts are 16 bits wide; 12 CPUs take long enough to pass 65536 frames
+        check(diff[0] == diff[2] == int(last[1]) & 0xFFFF, 'every frame taken in was sent back', f'{diff}, echoed {last[1]}')
 
     say('--- frames: ways to end')
     a.cmd(f'{PROG}NETECHO X'); is_free(b, 'the program ended without a release')
