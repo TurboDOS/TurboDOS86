@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,frames,ping]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,frames,share,ping,telnet]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -18,11 +18,16 @@ after a failure (or with --keep) the directory with all logs stays.
           and pings, wrong ones, pings while the other APs run STRES386 and
           copies on a tdfsd drive over the same card, and the full load with
           TCPIP.386 idle
+  share   functions 245-247 (FAT boot only): CONTAKE on AP 1 uses the console of
+          AP 2 and gives it back in every way
+  telnet  the Telnet server of TCPIP.386 on AP 1 (FAT boot only) for AP 2, 3 and,
+          with more CPUs, up to 6, through QEMU's user network and from this
+          script's own host, with pings all the time
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
 """
-import argparse, os, re, select, shutil, signal, socket, subprocess
+import argparse, os, random, re, select, shutil, signal, socket, subprocess
 import sys, tempfile, threading, time, traceback
 import netpeer
 from netpeer import ARP, BCAST, IPV4
@@ -36,7 +41,7 @@ ap.add_argument('--boot', choices=('fat', 'pxe'), default='fat')
 ap.add_argument('--cpus', type=int, default=4, help='3 to 12 (default 4)')
 ap.add_argument('--tests', default='stress,copy')
 ap.add_argument('--base', type=int, default=4350, help='console port base: master base+1, AP k base+1+k')
-ap.add_argument('--ether', type=int, default=7811, help='tdfsd UDP port; +1 (QEMU), +2 (tdfsd TCP) and for frames and ping +3 and +4 are used too')
+ap.add_argument('--ether', type=int, default=7811, help='tdfsd UDP port; +1 (QEMU), +2 (tdfsd TCP) and for the network tests +3 to +7 (+5 TCP) are used too')
 ap.add_argument('--image', default=f'{REPO}/work/pcsmp-serial.img')
 ap.add_argument('--build', default=f'{REPO}/work/pcsmpbuild', help='output directory of pcsmp/build.sh')
 ap.add_argument('--programs', default=f'{REPO}/work/tpc3test', help='output directory of pcsmp/tests/build.sh')
@@ -48,10 +53,11 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-NETTEST = bool({'frames', 'share', 'ping'} & set(TESTS))
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'frames', 'share', 'ping'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, frames, share, ping')
-if NETTEST and A.boot != 'fat': ap.error('frames, share and ping need --boot fat (virtio-net)')
+NETTEST = bool({'frames', 'share', 'ping', 'telnet'} & set(TESTS))
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'frames', 'share', 'ping', 'telnet'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, frames, share, ping, telnet')
+if NETTEST and A.boot != 'fat': ap.error('frames, share, ping and telnet need --boot fat (virtio-net)')
+if 'telnet' in TESTS and A.cpus < 4: ap.error('telnet needs at least 4 CPUs')
 APS = list(range(1, A.cpus))
 IDS = '0123456789AB'
 FAT = A.boot == 'fat'
@@ -176,16 +182,16 @@ def port_free(kind, port):
     finally: s.close()
 
 def boot():
-    for p in [A.ether + 2] + [A.base + 1 + k for k in range(A.cpus)]:
+    for p in [A.ether + 2] + [A.ether + 5] * ('telnet' in TESTS) + [A.base + 1 + k for k in range(A.cpus)]:
         if not port_free(socket.SOCK_STREAM, p): raise SystemExit(f'TCP port {p} is in use')
-    for p in (A.ether, A.ether + 1) + ((A.ether + 3, A.ether + 4) if NETTEST else ()):
+    for p in (A.ether, A.ether + 1) + ((A.ether + 3, A.ether + 4) if NETTEST else ()) + ((A.ether + 6, A.ether + 7) if 'telnet' in TESTS else ()):
         if not port_free(socket.SOCK_DGRAM, p): raise SystemExit(f'UDP port {p} is in use')
     drives = {d: f'{RUN}/drives/{d}' for d in 'ABCDEFGHIJ'}
     for d in list(drives.values()) + [f'{RUN}/drives/spool']: os.makedirs(d)
-    for f in ('COPY', 'DIR', 'DELETE', 'TYPE'): shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
+    for f in ('COPY', 'DIR', 'DELETE', 'TYPE') + ('AUTOLOAD', 'RENAME') * ('telnet' in TESTS): shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
     for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
     progs = [f'{A.programs}/STRES386.386'] + [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
-    if 'ping' in TESTS: progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
+    if {'ping', 'telnet'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
     image = f'{RUN}/disk.img'
     shutil.copyfile(A.image, image)
     for f in progs:
@@ -206,6 +212,9 @@ def boot():
         global peer
         peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
         env['PEER'] = str(A.ether + 4)
+        if 'telnet' in TESTS:
+            env['TELNET'], env['TELNET_PEER'] = str(A.ether + 5), str(A.ether + 7)
+            peer.bridge(A.ether + 7)
     procs.append(subprocess.Popen([f'{REPO}/pcsmp/run-serial.sh', A.boot, image], env=env, stdin=subprocess.DEVNULL,
                                   stdout=open(f'{RUN}/qemu.log', 'w'), stderr=subprocess.STDOUT))
     say(f'tdfsd pid {procs[0].pid}, QEMU pid {procs[1].pid}, logs in {RUN}')
@@ -568,11 +577,302 @@ def test_ping(cons):
     times, bad = peer.ping(mac, ip, 3, 56, os.urandom, timeout=0.5)
     check(len(bad) == 3, 'no answers any more')
 
+# ---- telnet ------------------------------------------------------------------
+TELNET_IP = '192.168.0.36'
+
+class Telnet(Console):
+    """A Telnet client. how: None = a normal one through QEMU's user network,
+    or a netpeer.TCP. raw: all bytes from the server without Telnet commands."""
+    def __init__(self, name, how=None):
+        self.name, self.k, self.how = name, name, how
+        self.log = open(f'{RUN}/telnet-{name}.log', 'a')
+        self.left, self.raw, self.heard = b'', b'', b''        # heard: the server's commands
+        if how:
+            e = how.connect()
+            if e: raise Hang(f'{name}: {e}')
+        else: self.sock = socket.create_connection(('127.0.0.1', A.ether + 5), timeout=30)
+
+    def recv(self, wait):
+        """b'' = nothing yet, None = closed"""
+        if self.how:
+            d = self.how.recv(wait)
+            return d if d or not self.how.closed else None
+        if not select.select([self.sock], [], [], wait)[0]: return b''
+        try: return self.sock.recv(65536) or None
+        except ConnectionResetError: return None
+
+    def write(self, data):
+        if self.how: self.how.send(data)
+        else: self.sock.sendall(data)
+
+    def send(self, text): self.write(text.encode('latin1').replace(b'\xff', b'\xff\xff'))
+
+    def read(self, wait):
+        d = self.recv(wait)
+        if d is None: raise Hang(f'{self.name}: connection closed')
+        d, self.left, out, i = self.left + d, b'', b'', 0
+        while i < len(d):
+            n = d.find(b'\xff', i)
+            if n != i: n = len(d) if n < 0 else n; out += d[i:n]; i = n; continue
+            size = 3 if i + 1 < len(d) and 251 <= d[i + 1] <= 254 else 2
+            if i + size > len(d): self.left = d[i:]; break
+            if d[i + 1] == 255: out += b'\xff'
+            else: self.heard += d[i:i + size]
+            i += size
+        self.raw += out
+        text = out.decode('latin1').replace('\r', '').replace('\0', '')
+        self.log.write(text); self.log.flush()
+        return text
+
+    def ends(self, seconds):
+        """The text until the server closes, or None if it does not"""
+        end, text = time.time() + seconds, ''
+        while time.time() < end:
+            try: text += self.read(0.5)
+            except Hang: return text
+        return None
+
+    def menu(self): return self.until(lambda b: b.endswith('Q = quit: '), 30, 'the menu')
+
+    def join(self, k):
+        """Choose AP k; '' or the refusal"""
+        self.send(f'{k}\r')
+        o = self.until(lambda b: f'Connected to AP {k}.' in b or b.endswith('Q = quit: '), 30, f'AP {k}')
+        return '' if 'Connected' in o else o
+
+    def close(self):
+        if self.how: self.how.reset()
+        else: self.sock.close()
+
+def ap_state(menu, k):
+    m = re.search(rf'AP {k} +(\S.*)', menu)
+    return m and m[1].strip()
+
+def telnet(name, k=None, how=None):
+    t = Telnet(name, how); m = t.menu()
+    if k:
+        e = t.join(k)
+        if e: raise Hang(f'{name}: AP {k}: {e!r}')
+        t.send('\r'); t.until(PROMPT.search, 30, f'the prompt of AP {k}')
+    return t if k else (t, m)
+
+def state(k):
+    t, m = telnet('state'); t.close()
+    return ap_state(m, k)
+
+def wait_state(k, want, seconds):
+    end = time.time() + seconds
+    while state(k) != want:
+        if time.time() > end: return False
+        time.sleep(1)
+    return True
+
+def telnet_options():
+    """The negotiation, byte for byte"""
+    s = socket.create_connection(('127.0.0.1', A.ether + 5), timeout=10)
+    def get(wait=0.4):
+        d = b''
+        while select.select([s], [], [], wait)[0]:
+            x = s.recv(4096)
+            if not x: return d + b'<closed>'
+            d += x
+        return d
+    d = get(1); check(d.startswith(bytes.fromhex('fffb01fffb03')), 'first it says WILL ECHO, WILL SUPPRESS-GO-AHEAD', d[:40].hex())
+    for what, sent, want in (('DO ECHO and DO SGA after that: no answer', 'fffd01fffd03', ''), ('DO TERMINAL-TYPE: WONT', 'fffd18', 'fffc18'),
+                             ('DO BINARY: WONT', 'fffd00', 'fffc00'), ('WILL NAWS: DONT', 'fffb1f', 'fffe1f'), ('WILL ECHO: DONT', 'fffb01', 'fffe01'),
+                             ('WILL SGA: DO', 'fffb03', 'fffd03'), ('WILL SGA again: no answer', 'fffb03', ''),
+                             ('WONT and DONT for what is off: no answer', 'fffc1ffffe18', ''), ('DONT ECHO: WONT', 'fffe01', 'fffc01'),
+                             ('and again: no answer', 'fffe01', ''), ('no echo now', '39', ''), ('DO ECHO: WILL', 'fffd01', 'fffb01'),
+                             ('echo again', '39', '39'), ('subnegotiation, also with IAC IAC in it: skipped', 'fffa1f00ffff1801fff0' + 'fffa18fffffff0', ''),
+                             ('NOP, DM, BRK, IP, AO, EC, EL, GA: nothing', 'fff1fff2fff3fff4fff5fff7fff8fff9', ''),
+                             ('ARE YOU THERE', 'fff6', b'\r\n[Yes]\r\n'.hex())):
+        s.sendall(bytes.fromhex(sent)); d = get()
+        check(d.hex() == want, f'options: {what}', d.hex())
+    for b in bytes.fromhex('fffd27fffa27ff'): s.sendall(bytes([b])); time.sleep(0.05)
+    s.sendall(bytes.fromhex('fffffd05')); d = get(); check(d.hex() == 'fffc27fffc05', 'options: one byte at a time; a subnegotiation without its end stops at the next command', d.hex())
+    s.sendall(bytes.fromhex('fff0')); s.sendall(b'\x08\x08\x7fq\r'); d = get(); check(d.endswith(b'Bye\r\n<closed>'), 'Q ends the connection', str(d))
+    s.close()
+
+def test_telnet(cons):
+    a, b, c, master = cons[1], cons[2], cons[3], cons[0]
+    ks = APS[1:6]; others = [x for x in cons[1:] if x.k not in ks + [1]]
+    say(f'--- telnet: TCPIP.386 on AP1, Telnet to AP {ks}')
+    for n, bad in enumerate(('TELNET', 'TELNET 0', 'TELNET 12', 'TELNET 2 2', 'TELNET 2,3', 'TELNET 2 3 4 5 6 7 8 9 10 11 1 2')):
+        open(f'{RUN}/drives/A/TELB{n}.CFG', 'w', newline='').write(f'ADDRESS {TELNET_IP}\r\nMASK 255.255.255.0\r\n{bad}\r\n')
+        o = a.cmd(f'{PROG}TCPIP {NET}:TELB{n}.CFG'); check('line 3: expected AP numbers' in o, f'"{bad}" is refused', o[-200:])
+    peer.arp_for = '192.168.0.10'
+    o = a.start(f'{PROG}TCPIP', 'ready'); check('elnet' not in o, 'with the TCPIP.CFG as shipped Telnet is off', o[-300:])
+    mac = peer.who_has(TELNET_IP)[0]
+    tcp = lambda **kw: netpeer.TCP(peer, mac, TELNET_IP, **kw)
+    e = tcp().connect(); check(e == 'refused', 'port 23 is closed', e)
+    a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386')
+    open(f'{RUN}/drives/A/TEL.CFG', 'w', newline='').write(f'ADDRESS {TELNET_IP}\r\nMASK 255.255.255.0\r\ntelnet 1 {" ".join(map(str, ks))} ; test\r\n')
+    start = f'{PROG}TCPIP {NET}:TEL.CFG'
+    o = a.start(start, 'ready')
+    check('cannot use AP 1' in o and f'NO PASSWORD, for AP {" ".join(map(str, ks))}\n' in o, 'Telnet is on, not for its own AP', o[-300:])
+
+    stop, sent, bad = threading.Event(), [0], []
+    def ping_all_the_time():
+        while not stop.is_set():
+            t, x = peer.ping(mac, TELNET_IP, 10, 56, os.urandom); sent[0] += 10; bad.extend(x); rtt.extend(t); time.sleep(0.3)
+    rtt = []; pinger = threading.Thread(target=ping_all_the_time, daemon=True); pinger.start()
+
+    e = tcp(port=24).connect(); check(e == 'refused', 'port 24 is closed', e)
+    telnet_options()
+    idle, idle_t = telnet('idle')[0], time.time()              # chooses nothing: looked at again below
+
+    say('--- telnet: the menu')
+    t, m = telnet('t'); check([ap_state(m, k) for k in ks] == ['free'] * len(ks) and ap_state(m, 1) is None, 'the menu shows the APs, all free', m)
+    for text, want in (('1', 'Not a choice'), ('12', 'Not a choice'), ('0', 'Not a choice'), ('2x', 'Not a choice'), ('9999999', 'Not a choice'),
+                       ('HELLO', 'Not a choice'), ('R', 'Not a choice'), ('R 2', 'not detached'), ('Q2', 'Not a choice'), ('', 'AP 2')):
+        t.send(text + '\r'); o = t.menu(); check(want in o, f'menu: {text!r}: {want}', o)
+    b.flush(); t.send('3\b2\r'); t.until(lambda x: 'Connected to AP 2.' in x, 30, 'AP 2'); is_taken(b)
+    t.send('\r'); o = t.until(PROMPT.search, 30, 'the prompt'); check(True, 'connected to AP 2 (with a corrected typing error), it shows its prompt')
+    u, m = telnet('u'); check(ap_state(m, 2) == 'in use' and ap_state(m, 3) == 'free', 'a second connection sees AP 2 in use', m)
+    o = u.join(2); check('is in use' in o, 'and is refused there', o); u.send('R 2\r'); o = u.menu(); check('is in use' in o, 'it cannot give AP 2 back', o)
+    check(u.join(3) == '', 'it gets AP 3')
+    u.send('\r'); u.until(PROMPT.search, 30, 'the prompt of AP 3')
+
+    say('--- telnet: a session')
+    for x, name in ((t, 'AP 2'), (u, 'AP 3')):
+        o = x.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, f'DIR on {name}', o[-200:])
+    for end, what in (('\r\n', 'CR LF'), ('\r\0', 'CR NUL'), ('\r', 'CR')):
+        t.flush(); t.write(end.encode()); time.sleep(1); o = ''.join(iter(lambda: t.read(0.3), ''))
+        check(len(re.findall(r'\d[A-P]}', o)) == 1, f'{what} is one Return', repr(o))
+    t.flush(); t.raw = b''; t.send(f'{PROG}CONTAKE E\r'); t.until(lambda x: ']' in x[100:], 30, 'CONTAKE E')
+    i = t.raw.find(b'['); want = b''.join(b'\r\0' if x == 13 else bytes([x]) for x in range(256))
+    check(t.raw[i + 1:i + 1 + len(want) + 1] == want + b']', 'every byte value comes through, FF as FF FF and CR as CR NUL', t.raw[i:i + 270].hex())
+    t.flush(); keys = bytes(x for x in range(1, 256) if x not in (3, 19, 17, 16, 12, 1, 90)); got = ''
+    for i in range(0, len(keys), 40): t.send(keys[i:i + 40].decode('latin1').replace('\r', '\r\0')); got += t.until(lambda x: x.count(' ') >= len(keys[i:i + 40]), 30, 'keys')
+    check(got.split() == [f'{x:02X}' for x in keys], 'and so does every key, FF too', got)
+    t.send('Z'); t.until(PROMPT.search, 30, 'end of CONTAKE E')
+    text = ''.join(f'{i:06d} {"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop"[i % 30:]}\r\n' for i in range(3000))
+    open(f'{host(NET)}/TLINES.TXT', 'w', newline='').write(text)
+    lines, show = text.replace('\r', ''), f'TYPE {NET}:TLINES.TXT'
+    both = {}
+    def one(x):
+        t0 = time.time(); both[x.name] = x.cmd(show); both[x.name + 't'] = time.time() - t0
+    one(t); check(lines in both['t'], f'TYPE of {len(text)} bytes comes complete', f'{len(both["t"])} bytes'); say(f'     {len(text) / both["tt"]:.0f} bytes a second')
+    join(parallel([(x, one) for x in (t, u)])); check(lines in both.get('t', '') and lines in both.get('u', ''), 'and on two sessions at once')
+    say(f'     {len(text) / both["tt"]:.0f} and {len(text) / both["ut"]:.0f} bytes a second')
+    check(not b.read(1) and INUSE in c.read(1), 'none of that is on the own consoles of AP 2 and AP 3')
+
+    say('--- telnet: detach and connect again')
+    data = os.urandom(3000000); open(f'{host(NET)}/TBIG.DAT', 'wb').write(data)
+    t.flush(); t.send(f'COPY {NET}:TBIG.DAT {NET}:TBIG2.DAT ;N\r'); time.sleep(1); t.close()
+    check(wait_state(2, 'detached', 10), 'the connection is closed while AP 2 copies: detached')
+    p = f'{host(NET)}/TBIG2.DAT'; end = time.time() + 120
+    while time.time() < end and not (os.path.exists(p) and open(p, 'rb').read()[:len(data)] == data): time.sleep(1)
+    check(os.path.exists(p) and open(p, 'rb').read()[:len(data)] == data, 'the copy goes on and is complete')
+    t = telnet('t', 2); t.flush(); t.send(show + '\r'); time.sleep(0.5); t.close()
+    t, m = telnet('t'); check(ap_state(m, 2) == 'detached', 'closed again while it types', m)
+    t.send('2\r'); o = t.until(PROMPT.search, 60, 'the end of TYPE').split('it.\n', 1)[-1]
+    tail = o[:o.rfind('\n')].strip('\n'); n = len(tail)
+    check('Connected' not in tail and n > 1000 and tail in lines and '002999' in tail, f'connected again: the rest of the file, {n} bytes, and the prompt', o[:100] + ' ... ' + o[-100:])
+    o = t.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, 'and it goes on as usual', o[-200:])
+
+    say('--- telnet: clients that stop reading or vanish')
+    t.close(); u.close(); check(wait_state(2, 'detached', 10) and wait_state(3, 'detached', 10), 'both closed: detached')
+    raw = tcp(); s = telnet('stops', 2, raw); s.flush(); s.raw = b''
+    s.send(show + '\r'); s.read(0.3); raw.window = 0; raw.segment(netpeer.ACK)
+    u = telnet('u', 3); worst = 0
+    for i in range(20):
+        t0 = time.time(); o = u.cmd(f'DIR {PROG}CONTAKE.386'); worst = max(worst, time.time() - t0); raw.recv(0.2)
+        if '1 FILE' not in o: check(False, 'AP 3 works meanwhile', o); break
+    say(f'     20 times DIR on AP 3 meanwhile, the slowest {worst:.1f} s')
+    before = len(s.raw); raw.recv(5)
+    check(not raw.closed and before < len(text) / 2, f'a client that takes nothing for {20 * worst + 5:.0f} s or less keeps its connection, {before} bytes came before')
+    raw.window = 8192; raw.segment(netpeer.ACK); s.until(PROMPT.search, 120, 'the rest'); got = s.raw.replace(b'\r', b'').replace(b'\0', b'').decode('latin1')
+    check(lines in got, 'then it gets every byte that was held up', f'{len(got)} bytes')
+    s.send(show + '\r'); s.read(0.3); raw.vanish(); gone = time.time()
+    check(state(2) == 'in use', 'it vanishes without a word: still in use at first')
+
+    say('--- telnet: malformed input')
+    rnd = random.Random(1)
+    for i in range(30):
+        junk = b''.join(rnd.choice((b'\xff', b'\xff\xfa', b'\xff\xf0', b'\xff\xfb', b'\xff\xfd', b'\xff\xff', bytes([rnd.choice([x for x in range(256) if x not in b'0123456789'])]))) for _ in range(3000))
+        x = tcp(); e = x.connect()
+        if e: check(False, 'a connection for malformed input', e); break
+        while junk and not x.closed: n = rnd.choice((1, 2, 3, 100, 1460)); x.send(junk[:n]); junk = junk[n:]; x.recv(0.002)
+        x.recv(0.05); x.reset()
+    x = tcp(); x.connect(); x.recv(0.5); x.send(b'\xff\xfa\x18')
+    for i in range(70): x.send(bytes(1400)); x.recv(0.02)
+    x.send(b'\xff\xf0Q\r'); d = x.recv(3); check(b'Bye' in d, 'a subnegotiation of 98,000 bytes is skipped', str(d[-60:]) + x.closed); x.vanish()
+    x = tcp(); x.connect(); x.recv(0.5)
+    x.segment(24, b'Q\r', bad=True); d = x.recv(0.5); check(not d and not x.closed, 'a segment with a bad checksum is ignored', str(d))
+    x.segment(24, b'Q\r', options=b'\x02\xff\x05\x00'); x.segment(24, b'Q\r', options=b'\x08\x00\x01\x01'); x.segment(24, b'Q\r', seq=x.seq + 100000); x.recv(1); x.reset()
+    v = tcp(); q = Telnet('split', v); q.menu(); v.send(b'\r', 1); q.menu()
+    u.flush(); u.write(bytes.fromhex('fffa18' + '00' * 50 + 'fff0fffd18fffb1f')); o = u.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, 'a session goes on after options and a subnegotiation', o[-200:])
+    u.close(); wait_state(3, 'detached', 10); q.send('3\r'); q.until(lambda x: 'Connected to AP 3.' in x, 30, 'AP 3')
+    q.flush(); v.send(f'DIR {PROG}CONTAKE.386\r\n'.encode(), 1); o = q.until(PROMPT.search, 30, 'DIR'); check('1 FILE' in o, 'a command in segments of one byte', o[-200:]); q.close()
+
+    say('--- telnet: too many connections')
+    many = []
+    for i in range(40): many.append(socket.create_connection(('127.0.0.1', A.ether + 5), timeout=10))
+    end, seen = time.time() + 8, [b''] * 40
+    while time.time() < end:
+        for x in select.select([y for y in many if y.fileno() >= 0], [], [], 0.5)[0]:
+            i = many.index(x)
+            try: d = x.recv(4096)
+            except OSError: d = b''
+            if d: seen[i] += d
+            else: x.close()
+    n, r = sum(b'Q = quit: ' in x for x in seen), sum(b'in use. Try' in x for x in seen)
+    check(8 <= n <= 12 and n + r <= 40 and r > 0, f'40 at once: {n} get the menu, {r} are told that all are in use, {40 - n - r} get nothing')
+    for x in many: x.close()
+    time.sleep(1); check(state(3) == 'detached', 'after that a new one gets the menu')
+    for i in range(300): tcp().segment(netpeer.SYN); time.sleep(0.002)
+    t0 = time.time(); m = None
+    while m is None and time.time() < t0 + 90:
+        try: x, m = telnet('flood'); x.close()
+        except (Hang, OSError): time.sleep(1)
+    check(m, f'300 connections that are never completed: after {time.time() - t0:.0f} s a new one gets the menu')
+
+    end = idle.ends(max(1, idle_t + 150 - time.time())); check(end is not None and 'Nothing chosen' in end, 'a connection that chooses nothing is closed', str(end))
+    check(wait_state(2, 'detached', max(1, gone + 150 - time.time())), 'the client that vanished is noticed: detached'); say(f'     after {time.time() - gone:.0f} s or less')
+    t = telnet('t', 2); t.close(); wait_state(2, 'detached', 10)
+
+    say('--- telnet: give back to the own console')
+    b.flush(); t, m = telnet('t'); t.send('r2\r'); o = t.menu(); check('Given back' in o and ap_state(o, 2) == 'free', 'R 2: AP 2 is free again', o); gets_back(b, 'after R 2')
+    c.flush(); t.send('R 3\r'); t.menu(); gets_back(c, 'after R 3')
+
+    say(f'--- telnet: STRES386 and copies on all {len(APS) - 1} other APs, AP 2 through Telnet, AP 3 on its own console')
+    check(t.join(2) == '', 'AP 2 again'); t.send('\r'); t.until(PROMPT.search, 30, 'the prompt of AP 2'); t.k = 2
+    def work(con): stres(con, LOCAL); stres(con, NET); copies(con, 'PT')
+    more = [telnet(f'm{k}', k) for k in ks[2:]]
+    for x, k in zip(more, ks[2:]): x.k = k
+    join(parallel([(x, work) for x in [t, c] + more + others]))
+    more.append(telnet('u', 3)); more[-1].k = 3
+    join(parallel([(x, work) for x in [t] + more]))
+    both.clear(); join(parallel([(x, one) for x in [t] + more]))
+    check(all(lines in both.get(x.name, '') for x in [t] + more), f'then TYPE on {len(more) + 1} sessions at once, all complete')
+
+    say('--- telnet: resets and the end')
+    t.flush(); master.cmd('PCSRESET 2', 120); o = t.until(PROMPT.search, 120, 'AP 2 after its reset'); check('TurboDOS' in o, 'AP 2 is reset: its sign-on comes over Telnet', o[-300:])
+    o = t.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, 'and it works', o[-200:])
+    b.flush(); a.send('S'); o = a.until(lambda x: 'AP 3 ' in x, 30, 'counts'); check('AP 2 in use by 192.168.0.2' in o, 'S shows who uses what', o); say('     ' + ' / '.join(l[7:] for l in o.split('\n') if l.startswith('TCPIP:')))
+    c.flush(); a.send('Q'); o = t.ends(20); check(o is not None and 'is ending' in o, 'Q on AP1: the client is told and the connection closed', str(o))
+    stop.set(); pinger.join()
+    a.until(PROMPT.search, 60, 'end of TCPIP.386'); gets_back(b, 'TCPIP.386 has ended'); gets_back(c, 'TCPIP.386 has ended')
+    rtt.sort(); check(not bad, f'{sent[0]} pings during all that, all answered', f'{len(bad)} bad: ' + '; '.join(bad[:5]))
+    say(f'     ms: median {rtt[len(rtt) // 2]:.2f} 99 % {rtt[len(rtt) * 99 // 100]:.2f} max {rtt[-1]:.2f}')
+    for how in ('^S ^C', 'a reset of AP 1'):
+        a.start(start, 'ready'); b.flush(); t = telnet('t', 2)
+        if how == '^S ^C': a.send('\x13\x03')
+        else: master.cmd('PCSRESET 1', 120)
+        a.until(PROMPT.search, 120, f'the prompt after {how}'); gets_back(b, f'TCPIP.386 ended with {how}'); t.close()
+    say('--- telnet: TCPIP.386 started by AP 1 itself (WARMST01.AUT)')
+    o = a.cmd(f'AUTOLOAD TCPIP {NET}:TEL.CFG') + a.cmd('RENAME AUTOLOAD.AUT WARMST01.AUT')
+    a.flush(); master.cmd('PCSRESET 1', 120); a.until(lambda x: 'TCPIP: ready' in x, 60, 'TCPIP.386 by itself after a reset')
+    t = telnet('t', 2); o = t.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, 'it starts after a reset and Telnet works', o[-200:]); t.close()
+    a.send('Q'); a.until(lambda x: 'TCPIP: ready' in x, 60, 'TCPIP.386 again after Q'); check(state(2) == 'free', 'after Q it starts again')
+    b.cmd('DELETE WARMST01.AUT ;N'); a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386'); check(True, 'without the file it does not')
+
 def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'frames', 'share', 'ping'):
+        for t in ('stress', 'copy', 'frames', 'share', 'ping', 'telnet'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:

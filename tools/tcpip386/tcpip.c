@@ -3,8 +3,9 @@
  *   TCPIP [config file]          (default A:TCPIP.CFG)
  *
  * It claims the virtio-net card (INT 0x30 functions 242-244 of MON32) and takes
- * over its AP: it halts the CPU while there is nothing to do. For now it only
- * answers ARP and ping. Q ends it.
+ * over its AP: it halts the CPU while there is nothing to do. It answers ARP and
+ * ping, and with a TELNET line in the config file it is a Telnet server for the
+ * consoles of other APs (telnet.c). Q ends it.
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 
 #include "tdos386.h"
+#include "telnet.h"
 #include "lwip/etharp.h"
 #include "lwip/init.h"
 #include "lwip/ip4_frag.h"
@@ -100,6 +102,7 @@ static bool card_input(bool wait)
 /* ---- TCPIP.CFG ----------------------------------------------------------- */
 
 static ip4_addr_t address, mask, gateway;
+static uint32_t telnet_aps;     /* TELNET: bit k = AP k */
 
 static void bad_config(const char *file, int line, const char *why)
 {
@@ -130,6 +133,14 @@ static char *skip(char *s, const char *set, bool in)
     return s;
 }
 
+/* An AP number, or 0 */
+static int ap_number(const char *s)
+{
+    int n = 0;
+    while (*s >= '0' && *s <= '9' && n < 100) n = n * 10 + (*s++ - '0');
+    return *s == '\0' && n <= TDOS_CON_MAX ? n : 0;
+}
+
 static void read_config(const char *file)
 {
     char buf[128];
@@ -139,11 +150,11 @@ static void read_config(const char *file)
 
     if (f == NULL) bad_config(file, 0, "cannot open");
     while (fgets(buf, sizeof(buf), f)) {
-        char *word[3] = {0}, *s = buf;
+        char *word[TDOS_CON_MAX + 2] = {0}, *s = buf;
         int n = 0;
         line++;
         *skip(s, ";\x1a", false) = '\0';           /* comment, end of a CP/M file */
-        while (n < 3) {
+        while (n < TDOS_CON_MAX + 2) {
             s = skip(s, " \t\r\n=", true);
             if (*s == '\0') break;
             word[n++] = s;
@@ -151,10 +162,19 @@ static void read_config(const char *file)
             if (*s) *s++ = '\0';
         }
         if (n == 0) continue;
+        if (!strcasecmp(word[0], "TELNET")) {
+            for (int i = 1; i < n; i++) {
+                int ap = ap_number(word[i]);
+                if (ap == 0 || (telnet_aps & 1u << ap)) n = 0;
+                telnet_aps |= 1u << ap;
+            }
+            if (n < 2) bad_config(file, line, "expected AP numbers like TELNET 2 3");
+            continue;
+        }
         ip4_addr_t *to = !strcasecmp(word[0], "ADDRESS") ? &address
                        : !strcasecmp(word[0], "MASK") ? &mask
                        : !strcasecmp(word[0], "GATEWAY") ? &gateway : NULL;
-        if (to == NULL) bad_config(file, line, "expected ADDRESS, MASK or GATEWAY");
+        if (to == NULL) bad_config(file, line, "expected ADDRESS, MASK, GATEWAY or TELNET");
         if (n != 2 || !dotted(word[1], to)) bad_config(file, line, "expected one address like 192.168.0.36");
     }
     fclose(f);
@@ -180,12 +200,35 @@ static void counts(void)
            (unsigned)lwip_stats.icmp.recv, (unsigned)lwip_stats.icmp.xmit,
            (unsigned)(lwip_stats.icmp.chkerr + lwip_stats.ip.chkerr),
            (unsigned)lwip_stats.memp[MEMP_PBUF_POOL]->err);
+    telnet_counts();
+}
+
+static void start_telnet(void)
+{
+    tdos_con_t con = {0};
+
+    if (telnet_aps == 0) return;
+    con.ap = 1;                                 /* status: only to learn our own AP */
+    tdos_bdos(TDOS_CON_CTL, (uint32_t)&con);
+    if (telnet_aps & 1u << con.self) {
+        printf("TCPIP: Telnet cannot use AP %u, TCPIP runs on it\n", con.self);
+        telnet_aps &= ~(1u << con.self);
+    }
+    if (telnet_aps == 0) return;
+    if (!telnet_start(telnet_aps)) {
+        printf("TCPIP: cannot start Telnet\n");
+        return;
+    }
+    printf("TCPIP: Telnet on port 23, NO PASSWORD, for AP");
+    for (int ap = 1; ap <= TDOS_CON_MAX; ap++) if (telnet_aps & 1u << ap) printf(" %d", ap);
+    printf("\n");
 }
 
 int main(int argc, char **argv)
 {
     char text[3][IP4ADDR_STRLEN_MAX];
     u32_t looked;
+    bool busy = false;                          /* Telnet has more to do: do not halt */
     int r;
 
     read_config(argc > 1 ? argv[1] : "A:TCPIP.CFG");
@@ -205,14 +248,16 @@ int main(int argc, char **argv)
     ip4addr_ntoa_r(&gateway, text[2], sizeof(text[2]));
     printf("TCPIP: address %s mask %s gateway %s\n", text[0], text[1],
            ip4_addr_isany_val(gateway) ? "none" : text[2]);
+    start_telnet();
     printf("TCPIP: ready, Q ends it, S shows counts\n");
 
     looked = sys_now();
     for (;;) {
-        bool got = card_input(true);
+        bool got = card_input(!busy);
         u32_t now = sys_now();
         sys_check_timeouts();
-        if (got && now - looked < KEY_MS) continue;
+        busy = telnet_poll();
+        if ((got || busy) && now - looked < KEY_MS) continue;
         looked = now;
         if ((tdos_bdos(C_STAT, 0) & 0xFFu) == 0) continue;
         r = (int)(tdos_bdos(C_READ, 0) & 0xDFu);
@@ -221,6 +266,8 @@ int main(int argc, char **argv)
         if (r == 'Q') break;
     }
     counts();
+    telnet_stop();
+    for (looked = sys_now(); sys_now() - looked < 500; sys_check_timeouts()) card_input(true);
     control(2);
     return 0;
 }

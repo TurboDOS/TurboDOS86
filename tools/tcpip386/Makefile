@@ -12,12 +12,12 @@ CFLAGS = -Os -m32 -march=i386 -ffreestanding -nostdinc -nostdlib \
          -fno-asynchronous-unwind-tables -fno-unwind-tables \
          -Wall -Wextra -std=c99 -I. -I$(LIBC)/include -I$(LWIP)/src/include
 
-CORE = init def inet_chksum ip mem memp netif pbuf stats sys timeouts
+CORE = init def inet_chksum ip mem memp netif pbuf stats sys tcp tcp_in tcp_out timeouts
 IPV4 = etharp icmp ip4 ip4_addr ip4_frag
 # not warnings about the lwIP sources themselves
 LWFLAGS = $(CFLAGS) -Wno-unused-parameter
-OBJS = build/tcpip.o build/ethernet.o $(CORE:%=build/%.o) $(IPV4:%=build/%.o)
-HDRS = lwipopts.h arch/cc.h $(LIBC)/include/tdos386.h
+OBJS = build/tcpip.o build/telnet.o build/ethernet.o $(CORE:%=build/%.o) $(IPV4:%=build/%.o)
+HDRS = lwipopts.h telnet.h arch/cc.h $(LIBC)/include/tdos386.h
 
 .PHONY: all clean fetch libc
 
@@ -39,7 +39,7 @@ libc:
 $(TLINK):
 	$(MAKE) -C ../tlink86 tlink86
 
-build/tcpip.o: tcpip.c $(HDRS) $(LWIP)/src/include/lwip/init.h | build
+build/tcpip.o build/telnet.o: build/%.o: %.c $(HDRS) $(LWIP)/src/include/lwip/init.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 $(CORE:%=build/%.o): build/%.o: $(LWIP)/src/core/%.c $(HDRS) | build
 	$(CC) $(LWFLAGS) -c $< -o $@
