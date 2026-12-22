@@ -105,6 +105,7 @@ WBYT:	WORD	0			; byte offset inside 512B sector
 WRES:	BYTE	0
 WSAV:	WORD	0			; temp
 WCNT:	WORD	0
+WZRO:	BYTE	0			; read: no cluster yet, give zeros
 SFCLS:	WORD	0			; SETFAT private: target cluster
 SFVAL:	WORD	0			; SETFAT private: value to write
 SFNFC:	BYTE	0			; SETFAT private: nfats count
@@ -2143,16 +2144,21 @@ __RD1:	; --- READ ---
 	JMP	__EOF
 __RD2:	JB	__ROK
 	CMP	AX,18[DI]
-	JAE	__EOF
-__ROK:	CALL	SEEKCL			; WCL = cluster, WSUB = sec_in_clus, WBYT = byte_in_sec
-	JC	__IOE
-	CALL	CLUS2L
+	JB	__ROK
+	JMP	__EOF
+__ROK:	MOV	WZRO,=0
+	CALL	SEEKCL			; WCL = cluster, WSUB = sec_in_clus, WBYT = byte_in_sec
+	JNC	__RCL
+	MOV	WZRO,=1		; inside the length (set by T48) but not written yet: zeros
+	JMPS	__RLN
+__RCL:	CALL	CLUS2L
 	ADD	AX,WSUB
 	ADC	DX,=0
 	CALL	GETSEC
-	JC	__IOE
+	JNC	__RLN
+	JMP	__IOE
 	; Copy min(128, file_size - byte_offset) bytes, pad rest with 0x1A
-	MOV	AX,WRECL
+__RLN:	MOV	AX,WRECL
 	MOV	DX,WRECH
 	MOV	CL,=7
 	SHL	DX,CL
@@ -2180,7 +2186,10 @@ __FULL:	MOV	BX,WPCB
 	MOV	CX,AX
 	JCXZ	__PAD
 __CP:	MOV	DL,[SI]
-	ES MOV	[BX],DL
+	TEST	BYTE WZRO,=1
+	JZ	__CPB
+	XOR	DL,DL
+__CPB:	ES MOV	[BX],DL
 	INC	SI
 	INC	BX
 	LOOP	__CP
