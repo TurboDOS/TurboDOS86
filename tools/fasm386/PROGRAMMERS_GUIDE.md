@@ -34,12 +34,12 @@ For the underlying `INT 0x30` ABI, `M386` loader, and `MON32` architecture, see 
 | `0x05` | 1 | `32` | Header size in bytes |
 | `0x06` | 2 | `0` | Flags |
 | `0x08` | 4 | `0x00000100` | `load_off` (immediately after the 256-byte Base Page) |
-| `0x0C` | 4 | `_img_end - 0x100` | `img_size` (`108,186` bytes; excludes `.bss`) |
+| `0x0C` | 4 | `_img_end - 0x100` | `img_size` (`108,636` bytes; excludes `.bss`) |
 | `0x10` | 4 | `_start` | `entry_off` (`0x00000100`) |
 | `0x14` | 4 | `1792` | `min_kb` (minimum TPA required in KB) |
 | `0x18` | 8 | `0, 0` | Reserved |
 
-Everything from `0x00000100` through `_img_end` is stored on disk (`32 + img_size = 108,218` bytes). Everything from `_img_end` to `_bss_end` (`variable.inc` state, `timestamp_buf`, `saved_cwd`, `path_buf`, `dir_buf`, `cmdline_buf`, `params`, 4 KB `predefinitions`, and the 16-slot `handle_table`) is **uninitialized `.bss`** omitted from the disk file. At `_start`, `FASM.386` clears that region explicitly before calling any system or assembler routines:
+Everything from `0x00000100` through `_img_end` is stored on disk (`32 + img_size = 108,668` bytes). Everything from `_img_end` to `_bss_end` (`variable.inc` state, `timestamp_buf`, `saved_cwd`, `path_buf`, `dir_buf`, `cmdline_buf`, `params`, 4 KB `predefinitions`, and the 16-slot `handle_table`) is **uninitialized `.bss`** omitted from the disk file. At `_start`, `FASM.386` clears that region explicitly before calling any system or assembler routines:
 
 ```asm
 	cld
@@ -63,7 +63,7 @@ Everything from `0x00000100` through `_img_end` is stored on disk (`32 + img_siz
 
 ```text
 0x00000000 ── 0x000000FF   CP/M-386 Base Page (0x0080 command tail, default DMA)
-0x00000100 ── _img_end     FASM.386 code + initialized data (~108 KB)
+0x00000100 ── _img_end     FASM.386 code + initialized data (~106 KiB)
 _img_end   ── _bss_end     Zeroed .bss (variables, path buffers, 16x192 B handle_table)
 _bss_end   ── memory_end   FASM dynamic heap (1/4 additional_memory, 3/4 main memory)
 0x001E8000 ── 0x001FFFFF   96 KB stack guard (TPA_HEAP_TOP; initial ESP = 0x001FFFF0)
@@ -82,24 +82,24 @@ CP/M BDOS operates on 128-byte random records (`BDOS_F_READRAND` `33`, `BDOS_F_W
 | `+48` | 1 | `SLOT_IN_USE` | `0` = free, `1` = open |
 | `+49` | 1 | `SLOT_DIRTY` | `1` = `SLOT_SEC_BUF` has unflushed writes |
 | `+50` | 1 | `SLOT_MODIFIED` | `1` = file was created or written |
-| `+51` | 1 | `SLOT_PAD` | Alignment pad |
+| `+51` | 1 | `SLOT_EXACT` | `1` = the drive keeps an exact byte length for this file |
 | `+52` | 128 | `SLOT_SEC_BUF` | Per-handle 128-byte sector cache buffer |
 
 Key I/O behaviors in `system.inc`:
 - **Exact byte lengths (`TDOS_GET_LEN` `239` / `TDOS_SET_LEN` `238`):**
-  - On `open`, after `BDOS_F_OPEN` (`15`), `system.inc` invokes `TDOS_GET_LEN` (`239`). If `EAX != 0xFFFF` and `(EAX & 0xFF) == 0`, the exact 32-bit length is read from `FCB[32..35]`. Otherwise (on plain CP/M drives that do not implement `T-49`), it falls back to `BDOS_F_SIZE` (`35`) and multiplies the 24-bit record count in `FCB[33..35]` by `128` (`shl eax, 7`).
-  - On `create`, `system.inc` deletes any prior file (`BDOS_F_DELETE` `19`), re-initializes the FCB (`reinit_fcb_no_chdir`), creates the file with `BDOS_F_MAKE` (`22`), and sets `SLOT_MODIFIED = 1`.
-  - On `close`, `flush_slot` writes back any dirty 128-byte sector (`BDOS_F_DMAOFF` `26` + `BDOS_F_WRITERAND` `34`). If `SLOT_MODIFIED != 0`, `SLOT_SIZE_F` is written into `FCB[32..35]` and committed via `TDOS_SET_LEN` (`238`) before `BDOS_F_CLOSE` (`16`).
-- **Read-modify-write & aligned fast path:** `read` clamps to `SLOT_SIZE_F - SLOT_POS` and sets `CF=1` on EOF or short reads as required by FASM. `write` skips the pre-read (`load_sector`) when writing an entire aligned 128-byte chunk (`(pos & 127) == 0` and `remaining >= 128`), and uses read-modify-write (`load_sector`) for partial records.
+  - On `open`, after `BDOS_F_OPEN` (`15`), `system.inc` takes the record count from `BDOS_F_SIZE` (`35`), then asks `TDOS_GET_LEN` (`239`). Drives without exact lengths can answer `239` with uninitialized bytes, so its value is used only if it succeeds and ends in the last 128-byte record. Otherwise the length is records * `128`. Both calls run before the working directory is restored, because `F_SIZE` searches by name.
+  - On `create`, `system.inc` deletes any prior file (`BDOS_F_DELETE` `19`), re-initializes the FCB (`reinit_fcb_no_chdir`), creates the file with `BDOS_F_MAKE` (`22`), sets `SLOT_MODIFIED = 1`, and sets `SLOT_EXACT` if `TDOS_GET_LEN` reports length `0` for the new file.
+  - On `close`, `flush_slot` writes back any dirty 128-byte sector (`BDOS_F_DMAOFF` `26` + `BDOS_F_WRITERAND` `34`). If `SLOT_MODIFIED != 0`, `SLOT_SIZE_F` is written into `FCB[32..35]` and committed via `TDOS_SET_LEN` (`238`) before `BDOS_F_CLOSE` (`16`). A failed flush or `F_CLOSE`, or a failed `SET_LEN` on a `SLOT_EXACT` file, prints `error: cannot close file, it may be incomplete.` and exits with status `255` (the FASM core ignores the carry flag from `close`).
+- **Read-modify-write & aligned fast path:** `read` clamps to `SLOT_SIZE_F - SLOT_POS` and sets `CF=1` on EOF or short reads as required by FASM. A record that was never written (`F_READRAND` result `1` or `4`) reads as zeros. Any other read failure in `read` prints `error: disk I/O failed.` and exits with status `255` (the preprocessor does not test for errors). `write` skips the pre-read (`load_sector`) when writing an entire aligned 128-byte chunk (`(pos & 127) == 0` and `remaining >= 128`), and uses read-modify-write (`load_sector`) for partial records.
 
 ### 1.4 Hierarchical Directory Support (`TDOS_GETCWD` `233` / `TDOS_CHDIR` `232`)
 
 `prepare_path_fcb` allows `include`, output paths, and CLI paths to use drive letters and subdirectories (such as `O:\INC\MACRO.INC` or `src/mod.asm`):
 1. Copies the ASCIIZ path into `path_buf` (max 126 chars), normalizing `/` to `\` and uppercasing ASCII `a..z`.
-2. Parses an optional `A:`–`P:` drive prefix into `FCB[0] = 1..16`.
+2. Parses an optional `A:`–`P:` drive prefix into `FCB[0] = 1..16`, then checks the rest (`check_names`): every component fits 8.3, there is no `?`, `*` or `:`, and the last component is a file name. Anything else is an error.
 3. If a `\` appears in the path, extracts the directory prefix into `dir_buf`, saves the target drive's current working directory into `saved_cwd` via `TDOS_GETCWD` (`233`), and switches into `dir_buf` via `TDOS_CHDIR` (`232`).
-4. If `TDOS_GETCWD` returns non-zero (non-FAT drive), `skip_chdir` falls back to the basename on that drive.
-5. Parses the 8.3 basename into `FCB[1..11]`, runs `BDOS_F_OPEN` / `BDOS_F_MAKE`, and immediately restores the prior working directory via `restore_cwd` (`TDOS_CHDIR` using `"X:"` + saved path at `saved_cwd+2`).
+4. If `TDOS_GETCWD` returns non-zero (a drive without directories), or `TDOS_CHDIR` fails, the `open` or `create` fails.
+5. Parses the 8.3 basename into `FCB[1..11]`, runs `BDOS_F_OPEN` / `BDOS_F_MAKE`, and then restores the prior working directory via `restore_cwd` (`TDOS_CHDIR` with `"X:"` written just before the saved path, at `saved_cwd+2`). Reads, writes and close use the open FCB, so they work after the restore.
 
 ### 1.5 Unix Timestamps (`BDOS_T_GET` `105`)
 
@@ -497,8 +497,8 @@ dot_prod = 300
 | `exit_program` | `AL` = exit status | Closes handles `1..16`, sets exit code (`EDX = AL`), terminates process | `BDOS_P_CODE` (`108`), `BDOS_P_TERM` (`0`) |
 | `get_environment_variable` | `ESI` = name, `EDI` = dst | No-op stub (`ret`); leaves `EDI` unchanged (empty env value) | None |
 | `open` | `EDX` = ASCIIZ path | `CF=0, EBX` = handle `1..16` (or `CF=1`). Preserves `ECX, EDX, ESI, EDI, EBP` | `TDOS_GETCWD` (`233`), `TDOS_CHDIR` (`232`), `BDOS_F_OPEN` (`15`), `TDOS_GET_LEN` (`239`), `BDOS_F_SIZE` (`35`) |
-| `create` | `EDX` = ASCIIZ path | Deletes existing file, creates new file; `CF=0, EBX` = handle (or `CF=1`). Preserves `ECX, EDX, ESI, EDI, EBP` | `TDOS_GETCWD` (`233`), `TDOS_CHDIR` (`232`), `BDOS_F_DELETE` (`19`), `BDOS_F_MAKE` (`22`) |
-| `close` | `EBX` = handle | Flushes dirty 128B buffer, commits `SLOT_SIZE_F` if modified, closes FCB. Preserves `EBX..EBP` | `BDOS_F_DMAOFF` (`26`), `BDOS_F_WRITERAND` (`34`), `TDOS_SET_LEN` (`238`), `BDOS_F_CLOSE` (`16`) |
+| `create` | `EDX` = ASCIIZ path | Deletes existing file, creates new file, probes its length; `CF=0, EBX` = handle (or `CF=1`). Preserves `ECX, EDX, ESI, EDI, EBP` | `TDOS_GETCWD` (`233`), `TDOS_CHDIR` (`232`), `BDOS_F_DELETE` (`19`), `BDOS_F_MAKE` (`22`), `TDOS_GET_LEN` (`239`) |
+| `close` | `EBX` = handle | Flushes dirty 128B buffer, commits `SLOT_SIZE_F` if modified, closes FCB; a failure ends the program with status `255`. Preserves `EBX..EBP` | `BDOS_F_DMAOFF` (`26`), `BDOS_F_WRITERAND` (`34`), `TDOS_SET_LEN` (`238`), `BDOS_F_CLOSE` (`16`) |
 | `read` | `EBX` = handle, `EDX` = buf, `ECX` = count | `CF=0` if all bytes read, `CF=1` on EOF or short read. Preserves `EBX..EBP` | `BDOS_F_DMAOFF` (`26`), `BDOS_F_READRAND` (`33`), `BDOS_F_WRITERAND` (`34`) |
 | `write` | `EBX` = handle, `EDX` = buf, `ECX` = count | `CF=0` ok, `CF=1` error; extends `SLOT_SIZE_F`. Preserves `EBX..EBP` | `BDOS_F_DMAOFF` (`26`), `BDOS_F_READRAND` (`33`), `BDOS_F_WRITERAND` (`34`) |
 | `lseek` | `EBX` = handle, `EDX` = offset, `AL` = origin (`0`/`1`/`2`) | `CF=0, EAX` = new cursor (or `CF=1` if negative/invalid). Preserves `EBX..EBP` | None (in-slot `SLOT_POS` / `SLOT_SIZE_F`) |
@@ -511,7 +511,7 @@ dot_prod = 300
 | `assembler_error` | Stack: `[esp]` = msg ptr, `current_line` | Prints file/line trace, source line, `processed:` tokens, `error: <msg>.`, exits with code `2` | File callbacks + `BDOS_C_WRITE` (`2`), `BDOS_P_CODE` (`108`), `BDOS_P_TERM` (`0`) |
 | `make_timestamp` | — | Returns 64-bit Unix epoch seconds in `EDX:EAX` (preserves `EBX, ECX, ESI, EDI`) | `BDOS_T_GET` (`105`) |
 
-Internal helpers in `system.inc`: `get_tod_seconds`, `out_char`, `prepare_path_fcb`, `restore_cwd`, `reinit_fcb_no_chdir`, `get_slot`, `alloc_slot`, `flush_slot`, and `load_sector`.
+Internal helpers in `system.inc`: `get_tod_seconds`, `out_char`, `prepare_path_fcb`, `restore_cwd`, `check_names`, `io_fatal`, `reinit_fcb_no_chdir`, `get_slot`, `alloc_slot`, `flush_slot`, and `load_sector`.
 
 ### 6.2 Troubleshooting
 
@@ -519,7 +519,7 @@ Internal helpers in `system.inc`: `get_tod_seconds`, `out_char`, `prepare_path_f
 |---|---|
 | **`error: out of memory.`** | Default heap is `-m 1280` KB; max usable heap in the 2 MB TPA is `TPA_HEAP_TOP - _bss_end` (`0x001E8000 - _bss_end`, ~1.8 MB). Pass `-m 1792` (or `-m 1850`) to claim all available TPA heap below the 96 KB stack guard. |
 | **Too many open files / `open` fails** | `MAX_HANDLES = 16`. Deeply nested `include` chains combined with open output/symbol files cannot exceed 16 simultaneously open handles. |
-| **8.3 paths & subdirectories** | Filenames are truncated to 8.3 (`8` name chars + `3` ext chars), uppercased, and limited to 126 chars total. Subdirectory prefixes (`A:\SUB\FILE.ASM` or `sub/file.asm`) use `TDOS_GETCWD`/`TDOS_CHDIR` on FAT12/FAT16 and `tdfsd` drives; on plain CP/M drives (`TDOS_GETCWD != 0`), directory prefixes are ignored and the basename is opened on the target drive. |
+| **8.3 paths & subdirectories** | Every name must fit 8.3 (`8` name chars + `3` ext chars) without `?` or `*`; a longer name is an error. Paths are uppercased and limited to 126 chars total. Subdirectory prefixes (`A:\SUB\FILE.ASM` or `sub/file.asm`) use `TDOS_GETCWD`/`TDOS_CHDIR` on FAT12/FAT16 and `tdfsd` drives; on plain CP/M drives (`TDOS_GETCWD != 0`), a path with a directory fails to open (`source file not found` or `write failed`). |
 | **LF vs CRLF & `^Z` padding** | `out_char` converts bare `0x0A` (`\n`) to `0x0D 0x0A` (`\r\n`) without doubling if already preceded by `0x0D`. `assembler_error` stops echoing source lines at `0x0A`, `0x0D`, `0x1A` (`^Z`), or `0x00`. On FAT12/FAT16 and `tdfsd`, output binaries have exact byte lengths via `TDOS_SET_LEN` (`238`); on plain CP/M drives, sizes are multiples of 128 bytes (`F_SIZE * 128`). |
 | **`-d name=val` case sensitivity** | TurboDOS `CMDINT38` uppercases the Base Page (`0x0080`) command tail and limits it to `125` characters, so `-d foo=bar` reaches `FASM.386` as `-D FOO=BAR`. |
 | **Exit codes (`BDOS_P_CODE` `108`)** | `FASM.386` sets the process return code before `P_TERM`: `0` = success, `1` = invalid/missing CLI arguments (usage printed), `2` = assembly error (`assembler_error`), `255` (`0xFF`) = fatal runtime error (`fatal_error`, e.g., out of memory or file I/O failure). |
