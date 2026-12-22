@@ -1,5 +1,5 @@
 /*
- * tdos386.h - TurboDOS-386 Extended BDOS API (INT 0x30, functions 230..243)
+ * tdos386.h - Concurrent DOS 386 & TurboDOS-386 BDOS API (INT 0x30)
  *
  * Supported natively by resident LOD386.A (in OSSLAVES.SYS) and transient
  * CPM386.CMD on TurboDOS 86 PC SMP Application Processors.
@@ -9,21 +9,33 @@
 
 #include <stdint.h>
 
-/* Extended BDOS function numbers (INT 0x30: EAX = func, EDX = info) */
-#define TDOS_DELAY       230  /* T-2:  EDX = ticks (0 = yield) -> 0 */
-#define TDOS_NODE_INFO   231  /* T-12: EDX = tdos_nodeinfo_t * -> 0 ok / 0xFFFF err */
-#define TDOS_SEND_CMD    232  /* T-18: EDX = ASCIIZ cmd (or 0 to cancel) -> AL */
-#define TDOS_ALLOC_INFO  233  /* T-19: EDX = tdos_allocinfo_t * -> 0 ok / 0xFFFF err */
-#define TDOS_CHDIR       234  /* T-41 FATDIR BL=0: EDX = ASCIIZ path -> 0 ok / 0xFF err */
-#define TDOS_GETCWD      235  /* T-41 FATDIR BL=1: EDX = tdos_cwd_t * -> 0 ok / 0xFF err */
-#define TDOS_MKDIR       236  /* T-41 FATDIR BL=3: EDX = ASCIIZ path -> 0 ok / 0xFF err */
-#define TDOS_RMDIR       237  /* T-41 FATDIR BL=4: EDX = ASCIIZ path -> 0 ok / 0xFF err */
-#define TDOS_OPEN_LEN    238  /* T-44: EDX = fcb[36] (CR=1 RO, else RW; out CR..R2=len) */
-#define TDOS_MAKE_LEN    239  /* T-45: EDX = fcb[36] -> AL (0 ok) */
-#define TDOS_SET_LEN     240  /* T-48: EDX = fcb[36] (in CR..R2=32-bit byte len) -> AL */
-#define TDOS_GET_LEN     241  /* T-49: EDX = fcb[36] (out CR..R2=32-bit byte len) -> AL */
-#define TDOS_LOCK_RANGE  242  /* T-46/47: EDX = tdos_lock_t * -> AL (0 ok) */
-#define TDOS_USER_FUNC   243  /* T-41: EDX = tdos_usrfn_t * (local or remote node RPC) */
+/* Standard CP/M / MP/M / Concurrent DOS 386 BDOS function numbers */
+#define BDOS_F_LOCK      42   /* C-42: EDX = fcb[36] (record lock) -> AL */
+#define BDOS_F_UNLOCK    43   /* C-43: EDX = fcb[36] (record unlock) -> AL */
+#define BDOS_DRV_SPACE   46   /* C-46: EDX = drv (0..15) -> 24-bit free 128B recs in DMA[0..2] */
+#define BDOS_T_SET       104  /* T-9:  EDX = tdos_time_t * (binary CP/M 1978 epoch) -> 0 */
+#define BDOS_T_GET       105  /* T-10: EDX = tdos_time_t * (binary CP/M 1978 epoch) -> 0 */
+#define BDOS_P_CODE      108  /* EDX = 0xFFFF get / else set program return code */
+#define BDOS_P_DELAY     141  /* T-2:  EDX = ticks (0 = yield) -> 0 */
+#define BDOS_P_DISPATCH  142  /* T-2:  voluntary yield (0 ticks) -> 0 */
+#define BDOS_P_CLI       150  /* T-18: EDX = ASCIIZ CLI command (or 0 to cancel) -> AL */
+#define BDOS_S_OSVER     163  /* OS version word (0x2001 = CP/M-386) */
+#define BDOS_CON_CLEAR   221  /* Clear console screen (ANSI) */
+#define BDOS_MEM_LAYOUT  228  /* EDX = 36-byte cpm_memlayout * */
+
+/* TurboDOS-386 extensions (no standard CDOS BDOS number) */
+#define TDOS_NODE_INFO   230  /* T-12: EDX = tdos_nodeinfo_t * -> 0 ok / 0xFFFF err */
+#define TDOS_ALLOC_INFO  231  /* T-19: EDX = tdos_allocinfo_t * -> 0 ok / 0xFFFF err */
+#define TDOS_CHDIR       232  /* T-41 FATDIR BL=0: EDX = ASCIIZ path -> 0 ok / 0xFF err */
+#define TDOS_GETCWD      233  /* T-41 FATDIR BL=1: EDX = tdos_cwd_t * -> 0 ok / 0xFF err */
+#define TDOS_MKDIR       234  /* T-41 FATDIR BL=3: EDX = ASCIIZ path -> 0 ok / 0xFF err */
+#define TDOS_RMDIR       235  /* T-41 FATDIR BL=4: EDX = ASCIIZ path -> 0 ok / 0xFF err */
+#define TDOS_OPEN_LEN    236  /* T-44: EDX = fcb[36] (CR=1 RO, else RW; out CR..R2=len) */
+#define TDOS_MAKE_LEN    237  /* T-45: EDX = fcb[36] -> AL (0 ok) */
+#define TDOS_SET_LEN     238  /* T-48: EDX = fcb[36] (in CR..R2=32-bit byte len) -> AL */
+#define TDOS_GET_LEN     239  /* T-49: EDX = fcb[36] (out CR..R2=32-bit byte len) -> AL */
+#define TDOS_LOCK_RANGE  240  /* T-46/47: EDX = tdos_lock_t * -> AL (0 ok) */
+#define TDOS_USER_FUNC   241  /* T-41: EDX = tdos_usrfn_t * (local or remote node RPC) */
 
 /* T-41 routing byte (tdos_usrfn_t.route_ch) */
 #define TDOS_ROUTE_LOCAL   0x00  /* local processor */
@@ -32,6 +44,13 @@
 #define TDOS_ROUTE_QUE(q)  ((uint8_t)(0x30u | ((q) & 0x0Fu))) /* queue 0..15 owner */
 #define TDOS_ROUTE_NODE    0xFE  /* explicit 16-bit network address in dx */
 #define TDOS_ROUTE_SERVER  0xFF  /* default destination server (master) */
+
+typedef struct {
+    uint16_t days;       /* +0: CP/M days since 31-Dec-1977 (1 = 1-Jan-1978) */
+    uint8_t  hour;       /* +2: binary hours 0..23 */
+    uint8_t  min;        /* +3: binary minutes 0..59 */
+    uint8_t  sec;        /* +4: binary seconds 0..59 */
+} __attribute__((packed)) tdos_time_t;
 
 typedef struct {
     uint16_t origin;     /* +0: TurboDOS origin number */
