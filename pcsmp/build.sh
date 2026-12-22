@@ -72,11 +72,7 @@ echo "TASM: all modules assembled"
 python3 "$RESERIAL" 18 "$WORK"/*.O > /dev/null
 
 for p in STDSLAVE STDMASTR; do
-    if [ "$p" = "STDSLAVE" ]; then
-        tr -d '\r' < $p.PKG | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/;s/,CMDINT,/,CMDINT38,/' > pkg && mv pkg $p.PKG
-    else
-        tr -d '\r' < $p.PKG | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/' > pkg && mv pkg $p.PKG
-    fi
+    tr -d '\r' < $p.PKG | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/;s/,CMDINT,/,CMDINT38,/' > pkg && mv pkg $p.PKG
     emu PACKAGE.CMD $p > /dev/null
     [ -f $p.O ] || mv $(echo $p | tr A-Z a-z).o $p.O
 done

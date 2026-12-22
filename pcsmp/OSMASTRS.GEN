@@ -6,6 +6,7 @@ NETREQ		; network requester (BSP and NETFWD reach tdfsd drives A:-J:)
 NETLOD		; remote program loader
 MSGFMT		; message format tables (required by NETREQ in a master)
 CPMSUP		; CP/M support functions
+MPMSUP		; MP/M & CDOS compatibility C-functions (134-142, 153, 159-161)
 CKTUND		; CKTDRA: PXE UNDI to tdfsd
 CKTSMPM		; CKTDRB: shared-memory ring driver to the AP slaves
 DSKBIO		; DSKDRA: BIOS INT 13h, RomWBW hd1k partition slices K:-N:

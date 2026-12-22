@@ -1,6 +1,7 @@
 ; OSSLAVES.GEN - PC SMP AP slave (1 MB private RAM, circuit 02)
 STDSLAVE	; standard slave package (with DSPCHRID)
 CPMSUP		; CP/M support functions
+MPMSUP		; MP/M & CDOS compatibility C-functions (134-142, 153, 159-161)
 CKTSMP		; CKTDRA: shared-memory SPSC ring to BSP master
 CONSMP		; CONDRA: IPC console rings (0xF000:C000+), shown by the BSP as Alt-Fn consoles
 NITSMP		; HDWNIT, vector 0x08 RTCISR (no 8254/8259)

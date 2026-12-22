@@ -181,10 +181,18 @@ BPTAIL:
 BPLAST:
 	RES	1			;00ED
 BPEND:
-TRY386:
-	BYTE	0
-IS386:
-	BYTE	0
+TRYEXT:
+	BYTE	0			;1 = blank extension search (.386 -> .CMD -> .EXE)
+EXTMOD:
+	BYTE	0			;0 = .CMD/other, 1 = .386, 2 = .EXE
+HAS386:
+	BYTE	0			;cached CHK386# result (0/1)
+EXELEN:
+	BYTE	0			;length of EXENAM prefix (" [d:]NAME.EXE")
+EXENAM:
+	RES	16			;" [d:]NAME.EXE"
+TPCNAM:
+	BYTE	0,"TPC3    CMD"
 MSG386:
 	BYTE	"386 execution not supported$"
 
@@ -337,22 +345,24 @@ L00EA:
 	JMP	CHGDRV			;00F5  E9 D0 00
 
 ;------------------------------------------------------------------------------
-;  CHKTYP - default the file type: if CMDTYP is blank and 386 runtime is
-;  present (CHK386# != 0), try '386' first then 'CMD'; otherwise default to
-;  'CMD'. If CMDTYP is explicitly '386', verify CHK386# != 0.
+;  CHKTYP - default the file type: if CMDTYP is blank, search .386 (when
+;  CHK386# != 0) -> .CMD -> .EXE on each drive. If CMDTYP is explicitly '386',
+;  verify CHK386# != 0; if explicitly 'EXE', dispatch via TPC3.CMD.
 ;------------------------------------------------------------------------------
 CHKTYP:
-	MOV	BYTE TRY386,=0
-	MOV	BYTE IS386,=0
+	MOV	BYTE TRYEXT,=0
+	MOV	BYTE EXTMOD,=0
+	MOV	BYTE HAS386,=0
 	MOV	BX,&CMDTYP		;BX = &type
 	MOV	AL,[BX]
 	CMP	AL,=0x20		;blank type?
 	JNE	CHKEXP
+	MOV	BYTE TRYEXT,=1
 	CALL	CHK386#
+	MOV	HAS386,AL
 	TEST	AL,AL
 	JE	SETCMD
-	MOV	BYTE TRY386,=1
-	MOV	BYTE IS386,=1
+	MOV	BYTE EXTMOD,=1
 	MOV	BYTE [BX],='3'
 	MOV	BYTE 1[BX],='8'
 	MOV	BYTE 2[BX],='6'
@@ -364,18 +374,27 @@ SETCMD:
 	JMPS	CHKUSR
 CHKEXP:
 	CMP	BYTE [BX],='3'
-	JNE	CHKUSR
+	JNE	CHKEXE
 	CMP	BYTE 1[BX],='8'
-	JNE	CHKUSR
+	JNE	CHKEXE
 	CMP	BYTE 2[BX],='6'
-	JNE	CHKUSR
+	JNE	CHKEXE
 	CALL	CHK386#
 	TEST	AL,AL
 	JNE	IS386E
 	MOV	DX,&MSG386
 	JMP	CMDERR
 IS386E:
-	MOV	BYTE IS386,=1
+	MOV	BYTE EXTMOD,=1
+	JMPS	CHKUSR
+CHKEXE:
+	CMP	BYTE [BX],='E'
+	JNE	CHKUSR
+	CMP	BYTE 1[BX],='X'
+	JNE	CHKUSR
+	CMP	BYTE 2[BX],='E'
+	JNE	CHKUSR
+	MOV	BYTE EXTMOD,=2
 CHKUSR:
 	MOV	AL,CMDUFL		;010C  A0 35 00          user number given?
 	TEST	AL,AL			;010F  84 C0
@@ -385,8 +404,9 @@ CHKUSR:
 
 ;------------------------------------------------------------------------------
 ;  OPENCM - open and load the command file: set f7' attribute bit (CMDF7 bit
-;  7), extent 0, C-function 15 Open File (AL<>0 -> retry .CMD if TRY386, else
-;  NOTFND), CMDCR=0, C-function 59 Program Load (or SAV386# for .386).
+;  7), extent 0, C-function 15 Open File (AL<>0 -> advance extension chain if
+;  TRYEXT, else NOTFND), CMDCR=0, C-function 59 Program Load (or SAV386# for
+;  .386, or TPC3.CMD chain for .EXE).
 ;------------------------------------------------------------------------------
 OPENCM:
 	OR	BYTE CMDF7,=0x80	;0119  80 0E 2C 00 80    set bit 7 of name byte 6
@@ -396,24 +416,40 @@ OPENCM:
 	CALL	CCALL			;0128  E8 C7 01
 	TEST	AL,AL			;012B  84 C0             not found?
 	JE	LOADPG			;012D  74 03
-	CMP	BYTE IS386,=0
+	CMP	BYTE TRYEXT,=0
 	JE	OPNFND
-	CMP	BYTE TRY386,=0
-	JE	OPNFND
-	MOV	BYTE IS386,=0		;fallback to .CMD on same drive
+	MOV	AL,EXTMOD
+	CMP	AL,=1			;.386 failed -> try .CMD
+	JNE	OPNCHK
+	MOV	BYTE EXTMOD,=0
 	MOV	BX,&CMDTYP
-	MOV	BYTE [BX],=0x43
-	MOV	BYTE 1[BX],=0x4D
-	MOV	BYTE 2[BX],=0x44
+	MOV	BYTE [BX],='C'
+	MOV	BYTE 1[BX],='M'
+	MOV	BYTE 2[BX],='D'
+	JMPS	OPENCM
+OPNCHK:
+	TEST	AL,AL			;.CMD failed -> try .EXE
+	JNE	OPNFND
+	MOV	BYTE EXTMOD,=2
+	MOV	BX,&CMDTYP
+	MOV	BYTE [BX],='E'
+	MOV	BYTE 1[BX],='X'
+	MOV	BYTE 2[BX],='E'
 	JMPS	OPENCM
 OPNFND:
 	JMP	NOTFND
 LOADPG:
 	MOV	CMDCR,AL		;0132  A2 46 00          current record = 0
-	CMP	BYTE IS386,=0
-	JE	LD16
+	MOV	AL,EXTMOD
+	CMP	AL,=1
+	JNE	LDCHK2
 	MOV	BX,&CMDFCB
 	CALL	SAV386#			;save opened FCB before PARSEF reuses CMDFCB
+	JMPS	LOADED
+LDCHK2:
+	CMP	AL,=2
+	JNE	LD16
+	CALL	PREEXE			;save EXENAM, close .EXE, open & P_LOAD TPC3.CMD
 	JMPS	LOADED
 LD16:
 	MOV	DX,&CMDFCB		;0135  BA 26 00
@@ -471,12 +507,17 @@ L019A:
 	MOV	BPLEN,BL		;01AA  88 1E 6E 00       BPLEN = tail length
 	XCHG	BX,DX			;01AE  87 DA
 	CALL	SAVPTR			;01B0  E8 0B 01          save pointer to rest of line
-	CMP	BYTE IS386,=0
-	JE	COPYBP
+	MOV	AL,EXTMOD
+	CMP	AL,=1
+	JNE	CHKCP2
 	CALL	CRLF
 	MOV	DX,&BPFCB1		;0xA4-byte base page image (0x5C..0xFF)
 	CALL	RUN386#
 	JMP	WARMST#
+CHKCP2:
+	CMP	AL,=2
+	JNE	COPYBP
+	CALL	FIXETL			;prepend " [d:]NAME.EXE" to BPTAIL for TPC3.CMD
 COPYBP:
 	MOV	AX,DS			;01B3  8C D8             AX = source segment (DS)
 	MOV	BX,&BPFCB1		;01B5  BB 4A 00          BX = base page image
@@ -541,13 +582,21 @@ L020D:
 	CMP	AL,CL			;0216  38 C8
 	JE	ERRNF			;0218  74 06
 	MOV	CMDFCB,AL		;021A  A2 26 00          retry on search drive
-	CMP	BYTE TRY386,=0
+	CMP	BYTE TRYEXT,=0
 	JE	REOPN
-	MOV	BYTE IS386,=1		;try .386 first on search drive too
 	MOV	BX,&CMDTYP
+	CMP	BYTE HAS386,=0
+	JE	REOPNC
+	MOV	BYTE EXTMOD,=1		;try .386 first on search drive too
 	MOV	BYTE [BX],='3'
 	MOV	BYTE 1[BX],='8'
 	MOV	BYTE 2[BX],='6'
+	JMPS	REOPN
+REOPNC:
+	MOV	BYTE EXTMOD,=0		;else try .CMD first on search drive
+	MOV	BYTE [BX],='C'
+	MOV	BYTE 1[BX],='M'
+	MOV	BYTE 2[BX],='D'
 REOPN:
 	JMP	OPENCM			;021D  E9 F9 FE          reopen
 ERRNF:
@@ -723,6 +772,148 @@ TCALL:
 	XOR	AL,AL			;02F6  30 C0             AL = 0: T-function
 CALLK:
 	JMP	CINTRY#			;02F8  E9 00 00          via LCLUSR CINTRY
+
+;------------------------------------------------------------------------------
+;  PREEXE - save " [d:]NAME.EXE" from opened CMDFCB, close it, then open and
+;  P_LOAD TPC3.CMD (current drive, then SRHDRV / system disk). Returns BX =
+;  PGMSEG on success, else jumps to ERRLD.
+;------------------------------------------------------------------------------
+PREEXE:
+	MOV	DI,&EXENAM
+	MOV	BYTE [DI],=' '
+	INC	DI
+	MOV	AL,CMDFCB		;0=current drive, 1..16=A..P
+	TEST	AL,AL
+	JZ	__PEND
+	ADD	AL,='@'			;1->'A'..16->'P'
+	MOV	[DI],AL
+	INC	DI
+	MOV	BYTE [DI],=':'
+	INC	DI
+__PEND:
+	MOV	SI,&CMDNAM
+	MOV	CX,=8
+__PENL:
+	MOV	AL,[SI]
+	INC	SI
+	AND	AL,=0x7F		;strip f7' attribute bit
+	CMP	AL,=' '
+	JE	__PENE
+	MOV	[DI],AL
+	INC	DI
+	LOOP	__PENL
+__PENE:
+	MOV	BYTE [DI],='.'
+	MOV	BYTE 1[DI],='E'
+	MOV	BYTE 2[DI],='X'
+	MOV	BYTE 3[DI],='E'
+	ADD	DI,=4
+	SUB	DI,&EXENAM
+	MOV	AX,DI
+	MOV	EXELEN,AL
+	; Close the .EXE FCB and restore logged user
+	MOV	DX,&CMDFCB
+	MOV	CL,=0x10		;C-16 F_CLOSE
+	CALL	CCALL
+	MOV	AL,USRSAV#
+	CALL	SETUSR
+	; Build CMDFCB for TPC3.CMD (drive 0 first)
+	MOV	BX,&CMDFCB
+	MOV	CX,=36
+__PEZR:
+	MOV	BYTE [BX],=0
+	INC	BX
+	LOOP	__PEZR
+	MOV	SI,&TPCNAM
+	MOV	DI,&CMDFCB
+	MOV	CX,=12
+__PECP:
+	MOV	AL,[SI]
+	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__PECP
+	OR	BYTE CMDF7,=0x80
+	MOV	DX,&CMDFCB
+	MOV	CL,=0x0F		;C-15 F_OPEN on default drive
+	CALL	CCALL
+	TEST	AL,AL
+	JE	__PELD
+	; Fallback to SRHDRV (or system disk + 1)
+	MOV	AL,SRHDRV
+	TEST	AL,AL
+	JE	__PESD
+	CMP	AL,=0xFF
+	JNE	__PEO2
+__PESD:
+	MOV	AL,SYSDSK#
+	INC	AL
+__PEO2:
+	MOV	CMDFCB,AL
+	MOV	BYTE CMDEXT,=0
+	MOV	DX,&CMDFCB
+	MOV	CL,=0x0F
+	CALL	CCALL
+	TEST	AL,AL
+	JE	__PELD
+__PEFL:
+	POP	AX			;discard return addr
+	JMP	ERRLD
+__PELD:
+	MOV	CMDCR,AL
+	MOV	DX,&CMDFCB
+	MOV	CL,=0x3B		;C-59 P_LOAD TPC3.CMD
+	CALL	CCALL
+	INC	AX
+	JE	__PEFL
+	RET				;BX = PGMSEG
+
+;------------------------------------------------------------------------------
+;  FIXETL - prepend EXENAM (EXELEN bytes: " [d:]NAME.EXE") in front of BPTAIL
+;------------------------------------------------------------------------------
+FIXETL:
+	MOV	BL,EXELEN
+	XOR	BH,BH			;BX = prefix len
+	MOV	CL,BPLEN
+	XOR	CH,CH			;CX = old tail len
+	MOV	AX,BX
+	ADD	AX,CX
+	CMP	AX,=125
+	JBE	__FT1
+	MOV	AX,=125
+	MOV	CX,AX
+	SUB	CX,BX			;clamped old tail len
+__FT1:
+	MOV	BPLEN,AL		;new total tail len
+	MOV	DI,&BPTAIL
+	ADD	DI,AX
+	MOV	BYTE [DI],=0		;NUL terminate
+	; Shift old tail right by BX (copy backwards to avoid overlap)
+	TEST	CX,CX
+	JZ	__FTCP
+	MOV	SI,&BPTAIL
+	ADD	SI,CX
+	DEC	SI
+	MOV	DI,SI
+	ADD	DI,BX
+__FTSH:
+	MOV	AL,[SI]
+	MOV	[DI],AL
+	DEC	SI
+	DEC	DI
+	LOOP	__FTSH
+__FTCP:
+	; Copy EXENAM into BPTAIL[0..EXELEN-1]
+	MOV	SI,&EXENAM
+	MOV	DI,&BPTAIL
+	MOV	CX,BX
+__FTPR:
+	MOV	AL,[SI]
+	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__FTPR
+	RET
 
 ;------------------------------------------------------------------------------
 ;  PFNFCN - C-function 152 Parse Filename.

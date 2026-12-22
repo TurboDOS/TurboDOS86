@@ -6,6 +6,7 @@ NETREQ		; network requester (reaches tdfsd E:-J:, O:-P: when NIC/UNDI present)
 NETLOD		; remote program loader
 MSGFMT		; message format tables (required by NETREQ in a master)
 CPMSUP		; CP/M support functions
+MPMSUP		; MP/M & CDOS compatibility C-functions (134-142, 153, 159-161)
 CKTANY		; CKTDRA: auto-detect PXE UNDI -> virtio-net -> standalone offline
 CKTSMPM		; CKTDRB: shared-memory ring driver to the AP slaves
 DSKBIO		; DSKDRA: BIOS INT 13h, FAT12/FAT16 (A:-D:) + RomWBW hd1k (K:-N:)
