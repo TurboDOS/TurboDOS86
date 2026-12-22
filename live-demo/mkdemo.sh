@@ -44,14 +44,15 @@ PART_SECS=$((TOTAL_SECS - PART_START))
 PART_OFF=$((PART_START * 512))
 
 mkdir -p "$(dirname "$OUT")"
+TMP_OUT=$(mktemp "$(dirname "$OUT")/.tmp.XXXXXX")
 TMP_PART=$(mktemp /tmp/tdos_demo_fat16.XXXXXX.img)
 TMP_STAGE=$(mktemp -d /tmp/tdos_demo_stage.XXXXXX)
-trap 'rm -rf "$TMP_PART" "$TMP_STAGE"' EXIT
+trap 'rm -rf "$TMP_OUT" "$TMP_PART" "$TMP_STAGE"' EXIT
 
 # 1. Create disk image with SYSLINUX MBR + single active FAT16 LBA (0x0E) partition
-truncate -s $((TOTAL_SECS * 512)) "$OUT"
-dd if="$SYSLINUX_MBR" of="$OUT" bs=440 count=1 conv=notrunc status=none
-python3 - "$OUT" "$PART_START" "$PART_SECS" <<'EOF'
+truncate -s $((TOTAL_SECS * 512)) "$TMP_OUT"
+dd if="$SYSLINUX_MBR" of="$TMP_OUT" bs=440 count=1 conv=notrunc status=none
+python3 - "$TMP_OUT" "$PART_START" "$PART_SECS" <<'EOF'
 import struct, sys
 path, start, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 with open(path, "r+b") as f:
@@ -239,8 +240,9 @@ if [ -f "$FD14" ]; then
     mcopy -o -i "$TMP_PART" "$TMP_STAGE/TDFSD.BAT" "::/FDOS/TDFSD.BAT"
 fi
 
-# 8. Write formatted FAT16 partition into disk image
-dd if="$TMP_PART" of="$OUT" bs=512 seek="$PART_START" conv=notrunc status=none
+# 8. Write formatted FAT16 partition into disk image and atomically move into place
+dd if="$TMP_PART" of="$TMP_OUT" bs=512 seek="$PART_START" conv=notrunc status=none
+mv -f "$TMP_OUT" "$OUT"
 
 echo "=== Built TurboDOS 86 SMP Live Demo HD/USB image: $OUT (${SIZE_MB} MB) ==="
 echo "Root files: $(mdir -b -i "$OUT@@$PART_OFF" ::/ | wc -l), BUILD files: $(mdir -b -i "$OUT@@$PART_OFF" ::/BUILD | wc -l), SRC entries: $(mdir -b -i "$OUT@@$PART_OFF" ::/SRC | wc -l), DEMO files: $(mdir -b -i "$OUT@@$PART_OFF" ::/DEMO | wc -l)"
