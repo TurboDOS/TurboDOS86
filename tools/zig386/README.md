@@ -11,7 +11,20 @@ For the full API reference, memory map, worked examples, and troubleshooting, se
 | `tdos386.zig` | Freestanding `INT 0x30` SDK: BDOS/CDOS-386 (`0..228`) & TurboDOS (`230..241`) constants, `extern struct` types, `exportStart()`, `ConsoleWriter`, `ArgIterator`, `heapSlice()` (`FixedBufferAllocator`), byte-exact `File` wrapper, and `T-41` RPC helpers. |
 | `hello.zig` | Demo `.386` application verifying `S_BDOSVER`, `S_OSVER`, `TDOS_NODE_INFO`, CLI arguments, `FixedBufferAllocator`, and byte-exact `ZIGTEST.TXT` file I/O (`ZIG386_DEMO:PASS`). |
 | `build.sh` | Cross-compiles `hello.zig` with `zig build-obj` and links `HELLO.386` via `../tlink86/tlink86`. |
+| `tdos386_test.zig` | Host tests of `Fcb` and `File` against a mock `INT 0x30`: `zig test -target x86-linux tdos386_test.zig` (on an x86 or x86-64 Linux host). |
 | `PROGRAMMERS_GUIDE.md` | Complete Zig & `zig cc` `.386` Programmer's Guide and `tdos386.zig` API reference. |
+
+## Getting Zig 0.13 or 0.14
+
+Other versions are not supported. Either:
+
+- unpack a 0.13.0 or 0.14.0 archive from <https://ziglang.org/download/> and set `ZIG=/path/to/zig`, or
+- install the `ziglang` package from PyPI, which contains the compiler, and set `ZIG="python3 -m ziglang"`:
+
+```bash
+python3 -m venv ~/zig-venv && ~/zig-venv/bin/pip install ziglang==0.14.0
+ZIG="$HOME/zig-venv/bin/python3 -m ziglang" bash tools/zig386/build.sh
+```
 
 ## Quick Start (Zig → `.386`)
 
@@ -39,6 +52,12 @@ You can also copy `hello.o` onto TurboDOS and link it natively on a PC SMP AP:
 0A}TLINK86 -o HELLO.386 HELLO.O
 0A}HELLO foo bar
 ```
+
+## File Behaviour
+
+- `Fcb.init` (and so `File.create`, `open` and `delete`) returns `error.InvalidFilename` for a name over 8.3 or one with `?` or `*`.
+- `File.read` and `File.write` return `error.ReadError` if a record cannot be read. A record never written reads as zeros.
+- `File.close` returns `error.CloseFailed` if `F_CLOSE` fails, or if the exact length cannot be committed on a drive that keeps exact lengths. Call it and check the result after writing.
 
 ## Using `zig cc` for C99 `.386` Programs
 

@@ -38,6 +38,8 @@ Zig includes LLVM and `lld`/clang built in as a single self-contained cross-comp
 - **No GNU `ld`, linker script, or `objcopy`:** `tlink86` reads standard `elf32-i386` `.o` objects and static `.a` archives directly, lays out sections starting at `0x00000100`, resolves relocations, synthesizes `__bss_start` and `_end`, and prepends the 32-byte `M386` header.
 - **Zero OS dependencies at compile time:** Because `-target x86-freestanding` emits pure freestanding `i386` object code, Zig's `std` library primitives (`std.mem`, `std.io.GenericWriter`, `std.heap.FixedBufferAllocator`, `std.fmt`, etc.) work out of the box without libc or host OS headers.
 
+See [README.md](README.md#getting-zig-013-or-014) for how to get Zig 0.13 or 0.14 (ziglang.org or the PyPI `ziglang` package) and how to pass it to `build.sh` as `ZIG`.
+
 ### Zig 0.13 vs. 0.14 Compatibility
 
 Between Zig 0.13 and Zig 0.14, `std.builtin.CallingConvention` renamed the C calling convention tag from `.C` to `.c`. [`tdos386.zig`](tdos386.zig) detects the active tag at comptime:
@@ -333,7 +335,7 @@ Standard CP/M / TurboDOS File Control Block:
 | `+35` | `r2` | `u8` | `0` | Random record high / byte 3 of 32-bit byte length |
 
 **Methods on `Fcb`:**
-- `pub fn init(path: []const u8) error{InvalidFilename}!Fcb` — Parses an optional `X:` (`A:`–`P:`) drive prefix and 8.3 filename (uppercasing ASCII letters, space-padding `name` and `ext`). Returns `error.InvalidFilename` on invalid drives, empty names, multiple dots, or `/` / `\`.
+- `pub fn init(path: []const u8) error{InvalidFilename}!Fcb` — Parses an optional `X:` (`A:`–`P:`) drive prefix and 8.3 filename (uppercasing ASCII letters, space-padding `name` and `ext`). Returns `error.InvalidFilename` on invalid drives, empty names, names over 8.3, the wildcards `?` and `*`, multiple dots, or `/` / `\`.
 - `pub fn setRandomRecord(self: *Fcb, rec: u32) void` — Writes 24-bit record number into `r0..r2`.
 - `pub fn getRandomRecord(self: *const Fcb) u32` — Reads 24-bit record number from `r0..r2`.
 - `pub fn setByteLen(self: *Fcb, len: u32) void` — Writes 32-bit byte length into `cr, r0, r1, r2`.
@@ -481,14 +483,14 @@ pub const FileError = error{
 | `create` | `pub fn create(path: []const u8) FileError!File` | Deletes any existing file (`F_DELETE`), creates new RW file via `TDOS_MAKE_LEN` (fallback `F_MAKE`) with length `0`. |
 | `open` | `pub fn open(path: []const u8) FileError!File` | Opens existing file in read/write mode via `TDOS_OPEN_LEN` (fallback `F_OPEN` + `refreshSize()`). |
 | `openReadOnly` | `pub fn openReadOnly(path: []const u8) FileError!File` | Opens existing file in read-only mode (`fcb.cr = 1` for `TDOS_OPEN_LEN`). |
-| `size` | `pub fn size(self: *File) FileError!u32` | Returns `byte_len` if `dirty_len`, else queries `TDOS_GET_LEN` with `F_SIZE` (`recs *\| 128`) fallback. |
+| `size` | `pub fn size(self: *File) FileError!u32` | Returns `byte_len` if `dirty_len`, else takes the record count from `F_SIZE` (`recs *\| 128`) and refines it with `TDOS_GET_LEN` when that answer ends in the last record (other drives can return uninitialized bytes). `error.ReadError` if `F_SIZE` fails. |
 | `seek` | `pub fn seek(self: *File, offset: u32) FileError!void` | Sets current 32-bit byte offset `pos`. |
 | `tell` | `pub fn tell(self: *const File) u32` | Returns current byte offset `pos`. |
-| `read` | `pub fn read(self: *File, buf: []u8) FileError!usize` | Reads up to `buf.len` bytes clamped to `byte_len - pos` using `F_DMAOFF` + `F_READRAND`. |
-| `write` | `pub fn write(self: *File, data: []const u8) FileError!usize` | Writes `data` at `pos` via `F_WRITERAND`, performing read-modify-write for unaligned offsets or partial 128-byte records and updating `byte_len`/`dirty_len`. |
+| `read` | `pub fn read(self: *File, buf: []u8) FileError!usize` | Reads up to `buf.len` bytes clamped to `byte_len - pos` using `F_DMAOFF` + `F_READRAND`. A never-written record (result `1` or `4`) reads as zeros; any other failure is `error.ReadError`. |
+| `write` | `pub fn write(self: *File, data: []const u8) FileError!usize` | Writes `data` at `pos` via `F_WRITERAND`, performing read-modify-write for unaligned offsets or partial 128-byte records and updating `byte_len`/`dirty_len`. If the record to be modified cannot be read, returns `error.ReadError` and does not write it. |
 | `writeAll` | `pub fn writeAll(self: *File, data: []const u8) FileError!void` | Loops `write()` until all bytes in `data` are written. |
 | `lockRange` | `pub fn lockRange(self: *File, offset: u32, length: u32, unlock: bool) bool` | Calls `TDOS_LOCK_RANGE` (`240`) on `self.fcb`; returns `true` on success. |
-| `close` | `pub fn close(self: *File) FileError!void` | If `writable and dirty_len`, commits `byte_len` via `TDOS_SET_LEN` (`238`), then closes via `F_CLOSE` (`16`). |
+| `close` | `pub fn close(self: *File) FileError!void` | If `writable and dirty_len`, commits `byte_len` via `TDOS_SET_LEN` (`238`), then closes via `F_CLOSE` (`16`). `error.CloseFailed` if `F_CLOSE` fails, or the commit fails on a drive with exact lengths. |
 | `delete` | `pub fn delete(path: []const u8) FileError!void` | Deletes an 8.3 file via `F_DELETE` (`19`). |
 
 ### 4.10 `T-41` User-Defined Function RPC (`241`)
