@@ -253,6 +253,12 @@ mon_entry:
         mov     dl, 0x8E
         call    set_idt
 
+        ; Vector 0x41: WAKEISR (wake-up from the BSP, DPL0 0x8E)
+        mov     ecx, 0x41
+        mov     eax, wake_isr
+        mov     dl, 0x8E
+        call    set_idt
+
         ; Load IDTR
         lea     eax, [esi + OFF_IDT]
         mov     word [esi + OFF_IDTR], 0x07FF
@@ -423,9 +429,16 @@ gp_isr:
         shl     ebx, 6
         lea     edi, [ebx + IPC_V86 + 0x20]
         inc     dword [edi + 0x10]              ; slot.hlts++
+        ; A wake-up that came since the last HLT: do not halt, let V86 poll
+        cmp     byte [edi + 0x02], 0            ; slot.wake
+        jne     .woken
+        mov     eax, [edi + 0x0C]               ; slot.ticks
         sti
         hlt
         cli
+        ; Woken by the BSP and not by the timer: no clock tick to reflect
+        cmp     eax, [edi + 0x0C]
+        je      .woken
         ; Reflect vector 0x08 if V86 IF=1 and IVT[8] != 0
         test    dword [esp + 28], 0x00000200
         jz      .gpx
@@ -433,6 +446,8 @@ gp_isr:
         test    ecx, ecx
         jz      .gpx
         call    v86_reflect_ecx
+        jmp     .gpx
+.woken: mov     byte [edi + 0x02], 0
         jmp     .gpx
 .chk_clts:
         cmp     word [eax], 0x060F              ; CLTS (used by TPA.CMD)?
@@ -505,10 +520,34 @@ tmr_isr:
         iretd
 
 ; =============================================================================
+;  WAKEISR - wake-up interrupt from the BSP (vector 0x41, sent by CKTSMPM after
+;  it puts a message in this AP's RX ring). Ends a HLT; slot.wake makes the next
+;  HLT return at once if the interrupt came while the dispatcher was running.
+; =============================================================================
+wake_isr:
+        push    ds
+        push    eax
+        push    ebx
+        mov     ax, 0x10
+        mov     ds, ax
+        mov     ebx, esp
+        sub     ebx, 0x00110000
+        shr     ebx, 14
+        shl     ebx, 6
+        mov     byte [ebx + IPC_V86 + 0x22], 1  ; slot.wake
+        inc     dword [ebx + IPC_V86 + 0x40]    ; slot.wakes_in++
+        mov     dword [LAPIC + 0xB0], 0         ; EOI
+        pop     ebx
+        pop     eax
+        pop     ds
+        iretd
+
+; =============================================================================
 ;  INT30ISR - Vector 0x30 (DPL=3):
 ;    - From Ring-3 (VM==0): CP/M-386 BDOS syscall -> save Ring-3 state,
 ;      report func/info to V86 CPM386_RUN, resume V86 CPM386.CMD.
 ;    - From V86 (VM==1): CPM386.CMD hypercall (AH=0xC3, AL=0..5, DS:SI=param).
+;      CKTSMP: AH=0xC3, AL=6 sends the wake-up interrupt to the BSP (no param).
 ; =============================================================================
 int30_isr:
         pushad
@@ -570,7 +609,32 @@ int30_isr:
         je      .fn_start
         cmp     al, 5
         je      .fn_resume
+        cmp     al, 6
+        je      .fn_wake
         mov     word [esp + 0x1C], 0xFFFF
+        jmp     .v86_ret
+
+.fn_wake:
+        ; Slot 0 is the BSP: +0x20 APIC ID, +0x21 vector (0 = not ready yet).
+        ; IF=0 here, so nothing else on this CPU can use the ICR meanwhile.
+        movzx   edx, byte [IPC_V86 + 0x21]
+        test    edx, edx
+        jz      .wkx
+        mov     ecx, 100000
+.wkb:   test    dword [LAPIC + 0x300], 0x1000   ; previous IPI still pending?
+        jz      .wks
+        loop    .wkb
+.wks:   movzx   eax, byte [IPC_V86 + 0x20]
+        shl     eax, 24
+        mov     [LAPIC + 0x310], eax            ; ICR high: destination
+        or      edx, 0x4000                     ; fixed, physical, assert
+        mov     [LAPIC + 0x300], edx
+        mov     ebx, ebp
+        sub     ebx, 0x00110000
+        shr     ebx, 14
+        shl     ebx, 6
+        inc     dword [ebx + IPC_V86 + 0x44]    ; slot.wakes_out++
+.wkx:   mov     word [esp + 0x1C], 0
         jmp     .v86_ret
 
 .fn_probe:

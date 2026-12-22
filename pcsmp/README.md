@@ -112,7 +112,8 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 ### Shared IPC Layout (`0x7000:xxxx` / `0xF000:xxxx`)
 
 - `0x0000`–`0x001F`: header (`"TDOS"`, version `3`, `ap_count` `+6`, `ap_max` `+8`, LAPIC 50 Hz count `+0x0C`, spinlock `+0x10`, `reset_slot` `+0x1C`)
-- `0x0020 + k*64`: `MON32` per-AP slot counters
+- `0x0020`: slot 0, the BSP: its APIC ID, then the wake-up vector at `+1` (0 until `CKTSMPM` is ready)
+- `0x0020 + k*64`: `MON32` per-AP slot (APIC ID `+0`, wake-up pending `+2`, ticks `+0x0C`, HLTs `+0x10`, wake-ups received `+0x20` and sent `+0x24`)
 - `0x0340 + (k-1)*16`: `CKTSMP`/`CKTSMPM` status table (`state`, `node`, `com`, `ticks`, `ap_rx`, `ap_tx`, `bsp_tx`, `bsp_rx`)
 - `0x0400 + (k-1)*0x1000`: SPSC packet rings (`RX` at `+0x000`, `TX` at `+0x800`)
 - `0xC000 + (k-1)*0x0400`: `CONSMP` console rings, served by `CONVC` or `VSERSMP` (256-byte `IN` at `+0x000`, 256-byte `OUT` at `+0x200`)
@@ -122,6 +123,11 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 - `STDMASTR` with `NETREQ` needs `MSGFMT`; without it the `T0` request reads address `0000:0000` and overwrites the BSP's interrupt vectors. Loading programs from another node needs `NETLOD`.
 - With several server processes (`NMBSVC`), a circuit driver must set `TXMSG` only after it holds the `TXMX` semaphore ([tdfsd PR 10](https://github.com/TurboDOS/tdfsd/pull/10)).
 - `CKTSMP`/`CKTSMPM` call `SIGNAL#` only while the `RXSPH` count is not positive, so the 8-bit semaphore count cannot wrap.
+- A CPU that puts a message in a ring sends the other side a wake-up interrupt, so a halted CPU does not wait for its next clock tick:
+  - **BSP to AP:** `CKTSMPM` sends vector `0x41` through the Local APIC. `MON32` ends the AP's `HLT` without reflecting a clock tick.
+  - **AP to BSP:** V86 code cannot reach the Local APIC, so `CKTSMP` calls `INT 0x30` with `AX=0xC306` and `MON32` sends vector `0xF6`. `WAKISR` in `CKTSMPM` acknowledges it.
+  - Each side also sets a flag, and the next idle returns at once if it is set. Without it, a wake-up that comes between the poll and the `HLT` would be lost. The masters therefore link `IDLSMU` instead of `IDLEPC`.
+  - The console rings (`CONSMP`) send no wake-up: they are still polled at the clock tick.
 - The APs' TSS I/O bitmap blocks every port: AP code may not use `IN`/`OUT`, and console and disk go through the shared IPC block.
 - BIOS and UNDI calls can reset the BSP's 4 GB `ES` limit. Code that reaches above 1 MB must set it again each time (`FLAT` in `VSERSMP.A`).
 

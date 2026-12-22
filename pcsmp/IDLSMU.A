@@ -1,0 +1,27 @@
+;
+;	IDLSMU.A - idle routine for the PC SMP master (BSP), used in place
+;	of IDLEPC: halt the CPU until the next interrupt, unless an AP has
+;	sent a wake-up interrupt (WAKISR in CKTSMPM) since the last idle.
+;
+;	DSPCHRID calls IDLE with interrupts disabled, after its poll pass.
+;	A wake-up that came during that pass, after the ring was polled, has
+;	set WAKFLG: return at once so that the dispatcher polls again.
+;	STI takes effect after the next instruction, so no interrupt can
+;	come between STI and HLT.
+;
+;	The APs use IDLEPC: MON32 traps their HLT and does the same check.
+;
+	MODULE	"IDLSMU"
+;
+	LOC	Code#
+;
+IDLE::	TEST	BYTE WAKFLG#,=0xFF
+	JZ	__H
+	MOV	BYTE WAKFLG#,=0
+	STI
+	RET
+__H:	STI
+	HLT
+	RET
+;
+	END
