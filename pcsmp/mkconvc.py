@@ -659,8 +659,8 @@ __G:	MOV	RLOCK,=0xFF
 	CALL	STADR
 	MOV	AX,PHYSV
 	MOV	[SI],AX			; its VSEG = the screen
-	MOV	DH,1[SI]		; its cursor
-	MOV	DL,2[SI]
+	MOV	DH,2[SI]		; its cursor (ROW, COL after VSEG)
+	MOV	DL,3[SI]
 	MOV	AH,=2
 	MOV	BH,=0
 	INT	0x10
