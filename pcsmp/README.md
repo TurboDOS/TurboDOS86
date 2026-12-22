@@ -154,38 +154,38 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 
 One AP can run queued commands in the background while the other APs stay free. It is the standard TurboDOS batch processor: a FIFO holds the jobs, and the worker runs `DO` on it and sleeps while it is empty.
 
-Set it up once, from any AP. This makes AP 3 the worker, with the queue on `K:`:
+Set it up once, from any AP, on drive `A:`. This makes AP 3 the worker:
 
 ```text
-0A}FIFO K:BATCH.DO                         ; answer D (disk), Y (suspend), 100 (records)
-0A}AUTOLOAD DO K:BATCH                     ; writes AUTOLOAD.AUT
+0A}FIFO BATCH.DO                           ; answer D (disk), Y (suspend), 100 (records)
+0A}AUTOLOAD DO BATCH                       ; writes AUTOLOAD.AUT
 0A}RENAME AUTOLOAD.AUT WARMST03.AUT        ; 03 = the worker's AP number, 01..11
 ```
 
 Restart AP 3 with `PCSRESET 3` on the BSP, or reboot. Then queue jobs from any AP:
 
 ```text
-0A}SEND K:BATCH.DO TLINK86 -o hello.386 hello.o
+0A}BATCH TLINK86 -o hello.386 hello.o|HELLO
 ```
 
-- **The queue must be on a CP/M slice (`K:`–`N:`).** `tdfsd` drives and FAT partitions do not support FIFO files: the `FIFO` command seems to work there, but the queue does not.
-- `BATCH` is the better way to queue: it takes several commands separated by `|` and starts them on your current drive and user number. But it always writes to `A:BATCH.DO`, so make a copy that writes to `K:`. The drive is the byte at `CS+6` (0 = `A:`, 10 = `K:`), byte 134 of the file. On Linux:
+- `BATCH` takes several commands separated by `|` and starts them on your current drive and user number. It always writes to `A:BATCH.DO`.
+- **The queue needs a drive with FIFO files:** a `tdfsd` drive (with [tdfsd PR 19](https://github.com/TurboDOS/tdfsd/pull/19)) or a CP/M slice (`K:`–`N:`). FAT partitions do not support them, and with an older tdfsd the `FIFO` command seems to work but the queue does not.
+- When `A:` is a FAT partition, put the queue on a CP/M slice: `FIFO K:BATCH.DO` and `AUTOLOAD DO K:BATCH`. Queue with `SEND K:BATCH.DO command`, or with a copy of `BATCH` that writes to `K:`. The drive is the byte at `CS+6` (0 = `A:`, 10 = `K:`), byte 134 of the file. On Linux:
 
   ```bash
   cp BATCH.CMD KBATCH.CMD
   printf '\012' | dd of=KBATCH.CMD bs=1 seek=134 conv=notrunc
   ```
-
-  Then `KBATCH TLINK86 -o hello.386 hello.o|HELLO` queues two commands.
 - Several APs can work on one queue: give each its own `WARMSTnn.AUT`. Each job goes to whichever worker is free.
 - Each AP looks for its own warm-start autoload file, `WARMSTnn.AUT`, in place of `WARMSTRT.AUT` (`NITSMP.A`). To stop using an AP as a worker, delete the file and reset the AP.
+- Each `PCSRESET` of an AP that waits for a job leaves a server process on the BSP waiting. After about 10 such resets the BSP has none left and the APs get no answers: reboot before that.
 - If a command fails or aborts the do-file, the autoload starts `DO` again and the worker goes on with the next job. If the queue file is missing, the worker repeats `Unable to activate DO file` until the file exists.
 - Jobs run one at a time. A job sent with `SEND` runs on the worker's current drive and user, at first user 0 on `A:`. With `SEND`, name the drive in the job and send one command at a time: `SEND` does not convert `|`, although the User's Guide says so.
 - A job that reads the keyboard takes its input from the queue, so it swallows the next jobs. Output appears only on the worker's console.
-- `COMPAT = 0x80` in the `.PAR` files makes files open in permissive mode by default instead of exclusive (Programmer's Guide, "File Sharing"). Without it, nobody can open the queue while the worker is reading it. It applies to every program: several programs may read a file at once, and the first one that writes to it locks the others out of writing.
+- `COMPAT = 0x80` in the `.PAR` files makes files open in permissive mode by default instead of exclusive (Programmer's Guide, "File Sharing"). Without it, nobody can open a queue on a CP/M slice while the worker is reading it. It applies to every program: several programs may read a file at once, and the first one that writes to it locks the others out of writing.
 - `DOMGR.A` differs from the stock module in one place: do-files skip NUL characters. `SEND` fills its records with NULs, and without the change only the first job ran.
 
-`tests/batch_worker.py CMDDIR TDFSD` checks all this in QEMU.
+`tests/batch_worker.py CMDDIR TDFSD [K|A]` checks this in QEMU, with the queue on `K:` or on tdfsd's `A:`.
 
 ## FAT12/FAT16 Filesystem Support (`FATMGR.A` + `TPCSUP.A`)
 

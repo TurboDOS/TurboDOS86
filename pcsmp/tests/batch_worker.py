@@ -3,16 +3,18 @@
 
 Boots the PXE system with serial consoles in QEMU (4 CPUs, no KVM needed)
 against its own tdfsd, with an empty hd1k slice as K:, and checks that
-  - AP 3 starts "DO K:BATCH" by itself once A:WARMST03.AUT exists,
+  - AP 3 starts "DO K:BATCH" (or "DO A:BATCH") by itself once A:WARMST03.AUT exists,
   - jobs sent by two other APs all run, once and in order,
   - FASM and TLINK86 (.386) can compile and link a program as queued jobs,
   - a job that fails does not stop the queue,
   - PCSRESET of the waiting worker starts it again, and the queue still works.
 
-usage: batch_worker.py CMDDIR TDFSD
+usage: batch_worker.py CMDDIR TDFSD [K|A]
   CMDDIR  directory with AUTOLOAD, DO, FIFO, RENAME, SEND .CMD and FASM.386,
           TLINK86.386
   TDFSD   the tdfsd program
+  K|A     drive of the queue: K: (default) or tdfsd's A:, which needs a
+          tdfsd with FIFO files and also tests BATCH.CMD (from CMDDIR)
 Run pcsmp/build.sh first. Uses TCP 7510, UDP 7511/7621 and telnet 7551-7554.
 """
 import os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
@@ -81,8 +83,8 @@ class Console:
         return self.wait(pattern, start, timeout)
 
 
-def send(con, job):
-    out = con.cmd("SEND K:BATCH.DO " + job)
+def send(con, queue, job):
+    out = con.cmd(f"SEND {queue}.DO {job}")
     assert "Message sent" in out, out
 
 
@@ -92,11 +94,12 @@ def check(what, ok, detail=""):
         raise AssertionError(detail)
 
 
-def run(tmp, cmddir, tdfsd):
+def run(tmp, cmddir, tdfsd, drive):
+    queue = drive + ":BATCH"
     a = os.path.join(tmp, "A")
     for d in (a, os.path.join(tmp, "spool")):
         os.mkdir(d)
-    for f in FILES:
+    for f in FILES + (["BATCH.CMD"] if drive == "A" else []):
         shutil.copy(os.path.join(cmddir, f), a)
     shutil.copy(os.path.join(BUILD, "OSSLAVEC.SYS"), a)
     shutil.copy(os.path.join(BUILD, "PCSRESET.CMD"), a)
@@ -125,32 +128,32 @@ def run(tmp, cmddir, tdfsd):
         master, ap1, ap2, worker = (Console(7551 + i) for i in range(4))
         for con in (master, ap1, ap2, worker):
             con.wait(PROMPT, 0, 90)
-        check("no autoload file: AP 3 is at its prompt", "DO K:BATCH" not in worker.log)
+        check("no autoload file: AP 3 is at its prompt", f"DO {queue}" not in worker.log)
 
-        ap1.cmd("FIFO K:BATCH.DO", r"\): $")
+        ap1.cmd(f"FIFO {queue}.DO", r"\): $")
         ap1.cmd("D", r"\): $")
         ap1.cmd("Y", r"\): $")
         ap1.cmd("100")
-        ap1.cmd("AUTOLOAD DO K:BATCH")
+        ap1.cmd(f"AUTOLOAD DO {queue}")
         ap1.cmd("RENAME AUTOLOAD.AUT WARMST03.AUT")
         master.cmd("PCSRESET 3")
-        waiting = r"DO K:BATCH\s+0A\} ?$"
+        waiting = rf"DO {queue}\s+0A\}} ?$"
         worker.wait(waiting, 0)
         ap2.pump()
-        check("AP 3 runs DO K:BATCH at startup, AP 1 and 2 do not",
-              "\nDO K" not in ap2.log and "0A}DO K:BATCH" not in ap1.log + ap2.log)
+        check(f"AP 3 runs DO {queue} at startup, AP 1 and 2 do not",
+              f"\nDO {drive}" not in ap2.log and f"0A}}DO {queue}" not in ap1.log + ap2.log)
 
         start = len(worker.log)
         for n in range(6):
-            send((ap1, ap2)[n % 2], f"NOJOB{n}" if n == 3 else f"DO NOFILE{n}")
+            send((ap1, ap2)[n % 2], queue, f"NOJOB{n}" if n == 3 else f"DO NOFILE{n}")
         out = worker.wait(r"NOFILE5[\s\S]*0A\} ?$", start)
         order = [int(x) for x in re.findall(r"(?:DO NOFILE|NOJOB)(\d)\r", out)]
         check("6 jobs from two APs ran once, in order, past failing ones", order == list(range(6)), out)
 
         start = len(worker.log)
-        send(ap1, "FASM LNKTEST.ASM LNKTEST.O")
-        send(ap1, "TLINK86 -o LNKTEST.386 LNKTEST.O")
-        send(ap1, "LNKTEST")
+        send(ap1, queue, "FASM LNKTEST.ASM LNKTEST.O")
+        send(ap1, queue, "TLINK86 -o LNKTEST.386 LNKTEST.O")
+        send(ap1, queue, "LNKTEST")
         out = worker.wait(r"0A\}LNKTEST\s+LINKED-BY-WORKER", start)
         check("FASM and TLINK86 jobs built a .386 program that runs", True)
 
@@ -159,12 +162,18 @@ def run(tmp, cmddir, tdfsd):
         master.cmd("PCSRESET 3")
         worker.wait(waiting, start)
         for _ in range(3):
-            send(ap2, "LNKTEST")
+            send(ap2, queue, "LNKTEST")
         worker.wait(r"(LINKED-BY-WORKER[\s\S]*){3}0A\} ?$", start)
         time.sleep(2)
         worker.pump()
         check("after PCSRESET the worker is back and 3 jobs ran once each",
               worker.log[start:].count("LINKED-BY-WORKER") == 3, worker.log[start:])
+
+        if drive == "A":
+            start = len(worker.log)
+            ap2.cmd("BATCH LNKTEST|LNKTEST")
+            worker.wait(r"(LINKED-BY-WORKER[\s\S]*){2}0A\} ?$", start)
+            check("BATCH queued two commands in one line", True)
     finally:
         for p in reversed(procs):
             p.send_signal(signal.SIGTERM)
@@ -175,11 +184,11 @@ def run(tmp, cmddir, tdfsd):
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4) or sys.argv[3:] not in ([], ["K"], ["A"]):
         sys.exit(__doc__)
     tmp = tempfile.mkdtemp(prefix="batch_worker.")
     try:
-        run(tmp, sys.argv[1], os.path.abspath(sys.argv[2]))
+        run(tmp, sys.argv[1], os.path.abspath(sys.argv[2]), (sys.argv[3:] or ["K"])[0])
     except (AssertionError, TimeoutError) as e:
         print(e)
         sys.exit(f"batch worker test FAILED, logs in {tmp}")
