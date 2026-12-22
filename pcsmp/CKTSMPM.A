@@ -231,8 +231,12 @@ __RHIT:	POP	AX				; discard attempts
 	JBE	__RCL
 	MOV	CL,AL
 __RCL:	XOR	CH,CH
-	INC	CX
-	CMP	CX,=188
+	; MSGLEN counts itself, so CX bytes is the whole message. One more
+	; byte runs past a full-size buffer (4 + 0xB8) into the next segment.
+	TEST	CX,CX
+	JNZ	__NZ
+	INC	CX			; always copy MSGLEN itself
+__NZ:	CMP	CX,=188
 	JBE	__RC
 	MOV	CX,=188
 __RC:	CLD

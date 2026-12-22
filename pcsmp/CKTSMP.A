@@ -129,11 +129,12 @@ __RW:	PUSH	DX
 	JBE	__RL
 	MOV	CL,AL
 __RL:	XOR	CH,CH
-	INC	CX			; include MSGLEN byte? No: MSGLEN is +0, copy CL+1?
-	; TurboDOS buffer has MSGLEN at +0, header+body = MSGLEN bytes after +0
-	; Wait: CKTSER copies CL bytes (let's copy CL+1 to preserve MSGLEN!)
-	; Safe check: cap at 188 bytes.
-	CMP	CX,=188
+	; MSGLEN counts itself, so CX bytes is the whole message. One more
+	; byte runs past a full-size buffer (4 + 0xB8) into the next segment.
+	TEST	CX,CX
+	JNZ	__NZ
+	INC	CX			; always copy MSGLEN itself
+__NZ:	CMP	CX,=188
 	JBE	__RC
 	MOV	CX,=188
 __RC:	CLD
