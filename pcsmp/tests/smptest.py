@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -17,6 +17,10 @@ after a failure (or with --keep) the directory with all logs stays.
           Drives: a CP/M slice (the master keeps its open files and locks),
           tdfsd (tdfsd keeps them) and FAT, which has neither: there the test
           only checks that the files and the drive stay usable.
+  many    --many resets of random APs that hold files, are in the middle of
+          file I/O or hang with a full receive ring, asked for on the master
+          and on other APs in turn. After each one the files must be free and
+          the AP must still be able to open them.
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
@@ -41,12 +45,18 @@ ap.add_argument('--tdfsd', default=os.environ.get('TDFSD', f'{REPO}/../tdfsd/tdf
 ap.add_argument('--dist86', default=os.environ.get('DIST86', f'{HOME}/src/turbodos86'), help='TurboDOS 86 .CMD files')
 ap.add_argument('--rounds', type=int, default=2, help='copy rounds for each AP')
 ap.add_argument('--busy', type=int, default=3, help='resets in the middle of file I/O, for each drive and AP')
+ap.add_argument('--many', type=int, default=60, help='resets in the test many')
+ap.add_argument('--from-master', action='store_true', help='test many: PCSRESET on the master only')
+ap.add_argument('--seed', type=int, default=1, help='test many: which AP, drive and state')
+ap.add_argument('--states', default='HWWR', help='test many: what the APs do: H holds files, W file I/O, R full ring')
+ap.add_argument('--ring-drive', default='', help='test many: where the state R loads its file (default: the local disk, FAT boot; '
+                'tdfsd, PXE boot)')
 ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory is made')
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset')
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many')
 APS = list(range(1, A.cpus))
 IDS = '0123456789AB'
 FAT = A.boot == 'fat'
@@ -302,9 +312,9 @@ def probe(con, drive, i, want, what):
     m = re.search(r'PROBE (.*)', o)
     return check(m and m[1].strip() == want, what, f'{con.name} sees {m[1].strip() if m else o[-200:]!r}, not {want!r}')
 
-def reset(cons, k):
-    o = cons[0].cmd(f'PCSRESET {k}', 120)
-    check('reset sent' in o, f'PCSRESET {k} on the master', o[-200:])
+def reset(cons, k, by=0):
+    o = cons[by].cmd(f'{PROG if by else ""}PCSRESET {k}', 120)
+    check('reset sent' in o and ('restarted' in o or A.from_master), f'PCSRESET {k} on {cons[by].name}', o[-200:])
     con = cons[k]
     # only the banner of the restarted AP ends in a prompt without a command
     con.until(PROMPT.search, 120, 'prompt after the reset')
@@ -363,11 +373,35 @@ def test_reset(cons):
     o = cons[0].cmd('PCSLIST'); logf.write(o + '\n')
     check(len(re.findall(r'\n\s*\d+\s+UP', o)) == len(APS), f'PCSLIST shows {len(APS)} APs up', o)
 
+def test_many(cons):
+    """Files stay under the same names, so one that is still open shows at once."""
+    rnd, n = random.Random(A.seed), 0
+    for n in range(1, A.many + 1):
+        k = rnd.choice(APS); con = cons[k]
+        other = cons[rnd.choice([j for j in APS if j != k])]
+        by = 0 if A.from_master or n % 2 else other.k
+        mode = rnd.choice(A.states)
+        drive = rnd.choice((CPM, NET)) if mode != 'R' else A.ring_drive or 'A'
+        say(f'--- reset {n} of {A.many}: AP{k}, HOLD386 {mode} on {drive}:, by {cons[by].name}' if mode != 'R' else
+            f'--- reset {n} of {A.many}: AP{k}, hung with a full ring, {drive}:, by {cons[by].name}')
+        if mode == 'R':
+            con.cmd('A:'); con.start(f'{PROG}RINGFUL {drive}', 'HUNG')
+        elif not hold(con, drive, mode, k): return
+        time.sleep(rnd.random())
+        reset(cons, k, by)
+        if mode != 'R' and not probe(other, drive, k, FREE, f'files and locks are free after reset {n}'): return
+    for con in cons[1:]:
+        for d in (CPM, NET):
+            hold(con, d, 'H', con.k); con.send(' '); con.until(PROMPT.search, 60, 'end of HOLD386')
+            con.cmd(f'{PROG}HOLD386 D {con.k}')
+        con.cmd('A:')
+    check(True, f'{n} resets, and every AP still opens files on both drives')
+
 def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset'):
+        for t in ('stress', 'copy', 'reset', 'many'):
             if t in TESTS: globals()['test_' + t](cons)
     except SystemExit as e:
         if e.code: check(False, str(e.code))

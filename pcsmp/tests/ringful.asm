@@ -65,10 +65,10 @@ text:   db "HUNG", 13, 10, "$"
 
 msg:    db msgend - msg                 ; MSGLEN
         dw 0x0200                       ; destination: the master
-        db 0x70                         ; process id: not a real one
+        db 0x10                         ; process id: not a real one
 sid:    dw 0x0200                       ; source
 oid:    dw 0x0200                       ; originator
-        db 0x70                         ; originator process
+        db 0x10                         ; originator process
         db 0                            ; level
         db 0x68                         ; request has FCB; reply FCB + record
         db 0, 15, 0, 0, 0, 0, 0         ; AL, CL = 15 (Load File), CH, DX, BX
