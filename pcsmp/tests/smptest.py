@@ -315,16 +315,41 @@ def round_trips(card, sizes, count, what, kinds=(IPV4, ARP)):
     return check(not bad, f'{what}: {count} round trips each of {", ".join(map(str, sizes))} bytes', f'{len(bad)} bad: ' + '; '.join(bad[:5]))
 
 def burst(card, count, size):
-    """More frames at once than the two buffers hold: some may be lost, but
-    those that come back must be whole, in order and not repeated."""
+    """Frames sent back to back: all come back, whole, in order and once."""
     peer.drain()
     sent = [i.to_bytes(4, 'big') + os.urandom(size - 18) for i in range(count)]
     for d in sent: peer.send(card, IPV4, d)
     got = [f[14:] for f in peer.frames(3)]
     order = [int.from_bytes(g[:4], 'big') for g in got]
-    ok = len(got) >= 2 and all(i < count and sent[i] == g for i, g in zip(order, got)) and order == sorted(set(order))
-    check(ok, f'burst of {count} frames of {size} bytes: {len(got)} came back whole and in order', str(order))
-    return len(got)
+    say(f'     {len(got)} of {count} came back')
+    return check(got == sent, f'burst of {count} frames of {size} bytes: all came back whole and in order', str(order))
+
+def slow_reader(a, b, others, card):
+    """A program that has the interface and never reads: its frames are lost
+    once every buffer is full, and the traffic with tdfsd goes on."""
+    say(f'--- frames: NETECHO on AP1 reads nothing; copies on {len(others)} other APs')
+    def timed(tag):
+        t = time.time(); join(parallel([(c, lambda con: copies(con, tag)) for c in others])); return time.time() - t
+    quiet = timed('SQ')
+    first = re.search(r'received=(\d+) dropped=(\d+)', a.start(f'{PROG}NETECHO K', 'WAITING'))
+    done, sent = threading.Event(), [0]
+    def flood():
+        while not done.wait(0.05):
+            for i in range(64): peer.send(card, IPV4, bytes(1500))
+            sent[0] += 64
+    t = threading.Thread(target=flood); t.start()
+    try: busy = timed('SF')
+    finally: done.set(); t.join()
+    say(f'     the copies took {quiet:.1f} s, and {busy:.1f} s with {sent[0] / busy:.0f} frames of 1514 bytes a second')
+    check(busy < 3 * quiet + 5, 'the copies are not held up', f'{quiet:.1f} s without and {busy:.1f} s with the frames')
+    last = netecho(b, 'S')
+    if check(last and first, 'the counts', f'{first} {last}'):
+        got = [(int(last[i + 3]) - int(first[i])) & 0xFFFF for i in (1, 2)]
+        check(got[0] == 128 and got[1] > 0, 'the 128 buffers are full and the rest is dropped', f'received {got[0]}, dropped {got[1]}')
+    a.send('\x13\x03'); a.until(PROMPT.search, 60, 'prompt after ^S ^C'); is_free(b, 'the slow program was aborted')
+    b.start(f'{PROG}NETECHO', 'ECHO READY')
+    peer.drain(); round_trips(card, FSIZES, 10, 'AP2 after the slow program gets only new frames')
+    b.send(' '); b.until(PROMPT.search, 60, 'end of NETECHO')
 
 def test_frames(cons):
     a, b = cons[1], cons[2]
@@ -347,7 +372,8 @@ def test_frames(cons):
     n = netecho(b)
     check(n and n[0] == 'IN USE BY 1', 'another AP cannot claim it', n[0] if n else '')
     round_trips(card, FSIZES, 40, 'AP1 alone')
-    for size in (60, 1514): burst(card, 64, size)
+    for size in (60, 1514):
+        for n in range(3): burst(card, 64, size)
     peer.send(bytes.fromhex('525400FFFF01'), IPV4, bytes(46)); peer.send(card, 0x88B6, bytes(46))
     peer.send(bytes.fromhex('01005E000001'), IPV4, bytes(46))
     check(not list(peer.frames(1)), 'frames to another address, to a multicast address or of another type do not come back')
@@ -368,6 +394,8 @@ def test_frames(cons):
         say(f'     received {diff[0]}, dropped {diff[1]}, sent {diff[2]}')
         # the counts are 16 bits wide; 12 CPUs take long enough to pass 65536 frames
         check(diff[0] == diff[2] == int(last[1]) & 0xFFFF, 'every frame taken in was sent back', f'{diff}, echoed {last[1]}')
+
+    slow_reader(a, b, cons[2:], card)
 
     say('--- frames: ways to end')
     a.cmd(f'{PROG}NETECHO X'); is_free(b, 'the program ended without a release')
@@ -418,8 +446,8 @@ def test_ping(cons):
     check(not peer.who_has('192.168.0.37'), 'ARP: no answer for 192.168.0.37')
     pings(mac, ip, 1000, 56, 'idle machine'); pings(mac, ip, 100, 1400, 'idle machine')
     pings(mac, ip, 20, 4000, 'idle machine, 3 fragments 5 ms apart', gap=0.005)
-    times, bad = peer.ping(mac, ip, 20, 4000, os.urandom, timeout=0.5)
-    say(f'     for information: {len(times)} of 20 answered with the 3 fragments sent at once (two receive buffers)')
+    pings(mac, ip, 100, 4000, 'idle machine, 3 fragments at once')
+    pings(mac, ip, 100, 8000, 'idle machine, 6 fragments at once')
     for what, kw in (('to another IP address', {'ip': '192.168.0.37'}), ('to the broadcast address', {'ip': '192.168.0.255'}),
                      ('with a bad ICMP checksum', {'bad': 'icmp'}), ('with a bad IP header checksum', {'bad': 'ip'}),
                      ('with a length beyond the frame', {'bad': 'length'})):

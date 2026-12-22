@@ -103,6 +103,7 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 | `0x80000` – `INT 12h` | Free / PXE UNDI stack |
 | `0x100000` | `MON32` (32-bit V86 monitor) |
 | `0x110000 + k*0x4000` | Per-AP page directory/tables, IDT, TSS |
+| `0x140000` – `0x16FFFF` | Received Ethernet frames for a `.386` program: 128 slots of 1,536 bytes (length word `+0`, frame `+4`), written by `CKTANY`, read by `MON32` |
 | `0x1E0000` – `0x1E1BFF` | `VSERSMP` buffers (serial consoles only) |
 | `0x1E8000` | Pristine `OSSLAVES.SYS` copy (used by `PCSRESET`) |
 | `0x200000 + (k-1)*1MB` | AP `k` private 1 MB RAM (`k = 1..11`) |
@@ -118,8 +119,8 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 - `0x0400 + (k-1)*0x1000`: SPSC packet rings (`RX` at `+0x000`, `TX` at `+0x800`)
 - `0xC000 + (k-1)*0x0400`: `CONSMP` console rings, served by `CONVC` or `VSERSMP` (256-byte `IN` at `+0x000`, 256-byte `OUT` at `+0x200`)
 - `0xEC00`–`0xFE3F`: Ethernet frames between `CKTANY` and a `.386` program (`INT 0x30` functions 242-244):
-  - `0xEC00`: interface present `+0`, MAC address `+2`, owner AP `+8`, frames received `+9` and taken `+10`, frame to send `+11`, received lengths `+12` and `+14`, length to send `+16`, counts of frames received `+18`, dropped `+20` and sent `+22`
-  - `0xEC40` and `0xF240`: two receive buffers of 1536 bytes
+  - `0xEC00`: interface present `+0`, MAC address `+2`, owner AP `+8`, frames received `+9` and taken `+10`, frame to send `+11`, length to send `+16`, counts of frames received `+18`, dropped `+20` and sent `+22`
+  - `0xEC40`–`0xF83F`: free
   - `0xF840`: 10-byte virtio header and the frame to send. The card reads it from here.
 
 ### Implementation notes
@@ -137,7 +138,7 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - QEMU often puts `virtio-net` and `virtio-serial` on the same line. `VSERSMP` is polled and never reads its interrupt status, so it sets `avail.flags = 1` (no interrupts) on every queue. Another virtio driver on this machine must do the same or handle its interrupt.
   - A DATA frame that comes while the last one is still in `SLOT` stays in the receive ring instead of being dropped, which would cost tdfsd's resend time.
 - One `.386` program can claim the virtio-net card for IPv4 and ARP frames ([functions 242-244](PROGRAMMERS_GUIDE_386.md#functions-242244-f2hf4h--ethernet-frames-tdos_net_ctl-tdos_net_recv-tdos_net_send)). Link frames keep their path, and while no program has the interface nothing changes.
-  - `CKTANY` hands over frames for the card's address or broadcast only. When both buffers are full it drops the frame, so a slow program never holds up `tdfsd` traffic.
+  - `CKTANY` hands over frames for the card's address or broadcast only. It copies them to 128 slots above 1 MB as they come, instead of leaving them in the card's ring of 16, which also carries the link frames. When every slot is full it drops the frame, so a slow program never holds up `tdfsd` traffic.
   - The card does not interrupt for sent frames. While it has an IP frame, `IPTX` sets `WAKFLG`, so that the BSP keeps polling instead of halting.
   - `MON32` frees the interface when the program exits or faults, when its AP starts again after `PCSRESET`, and when the CLI returns to its prompt (`REL386`), which covers a program aborted with `^S` `^C`.
   - [`TCPIP.386`](../tools/tcpip386/README.md) uses it to answer ping.

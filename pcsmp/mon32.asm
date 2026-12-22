@@ -28,7 +28,7 @@ TPA_PHYS0   equ 0x01000000      ; physical base for AP 1 (16 MB)
 
 ; IPv4 and ARP frames for one Ring-3 program (functions 242-244): this part of
 ; the IPC block is shared with CKTANY, which owns NET_PRESENT, NET_MAC,
-; NET_HEAD, NET_RLEN and the statistics
+; NET_HEAD and the statistics
 NET_OFF     equ 0xEC00
 NET         equ IPC_V86 + NET_OFF
 NET_PRESENT equ NET + 0         ; byte: 1 = CKTANY has a virtio-net card
@@ -37,12 +37,13 @@ NET_OWNER   equ NET + 8         ; byte: AP that claimed the interface, 0 = none
 NET_HEAD    equ NET + 9         ; byte: received frames, count (CKTANY)
 NET_TAIL    equ NET + 10        ; byte: received frames, count (taken here)
 NET_TXF     equ NET + 11        ; byte: frame to send: set here, cleared by CKTANY
-NET_RLEN    equ NET + 12        ; 2 words: length of each received frame
 NET_TLEN    equ NET + 16        ; word: length of the frame to send
 NET_RCNT    equ NET + 18        ; words: frames received, dropped, sent
 NET_DCNT    equ NET + 20
 NET_TCNT    equ NET + 22
-NET_RBUF    equ NET + 0x40      ; 2 receive buffers of NET_BLEN bytes
+NET_RBUF    equ 0x00140000      ; received frames: NET_RN slots of NET_BLEN bytes,
+                                ; length word at +0, frame at +4
+NET_RN      equ 128             ; a power of 2, as IPRN in CKTANY
 NET_TBUF    equ NET + 0xC40 + 10 ; frame to send, after a 10-byte virtio header
 NET_BLEN    equ 1536
 NET_MAXF    equ 1514            ; longest Ethernet frame, without its CRC
@@ -903,13 +904,15 @@ net_call:
         hlt
         cli
         jmp     .look
-.take:  and     eax, 1
-        movzx   ecx, word [NET_RLEN + eax*2]
+.take:  and     eax, NET_RN - 1
+        imul    esi, eax, NET_BLEN
+        add     esi, NET_RBUF
+        movzx   ecx, word [esi]
+        add     esi, 4
         cmp     ecx, NET_MAXF
         jbe     .tlen
         mov     ecx, NET_MAXF
-.tlen:  imul    esi, eax, NET_BLEN
-        add     esi, NET_RBUF
+.tlen:
         mov     eax, ecx                        ; result: the length
         rep     movsb
         inc     byte [NET_TAIL]                 ; now CKTANY may fill it again

@@ -78,13 +78,16 @@ IPOWN	==	8			; AP that claimed it, 0 = none
 IPHEAD	==	9			; received frames, count (driver)
 IPTAIL	==	10			; received frames, count (MON32)
 IPTXF	==	11			; frame to send: set by MON32, cleared here
-IPRLEN	==	12			; 2 words: length of each received frame
 IPTLEN	==	16			; length of the frame to send
 IPRCNT	==	18			; statistics: received, dropped, sent
 IPDCNT	==	20
 IPTCNT	==	22
-IPRBUF	==	0xEC40			; 2 receive buffers
 IPTBUF	==	0xF840			; virtio header and the frame to send
+;
+; Received frames wait above 1 MB: IPRN slots of IPBLEN bytes from physical
+; 0x140000 (length word at +0, frame at +4), slot = count mod IPRN
+IPRN	==	128			; a power of 2, at most 128
+IPRHI	==	0x14			; physical address / 0x10000
 IPBLEN	==	1536
 MAXETH	==	1514
 ;
@@ -148,6 +151,10 @@ OLDIRQ:	WORD	0,0			; the vector we replaced (shared IRQ)
 VIOOWN:	BYTE	0			; 0xFF = the BIOS already used this IRQ
 VIOSTR:	BYTE	0			; interrupts in a row that were not ours
 IPBUSY:	BYTE	0			; the card is sending IPTBUF
+FGDT:	WORD	0,0,0,0			; GDT for FLAT: null, flat data
+	WORD	0xFFFF,0x0000,0x9200,0x00CF
+FGDTR:	WORD	15			; limit = 2 descriptors - 1
+	WORD	0,0			; linear base, set by FLAT
 IPSEQ:	WORD	0			; TXAVL after that frame
 ;
 ; Shared Ethernet & link state
@@ -1167,10 +1174,10 @@ __X:	RET
 ;
 ;	IPRX: AX = segment of a receive buffer, CX = length with the virtio
 ;	header. If a program has claimed the interface and this is an IPv4 or
-;	ARP frame for our address or broadcast, copy it to the IPC block and
-;	wake that AP: C=1, the frame is done. With both buffers full it is lost,
-;	so that link frames behind it never wait. Else C=0.
-;	AX, BX, CX kept; DI, ES destroyed.
+;	ARP frame for our address or broadcast, copy it to the next slot above
+;	1 MB and wake that AP: C=1, the frame is done. With every slot full it
+;	is lost, so that link frames behind it never wait. Else C=0.
+;	AX, BX, CX kept; DX, DI, ES destroyed.
 ;
 IPRX:	PUSH	AX
 	PUSH	BX
@@ -1215,23 +1222,38 @@ __US:	SUB	CX,=VHDR
 	ES MOV	BH,IPHEAD[DI]
 	MOV	DL,BH
 	ES SUB	DL,IPTAIL[DI]
-	CMP	DL,=2
+	CMP	DL,=IPRN
 	JAE	__DR
 	PUSH	BX			; BL = AP
-	MOV	SI,=IPRBUF
-	TEST	BH,=1
-	JZ	__B0
-	MOV	SI,=IPRBUF+IPBLEN
-	ADD	DI,=2
-__B0:	ES MOV	IPRLEN[DI],CX
-	MOV	DI,SI
-	MOV	SI,=VHDR
-	PUSH	DS
-	MOV	DS,AX
-	INC	CX
+	PUSH	AX
+	PUSH	CX
+	MOV	AL,BH
+	AND	AX,=IPRN-1
+	MOV	CX,=IPBLEN
+	MUL	CX
+	ADD	DX,=IPRHI
+	PUSH	DX
+	PUSH	AX
+	BYTE	0x66,0x5F			; POP EDI: the slot
+	POP	CX
+	POP	DX			; segment of the receive buffer
+	PUSHF
+	CALL	FLAT			; ES = 0, 4 GB; interrupts off
+	BYTE	0x26,0x67,0x89,0x0F		; MOV ES:[EDI], CX: the length
+	BYTE	0x66,0x83,0xC7,0x04		; ADD EDI, 4
+	BYTE	0x66,0xBE			; MOV ESI, VHDR
+	WORD	VHDR,0
+	ADD	CX,=3
 	SHR	CX,=1
-	REP MOVS WORD
+	SHR	CX,=1
+	BYTE	0x66,0x0F,0xB7,0xC9		; MOVZX ECX, CX
+	PUSH	DS
+	MOV	DS,DX
+	BYTE	0xF3,0x66,0x67,0xA5		; REP MOVSD, DS:[ESI] to ES:[EDI]
 	POP	DS
+	POPF
+	MOV	SI,=IPCSEG
+	MOV	ES,SI
 	MOV	DI,=IPHDR
 	ES INC	WORD IPRCNT[DI]
 	ES INC	BYTE IPHEAD[DI]		; now MON32 may take it
@@ -1245,6 +1267,33 @@ __X:	POP	SI
 	POP	CX
 	POP	BX
 	POP	AX
+	RET
+;
+;	FLAT: interrupts off, ES = 0 with a 4 GB limit (as FLAT in VSERSMP).
+;	BIOS calls can reset that limit, so set it again each time.
+;	AX and the upper halves of EAX and EBX destroyed.
+;
+FLAT:	CLI
+	PUSH	BX
+	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
+	MOV	AX,DS
+	BYTE	0x66,0xC1,0xE0,0x04		; SHL EAX, 4
+	BYTE	0x66,0x31,0xDB			; XOR EBX, EBX
+	MOV	BX,&FGDT
+	BYTE	0x66,0x01,0xD8			; ADD EAX, EBX
+	MOV	BX,&FGDTR
+	BYTE	0x66,0x89,0x47,0x02		; MOV [BX+2], EAX
+	BYTE	0x0F,0x01,0x17			; LGDT [BX]
+	BYTE	0x0F,0x20,0xC0			; MOV EAX, CR0
+	OR	AL,=0x01
+	BYTE	0x0F,0x22,0xC0			; MOV CR0, EAX
+	MOV	BX,=0x08
+	MOV	ES,BX
+	AND	AL,=0xFE
+	BYTE	0x0F,0x22,0xC0
+	XOR	BX,BX
+	MOV	ES,BX				; base 0, limit stays 4 GB
+	POP	BX
 	RET
 ;
 ;	IPTX: give the card a frame that MON32 has put in the IPC block, and

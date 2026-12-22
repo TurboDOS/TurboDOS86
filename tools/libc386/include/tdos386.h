@@ -114,7 +114,7 @@ typedef struct {
     uint8_t  mac[6];     /* +8:  out: address of the card */
     uint16_t owner;      /* +14: out: AP that has the interface, 0 = none */
     uint16_t received;   /* +16: out: frames received */
-    uint16_t dropped;    /* +18: out: frames lost, both buffers were full */
+    uint16_t dropped;    /* +18: out: frames lost, every buffer was full */
     uint16_t sent;       /* +20: out: frames sent */
     uint16_t rsvd[5];    /* +22 */
 } tdos_net_t;
