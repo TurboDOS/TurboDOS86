@@ -3,7 +3,7 @@
 QEMU sends every frame of that network to our UDP port (PEER in run-serial.sh).
 No privileges, and nothing leaves 127.0.0.1.
 """
-import queue, socket, struct, threading, time
+import queue, random, socket, struct, threading, time
 
 IPV4, ARP = 0x0800, 0x0806
 BCAST = b'\xff' * 6
@@ -16,6 +16,8 @@ class Peer:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
         self.sock.bind(('127.0.0.1', port))
         self.port, self.qemu, self.got = port, ('127.0.0.1', port - 1), queue.Queue()
+        self.tcp, self.arp_for = {}, None       # connections by our port; for them: answer ARP for this address
+        self.behind = None
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -23,7 +25,28 @@ class Peer:
         too, and would fill the socket and push out what is for us."""
         while True:
             f = self.sock.recv(2048)
+            if self.behind and f[:6] != self.mac and f[12:14] != b'\x88\xb5': self.behind.sendto(f, self.behind_qemu)
+            # TCP: for that connection only. Not in other tests: their frames have
+            # random contents, some of which look like TCP
+            if self.arp_for and f[12:14] == b'\x08\0' and f[23] == 6 and f[:6] == self.mac:
+                c = self.tcp.get(struct.unpack('>H', f[36:38])[0])
+                if c: c.got.put(f)
+                continue
+            if self.arp_for and f[12:14] == b'\x08\x06' and f[20:22] == b'\0\1' and f[38:42] == quad(self.arp_for):
+                self.send(f[6:12], ARP, f[14:20] + b'\0\2' + self.mac + quad(self.arp_for) + f[22:32])
+                continue
             if f[:6] in (self.mac, BCAST) and f[6:12] != self.mac and f[12:14] != b'\x88\xb5': self.got.put(f)
+
+    def bridge(self, port):
+        """Pass frames between the network and QEMU's user network, which sends
+        to this UDP port (TELNET_PEER in run-serial.sh), but none of ours."""
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        s.bind(('127.0.0.1', port))
+        def back():
+            while True: self.sock.sendto(s.recv(2048), self.qemu)
+        self.behind_qemu, self.behind = ('127.0.0.1', port - 1), s
+        threading.Thread(target=back, daemon=True).start()
 
     def lost(self):
         """Frames that the kernel dropped because we did not read in time."""
@@ -118,3 +141,66 @@ class IPPeer(Peer):
             if r: bad.append(f'{seq}: {r}')
             else: times.append((time.time() - t) * 1000)
         return sorted(times), bad
+
+FIN, SYN, RST, PSH, ACK = 1, 2, 4, 8, 16
+
+class TCP:
+    """One TCP connection made by hand, for what a normal client cannot do:
+    choose the segments and the window, or vanish. In order only; the network
+    here loses nothing."""
+    ports = iter(range(20000, 60000))
+
+    def __init__(self, peer, mac, ip, port=23, window=8192):
+        self.peer, self.mac, self.ip, self.port, self.window = peer, mac, ip, port, window
+        self.me, self.seq, self.ack = next(self.ports), random.getrandbits(32), 0
+        self.got, self.closed, self.data = queue.Queue(), '', b''
+        peer.tcp[self.me] = self
+
+    def segment(self, flags, data=b'', bad=False, options=b'', seq=None):
+        h = struct.pack('>HHIIBBHHH', self.me, self.port, (self.seq if seq is None else seq) & 0xFFFFFFFF, self.ack,
+                        (20 + len(options)) // 4 << 4, flags, self.window, 0, 0) + options
+        pseudo = quad(self.peer.ip) + quad(self.ip) + struct.pack('>BBH', 0, 6, len(h) + len(data))
+        c = checksum(pseudo + h + data) ^ (0x0101 if bad else 0)
+        body = h[:16] + struct.pack('>H', c) + h[18:] + data
+        i = struct.pack('>BBHHHBBH', 0x45, 0, 20 + len(body), random.getrandbits(16), 0, 64, 6, 0) + quad(self.peer.ip) + quad(self.ip)
+        self.peer.send(self.mac, IPV4, i[:10] + struct.pack('>H', checksum(i)) + i[12:] + body)
+
+    def connect(self, seconds=5):
+        self.segment(SYN, options=b'\x02\x04\x05\xb4')
+        try: f = self.got.get(timeout=seconds)
+        except queue.Empty: return 'no answer'
+        t = f[34:]
+        if t[13] & RST: return 'refused'
+        if t[13] & (SYN | ACK) != SYN | ACK: return f'flags {t[13]:02x}'
+        self.seq = (self.seq + 1) & 0xFFFFFFFF
+        self.ack = struct.unpack('>I', t[4:8])[0] + 1 & 0xFFFFFFFF
+        self.segment(ACK)
+        return ''
+
+    def send(self, data, size=1460):
+        """In segments of this size"""
+        for i in range(0, len(data), size):
+            part = data[i:i + size]
+            self.segment(ACK | PSH, part)
+            self.seq = (self.seq + len(part)) & 0xFFFFFFFF
+
+    def recv(self, seconds):
+        """What comes within this time, or '' at once when it is over; acknowledged"""
+        end, out = time.time() + seconds, b''
+        while not self.closed:
+            try: f = self.got.get(timeout=max(0.0001, end - time.time()))
+            except queue.Empty: break
+            size = struct.unpack('>H', f[16:18])[0]
+            t = f[34:14 + size]
+            data, seq = t[(t[12] >> 4) * 4:], struct.unpack('>I', t[4:8])[0]
+            if t[13] & RST: self.closed = 'reset'; break
+            if data and self.window == 0: self.segment(ACK); continue      # a window probe
+            if seq == self.ack and data:
+                out += data; self.ack = (self.ack + len(data)) & 0xFFFFFFFF
+            if t[13] & FIN and seq + len(data) & 0xFFFFFFFF == self.ack:
+                self.ack = (self.ack + 1) & 0xFFFFFFFF; self.closed = 'closed'
+            if data or t[13] & FIN: self.segment(ACK)
+        return out
+
+    def reset(self): self.segment(RST | ACK); self.vanish()
+    def vanish(self): self.peer.tcp.pop(self.me, None)
