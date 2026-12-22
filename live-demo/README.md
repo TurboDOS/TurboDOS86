@@ -4,19 +4,23 @@ A self-contained, self-hosting **TurboDOS 86 1.43 SMP** demo system that boots d
 
 ## What's Included
 
-- **Multi-CPU TurboDOS 86 1.43 SMP** (BSP master + up to 11 AP Virtual-8086 slaves with ~958 KB private RAM each, switched via `Alt-F1..F11` and `Alt-F12`).
+- **Multi-CPU TurboDOS 86 1.43 SMP** (BSP master + up to 11 AP Virtual-8086 slaves with ~958 KB private real-mode RAM + 2 MB flat 32-bit Ring-3 RAM each, switched via `Alt-F1..F11` and `Alt-F12`).
+- **Native 32-Bit `.386` Mode & Unified CLI (`CMDINT38` + `LOD386` + `MPMSUP`)**:
+  - Each AP runs flat 32-bit protected-mode `.386` programs natively from the `0A}` prompt without invoking `CPM386.CMD`, with Concurrent DOS 386–aligned `INT 30h` BDOS extensions, record locking (`MPMSUP`), and TurboDOS T-function bridge (`230..241`, including network-routable `T-41` RPC).
+  - `CMDINT38` searches **`.386` → `.CMD` → `.EXE`** on 386 APs and **`.CMD` → `.EXE`** on BSP/16-bit nodes, launching MS-DOS `.EXE` files transparently via `TPC3.CMD` while keeping `.COM` unambiguous for Z80/`TZ80`.
+  - See [PROGRAMMERS_GUIDE_386.md](../pcsmp/PROGRAMMERS_GUIDE_386.md) (also included on-disk as `A:\DEMO\GUIDE386.TXT`) and [tools/tlink86/README.md](../tools/tlink86/README.md).
 - **Auto-detecting Network Driver (`CKTANY`)**:
   1. Probes **PXE UNDI** first (`0040:00F0` / `INT 1Ah AX=5650h`) — works with any NIC when PXE/iPXE booted.
   2. Falls back to **VirtIO-Net PCI** (`1AF4:1000`) — works out of the box in QEMU, KVM, Proxmox, and VirtualBox (with VirtIO-Net).
   3. If neither is present, prints **`Network: unable to network (standalone mode)`** on the sign-on banner and continues normal standalone operation off the local FAT16 drive with zero delay.
 - **Full TurboDOS 86 Utility Suite (`A:\`)**:
   - All 44 stock TurboDOS 86 `.CMD` utilities (`TASM`, `TLINK`, `PACKAGE`, `TBUG`, `OTOASM`, `TZ80`, `TPC2`, `DIR`, `COPY`, `TYPE`, `DELETE`, `RENAME`, `SET`, `SHOW`, `DATE`, `DRIVE`, `DUMP`, `BACKUP`, `PRINT`, `QUEUE`, etc.).
-  - PC SMP & FAT16 utilities: **`PCSLIST`**, **`PCSRESET`**, **`TDFDISK`**, **`CD`**, **`MKDIR`**, **`RMDIR`**, **`TPC3`** (MS-DOS 3.30 emulator + `COMMAND.COM`-like shell), and **`TPA`**.
+  - PC SMP, 32-bit & FAT16 utilities: **`TLINK86.386`** / **`TLINK86.CMD`** (native TurboDOS linker for `.CMD`/`.SYS`/`.386`), **`CPM386`**, **`PCSLIST`**, **`PCSRESET`**, **`TDFDISK`**, **`CD`**, **`MKDIR`**, **`RMDIR`**, **`TPC3`** (MS-DOS 3.30 emulator + `COMMAND.COM`-like shell), and **`TPA`**.
 - **Self-Hosting Build Kit (`A:\BUILD\`) & Full OS Source Tree (`A:\SRC\`)**:
-  - `A:\BUILD\`: all pre-serialized `.O` files, `STDMASTR.PKG`, `STDSLAVE.PKG`, and PC SMP `.A`/`.GEN`/`.PAR` sources so you can assemble and link TurboDOS 86 utilities or OS images natively inside TurboDOS 86.
+  - `A:\BUILD\`: all pre-serialized `.O` files, `STDMASTR.PKG`, `STDSLAVE.PKG` (configured with `CMDINT38` + `DSPCHRID`), and PC SMP `.A`/`.GEN`/`.PAR` sources (`LOD386`, `CMDINT38`, `MPMSUP`, `FATMGR`, `CKTANY`, etc.) so you can assemble and link TurboDOS 86 utilities or OS images natively inside TurboDOS 86.
   - `A:\SRC\`: all 114 reconstructed core TurboDOS 86 1.43 OS `.A` source files (`CMDINT.A`, `FILMGR.A`, `FILCOM.A`, `LCLUSR.A`, `NETSVC.A`, `NETFWD.A`, `OSLOAD.A`, `SYSNIT.A`, etc.), organized with board subdirectories (`CPS16X`, `CPS186`, `CPZ186`, `CPZ186B`, `CTVI925`, `MCDCPS`, `MTVI925`) and `SMP/`.
 - **On-Disk Demos (`A:\DEMO\`)**:
-  - `README.TXT`, `HELLO.A` (native 8086 assembly example), and the `TPC3` DOS compatibility test suite (`TPC3TEST.COM`, `TPC3CHLD.EXE`, `TPC3TEST.BAT`).
+  - `README.TXT`, `HELLO.A` (native 8086 assembly example), the 32-bit `.386` Ring-3 stress test suite (`STRES386.386`, `STRES386.C`, `TDOS386.H`, `GUIDE386.TXT`), and the `TPC3` DOS compatibility test suite (`TPC3TEST.COM`, `TPC3CHLD.EXE`, `TPC3TEST.BAT`).
 - **Dual-Boot FreeDOS 1.4 (`A:\FDOS\`)**:
   - Shares the exact same FAT16 partition (`C:` in FreeDOS = `A:` in TurboDOS) and includes `EDIT`, `MEM`, `MORE`, `ATTRIB`, `FC`, `XCOPY`, `DELTREE`, plus `NE2000Q.COM` / `TPCRDR.COM` (`TDFSD.BAT`).
 
@@ -87,7 +91,14 @@ qemu-system-i386 -machine pc -smp 4 -m 64 \
    CD ..
    RMDIR TEST
    ```
-4. Assemble and run a program **natively inside TurboDOS 86**:
+4. Try **native 32-bit `.386` mode** on an AP (`Alt-F1`..`Alt-F11`):
+   ```text
+   TLINK86              ; runs TLINK86.386 natively on APs (TLINK86.CMD on BSP Alt-F12)
+   CD DEMO
+   STRES386 0 FAT       ; 12-test Ring-3 API, record lock, T-func & FAT16 stress suite
+   TYPE GUIDE386.TXT    ; read the TurboDOS-386 Programmer's & API Guide
+   ```
+5. Assemble and run a program **natively inside TurboDOS 86**:
    ```text
    CD DEMO
    TASM HELLO.A -X
@@ -99,8 +110,10 @@ qemu-system-i386 -machine pc -smp 4 -m 64 \
    CD /BUILD
    DO BLDUTIL
    ```
-5. Launch the **MS-DOS 3.30 shell (`TPC3`)**:
+6. Launch MS-DOS `.EXE` files directly or use the **MS-DOS 3.30 shell (`TPC3`)**:
    ```text
+   CD DEMO
+   TPC3CHLD             ; launches TPC3CHLD.EXE transparently via TPC3.CMD
    TPC3
    A:\>CD \DEMO
    A:\DEMO>TPC3TEST.BAT
@@ -153,9 +166,13 @@ Build everything:
 # 1. Assemble and link PC SMP binaries (OSSLAVEF.SYS, TDOSBOOT.BIN, utilities)
 bash pcsmp/build.sh
 
-# 2. Build 64 MB HD/USB FAT16 image -> work/turbodos86-demo.img
+# 2. Build native TLINK86 (.386 and .CMD) and test binaries (STRES386.386, TPC3TEST)
+make -C tools/tlink86
+bash pcsmp/tests/build.sh
+
+# 3. Build 64 MB HD/USB FAT16 image -> work/turbodos86-demo.img
 bash live-demo/mkdemo.sh
 
-# 3. Build bootable Live ISO -> work/turbodos86-demo.iso
+# 4. Build bootable Live ISO -> work/turbodos86-demo.iso
 bash live-demo/mkiso.sh
 ```

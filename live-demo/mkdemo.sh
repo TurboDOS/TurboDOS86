@@ -3,11 +3,13 @@
 #             FAT16 HD/USB image (unprivileged, no sudo/mount required).
 #
 # Contents on A: (shared FAT16 partition with FreeDOS C:):
-#   A:\           SYSLINUX boot menu, TDOSBOOT.BIN, OSSLAVEF.SYS (CKTANY),
-#                 all stock TurboDOS 86 .CMD utilities + PCSMP tools + FreeDOS
+#   A:\           SYSLINUX boot menu, TDOSBOOT.BIN, OSSLAVEF.SYS (CKTANY +
+#                 CMDINT38 + LOD386 + MPMSUP), all stock TurboDOS 86 .CMD
+#                 utilities + PCSMP tools + TLINK86 (.386 & .CMD) + FreeDOS
 #   A:\BUILD\     Full self-hosting PC SMP build kit (.O, .PKG, .A/.GEN/.PAR)
 #   A:\SRC\       All 114 core TurboDOS 86 OS .A sources (+ board subdirs & SMP)
-#   A:\DEMO\      On-disk README.TXT, HELLO.A sample, TPC3 test/demo suite
+#   A:\DEMO\      On-disk README.TXT, HELLO.A, TPC3 tests, STRES386 (.386/.C),
+#                 TDOS386.H, and GUIDE386.TXT (32-bit Programmer's Guide)
 #   A:\FDOS\      FreeDOS 1.4 tools + NE2000Q.COM, TPCRDR.COM, TDFSD.BAT
 #
 # Usage:
@@ -123,22 +125,50 @@ done
 for u in PCSLIST.CMD PCSRESET.CMD TDFDISK.CMD CD.CMD MKDIR.CMD RMDIR.CMD CPM386.CMD TPC3.CMD; do
     [ -f "$WORK/$u" ] && mcopy -o -i "$TMP_PART" "$WORK/$u" "::/$u"
 done
+# Native TLINK86 linker: TLINK86.386 (picked automatically on 386 APs by CMDINT38)
+# and TLINK86.CMD (16-bit fallback for BSP / 16-bit nodes, with 386+ CPU guard).
+TLINK_DIR="$REPO/tools/tlink86"
+if [ -f "$TLINK_DIR/Makefile" ] && { [ ! -f "$TLINK_DIR/TLINK86.386" ] || [ ! -f "$TLINK_DIR/TLINK86.CMD" ]; }; then
+    command -v gcc >/dev/null 2>&1 && make -C "$TLINK_DIR" >/dev/null
+fi
+for u in TLINK86.386 TLINK86.CMD; do
+    [ -f "$TLINK_DIR/$u" ] && mcopy -o -i "$TMP_PART" "$TLINK_DIR/$u" "::/$u"
+done
 
-# 5. Populate A:\DEMO\ (README, HELLO.A sample, TPC3 test suite)
+# 5. Populate A:\DEMO\ (README, HELLO.A, TPC3 tests, 32-bit STRES386 + docs)
 mmd -i "$TMP_PART" "::/DEMO"
+if [ -x "$PC/tests/build.sh" ]; then
+    if [ ! -f "$REPO/work/tpc3test/STRES386.386" ] || [ ! -f "$REPO/work/tpc3test/TPC3TEST.COM" ] || \
+       [ "$PC/tests/stress386.c" -nt "$REPO/work/tpc3test/STRES386.386" ] || \
+       [ "$PC/tests/tpc3test.asm" -nt "$REPO/work/tpc3test/TPC3TEST.COM" ]; then
+        "$PC/tests/build.sh" "$REPO/work/tpc3test" >/dev/null
+    fi
+fi
 sed 's/$/\r/' "$DEMO/DEMO_README.TXT" > "$TMP_STAGE/README.TXT"
 sed 's/$/\r/' "$DEMO/HELLO.A" > "$TMP_STAGE/HELLO.A"
 printf 'HELLO\r\n' > "$TMP_STAGE/HELLO.GEN"
 mcopy -o -i "$TMP_PART" "$TMP_STAGE/README.TXT" "::/DEMO/README.TXT"
 mcopy -o -i "$TMP_PART" "$TMP_STAGE/HELLO.A" "::/DEMO/HELLO.A"
 mcopy -o -i "$TMP_PART" "$TMP_STAGE/HELLO.GEN" "::/DEMO/HELLO.GEN"
-for f in TPC3TEST.COM TPC3CHLD.EXE TPC3TEST.BAT; do
+for f in TPC3TEST.COM TPC3CHLD.EXE TPC3TEST.BAT STRES386.386; do
     if [ -f "$REPO/work/tpc3test/$f" ]; then
         mcopy -o -i "$TMP_PART" "$REPO/work/tpc3test/$f" "::/DEMO/$f"
     elif [ -f "$PC/tests/$f" ]; then
         mcopy -o -i "$TMP_PART" "$PC/tests/$f" "::/DEMO/$f"
     fi
 done
+if [ -f "$PC/tests/stress386.c" ]; then
+    sed 's/$/\r/' "$PC/tests/stress386.c" > "$TMP_STAGE/STRES386.C"
+    mcopy -o -i "$TMP_PART" "$TMP_STAGE/STRES386.C" "::/DEMO/STRES386.C"
+fi
+if [ -f "$TLINK_DIR/tdos386.h" ]; then
+    sed 's/$/\r/' "$TLINK_DIR/tdos386.h" > "$TMP_STAGE/TDOS386.H"
+    mcopy -o -i "$TMP_PART" "$TMP_STAGE/TDOS386.H" "::/DEMO/TDOS386.H"
+fi
+if [ -f "$PC/PROGRAMMERS_GUIDE_386.md" ]; then
+    sed 's/$/\r/' "$PC/PROGRAMMERS_GUIDE_386.md" > "$TMP_STAGE/GUIDE386.TXT"
+    mcopy -o -i "$TMP_PART" "$TMP_STAGE/GUIDE386.TXT" "::/DEMO/GUIDE386.TXT"
+fi
 
 # 6. Populate A:\BUILD\ (full self-hosting TurboDOS 86 SMP build kit!)
 mmd -i "$TMP_PART" "::/BUILD"
@@ -151,7 +181,7 @@ if [ -d "$DIST86" ]; then
 fi
 for p in STDSLAVE STDMASTR; do
     if [ -f "$REPO/pkg/$p.PKG" ]; then
-        tr -d '\r' < "$REPO/pkg/$p.PKG" | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/;s/$/\r/' > "$TMP_STAGE/build/$p.PKG"
+        tr -d '\r' < "$REPO/pkg/$p.PKG" | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/;s/,CMDINT,/,CMDINT38,/;s/$/\r/' > "$TMP_STAGE/build/$p.PKG"
     fi
 done
 for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$REPO/smp/DSPCHRID.A" "$REPO/smp/IDLEPC.A" "$REPO/smp/CKTVIO.A" "$REPO/NETREQ.A"; do
@@ -180,8 +210,9 @@ Examples (run right inside TurboDOS 86):
   DO BLDUTIL               Rebuild CD.CMD, MKDIR.CMD, RMDIR.CMD
   TASM TPC3.A -X           Assemble a TPC3 module (-X = no printer listing)
   TLINK TPC3.CMD           Link TPC3.CMD (uses TPC3.GEN)
-  PACKAGE STDMASTR         Build STDMASTR.O
-  TLINK OSMASTFT.SYS       Link standalone master OSMASTFT.SYS
+  TLINK86 -o TPC3.CMD ...  Or link with native TLINK86 (.386 on APs, .CMD on BSP)
+  PACKAGE STDMASTR         Build STDMASTR.O (includes CMDINT38 + DSPCHRID)
+  TLINK OSMASTFT.SYS       Link standalone master OSMASTFT.SYS (includes MPMSUP)
 EOF
 sed -i 's/$/\r/' "$TMP_STAGE/build/README.TXT"
 for f in "$TMP_STAGE/build"/*; do
@@ -243,6 +274,7 @@ fi
 # 8. Write formatted FAT16 partition into disk image and atomically move into place
 dd if="$TMP_PART" of="$TMP_OUT" bs=512 seek="$PART_START" conv=notrunc status=none
 mv -f "$TMP_OUT" "$OUT"
+chmod 664 "$OUT"
 
 echo "=== Built TurboDOS 86 SMP Live Demo HD/USB image: $OUT (${SIZE_MB} MB) ==="
 echo "Root files: $(mdir -b -i "$OUT@@$PART_OFF" ::/ | wc -l), BUILD files: $(mdir -b -i "$OUT@@$PART_OFF" ::/BUILD | wc -l), SRC entries: $(mdir -b -i "$OUT@@$PART_OFF" ::/SRC | wc -l), DEMO files: $(mdir -b -i "$OUT@@$PART_OFF" ::/DEMO | wc -l)"

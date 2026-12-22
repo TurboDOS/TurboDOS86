@@ -1299,15 +1299,15 @@ __WL:	JCXZ	__WC
 	DEC	CX
 	JMPS	__WL
 __WC:	CALL	CLUS2L
-	POP	CX			; entry_in_clus
+	POP	SI			; entry_in_clus (do not keep in CX: CL is shift count!)
 	PUSH	AX
 	PUSH	DX
-	MOV	AX,CX
+	MOV	AX,SI
 	AND	AX,=15
 	MOV	CL,=5
 	SHL	AX,CL
 	MOV	WOFF,AX
-	MOV	AX,CX
+	MOV	AX,SI
 	MOV	CL,=4
 	SHR	AX,CL
 	POP	DX
@@ -1579,15 +1579,12 @@ __NZ:	DEC	AX
 	INC	BL			; RC = 1..128
 	MOV	CL,=7
 	SHR	AX,CL
-	MOV	CL,AL
-	AND	CL,=0x1F		; EX
-	MOV	CH,AL
-	MOV	AL,=5
-	PUSH	CX
-	MOV	CL,AL
-	SHR	CH,CL
-	POP	CX
-	MOV	CH,CH			; S2 = total_ext >> 5
+	MOV	DX,AX			; save total_ext in DL
+	MOV	CL,=5
+	SHR	AL,CL
+	MOV	CH,AL			; S2 = total_ext >> 5
+	MOV	CL,DL
+	AND	CL,=0x1F		; EX = total_ext & 0x1F
 	RET
 
 ;------------------------------------------------------------------------------
@@ -1703,13 +1700,14 @@ __L:	PUSH	CX
 __EXT:	; Extend subdirectory if WCWD != 0
 	CMP	WCWD,=0
 	JZ	__FULL
+	PUSH	CX			; preserve new entry index across ZEROCL/DIRAT
 	CALL	ALLOCL
 	TEST	AX,AX
-	JZ	__FULL
+	JZ	__FL2
 	PUSH	AX
 	CALL	ZEROCL
 	POP	DX
-	JC	__FULL
+	JC	__FL2
 	; Link at end of WCWD chain
 	MOV	AX,WCWD
 __WL:	PUSH	AX
@@ -1720,9 +1718,15 @@ __WL:	PUSH	AX
 	JMPS	__WL
 __LK:	POP	AX
 	CALL	SETFAT
-	JC	__FULL
+	JC	__FL2
+	POP	CX			; restore new entry index
+	PUSH	CX
 	CALL	DIRAT
+	POP	CX
 	JC	__FULL
+	JMPS	__PUT
+__FL2:	POP	CX
+	JMPS	__FULL
 __PUT:	MOV	WDIRIX,CX
 	MOV	BX,WOFF
 	PUSH	DS
