@@ -102,7 +102,7 @@ test "TDOS_GET_LEN is taken only inside the last record" {
 
 test "exact length of a file over 8 MB survives a 16-bit F_SIZE" {
     reset(.{ .len = 9_000_001 });
-    var f = try tdos.File.open("A");
+    const f = try tdos.File.open("A");
     try expectEqual(@as(u32, 9_000_001), f.byte_len);
 }
 
