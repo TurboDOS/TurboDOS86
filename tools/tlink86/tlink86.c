@@ -1,0 +1,1013 @@
+/*
+ * tlink86.c - Portable open-source TurboDOS 86 linker (host & CP/M-386 .386).
+ *
+ * Features:
+ *   - Reads TurboDOS .O relocatable objects (including PACKAGE.CMD archives)
+ *   - Reads 16-bit ELF32 .o objects (from FASM 'format ELF', NASM '-f elf32', etc.)
+ *   - Processes TurboDOS .GEN module lists and .PAR parameter patch files
+ *   - Handles trailing '_' auto-lettering (CKTDR_ -> CKTDRA, CKTDRB, ...)
+ *   - Synthesizes EndCode, EndData, Mod8080; resolves optional undefined externs to 0
+ *   - Emits byte-compatible TurboDOS .SYS and CP/M-86 .CMD executables
+ *   - Zero libc dependency: compiles natively on POSIX and as TLINK86.386
+ */
+#include "tlink_io.h"
+
+#define MAX_MODS     128
+#define MAX_SYMS     4096
+#define MAX_SEGS     256
+#define MAX_RELOCS   24576
+#define MAX_PREFIXES 64
+#define MAX_CODE     65536u
+#define MAX_DATA     65536u
+
+/* ---- Freestanding string/memory helpers ---- */
+static u32 tl_strlen(const char *s) {
+    u32 n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static void tl_memcpy(void *dst, const void *src, u32 n) {
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    while (n--) *d++ = *s++;
+}
+
+static void tl_memset(void *dst, u8 v, u32 n) {
+    u8 *d = (u8 *)dst;
+    while (n--) *d++ = v;
+}
+
+static int tl_strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)(u8)*a - (int)(u8)*b;
+}
+
+static char tl_upper(char c) {
+    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+}
+
+static int tl_strcasecmp(const char *a, const char *b) {
+    while (*a && tl_upper(*a) == tl_upper(*b)) { a++; b++; }
+    return (int)(u8)tl_upper(*a) - (int)(u8)tl_upper(*b);
+}
+
+static char *tl_strdup(const char *s) {
+    u32 n = tl_strlen(s) + 1;
+    char *p = (char *)tl_alloc(n);
+    tl_memcpy(p, s, n);
+    return p;
+}
+
+static u16 rd16(const u8 *p) {
+    return (u16)((u16)p[0] | ((u16)p[1] << 8));
+}
+
+static u32 rd32(const u8 *p) {
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static void wr16(u8 *p, u16 v) {
+    p[0] = (u8)(v & 0xFF);
+    p[1] = (u8)((v >> 8) & 0xFF);
+}
+
+/* ---- Linker data structures ---- */
+enum seg_kind {
+    SEG_ABS  = 0,
+    SEG_CODE = 1,
+    SEG_DATA = 2,
+    SEG_EXT  = 3
+};
+
+enum reloc_kind {
+    REL_ABS8  = 2,  /* byte += target */
+    REL_ABS16 = 3,  /* word += target */
+    REL_PC8   = 4,  /* byte += target - (pc + 1) */
+    REL_PC16  = 5   /* word += target - (pc + 2) */
+};
+
+typedef struct {
+    char *name;
+    u8    seg;      /* SEG_ABS, SEG_CODE, SEG_DATA */
+    u16   val;      /* final resolved offset/value */
+    u8    defined;
+} sym_t;
+
+typedef struct {
+    u8    in_seg;   /* SEG_CODE or SEG_DATA */
+    u16   off;      /* offset within Code or Data output buffer */
+    u8    kind;     /* reloc_kind */
+    u8    tgt_kind; /* SEG_CODE, SEG_DATA, SEG_EXT */
+    u16   tgt_base; /* module's code/data base if local seg reloc */
+    char *tgt_sym;  /* symbol name if SEG_EXT */
+} reloc_t;
+
+typedef struct {
+    char prefix[32];
+    int  count;
+} wild_t;
+
+/* Global linker state (allocated in static/heap so .386 stack stays tiny) */
+static sym_t   *g_syms;
+static u32      g_nsyms;
+static reloc_t *g_relocs;
+static u32      g_nrelocs;
+static wild_t   g_wilds[MAX_PREFIXES];
+static int      g_nwilds;
+
+static u8      *g_code;
+static u8      *g_data;
+static u32      g_code_len;
+static u32      g_data_len;
+
+static int      g_has_entry;
+static u16      g_entry_off;
+static int      g_entry_mod_idx;
+static int      g_flag_hb;      /* TLINK "HB" (raw binary, no stub) */
+static int      g_flag_8080;    /* TLINK "8D" / "H" */
+static int      g_is_cmd;       /* output is .CMD (else .SYS) */
+static int      g_verbose;
+static int      g_warn_undef;
+static char     g_inc_dir[256];
+
+/* Record where each module starts (needed for entry point resolution) */
+static u16      g_mod_code_base[MAX_MODS];
+static u16      g_mod_data_base[MAX_MODS];
+static int      g_nmods;
+
+/* ---- Symbol table ---- */
+static sym_t *find_sym(const char *name) {
+    for (u32 i = 0; i < g_nsyms; i++) {
+        if (tl_strcmp(g_syms[i].name, name) == 0) return &g_syms[i];
+    }
+    return 0;
+}
+
+static void add_pub_sym(const char *raw_name, u8 seg, u16 val) {
+    char buf[64];
+    u32 len = tl_strlen(raw_name);
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    tl_memcpy(buf, raw_name, len);
+    buf[len] = 0;
+
+    /* Trailing '_' auto-lettering (CKTDR_ -> CKTDRA, CKTDRB, ...) */
+    if (len > 1 && buf[len - 1] == '_') {
+        buf[len - 1] = 0;
+        int w = -1;
+        for (int i = 0; i < g_nwilds; i++) {
+            if (tl_strcmp(g_wilds[i].prefix, buf) == 0) { w = i; break; }
+        }
+        if (w < 0 && g_nwilds < MAX_PREFIXES) {
+            w = g_nwilds++;
+            tl_memcpy(g_wilds[w].prefix, buf, len);
+            g_wilds[w].count = 0;
+        }
+        if (w >= 0) {
+            buf[len - 1] = (char)('A' + g_wilds[w].count++);
+            buf[len] = 0;
+        }
+    }
+
+    sym_t *s = find_sym(buf);
+    if (s) {
+        /* First definition wins (or ignore duplicate Origin/Unit serials) */
+        if (!s->defined) {
+            s->seg = seg;
+            s->val = val;
+            s->defined = 1;
+        }
+        return;
+    }
+    if (g_nsyms >= MAX_SYMS) {
+        tl_puts("tlink86: symbol table overflow\n");
+        return;
+    }
+    s = &g_syms[g_nsyms++];
+    s->name = tl_strdup(buf);
+    s->seg = seg;
+    s->val = val;
+    s->defined = 1;
+}
+
+static void add_reloc(u8 in_seg, u16 off, u8 kind, u8 tgt_kind, u16 tgt_base, const char *tgt_sym) {
+    if (g_nrelocs >= MAX_RELOCS) {
+        tl_puts("tlink86: relocation table overflow\n");
+        return;
+    }
+    reloc_t *r = &g_relocs[g_nrelocs++];
+    r->in_seg = in_seg;
+    r->off = off;
+    r->kind = kind;
+    r->tgt_kind = tgt_kind;
+    r->tgt_base = tgt_base;
+    r->tgt_sym = tgt_sym ? tl_strdup(tgt_sym) : 0;
+}
+
+/* ---- TurboDOS .O loader ---- */
+typedef struct {
+    u8    kind;
+    u16   len;
+    char *name;
+} td_fd_t;
+
+static int load_tdo(const u8 *d, u32 n, const char *fname) {
+    u32 i = 0;
+    while (i < n) {
+        u8 b = d[i];
+        if (b == 0xFF || b == 0x00 || b == 0x1A) break;
+        if (b == 0xFE) {
+            i += 5;
+            continue;
+        }
+        if (b == 0xF7) {
+            i++;
+            const char *dir = (const char *)(d + i);
+            while (i < n && d[i] != 0) i++;
+            i++;
+            if (tl_strcasecmp(dir, "HB") == 0) g_flag_hb = 1;
+            else if (tl_strcasecmp(dir, "8D") == 0 || tl_strcasecmp(dir, "H") == 0) g_flag_8080 = 1;
+            continue;
+        }
+        if (b != 0xFB) {
+            tl_puts("tlink86: unexpected byte in .O ");
+            tl_puts(fname);
+            tl_puts("\n");
+            return -1;
+        }
+        /* Start of module: 0xFB <name>\0 */
+        i++;
+        const char *modname = (const char *)(d + i);
+        while (i < n && d[i] != 0) i++;
+        i++;
+
+        /* Word-align Code and Data before each module */
+        u16 cbase = (u16)((g_code_len + 1u) & ~1u);
+        u16 dbase = (u16)((g_data_len + 1u) & ~1u);
+        if (g_nmods < MAX_MODS) {
+            g_mod_code_base[g_nmods] = cbase;
+            g_mod_data_base[g_nmods] = dbase;
+        }
+        int midx = g_nmods++;
+
+        td_fd_t fd[MAX_SEGS];
+        tl_memset(fd, 0, sizeof(fd));
+        u16 mod_clen = 0, mod_dlen = 0;
+        u16 cur_rel = 1;
+
+        while (i < n && d[i] != 0xFE && d[i] != 0xFF) {
+            u8 t = d[i];
+            if (t == 0xF7) {
+                i++;
+                const char *dir = (const char *)(d + i);
+                while (i < n && d[i] != 0) i++;
+                i++;
+                if (tl_strcasecmp(dir, "HB") == 0) g_flag_hb = 1;
+                else if (tl_strcasecmp(dir, "8D") == 0 || tl_strcasecmp(dir, "H") == 0) g_flag_8080 = 1;
+            } else if (t == 0xFD) {
+                u16 ln  = rd16(d + i + 1);
+                u16 idx = rd16(d + i + 3);
+                i += 5;
+                const char *nm = (const char *)(d + i);
+                while (i < n && d[i] != 0) i++;
+                i++;
+                if (idx < MAX_SEGS) {
+                    fd[idx].len = ln;
+                    fd[idx].name = (char *)nm;
+                    if (tl_strcasecmp(nm, "Code") == 0) {
+                        fd[idx].kind = SEG_CODE;
+                        mod_clen = ln;
+                    } else if (tl_strcasecmp(nm, "Data") == 0) {
+                        fd[idx].kind = SEG_DATA;
+                        mod_dlen = ln;
+                    } else {
+                        fd[idx].kind = SEG_EXT;
+                    }
+                }
+            } else if (t == 0xFC) {
+                u16 off = rd16(d + i + 1);
+                u16 seg = rd16(d + i + 3);
+                i += 5;
+                const char *nm = (const char *)(d + i);
+                while (i < n && d[i] != 0) i++;
+                i++;
+                if (seg == 0) {
+                    add_pub_sym(nm, SEG_ABS, off);
+                } else if (seg < MAX_SEGS && fd[seg].kind == SEG_CODE) {
+                    add_pub_sym(nm, SEG_CODE, (u16)(cbase + off));
+                } else if (seg < MAX_SEGS && fd[seg].kind == SEG_DATA) {
+                    add_pub_sym(nm, SEG_DATA, (u16)(dbase + off));
+                }
+            } else if (t == 0xFA) {
+                u16 off = rd16(d + i + 1);
+                u16 seg = rd16(d + i + 3);
+                i += 5;
+                u8 sk = (seg < MAX_SEGS) ? fd[seg].kind : SEG_ABS;
+                u8 *buf = (sk == SEG_CODE) ? g_code : g_data;
+                u16 base = (sk == SEG_CODE) ? cbase : dbase;
+                u16 cur = off;
+
+                while (i < n) {
+                    u8 c = d[i];
+                    if (c == 0xF7 || c == 0xFA || c == 0xFB || c == 0xFC ||
+                        c == 0xFD || c == 0xFE || c == 0xFF) break;
+                    if (c == 0xF8) {
+                        cur_rel = d[i + 1];
+                        i += 2;
+                    } else if (c == 0xF9) {
+                        cur_rel = rd16(d + i + 1);
+                        i += 3;
+                    } else {
+                        u8 kind = (u8)(c >> 5);
+                        u8 cnt  = (u8)((c & 0x1F) + 1);
+                        u8 sz   = ((kind & 1) == 0) ? 1 : 2;
+                        i++;
+                        for (u8 k = 0; k < cnt; k++) {
+                            u16 dst = (u16)(base + cur);
+                            if (sz == 1) {
+                                buf[dst] = d[i];
+                            } else {
+                                buf[dst]     = d[i];
+                                buf[dst + 1] = d[i + 1];
+                            }
+                            if (kind >= 2 && kind <= 5 && cur_rel < MAX_SEGS) {
+                                u8 tk = fd[cur_rel].kind;
+                                if (tk == SEG_CODE) {
+                                    add_reloc(sk, dst, kind, SEG_CODE, cbase, 0);
+                                } else if (tk == SEG_DATA) {
+                                    add_reloc(sk, dst, kind, SEG_DATA, dbase, 0);
+                                } else if (tk == SEG_EXT) {
+                                    add_reloc(sk, dst, kind, SEG_EXT, 0, fd[cur_rel].name);
+                                }
+                            }
+                            i += sz;
+                            cur = (u16)(cur + sz);
+                        }
+                    }
+                }
+            } else {
+                tl_puts("tlink86: unknown record in ");
+                tl_puts(modname);
+                tl_puts("\n");
+                return -1;
+            }
+        }
+        if (i < n && d[i] == 0xFE) {
+            u16 eoff = rd16(d + i + 1);
+            u16 eseg = rd16(d + i + 3);
+            i += 5;
+            if (eseg != 0 || eoff != 0) {
+                g_has_entry = 1;
+                g_entry_off = eoff;
+                g_entry_mod_idx = midx;
+            }
+        }
+
+        g_code_len = (u32)cbase + mod_clen;
+        g_data_len = (u32)dbase + mod_dlen;
+        if (g_verbose) {
+            tl_puts("  [TDO] ");
+            tl_puts(modname);
+            tl_puts(" code=0x"); tl_puthex16(mod_clen);
+            tl_puts(" data=0x"); tl_puthex16(mod_dlen);
+            tl_puts("\n");
+        }
+    }
+    return 0;
+}
+
+/* ---- ELF32 16-bit relocatable .o loader (FASM / NASM / GCC -m16) ---- */
+static int load_elf32(const u8 *d, u32 n, const char *fname) {
+    if (n < 52 || d[4] != 1 || d[5] != 1 || rd16(d + 16) != 1 || rd16(d + 18) != 3) {
+        tl_puts("tlink86: unsupported ELF32 object: ");
+        tl_puts(fname);
+        tl_puts("\n");
+        return -1;
+    }
+    u32 shoff    = rd32(d + 32);
+    u16 shentsz  = rd16(d + 46);
+    u16 shnum    = rd16(d + 48);
+    u16 shstrndx = rd16(d + 50);
+    if (shnum > MAX_SEGS || shoff + (u32)shnum * shentsz > n) return -1;
+
+    const u8 *shstr_hdr = d + shoff + (u32)shstrndx * shentsz;
+    const char *shstr = (const char *)(d + rd32(shstr_hdr + 16));
+
+    u8  sec_kind[MAX_SEGS];
+    u16 sec_base[MAX_SEGS];
+    tl_memset(sec_kind, 0, sizeof(sec_kind));
+    tl_memset(sec_base, 0, sizeof(sec_base));
+
+    u16 cbase = (u16)((g_code_len + 1u) & ~1u);
+    u16 dbase = (u16)((g_data_len + 1u) & ~1u);
+    if (g_nmods < MAX_MODS) {
+        g_mod_code_base[g_nmods] = cbase;
+        g_mod_data_base[g_nmods] = dbase;
+    }
+    g_nmods++;
+
+    u32 ccur = cbase, dcur = dbase;
+    int symtab_idx = -1, strtab_idx = -1;
+
+    /* Pass 1: place PROGBITS/NOBITS sections into Code or Data */
+    for (u16 s = 1; s < shnum; s++) {
+        const u8 *sh = d + shoff + (u32)s * shentsz;
+        u32 sh_name  = rd32(sh + 0);
+        u32 sh_type  = rd32(sh + 4);
+        u32 sh_flags = rd32(sh + 8);
+        u32 sh_off   = rd32(sh + 16);
+        u32 sh_size  = rd32(sh + 20);
+        u32 sh_link  = rd32(sh + 24);
+        const char *nm = shstr + sh_name;
+
+        if (sh_type == 2) { /* SHT_SYMTAB */
+            symtab_idx = s;
+            strtab_idx = (int)sh_link;
+            continue;
+        }
+        if ((sh_flags & 2u) == 0 || sh_size == 0) continue; /* not SHF_ALLOC */
+
+        if ((sh_flags & 4u) != 0 || tl_strcasecmp(nm, ".text") == 0) {
+            /* SHF_EXECINSTR -> Code */
+            ccur = (ccur + 1u) & ~1u;
+            sec_kind[s] = SEG_CODE;
+            sec_base[s] = (u16)ccur;
+            if (sh_type == 1 && sh_off + sh_size <= n) {
+                tl_memcpy(g_code + ccur, d + sh_off, sh_size);
+            }
+            ccur += sh_size;
+        } else {
+            /* Data / rodata / bss -> Data */
+            dcur = (dcur + 1u) & ~1u;
+            sec_kind[s] = SEG_DATA;
+            sec_base[s] = (u16)dcur;
+            if (sh_type == 1 && sh_off + sh_size <= n) {
+                tl_memcpy(g_data + dcur, d + sh_off, sh_size);
+            }
+            dcur += sh_size;
+        }
+    }
+
+    /* Pass 2: symbols */
+    const u8 *syms = 0;
+    u32 nsyms = 0, syment = 16;
+    const char *strtab = "";
+    if (symtab_idx >= 0 && strtab_idx >= 0) {
+        const u8 *sh  = d + shoff + (u32)symtab_idx * shentsz;
+        const u8 *str = d + shoff + (u32)strtab_idx * shentsz;
+        syms   = d + rd32(sh + 16);
+        syment = rd32(sh + 36);
+        if (syment < 16) syment = 16;
+        nsyms  = rd32(sh + 20) / syment;
+        strtab = (const char *)(d + rd32(str + 16));
+
+        for (u32 k = 1; k < nsyms; k++) {
+            const u8 *sy = syms + k * syment;
+            u32 st_name = rd32(sy + 0);
+            u32 st_val  = rd32(sy + 4);
+            u8  st_info = sy[12];
+            u16 st_shndx = rd16(sy + 14);
+            u8  bind = (u8)(st_info >> 4);
+            if (bind != 1 && bind != 2) continue; /* GLOBAL or WEAK */
+            const char *nm = strtab + st_name;
+            if (!*nm) continue;
+            if (st_shndx == 0xFFF1) { /* SHN_ABS */
+                add_pub_sym(nm, SEG_ABS, (u16)st_val);
+            } else if (st_shndx > 0 && st_shndx < shnum && sec_kind[st_shndx]) {
+                add_pub_sym(nm, sec_kind[st_shndx], (u16)(sec_base[st_shndx] + st_val));
+            }
+        }
+    }
+
+    /* Pass 3: SHT_REL (type 9) relocations */
+    for (u16 s = 1; s < shnum; s++) {
+        const u8 *sh = d + shoff + (u32)s * shentsz;
+        u32 sh_type = rd32(sh + 4);
+        if (sh_type != 9) continue; /* SHT_REL */
+        u32 sh_off  = rd32(sh + 16);
+        u32 sh_size = rd32(sh + 20);
+        u32 sh_info = rd32(sh + 28); /* target section */
+        if (sh_info >= shnum || !sec_kind[sh_info]) continue;
+        u8  in_seg  = sec_kind[sh_info];
+        u16 in_base = sec_base[sh_info];
+
+        for (u32 off = 0; off + 8 <= sh_size; off += 8) {
+            u32 r_off  = rd32(d + sh_off + off);
+            u32 r_info = rd32(d + sh_off + off + 4);
+            u32 r_sym  = r_info >> 8;
+            u8  r_type = (u8)(r_info & 0xFF);
+            if (!syms || r_sym >= nsyms) continue;
+            const u8 *sy = syms + r_sym * syment;
+            u32 st_name  = rd32(sy + 0);
+            u32 st_val   = rd32(sy + 4);
+            u16 st_shndx = rd16(sy + 14);
+            u8  rk;
+            if      (r_type == 20 || r_type == 1) rk = REL_ABS16; /* R_386_16 / R_386_32 */
+            else if (r_type == 21 || r_type == 2) rk = REL_PC16;  /* R_386_PC16 / R_386_PC32 */
+            else if (r_type == 22)                rk = REL_ABS8;  /* R_386_8 */
+            else if (r_type == 23)                rk = REL_PC8;   /* R_386_PC8 */
+            else continue;
+
+            u16 dst = (u16)(in_base + r_off);
+            /* Note: ELF R_386_PC16 uses addend -2 (already stored in memory),
+             * whereas our REL_PC16 subtracts (pc+2) automatically. Adjust +2! */
+            if (rk == REL_PC16) {
+                u8 *buf = (in_seg == SEG_CODE) ? g_code : g_data;
+                wr16(buf + dst, (u16)(rd16(buf + dst) + 2));
+            } else if (rk == REL_PC8) {
+                u8 *buf = (in_seg == SEG_CODE) ? g_code : g_data;
+                buf[dst] = (u8)(buf[dst] + 1);
+            }
+
+            if (st_shndx == 0) {
+                add_reloc(in_seg, dst, rk, SEG_EXT, 0, strtab + st_name);
+            } else if (st_shndx < shnum && sec_kind[st_shndx]) {
+                add_reloc(in_seg, dst, rk, sec_kind[st_shndx], (u16)(sec_base[st_shndx] + st_val), 0);
+            }
+        }
+    }
+
+    g_code_len = ccur;
+    g_data_len = dcur;
+    if (g_verbose) {
+        tl_puts("  [ELF] ");
+        tl_puts(fname);
+        tl_puts(" code=0x"); tl_puthex16((u16)(ccur - cbase));
+        tl_puts(" data=0x"); tl_puthex16((u16)(dcur - dbase));
+        tl_puts("\n");
+    }
+    return 0;
+}
+
+static int load_object_file(const char *modname) {
+    char path[300];
+    u32 len = 0;
+    u8 *buf = 0;
+
+    /* Try <modname>.O, then <inc_dir>/<modname>.O, then <modname> verbatim */
+    int has_dot = 0;
+    for (const char *p = modname; *p; p++) if (*p == '.') has_dot = 1;
+
+    if (g_inc_dir[0]) {
+        u32 dl = tl_strlen(g_inc_dir), ml = tl_strlen(modname);
+        tl_memcpy(path, g_inc_dir, dl);
+        path[dl] = '/';
+        tl_memcpy(path + dl + 1, modname, ml);
+        if (!has_dot) { path[dl + 1 + ml] = '.'; path[dl + 2 + ml] = 'O'; path[dl + 3 + ml] = 0; }
+        else path[dl + 1 + ml] = 0;
+        buf = tl_read_file(path, &len);
+    }
+    if (!buf) {
+        u32 ml = tl_strlen(modname);
+        tl_memcpy(path, modname, ml);
+        if (!has_dot) { path[ml] = '.'; path[ml + 1] = 'O'; path[ml + 2] = 0; }
+        else path[ml] = 0;
+        buf = tl_read_file(path, &len);
+    }
+    if (!buf) {
+        tl_puts("tlink86: cannot open object ");
+        tl_puts(modname);
+        tl_puts("\n");
+        return -1;
+    }
+
+    if (len >= 4 && buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F') {
+        return load_elf32(buf, len, path);
+    }
+    return load_tdo(buf, len, path);
+}
+
+/* ---- .PAR parser & patcher ---- */
+static int is_space(char c) { return c == ' ' || c == '\t' || c == '\r'; }
+static int is_alnum(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static int parse_num(const char *s, u16 *out) {
+    u32 v = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+        if (!*s) return -1;
+        while (*s) {
+            char c = tl_upper(*s++);
+            u32 d;
+            if (c >= '0' && c <= '9') d = (u32)(c - '0');
+            else if (c >= 'A' && c <= 'F') d = (u32)(c - 'A' + 10);
+            else return -1;
+            v = (v << 4) | d;
+        }
+        *out = (u16)v;
+        return 0;
+    }
+    u32 n = tl_strlen(s);
+    if (n > 1 && tl_upper(s[n - 1]) == 'H' && s[0] >= '0' && s[0] <= '9') {
+        for (u32 i = 0; i < n - 1; i++) {
+            char c = tl_upper(s[i]);
+            u32 d;
+            if (c >= '0' && c <= '9') d = (u32)(c - '0');
+            else if (c >= 'A' && c <= 'F') d = (u32)(c - 'A' + 10);
+            else return -1;
+            v = (v << 4) | d;
+        }
+        *out = (u16)v;
+        return 0;
+    }
+    if (s[0] < '0' || s[0] > '9') return -1;
+    while (*s) {
+        if (*s < '0' || *s > '9') return -1;
+        v = v * 10u + (u32)(*s++ - '0');
+    }
+    *out = (u16)v;
+    return 0;
+}
+
+static int eval_par_expr(const char *expr, u16 *out) {
+    /* Supports single number or symbol, or A+B / A-B */
+    u16 acc = 0;
+    char op = '+';
+    const char *p = expr;
+    while (*p) {
+        while (is_space(*p)) p++;
+        if (!*p) break;
+        char tok[64];
+        u32 tl = 0;
+        while (*p && !is_space(*p) && *p != '+' && *p != '-' && tl < 63) {
+            tok[tl++] = *p++;
+        }
+        tok[tl] = 0;
+        u16 val = 0;
+        if (parse_num(tok, &val) != 0) {
+            sym_t *sy = find_sym(tok);
+            if (!sy) {
+                tl_puts("tlink86: .PAR undefined symbol: ");
+                tl_puts(tok);
+                tl_puts("\n");
+                return -1;
+            }
+            val = sy->val;
+        }
+        if (op == '+') acc = (u16)(acc + val);
+        else acc = (u16)(acc - val);
+        while (is_space(*p)) p++;
+        if (*p == '+' || *p == '-') op = *p++;
+        else break;
+    }
+    *out = acc;
+    return 0;
+}
+
+static int apply_par_file(const char *path) {
+    u32 len = 0;
+    u8 *buf = tl_read_file(path, &len);
+    if (!buf) return 0; /* .PAR is optional */
+
+    if (g_verbose) {
+        tl_puts("Applying parameters from ");
+        tl_puts(path);
+        tl_puts("\n");
+    }
+
+    u8  *cur_buf = 0;
+    u32  cur_off = 0;
+    u32  i = 0;
+
+    while (i < len && buf[i] != 0 && buf[i] != 0x1A) {
+        /* Read one line */
+        char line[256];
+        u32 ll = 0;
+        while (i < len && buf[i] != '\n' && buf[i] != 0 && buf[i] != 0x1A) {
+            if (buf[i] != '\r' && ll < 255) line[ll++] = (char)buf[i];
+            i++;
+        }
+        if (i < len && buf[i] == '\n') i++;
+        line[ll] = 0;
+
+        /* Strip ; comments */
+        for (u32 k = 0; k < ll; k++) {
+            if (line[k] == ';') { line[k] = 0; break; }
+        }
+
+        const char *p = line;
+        while (is_space(*p)) p++;
+        if (!*p) continue;
+
+        /* Check if this line has '=' (new symbol assignment) */
+        const char *eq = 0;
+        for (const char *q = p; *q; q++) {
+            if (*q == '=') { eq = q; break; }
+        }
+        if (eq) {
+            char sname[64];
+            u32 sl = 0;
+            const char *q = p;
+            while (q < eq && is_alnum(*q) && sl < 63) sname[sl++] = *q++;
+            sname[sl] = 0;
+            sym_t *sy = find_sym(sname);
+            if (!sy) {
+                tl_puts("tlink86: .PAR target not found: ");
+                tl_puts(sname);
+                tl_puts("\n");
+                cur_buf = 0;
+                continue;
+            }
+            cur_buf = (sy->seg == SEG_CODE) ? g_code : g_data;
+            cur_off = sy->val;
+            p = eq + 1;
+        }
+
+        if (!cur_buf) continue;
+
+        /* Parse comma-separated items: (expr) = 16-bit LE word, bare = 8-bit byte */
+        while (*p) {
+            while (is_space(*p) || *p == ',') p++;
+            if (!*p) break;
+            if (*p == '(') {
+                p++;
+                char expr[64];
+                u32 el = 0;
+                while (*p && *p != ')' && el < 63) expr[el++] = *p++;
+                expr[el] = 0;
+                if (*p == ')') p++;
+                u16 val = 0;
+                if (eval_par_expr(expr, &val) == 0 && cur_off + 2 <= MAX_DATA) {
+                    wr16(cur_buf + cur_off, val);
+                    cur_off += 2;
+                }
+            } else {
+                char expr[64];
+                u32 el = 0;
+                while (*p && *p != ',' && !is_space(*p) && el < 63) expr[el++] = *p++;
+                expr[el] = 0;
+                u16 val = 0;
+                if (eval_par_expr(expr, &val) == 0 && cur_off + 1 <= MAX_DATA) {
+                    cur_buf[cur_off++] = (u8)(val & 0xFF);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---- Main link driver ---- */
+int tlink_main(int argc, char **argv) {
+    const char *out_name = 0;
+    const char *direct_objs[MAX_MODS];
+    int n_direct = 0;
+
+    g_syms   = (sym_t *)tl_alloc(MAX_SYMS * sizeof(sym_t));
+    g_relocs = (reloc_t *)tl_alloc(MAX_RELOCS * sizeof(reloc_t));
+    g_code   = (u8 *)tl_alloc(MAX_CODE);
+    g_data   = (u8 *)tl_alloc(MAX_DATA);
+    g_nsyms = g_nrelocs = g_nwilds = g_nmods = 0;
+    g_code_len = g_data_len = 0;
+    g_has_entry = g_flag_hb = g_flag_8080 = g_is_cmd = 0;
+    g_verbose = g_warn_undef = 0;
+    g_inc_dir[0] = 0;
+
+    for (int a = 1; a < argc; a++) {
+        if (tl_strcmp(argv[a], "-v") == 0) g_verbose = 1;
+        else if (tl_strcmp(argv[a], "-w") == 0) g_warn_undef = 1;
+        else if (tl_strcmp(argv[a], "-I") == 0 && a + 1 < argc) {
+            a++;
+            u32 l = tl_strlen(argv[a]);
+            if (l >= sizeof(g_inc_dir)) l = sizeof(g_inc_dir) - 1;
+            tl_memcpy(g_inc_dir, argv[a], l + 1);
+        } else if (tl_strcmp(argv[a], "-o") == 0 && a + 1 < argc) {
+            out_name = argv[++a];
+        } else if (!out_name) {
+            out_name = argv[a];
+        } else if (n_direct < MAX_MODS) {
+            direct_objs[n_direct++] = argv[a];
+        }
+    }
+
+    if (!out_name) {
+        tl_puts("Usage: tlink86 [-v] [-w] [-I dir] <output.SYS|output.CMD>\n");
+        tl_puts("       tlink86 [-v] [-w] -o <output.SYS|CMD> <mod1.O> [mod2.o ...]\n");
+        return 1;
+    }
+
+    /* Split stem and extension */
+    char stem[256];
+    u32 ol = tl_strlen(out_name);
+    if (ol >= sizeof(stem) - 8) return 1;
+    tl_memcpy(stem, out_name, ol + 1);
+    char *dot = 0;
+    for (char *p = stem; *p; p++) if (*p == '.') dot = p;
+    if (dot) {
+        if (tl_strcasecmp(dot, ".CMD") == 0) g_is_cmd = 1;
+        *dot = 0;
+    } else {
+        g_is_cmd = 1;
+    }
+
+    /* Build module list from direct args or <stem>.GEN */
+    char *mod_list[MAX_MODS];
+    int n_mod_list = 0;
+
+    if (n_direct > 0) {
+        for (int i = 0; i < n_direct; i++) mod_list[n_mod_list++] = tl_strdup(direct_objs[i]);
+    } else {
+        char gen_path[272];
+        u32 sl = tl_strlen(stem);
+        tl_memcpy(gen_path, stem, sl);
+        tl_memcpy(gen_path + sl, ".GEN", 5);
+        u32 glen = 0;
+        u8 *gbuf = tl_read_file(gen_path, &glen);
+        if (!gbuf) {
+            tl_puts("tlink86: cannot open ");
+            tl_puts(gen_path);
+            tl_puts("\n");
+            return 1;
+        }
+        u32 i = 0;
+        while (i < glen && gbuf[i] != 0 && gbuf[i] != 0x1A) {
+            char line[256];
+            u32 ll = 0;
+            while (i < glen && gbuf[i] != '\n' && gbuf[i] != 0 && gbuf[i] != 0x1A) {
+                if (gbuf[i] != '\r' && ll < 255) line[ll++] = (char)gbuf[i];
+                i++;
+            }
+            if (i < glen && gbuf[i] == '\n') i++;
+            line[ll] = 0;
+            for (u32 k = 0; k < ll; k++) if (line[k] == ';') { line[k] = 0; break; }
+            const char *p = line;
+            while (*p) {
+                while (is_space(*p) || *p == ',') p++;
+                if (!*p) break;
+                char tok[64];
+                u32 tl = 0;
+                while (*p && !is_space(*p) && *p != ',' && tl < 63) tok[tl++] = *p++;
+                tok[tl] = 0;
+                if (tl > 0 && n_mod_list < MAX_MODS) {
+                    mod_list[n_mod_list++] = tl_strdup(tok);
+                }
+            }
+        }
+    }
+
+    /* Reserve 4-byte entry stub for .SYS (we'll check after loading if HB or entry==0) */
+    /* First pass: reserve 0 for .CMD, 4 for .SYS? Better: check if first module has HB! */
+    /* Actually, load into temp or peek: if !.CMD, check if any module sets HB! */
+    /* Cleanest: for .SYS, check if first object has F7 "HB" before setting initial g_code_len! */
+    int use_stub = 0;
+    if (!g_is_cmd && n_mod_list > 0) {
+        /* Peek first module for F7 "HB" */
+        char peekp[300];
+        u32 pl = 0;
+        u32 ml = tl_strlen(mod_list[0]);
+        int has_d = 0;
+        for (u32 k = 0; k < ml; k++) if (mod_list[0][k] == '.') has_d = 1;
+        if (g_inc_dir[0]) {
+            u32 dl = tl_strlen(g_inc_dir);
+            tl_memcpy(peekp, g_inc_dir, dl); peekp[dl] = '/';
+            tl_memcpy(peekp + dl + 1, mod_list[0], ml);
+            if (!has_d) { peekp[dl+1+ml]='.'; peekp[dl+2+ml]='O'; peekp[dl+3+ml]=0; }
+            else peekp[dl+1+ml]=0;
+        } else {
+            tl_memcpy(peekp, mod_list[0], ml);
+            if (!has_d) { peekp[ml]='.'; peekp[ml+1]='O'; peekp[ml+2]=0; }
+            else peekp[ml]=0;
+        }
+        u8 *pb = tl_read_file(peekp, &pl);
+        if (pb && pl >= 4 && pb[0] == 0xF7 && pb[1] == 'H' && pb[2] == 'B' && pb[3] == 0) {
+            g_flag_hb = 1;
+        } else {
+            use_stub = 1;
+            g_code_len = 4; /* reserve 4-byte JMP entry; NOP */
+        }
+    }
+
+    /* For .CMD, Data offsets start at 0x0100 (256-byte CP/M-86 basepage) */
+    if (g_is_cmd) {
+        g_data_len = 0x0100u;
+    }
+
+    /* Load all modules */
+    for (int m = 0; m < n_mod_list; m++) {
+        if (load_object_file(mod_list[m]) != 0) return 1;
+    }
+
+    /* Word-align final Code and Data lengths */
+    u32 code_final = (g_code_len + 1u) & ~1u;
+    u32 data_final = (g_data_len + 1u) & ~1u;
+
+    /* Synthesize TLINK special symbols (paragraph-aligned EndCode / EndData) */
+    add_pub_sym("EndCode", SEG_ABS, (u16)((code_final + 15u) & ~15u));
+    add_pub_sym("EndData", SEG_ABS, (u16)((data_final + 15u) & ~15u));
+    add_pub_sym("Mod8080", SEG_ABS, g_flag_8080 ? 0xFFFFu : 0x0000u);
+
+    /* Fill 4-byte entry stub for .SYS */
+    if (use_stub) {
+        u16 ent = 0;
+        if (g_has_entry && g_entry_mod_idx < MAX_MODS) {
+            ent = (u16)(g_mod_code_base[g_entry_mod_idx] + g_entry_off);
+        }
+        g_code[0] = 0xE9; /* JMP rel16 */
+        wr16(g_code + 1, (u16)(ent - 3u));
+        g_code[3] = 0x90; /* NOP */
+    }
+
+    /* Apply all relocations */
+    sym_t *sym_und_code = find_sym("UndCode");
+    sym_t *sym_und_data = find_sym("UndData");
+    for (u32 r = 0; r < g_nrelocs; r++) {
+        reloc_t *rl = &g_relocs[r];
+        u16 target = 0;
+        if (rl->tgt_kind == SEG_CODE || rl->tgt_kind == SEG_DATA) {
+            target = rl->tgt_base;
+        } else if (rl->tgt_kind == SEG_EXT && rl->tgt_sym) {
+            sym_t *sy = find_sym(rl->tgt_sym);
+            if (sy) {
+                target = sy->val;
+            } else {
+                if (rl->kind == REL_PC8 || rl->kind == REL_PC16) {
+                    target = sym_und_code ? sym_und_code->val : 0;
+                } else {
+                    target = sym_und_data ? sym_und_data->val : 0;
+                }
+                if (g_warn_undef) {
+                    tl_puts("  [warn] undef: ");
+                    tl_puts(rl->tgt_sym);
+                    tl_puts("\n");
+                }
+            }
+        }
+        u8 *buf = (rl->in_seg == SEG_CODE) ? g_code : g_data;
+        if (rl->kind == REL_ABS8) {
+            buf[rl->off] = (u8)((buf[rl->off] + target) & 0xFF);
+        } else if (rl->kind == REL_ABS16) {
+            wr16(buf + rl->off, (u16)(rd16(buf + rl->off) + target));
+        } else if (rl->kind == REL_PC8) {
+            u16 v = (u16)(target + (u8)buf[rl->off] - (rl->off + 1u));
+            buf[rl->off] = (u8)(v & 0xFF);
+        } else if (rl->kind == REL_PC16) {
+            u16 v = (u16)(target + rd16(buf + rl->off) - (rl->off + 2u));
+            wr16(buf + rl->off, v);
+        }
+    }
+
+    /* Apply optional <stem>.PAR patches */
+    {
+        char par_path[272];
+        u32 sl = tl_strlen(stem);
+        tl_memcpy(par_path, stem, sl);
+        tl_memcpy(par_path + sl, ".PAR", 5);
+        if (apply_par_file(par_path) != 0) return 1;
+    }
+
+    /* Emit output file (.CMD or .SYS) */
+    u32 out_len = 0;
+    u8 *out_buf = 0;
+
+    if (g_is_cmd && !g_flag_hb) {
+        u16 cparas = (u16)((code_final + 15u) >> 4);
+        int has_data = (data_final > 0x0100u);
+        u16 dparas = has_data ? (u16)((data_final + 15u) >> 4) : 0;
+        u32 raw = 128u + ((u32)cparas << 4) + ((u32)dparas << 4);
+        out_len = (raw + 127u) & ~127u;
+        out_buf = (u8 *)tl_alloc(out_len);
+
+        /* CP/M-86 128-byte .CMD header */
+        out_buf[0] = 0x01; /* Code group */
+        wr16(out_buf + 1, cparas);
+        wr16(out_buf + 5, cparas);
+        if (has_data) {
+            out_buf[9] = 0x02; /* Data group */
+            wr16(out_buf + 10, dparas);
+            wr16(out_buf + 14, dparas);
+        }
+        tl_memcpy(out_buf + 128u, g_code, code_final);
+        if (has_data) {
+            /* g_data[0..0xFF] is already zeroed basepage, g_data[0x100..] is Data */
+            tl_memcpy(out_buf + 128u + ((u32)cparas << 4), g_data, data_final);
+        }
+    } else {
+        /* .SYS or HB raw binary */
+        u32 cpad = (data_final > 0) ? ((code_final + 15u) & ~15u) : code_final;
+        u32 raw  = cpad + data_final;
+        out_len  = (raw + 127u) & ~127u;
+        out_buf  = (u8 *)tl_alloc(out_len);
+        tl_memcpy(out_buf, g_code, code_final);
+        if (data_final > 0) {
+            tl_memcpy(out_buf + cpad, g_data, data_final);
+        }
+    }
+
+    if (tl_write_file(out_name, out_buf, out_len) != 0) {
+        tl_puts("tlink86: write failed: ");
+        tl_puts(out_name);
+        tl_puts("\n");
+        return 1;
+    }
+
+    tl_puts("tlink86: ");
+    tl_puts(out_name);
+    tl_puts(" (");
+    tl_putdec(out_len);
+    tl_puts(" bytes, code=0x"); tl_puthex16((u16)code_final);
+    tl_puts(", data=0x"); tl_puthex16((u16)(g_is_cmd ? (data_final > 0x100u ? data_final - 0x100u : 0) : data_final));
+    tl_puts(")\n");
+    return 0;
+}
