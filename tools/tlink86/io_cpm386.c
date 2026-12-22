@@ -131,7 +131,10 @@ u8 *tl_read_file(const char *path, u32 *out_len) {
     }
     bdos(16, (u32)g_fcb);
     u32 got_len = pos - start;
-    if (exact_len != 0xFFFFFFFFu && exact_len <= got_len) {
+    /* C-15 open does not set the T-function length, so on a non-FAT drive
+     * TDOS_GET_LEN can return stale bytes. Trust it only when it ends inside
+     * the last record read. */
+    if (exact_len <= got_len && got_len - exact_len < 128u) {
         got_len = exact_len;
         pos = start + got_len;
     }

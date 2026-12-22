@@ -11,9 +11,9 @@
 - **TurboDOS `.O` relocatable objects** — full support for single-module `.O` files and multi-module `PACKAGE.CMD` archives (`STDSLAVE.O`, `STDMASTR.O`).
 - **16-bit & 32-bit ELF32 `.o` objects** — links standard `elf32-i386` relocatable objects from FASM (`format ELF`), NASM (`-f elf32`), or GNU `as --32` / `gcc -m16` / `gcc -m32`:
   - 16-bit `.CMD`/`.SYS`: `R_386_16`, `R_386_PC16`, `R_386_32`, `R_386_PC32`, `R_386_PLT32`, `R_386_8`, `R_386_PC8`, and mixed `.O` + `.o` linking (including `gcc -m16` `.code16gcc` objects).
-  - 32-bit CP/M-386 `.386`: flat layout at `TPA+0x100` (`.text._start` -> `.text*` -> `.rodata*` -> `.data*` -> `.bss*`/`SHN_COMMON`), auto-synthesizes `__bss_start` and `_end`, supports `R_386_32`, `R_386_PC32`, `R_386_PLT32`, `R_386_GOT32X` call/jmp relaxation, dynamic ELF32 section tables (no 128-section cap, supporting Zig/LLVM `-ffunction-sections` objects), `R_386_NONE` handling, `STB_GLOBAL` vs `STB_WEAK` symbol precedence, and prepends the 32-byte `M386` header (replacing `ld` + `objcopy` + `mk386`).
+  - 32-bit CP/M-386 `.386`: flat layout at `TPA+0x100` (`.text._start` -> `.text*` -> `.rodata*` -> `.data*` -> `.bss*`/`SHN_COMMON`), auto-synthesizes `__bss_start` and `_end`, supports `R_386_32`, `R_386_PC32`, `R_386_PLT32`, `R_386_GOT32X` call/jmp relaxation, dynamic ELF32 section tables (no 128-section cap, supporting Zig/LLVM `-ffunction-sections` objects), `R_386_NONE` handling, the symbol rules below, and prepends the 32-byte `M386` header (replacing `ld` + `objcopy` + `mk386`).
 - **Unix Static Archives (`.a`, `!<arch>\n`)** — iterative selective member resolution supporting libraries like `libc386.a` on both host `tlink86` and native `TLINK86.386`, including CP/M trailing-NUL padding tolerance.
-- **Byte-Exact File I/O in `TLINK86.386`** — robust reads/writes via `TDOS_GET_LEN` (`239`) / `TDOS_SET_LEN` (`238`).
+- **Byte-Exact File I/O in `TLINK86.386`** — robust reads/writes via `TDOS_GET_LEN` (`239`) / `TDOS_SET_LEN` (`238`). The length from `TDOS_GET_LEN` is used only when it ends inside the file's last 128-byte record; otherwise (stale value, non-FAT drive) the file is read as whole records.
 - **Native `.GEN` & `.PAR` support** — parses TurboDOS `.GEN` module lists and applies `.PAR` byte/word (`(expr)`) parameter patches directly to `Data`/`Code`.
 - **Full `TLINK.CMD` semantics**:
   - 2-byte word alignment per module for `Code` and `Data`.
@@ -22,7 +22,22 @@
   - Optional unresolved externals automatically resolve to `UndCode` (PC-relative) / `UndData` (absolute) when linked with `COMSUB`, or `0x0000` otherwise.
   - Emits byte-exact TurboDOS `.SYS` (with 4-byte `JMP entry; NOP` stub or `TLINK "HB"` raw binary) and CP/M-86 `.CMD` (128-byte header + 256-byte basepage) executables.
 
+## `.386` symbol rules
+
+As in `ld`:
+
+- A strong (`STB_GLOBAL`) definition beats a COMMON symbol, which beats a weak (`STB_WEAK`) one. References to a global or weak symbol use the winning definition, also inside the object that has its own weak one. `STB_LOCAL` symbols stay local.
+- COMMON symbols of one name share one block with the largest size and alignment.
+- Two strong definitions are an error (`multiple definition of NAME`), also when one comes from an archive member pulled in for another symbol. Exceptions: equal `SHN_ABS` values, and copies in a section group (`SHF_GROUP`, COMDAT), which count as weak (the duplicate code stays in the image).
+- An undefined weak reference is 0 and pulls no archive member. An undefined strong reference pulls a member, and is an error if nothing defines it.
+- `__bss_start` and `_end` are supplied unless an object has its own strong definition.
+- Offsets, sizes and indexes in ELF32 objects and archive members are checked; malformed input and a full symbol table (8192 names) stop the link with a message and a nonzero exit status (host; a `.386` program returns none).
+
+These rules and checks cover the `.386` output only. The 16-bit ELF path (`.CMD`/`.SYS`) keeps the first definition of a name and does not validate its input.
+
 ## Verification
+
+`python3 test_elf32.py [linker]` (needs `gcc -m32` and `ar`) checks the symbol rules, malformed input, and the file length handling of `io_cpm386.c` (with a mock BDOS).
 
 Verified **12/12 byte-for-byte identical** (`cmp`) against `TLINK.CMD` on the full PC SMP build:
 - `OSMASTFT.SYS` (54,272 B), `OSMASTRS.SYS` (53,504 B), `OSSLAVES.SYS` (17,792 B), `SMPMAIN.SYS` (3,840 B)
