@@ -606,3 +606,11 @@ For multi-CPU SMP stress testing, launch `STRES386 1`, `STRES386 2`, `STRES386 3
 0A}fpu386 mf   ; must end with "exception 10h"; fpu386 must still pass after it
 0A}fpuv86      ; 8086 code with pending x87 errors: FPUV86 PASS
 ```
+
+It also builds [holdfat.c](tests/holdfat.c) (`HOLDFAT.386`), which checks that a file's new length survives when another AP opens it. Log each AP on to the FAT drive as user 0 and make it the default drive:
+
+```
+holdfat w      ; AP 1: writes 64 records, prints READY and waits for a key
+holdfat p      ; AP 2: must print records=64; then press Enter on AP 1
+holdfat c      ; AP 3: must print records=128 good=128
+```
