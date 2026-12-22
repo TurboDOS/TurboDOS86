@@ -33,6 +33,7 @@ Each AP hosts two execution environments backed by its own hardware page directo
 
 ### Key Properties
 - **Hardware isolation:** `.386` programs execute at Ring 3 with `IOPL=0` and I/O ports blocked. Any CPU exception (`#DE`, `#UD`, `#GP`, `#PF`, etc.) is caught by `MON32`, reported with vector/EIP/error-code/CR2, and unwound cleanly back to the AP's `0A}` prompt without affecting the BSP or other APs.
+- **Hardware x87 FPU support:** `MON32` explicitly enables and initializes the hardware x87 FPU (`CR0.EM=0, TS=0, MP=1, NE=1`, `fninit`) per AP upon startup, ensuring floating-point arithmetic in C, FASM, and Zig runs natively without emulation faults.
 - **Zero-copy per-AP isolation:** AP `k` (`1..11`) maps its private 2 MB Ring-3 TPA to physical `0x01000000 + (k - 1) * 0x00200000`. Multiple APs run `.386` programs concurrently without address-space conflicts.
 - **Resident & transient loaders:**
   - **Resident (`LOD386.A` + `CMDINT38.A` in `OSSLAVES.SYS`):** Launches `.386` programs directly from the `0A}` prompt with zero transient TPA wrapper overhead, dispatching `INT 0x30` directly through `LCLUSR` `CINTRY#`.
@@ -145,6 +146,15 @@ On any PC SMP AP (`Alt-F1`–`Alt-F11`), `TLINK86.386` runs natively from `0A}`:
 0A}tlink86 -m 256 -o hello.386 hello.o
 0A}hello
 ```
+
+### 4.4 Toolchains & Runtime Libraries
+
+The repository includes complete toolchains and runtime SDKs for developing `.386` applications in C, FASM assembly, and Zig:
+
+- **[`tools/libc386/`](../tools/libc386/PROGRAMMERS_GUIDE.md)** — Freestanding C99 runtime library (`crt0_386.o`, `libc386.a`, 14 self-contained 8.3 headers including `stdio.h`, `stdlib.h`, `string.h`, and `tdos386.h`). Supports static archive linking, heap allocation, and byte-exact file I/O.
+- **[`tools/fasm386/`](../tools/fasm386/PROGRAMMERS_GUIDE.md)** — Native self-hosting port of Flat Assembler (`FASM.386`, ~108 KB binary) supporting `format ELF` 32-bit relocatable objects, built-in memory management, and byte-exact I/O caching.
+- **[`tools/zig386/`](../tools/zig386/PROGRAMMERS_GUIDE.md)** — Zig 0.13/0.14 cross-compiling SDK (`tdos386.zig`) and `zig build-obj` / `zig cc` pipeline for building high-performance `.386` applications and archives.
+- **[`tools/tlink86/`](../tools/tlink86/README.md)** — Open-source zero-libc linker supporting Unix static archives (`.a`), dynamic ELF32 section tables (supporting `-ffunction-sections`), and byte-exact I/O via `TDOS_GET_LEN` (`239`) / `TDOS_SET_LEN` (`238`).
 
 ---
 

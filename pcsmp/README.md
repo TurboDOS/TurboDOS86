@@ -169,7 +169,13 @@ gate (`IRBM[0x30] = 1`, `IDT[0x30]` DPL=3).
 - **Resident native execution (`LOD386.A` + `CMDINT38.A`):** Linked directly into `OSSLAVES.SYS` (and `CMDINT38.A` into `OSMASTRS.SYS`/`OSMASTFT.SYS`). Typing a command with no extension searches **`.386` -> `.CMD` -> `.EXE`** per drive on 386 APs, and **`.CMD` -> `.EXE`** on the BSP master / 16-bit nodes (where `CHK386#` resolves to `UndCode#` -> `0`, and explicit `.386` prints `386 execution not supported`). Matched `.EXE` files launch transparently via `TPC3.CMD`, while `.COM` stays unambiguous for Z80/`TZ80` nodes (or explicit `TPC3 <name>`).
 - **16-bit MP/M & CDOS support (`MPMSUP`):** Linked into `OSSLAVES.SYS`, `OSMASTRS.SYS`, and `OSMASTFT.SYS` (`INT 0xE0` `134`–`142`, `153`, `159`–`161`).
 - **Concurrent DOS 386 & TurboDOS-386 `INT 0x30` API (`tools/tlink86/tdos386.h`):** Both resident `LOD386.A` and transient `CPM386.CMD` (`pcsmp/CPM386.A`) implement standard CP/M & Concurrent DOS 386 BDOS calls (`0`–`40`, `42`/`43` `F_LOCK`/`F_UNLOCK`, `46` `DRV_SPACE`, `104`/`105` `T_SET`/`T_GET`, `108` `P_CODE`, `141` `P_DELAY`, `142` `P_DISPATCH`, `150` `P_CLI`, `163` `S_OSVER`, `221`, `228`) plus TurboDOS-386 extensions `230`–`241` (`TDOS_NODE_INFO`, `TDOS_ALLOC_INFO`, `TDOS_CHDIR`/`GETCWD`/`MKDIR`/`RMDIR`, `TPCSUP` byte-exact file lengths & byte-range locks, and `241` `TDOS_USER_FUNC` for network-routable `T-41` RPC across processors).
+- **Hardware x87 FPU support:** `MON32` initializes and enables the hardware x87 FPU (`CR0.EM=0, TS=0, MP=1, NE=1`, `fninit`) per AP, allowing floating-point arithmetic in C, FASM, and Zig to run natively.
 - **Hardware fault isolation:** CPU exceptions (`#DE`, `#UD`, `#GP`, `#PF`, etc.) are caught by `MON32`, reported with vector/EIP/Err/CR2, and unwound cleanly back to the AP's `0A}` prompt without affecting the BSP or other APs.
+- **32-Bit Toolchains & Runtime SDKs:**
+  - **[`tools/libc386/`](../tools/libc386/PROGRAMMERS_GUIDE.md)** — Freestanding C99 runtime (`crt0_386.o`, `libc386.a`, 14 8.3 headers).
+  - **[`tools/fasm386/`](../tools/fasm386/PROGRAMMERS_GUIDE.md)** — Native self-hosting Flat Assembler (`FASM.386`, `format ELF`).
+  - **[`tools/zig386/`](../tools/zig386/PROGRAMMERS_GUIDE.md)** — Zig 0.13/0.14 cross-compiling SDK (`tdos386.zig`, `zig build-obj` / `zig cc`).
+  - **[`tools/tlink86/`](../tools/tlink86/README.md)** — Zero-libc linker supporting `.a` archives and dynamic ELF32 section tables.
 - **Automated stress suite:** `pcsmp/tests/stress386.c` (`STRES386.386`, built via `pcsmp/tests/build.sh`) exercises 12 API/file suites (64 KB sequential, 16 KB scrambled random, 8 simultaneous open files, byte-exact lengths, nested FAT16 subdirs, `T-41` RPC, 512 KB Ring-3 TPA integrity, and 3-AP concurrent SMP contention).
 
 ```text
