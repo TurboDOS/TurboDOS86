@@ -7,6 +7,7 @@
 //!   Returns result in EAX.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 // ---------------------------------------------------------------------------
 // Calling convention compatibility (Zig 0.13 uses `.C`, Zig 0.14+ uses `.c`)
@@ -126,8 +127,12 @@ pub inline fn routeQueue(que: u4) u8 {
 // INT 0x30 System Call Primitive
 // ---------------------------------------------------------------------------
 
+/// Stands in for `INT 0x30` in host tests (`tdos386_test.zig`); unused otherwise.
+pub var test_bdos: ?*const fn (u8, u32) u32 = null;
+
 /// Execute a Ring-3 `INT 0x30` BDOS/TurboDOS call with `EAX = func`, `EDX = info`.
 pub inline fn bdos(func: u8, info: u32) u32 {
+    if (builtin.is_test) return test_bdos.?(func, info);
     return asm volatile ("int $0x30"
         : [ret] "={eax}" (-> u32)
         : [func] "{eax}" (@as(u32, func)),
@@ -164,6 +169,7 @@ pub const Fcb = extern struct {
     r2: u8 = 0, // +35: random record high / byte 3 of 32-bit len
 
     /// Parse an optional `X:` drive prefix and 8.3 filename into a clean FCB.
+    /// Longer names and the wildcards `?` and `*` are `error.InvalidFilename`.
     pub fn init(path: []const u8) error{InvalidFilename}!Fcb {
         var fcb: Fcb = .{};
         var p = path;
@@ -178,11 +184,9 @@ pub const Fcb = extern struct {
         var name_len: usize = 0;
         var i: usize = 0;
         while (i < p.len and p[i] != '.') : (i += 1) {
-            if (p[i] == '/' or p[i] == '\\') return error.InvalidFilename;
-            if (name_len < 8) {
-                fcb.name[name_len] = toUpper(p[i]);
-                name_len += 1;
-            }
+            if (!isNameChar(p[i]) or name_len == 8) return error.InvalidFilename;
+            fcb.name[name_len] = toUpper(p[i]);
+            name_len += 1;
         }
         if (name_len == 0) return error.InvalidFilename;
 
@@ -190,11 +194,9 @@ pub const Fcb = extern struct {
             i += 1;
             var ext_len: usize = 0;
             while (i < p.len) : (i += 1) {
-                if (p[i] == '/' or p[i] == '\\' or p[i] == '.') return error.InvalidFilename;
-                if (ext_len < 3) {
-                    fcb.ext[ext_len] = toUpper(p[i]);
-                    ext_len += 1;
-                }
+                if (!isNameChar(p[i]) or p[i] == '.' or ext_len == 3) return error.InvalidFilename;
+                fcb.ext[ext_len] = toUpper(p[i]);
+                ext_len += 1;
             }
         }
         return fcb;
@@ -629,27 +631,49 @@ pub const File = struct {
         file.fcb.cr = 0;
         file.is_open = true;
         file.writable = !read_only;
-        _ = file.refreshSize();
+        _ = file.refreshSize() catch {
+            _ = bdos(F_CLOSE, @intFromPtr(&file.fcb));
+            return error.OpenFailed;
+        };
         return file;
     }
 
-    fn refreshSize(self: *File) u32 {
-        var tmp = self.fcb;
-        tmp.setByteLen(0);
-        if ((bdos(TDOS_GET_LEN, @intFromPtr(&tmp)) & 0xFF) == 0) {
-            self.byte_len = tmp.getByteLen();
-            self.exact_len_supported = true;
-            return self.byte_len;
-        }
-
+    /// Length from `F_SIZE`, refined by `TDOS_GET_LEN`. Drives without exact
+    /// lengths can answer the latter with uninitialized bytes, so it counts only
+    /// if it ends in the last 128-byte record. FATMGR's `F_SIZE` keeps only the
+    /// low 16 bits of the record count for files of 8 MB and more.
+    fn refreshSize(self: *File) FileError!u32 {
         var sz_fcb = self.fcb;
         sz_fcb.cr = 0;
         sz_fcb.setRandomRecord(0);
-        if ((bdos(F_SIZE, @intFromPtr(&sz_fcb)) & 0xFF) == 0) {
-            const recs = sz_fcb.getRandomRecord();
-            self.byte_len = recs *| 128;
+        if ((bdos(F_SIZE, @intFromPtr(&sz_fcb)) & 0xFF) != 0) return error.ReadError;
+        const recs = sz_fcb.getRandomRecord();
+        const max: u32 = recs *| 128;
+
+        var tmp = self.fcb;
+        tmp.setByteLen(0);
+        if ((bdos(TDOS_GET_LEN, @intFromPtr(&tmp)) & 0xFF) == 0) {
+            const len = tmp.getByteLen();
+            const need = (len >> 7) + @intFromBool((len & 127) != 0);
+            if (need == recs or (need > 0xFFFF and (need & 0xFFFF) == recs)) {
+                self.byte_len = len;
+                self.exact_len_supported = true;
+                return len;
+            }
         }
-        return self.byte_len;
+        self.byte_len = max;
+        return max;
+    }
+
+    /// Read record `rec` into `dma`. A never-written record (result 1 or 4)
+    /// reads as zeros.
+    fn readRecord(self: *File, rec: u32) FileError!void {
+        self.fcb.setRandomRecord(rec);
+        switch (bdos(F_READRAND, @intFromPtr(&self.fcb)) & 0xFF) {
+            0 => {},
+            1, 4 => zeroBytes(&self.dma),
+            else => return error.ReadError,
+        }
     }
 
     /// Return the exact file length in bytes (queries `TDOS_GET_LEN` with `F_SIZE` fallback).
@@ -684,10 +708,7 @@ pub const File = struct {
             const rec_off: usize = @intCast(self.pos & 127);
             const chunk: usize = @min(to_read - done, 128 - rec_off);
 
-            self.fcb.setRandomRecord(rec);
-            if ((bdos(F_READRAND, @intFromPtr(&self.fcb)) & 0xFF) != 0) {
-                break;
-            }
+            try self.readRecord(rec);
             copyBytes(buf[done .. done + chunk], self.dma[rec_off .. rec_off + chunk]);
             done += chunk;
             self.pos += @intCast(chunk);
@@ -710,12 +731,10 @@ pub const File = struct {
             const chunk: usize = @min(data.len - done, 128 - rec_off);
 
             if (rec_off != 0 or chunk < 128) {
-                zeroBytes(&self.dma);
                 if ((rec << 7) < self.byte_len) {
-                    self.fcb.setRandomRecord(rec);
-                    if ((bdos(F_READRAND, @intFromPtr(&self.fcb)) & 0xFF) != 0) {
-                        zeroBytes(&self.dma);
-                    }
+                    try self.readRecord(rec);
+                } else {
+                    zeroBytes(&self.dma);
                 }
             }
             copyBytes(self.dma[rec_off .. rec_off + chunk], data[done .. done + chunk]);
@@ -757,18 +776,23 @@ pub const File = struct {
     }
 
     /// Commit exact byte length (`TDOS_SET_LEN` 238, if modified) and close the file (`F_CLOSE`).
+    /// `error.CloseFailed` if either fails; a drive without exact lengths may
+    /// refuse the commit without error. The handle is closed in all cases.
     pub fn close(self: *File) FileError!void {
         if (!self.is_open) return;
+        var commit_failed = false;
         if (self.writable and self.dirty_len) {
             self.fcb.setByteLen(self.byte_len);
             if ((bdos(TDOS_SET_LEN, @intFromPtr(&self.fcb)) & 0xFF) == 0) {
                 self.exact_len_supported = true;
+            } else {
+                commit_failed = self.exact_len_supported;
             }
             self.dirty_len = false;
         }
         const rc = bdos(F_CLOSE, @intFromPtr(&self.fcb)) & 0xFF;
         self.is_open = false;
-        if (rc == 0xFF) return error.CloseFailed;
+        if (rc == 0xFF or commit_failed) return error.CloseFailed;
     }
 
     /// Delete a file by CP/M 8.3 name via `F_DELETE`.
@@ -834,6 +858,13 @@ pub fn lookupUserModule(dest_node: u16, name8: *const [8]u8) u8 {
 // ---------------------------------------------------------------------------
 // Internal Byte Utilities
 // ---------------------------------------------------------------------------
+
+fn isNameChar(c: u8) bool {
+    return switch (c) {
+        '/', '\\', '?', '*' => false,
+        else => true,
+    };
+}
 
 fn toUpper(c: u8) u8 {
     return if (c >= 'a' and c <= 'z') c - 32 else c;

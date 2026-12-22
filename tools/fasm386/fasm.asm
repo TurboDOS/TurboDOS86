@@ -1,6 +1,6 @@
 
 ; flat assembler interface for TurboDOS 86 (.386 Ring-3 mode)
-; Adapted from FASM 1.73.32 Linux/DOS interfaces (Copyright (c) 1999-2022, Tomasz Grysztar)
+; Adapted from FASM 1.73.32 Linux/DOS interfaces (Copyright (c) 1999-2023, Tomasz Grysztar)
 
 	format	binary as '386'
 	use32
@@ -349,9 +349,9 @@ get_params:
 
 include 'system.inc'
 
-include '../../work/tools/fasm/source/version.inc'
+include '%FASM_SRC%/version.inc'
 
-_copyright db 'Copyright (c) 1999-2022, Tomasz Grysztar',0xA,0
+_copyright db 'Copyright (c) 1999-2023, Tomasz Grysztar',0xA,0
 
 _logo db 'flat assembler  version ',VERSION_STRING,' (TurboDOS 386)',0xA,0
 _usage db 0xA
@@ -368,26 +368,26 @@ _passes_suffix db ' passes, ',0
 _seconds_suffix db ' seconds, ',0
 _bytes_suffix db ' bytes.',0xA,0
 
-include '../../work/tools/fasm/source/errors.inc'
-include '../../work/tools/fasm/source/symbdump.inc'
-include '../../work/tools/fasm/source/preproce.inc'
-include '../../work/tools/fasm/source/parser.inc'
-include '../../work/tools/fasm/source/exprpars.inc'
-include '../../work/tools/fasm/source/assemble.inc'
-include '../../work/tools/fasm/source/exprcalc.inc'
-include '../../work/tools/fasm/source/formats.inc'
-include '../../work/tools/fasm/source/x86_64.inc'
-include '../../work/tools/fasm/source/avx.inc'
+include '%FASM_SRC%/errors.inc'
+include '%FASM_SRC%/symbdump.inc'
+include '%FASM_SRC%/preproce.inc'
+include '%FASM_SRC%/parser.inc'
+include '%FASM_SRC%/exprpars.inc'
+include '%FASM_SRC%/assemble.inc'
+include '%FASM_SRC%/exprcalc.inc'
+include '%FASM_SRC%/formats.inc'
+include '%FASM_SRC%/x86_64.inc'
+include '%FASM_SRC%/avx.inc'
 
-include '../../work/tools/fasm/source/tables.inc'
-include '../../work/tools/fasm/source/messages.inc'
+include '%FASM_SRC%/tables.inc'
+include '%FASM_SRC%/messages.inc'
 
 _img_end:
 
 ; Uninitialized .bss section (NOT stored in FASM.386 on disk; zeroed at _start)
 rb (-$) and 3
 
-include '../../work/tools/fasm/source/variable.inc'
+include '%FASM_SRC%/variable.inc'
 
 memory_setting dd ?
 definitions_pointer dd ?
@@ -397,6 +397,8 @@ last_displayed db ?
 last_out_char db ?
 preprocessing_done db ?
 dir_changed db ?
+io_failed db ?
+exiting db ?
 
 rb (-$) and 3
 timestamp_buf rb 8

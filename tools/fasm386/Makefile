@@ -1,12 +1,29 @@
 # Build Flat Assembler (FASM 1.73.32) for TurboDOS 86 .386 Ring-3 mode
 
-FASM := $(shell command -v fasm 2>/dev/null || echo ../../work/tools/fasm/fasm.x64)
+# Host assembler, and the directory with the fasm core sources (lower-case
+# names, see fetch-fasm.sh). Override either on the command line.
+FASM ?= fasm
+FASM_SRC ?= fasm-source
+override FASM_SRC := $(abspath $(FASM_SRC))
+export FASM_SRC
 
-.PHONY: all clean verify
+CORE := $(addprefix $(FASM_SRC)/,version.inc errors.inc symbdump.inc preproce.inc \
+	parser.inc exprpars.inc assemble.inc exprcalc.inc formats.inc x86_64.inc \
+	avx.inc tables.inc messages.inc variable.inc)
+
+.PHONY: all clean verify fetch
 
 all: FASM.386 HELLO386.386
 
-FASM.386: fasm.asm system.inc
+fetch:
+	./fetch-fasm.sh "$(FASM_SRC)"
+
+$(CORE):
+	@echo "error: fasm source $@ is missing." >&2
+	@echo "Run 'make fetch', or set FASM_SRC to a directory holding the lower-case SOURCE/*.INC files of fasm 1.73.32." >&2
+	@false
+
+FASM.386: fasm.asm system.inc $(CORE)
 	$(FASM) fasm.asm FASM.386
 
 HELLO386.386: hello386.asm

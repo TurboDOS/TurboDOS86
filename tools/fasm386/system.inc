@@ -34,7 +34,7 @@ SLOT_SEC_REC      = 44			; dd: cached 128B record (0xFFFFFFFF = none)
 SLOT_IN_USE       = 48			; db: 0=free, 1=open
 SLOT_DIRTY        = 49			; db: 1=sec_buf modified
 SLOT_MODIFIED     = 50			; db: 1=created or written
-SLOT_PAD          = 51			; db
+SLOT_EXACT        = 51			; db: 1=drive keeps exact byte lengths
 SLOT_SEC_BUF      = 52			; 128 bytes
 SLOT_SIZE         = 192
 
@@ -64,6 +64,7 @@ init_memory:
 
 exit_program:
 	push	eax
+	mov	[exiting],1
 	mov	ebx,1
       close_all_loop:
 	call	close
@@ -71,6 +72,12 @@ exit_program:
 	cmp	ebx,MAX_HANDLES
 	jbe	close_all_loop
 	pop	eax
+	cmp	[io_failed],0		; a failed close must not exit 0
+	je	exit_status_ok
+	test	al,al
+	jnz	exit_status_ok
+	mov	al,0FFh
+      exit_status_ok:
 	movzx	edx,al
 	mov	eax,BDOS_P_CODE
 	int	0x30
@@ -83,13 +90,23 @@ exit_program:
 get_environment_variable:
 	ret
 
+; Report a disk error the FASM core would not notice, then exit 255.
+io_fatal:
+	mov	[io_failed],1
+	mov	esi,io_error_message
+	call	display_string
+	mov	al,0FFh
+	jmp	exit_program
+
 ;------------------------------------------------------------------------------
 ; Path & FCB helpers
 ;------------------------------------------------------------------------------
 
 ; Prepare FCB at EDI from ASCIIZ path at EDX; if path contains '/' or '\',
 ; save CWD via TDOS_GETCWD (233) and switch directory via TDOS_CHDIR (232).
-; Preserves EDI; returns CF=0 on success, CF=1 on invalid path / failed CHDIR.
+; Preserves EDI; returns CF=0 on success, CF=1 on an invalid path (wildcard,
+; component over 8.3), a directory on a drive without directories, or a
+; failed CHDIR.
 prepare_path_fcb:
 	push	ebx ecx esi edi
 	mov	[dir_changed],0
@@ -149,6 +166,8 @@ prepare_path_fcb:
 	mov	[edi],al		; FCB[0] = drive
 	add	esi,2
       drive_parsed:
+	call	check_names
+	jc	path_prep_fail
 	; Find last '\' between ESI and end of path_buf
 	xor	edx,edx			; EDX = ptr to last '\' (or 0)
 	mov	ecx,esi
@@ -194,18 +213,17 @@ prepare_path_fcb:
 	int	0x30
 	pop	edx
 	test	eax,eax
-	jnz	skip_chdir		; non-FAT drive: fall back to basename
+	jnz	path_prep_fail		; drive has no directories
 
+	mov	[dir_changed],1
 	push	edx
 	mov	eax,TDOS_CHDIR
 	mov	edx,dir_buf
 	int	0x30
 	pop	edx
 	and	eax,0xFF
-	jnz	path_prep_fail
-	mov	[dir_changed],1
+	jnz	path_prep_fail_restore
 
-      skip_chdir:
 	lea	esi,[edx+1]		; basename after last '\'
       no_dir_prefix:
 	; Parse 8.3 basename at ESI into FCB[1..11]
@@ -246,7 +264,85 @@ prepare_path_fcb:
 	pop	edi esi ecx ebx
 	ret
 
+; Check the names in the path at ESI (drive prefix already removed): no
+; wildcards, every component fits 8.3, and the last one is a file name.
+; CF=1 if not. Preserves ESI.
+check_names:
+	push	eax ecx esi
+      check_component:
+	mov	al,[esi]
+	cmp	al,'\'
+	je	check_skip_one
+	cmp	al,'.'
+	jne	check_name
+	cmp	byte [esi+1],'\'	; ".\"
+	je	check_skip_two
+	cmp	byte [esi+1],'.'
+	jne	check_bad
+	cmp	byte [esi+2],'\'	; "..\"
+	jne	check_bad
+	inc	esi
+      check_skip_two:
+	inc	esi
+      check_skip_one:
+	inc	esi
+	jmp	check_component
+      check_name:
+	or	al,al
+	jz	check_bad		; empty, or ends in a separator
+	mov	ecx,9			; 8 characters and the terminator
+      check_name_char:
+	lodsb
+	or	al,al
+	jz	check_good
+	cmp	al,'\'
+	je	check_component
+	cmp	al,'.'
+	je	check_ext
+	call	check_char
+	jc	check_bad
+	dec	ecx
+	jz	check_bad
+	jmp	check_name_char
+      check_ext:
+	mov	ecx,4
+      check_ext_char:
+	lodsb
+	or	al,al
+	jz	check_good
+	cmp	al,'\'
+	je	check_component
+	cmp	al,'.'
+	je	check_bad
+	call	check_char
+	jc	check_bad
+	dec	ecx
+	jz	check_bad
+	jmp	check_ext_char
+      check_good:
+	clc
+	pop	esi ecx eax
+	ret
+      check_bad:
+	stc
+	pop	esi ecx eax
+	ret
+      check_char:
+	cmp	al,'?'
+	je	check_char_bad
+	cmp	al,'*'
+	je	check_char_bad
+	cmp	al,':'
+	je	check_char_bad
+	clc
+	ret
+      check_char_bad:
+	stc
+	ret
+
 ; Restore saved CWD if dir_changed != 0. Preserves CF and EAX.
+; saved_cwd is the TDOS_GETCWD reply: drive, 3 reserved bytes, path at +4.
+; "X:" is written over the last 2 reserved bytes, so saved_cwd+2 is "X:\path".
 restore_cwd:
 	pushf
 	cmp	[dir_changed],0
@@ -328,13 +424,15 @@ flush_slot:
 	stc
 	ret
 
-; Ensure record EAX is loaded into slot ESI's sec_buf. CF=1 on error.
+; Ensure record EAX is loaded into slot ESI's sec_buf. A record that was
+; never written (F_READRAND result 1 or 4) reads as zeros. CF=1 on error.
 load_sector:
 	cmp	eax,[esi+SLOT_SEC_REC]
 	je	load_sector_ok
 	call	flush_slot
 	jc	load_sector_err
 	push	eax ecx edx edi
+	mov	dword [esi+SLOT_SEC_REC],0xFFFFFFFF
 	; Zero sec_buf so partial/new records have clean trailing bytes
 	lea	edi,[esi+SLOT_SEC_BUF]
 	mov	ecx,32
@@ -351,12 +449,27 @@ load_sector:
 	mov	eax,BDOS_F_READRAND
 	mov	edx,esi
 	int	0x30
-	; Note: non-zero AL on F_READRAND when writing past EOF leaves zeroed sec_buf
+	test	al,al
+	jz	load_sector_read
+	cmp	al,1			; unwritten data
+	je	load_sector_hole
+	cmp	al,4			; unwritten extent
+	jne	load_sector_fail
+      load_sector_hole:
+	lea	edi,[esi+SLOT_SEC_BUF]
+	mov	ecx,32
+	xor	eax,eax
+	rep	stosd
+      load_sector_read:
 	pop	edi edx ecx eax
 	mov	[esi+SLOT_SEC_REC],eax
       load_sector_ok:
 	clc
       load_sector_err:
+	ret
+      load_sector_fail:
+	pop	edi edx ecx eax
+	stc
 	ret
 
 ;------------------------------------------------------------------------------
@@ -376,32 +489,42 @@ open:
 	mov	eax,BDOS_F_OPEN
 	mov	edx,edi
 	int	0x30
-	call	restore_cwd
 	cmp	al,0xFF
 	je	open_fail
 
 	mov	byte [edi+SLOT_FCB+32],0
 
-	; Determine exact byte size via TDOS_GET_LEN (239) on FAT16 & tdfsd;
-	; fall back to F_SIZE (35) * 128 on plain CP/M drives.
+	; F_SIZE (35) searches by name, so it runs before the CWD is restored.
+	mov	eax,BDOS_F_SIZE
+	mov	edx,edi
+	int	0x30
+	test	al,al
+	jnz	open_close_fail
+	mov	ecx,[edi+SLOT_FCB+33]
+	and	ecx,0x00FFFFFF
+	shl	ecx,7			; ECX = length in whole records
+
+	; TDOS_GET_LEN (239) can return uninitialised bytes on drives without
+	; exact lengths: take it only if it ends in the last 128-byte record.
+	mov	byte [edi+SLOT_EXACT],0
 	mov	eax,TDOS_GET_LEN
 	mov	edx,edi
 	int	0x30
 	cmp	eax,0xFFFF
-	je	open_use_fsize
-	and	eax,0xFF
-	jnz	open_use_fsize
+	je	open_got_size
+	test	al,al
+	jnz	open_got_size
 	mov	eax,[edi+SLOT_FCB+32]
-	jmp	open_got_size
-      open_use_fsize:
-	mov	eax,BDOS_F_SIZE
-	mov	edx,edi
-	int	0x30
-	mov	eax,[edi+SLOT_FCB+33]
-	and	eax,0x00FFFFFF
-	shl	eax,7
+	mov	edx,ecx
+	sub	edx,eax
+	jb	open_got_size
+	cmp	edx,128
+	jae	open_got_size
+	mov	ecx,eax
+	mov	byte [edi+SLOT_EXACT],1
       open_got_size:
-	mov	[edi+SLOT_SIZE_F],eax
+	call	restore_cwd
+	mov	[edi+SLOT_SIZE_F],ecx
 	mov	dword [edi+SLOT_POS],0
 	mov	dword [edi+SLOT_SEC_REC],0xFFFFFFFF
 	mov	byte [edi+SLOT_DIRTY],0
@@ -411,7 +534,12 @@ open:
 	clc
 	pop	ebp edi esi edx ecx
 	ret
+      open_close_fail:
+	mov	eax,BDOS_F_CLOSE
+	mov	edx,edi
+	int	0x30
       open_fail:
+	call	restore_cwd
 	stc
 	pop	ebp edi esi edx ecx
 	ret
@@ -452,9 +580,24 @@ create:
 	mov	eax,BDOS_F_MAKE
 	mov	edx,edi
 	int	0x30
-	call	restore_cwd
 	cmp	al,0xFF
 	je	create_fail
+
+	; A new file reads length 0 on a drive that keeps exact lengths.
+	mov	byte [edi+SLOT_EXACT],0
+	mov	byte [edi+SLOT_FCB+32],0
+	mov	eax,TDOS_GET_LEN
+	mov	edx,edi
+	int	0x30
+	cmp	eax,0xFFFF
+	je	create_probed
+	test	al,al
+	jnz	create_probed
+	cmp	dword [edi+SLOT_FCB+32],0
+	jne	create_probed
+	mov	byte [edi+SLOT_EXACT],1
+      create_probed:
+	call	restore_cwd
 
 	mov	dword [edi+SLOT_POS],0
 	mov	dword [edi+SLOT_SIZE_F],0
@@ -528,12 +671,18 @@ reinit_fcb_no_chdir:
 	ret
 
 ; close: EBX = handle
+; The FASM core ignores CF from close, so a failure (flush, SET_LEN on a drive
+; with exact lengths, or F_CLOSE) prints a message and ends with status 255.
 ; Preserves: EBX, ECX, EDX, ESI, EDI, EBP
 close:
 	push	ebx ecx edx esi edi ebp
 	call	get_slot
 	jc	close_done
+	xor	ebp,ebp			; EBP = failure flag
 	call	flush_slot
+	jnc	close_flushed
+	inc	ebp
+      close_flushed:
 	cmp	byte [esi+SLOT_MODIFIED],0
 	je	close_fcb
 	mov	eax,[esi+SLOT_SIZE_F]
@@ -541,18 +690,39 @@ close:
 	mov	eax,TDOS_SET_LEN
 	mov	edx,esi
 	int	0x30
+	cmp	byte [esi+SLOT_EXACT],0
+	je	close_fcb		; no exact lengths here: not an error
+	test	eax,eax
+	jz	close_fcb
+	inc	ebp
       close_fcb:
 	mov	eax,BDOS_F_CLOSE
 	mov	edx,esi
 	int	0x30
+	cmp	al,0xFF
+	jne	close_free
+	inc	ebp
+      close_free:
 	mov	byte [esi+SLOT_IN_USE],0
 	mov	byte [esi+SLOT_DIRTY],0
 	mov	byte [esi+SLOT_MODIFIED],0
+	test	ebp,ebp
+	jz	close_done
+	mov	[io_failed],1
+	mov	esi,close_error_message
+	call	display_string
+	cmp	[exiting],0
+	jne	close_failed
+	mov	al,0FFh
+	jmp	exit_program
+      close_failed:
+	stc
       close_done:
 	pop	ebp edi esi edx ecx ebx
 	ret
 
-; read: EBX = handle, EDX = buf, ECX = count -> CF=0 if all read, CF=1 on EOF/err
+; read: EBX = handle, EDX = buf, ECX = count -> CF=0 if all read, CF=1 on EOF.
+; A disk error ends the program: the preprocessor does not test CF.
 ; Preserves: EBX, ECX, EDX, ESI, EDI, EBP
 read:
 	push	ebx ecx edx esi edi ebp
@@ -577,7 +747,7 @@ read:
 	mov	eax,[esi+SLOT_POS]
 	shr	eax,7			; record #
 	call	load_sector
-	jc	read_error
+	jc	io_fatal
 
 	mov	edx,[esi+SLOT_POS]
 	and	edx,127			; offset within 128-byte sector
@@ -1039,6 +1209,8 @@ get_tod_seconds:
 	pop	edx
 	ret
 
+io_error_message db 'error: disk I/O failed.',0xA,0
+close_error_message db 'error: cannot close file, it may be incomplete.',0xA,0
 error_prefix db 'error: ',0
 error_suffix db '.'
 lf db 0xA,0
