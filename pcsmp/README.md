@@ -219,7 +219,7 @@ Patch points in the master's `.PAR` file: `LODMAX` (2) APs load at the same time
   - All this is for privileged log-ons. Others, and a console after `LOGOFF`, stay in their user number also on FAT drives, and the prompt shows it.
   - `0:` changes only the user number, never the directory.
   - The drive's owner is asked at each prompt (T-function 41, module `FATDIR  `, `GETCWD`). If it does not answer, the next prompt appears without directory.
-- **Command-line editing** (`FANLED`, in the place of the standard module `INPLN`, on the APs only): works at the prompt and in every program that reads a line with C-function 10. It has the keys of S. Kluger's FANLED 1.40 (1985), and the cursor keys of the PC and of ANSI terminals (Telnet, serial):
+- **Command-line editing** (`FANLED`, in the place of the standard module `INPLN`, on the masters and the APs): works at the prompt and in every program that reads a line with C-function 10. It has the keys of S. Kluger's FANLED 1.40 (1985), and the cursor keys of the PC and of ANSI terminals (Telnet, serial):
 
   | Key | Does |
   |---|---|
@@ -235,8 +235,9 @@ Patch points in the master's `.PAR` file: `LODMAX` (2) APs load at the same time
   - `^X` used to erase the whole line. It still does when the cursor is at the end.
   - On `CONVC`, and on terminals whose backspace stops at the left edge, a line longer than the screen is wide can look wrong while you edit it. What runs is right.
   - The last line belongs to the AP, not to a user: after a Telnet session the next user of that AP can call it up.
-  - Keys can be patched in `OSSLAVES.PAR`, for example `FANRC = 0x17` (all symbols are in `FANLED.A`).
-  - The masters keep `INPLN`, to save space. `FANLED="STDSLAVE STDMASTR" pcsmp/build.sh` puts `FANLED` into them too.
+  - Keys can be patched in the `.PAR` files, for example `FANRC = 0x17` (all symbols are in `FANLED.A`).
+  - `MASTER` uses `^A` itself; use Home there.
+  - `FANLED=STDSLAVE pcsmp/build.sh` leaves it out of the masters, which saves 424 bytes in each.
 - **`TPC3.CMD [cmd [args]]`** (runs on BSP, any AP, or stock TurboDOS 86 1.43): clean-room MS-DOS 3.30 (`INT 21h`) emulator, `.COM`/`MZ` `.EXE` loader, and `COMMAND.COM`-like interactive shell (see [TPC3.md](TPC3.md) for architecture, commands, and gotchas).
   - Run a single DOS command/program and return to TurboDOS: `TPC3 PROG [args]`
   - Or launch without arguments for a `COMMAND.COM`-style `A:\>` prompt (`DIR [/W][/P]`, `TYPE`, `COPY`, `DEL`/`ERASE`, `REN`/`RENAME`, `CD`/`CHDIR`, `MD`/`MKDIR`, `RD`/`RMDIR`, `CLS`, `VER`, `VOL`, `DATE`, `TIME`, `MEM`, `ECHO`, `REM`, `PAUSE`, `SET`, `PATH`, `PROMPT`, `EXIT`, `HELP`/`?`, `<drv>:`, `<`/`>`/`>>` redirection, `.BAT` batch files with `@`/`%0`-`%9`/`GOTO`/`IF`, and `INT 21h AH=4Bh` EXEC).
@@ -302,7 +303,7 @@ pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 - `--tests random` (FAT boot only, at least 4 CPUs, alone) tests what [`TCPIPS.386`](../tools/tcpip386/README.md#tcpips386) has more than `TCPIP.386`: it starts the machine about 30 times, with several kinds of CPU, a new, missing, damaged and read-only seed file and host key, a full disk, the power failing in the middle of a write, and a disk that forgets. `ssh-keygen` checks the key, and wolfSSL's own tests run too. It needs `make -C tools/tcpip386 all test`, `ssh-keygen` and `mtools`, and takes about 8 minutes.
 - `--secure` runs `ping`, `telnet` and `ftp` with `TCPIPS.386` instead of `TCPIP.386`.
 - `pctest.py` checks the same change of hands on the PC screen (`CONVC`) through QEMU's monitor. It needs an image made without `CONSOLE=serial`: `pcsmp/mkfatimg.sh work/pcsmp-pc.img`.
-- `fanledtest.py` checks the line editor on AP 1 (`fanledtest.py master`: on a master that was built with it), at the prompt and with `READBUF.CMD`, which shows what C-function 10 returned and whether anything behind its buffer was overwritten. It takes the same image as `pctest.py`.
+- `fanledtest.py` checks the line editor on the master and on AP 1 (`fanledtest.py master` and `fanledtest.py ap` test one of them), at the prompt and with `READBUF.CMD`, which shows what C-function 10 returned and whether anything behind its buffer was overwritten. It takes the same image as `pctest.py`.
 - `clocktest.py IMAGE` checks the date and time after a cold start, `DATE` and the dates of files on FAT, on the master and on AP 1, with the battery clock at four dates (2026, 29 February 2000, and just before midnight at the end of 1999 and 2028). Then it creates, copies, overwrites, renames and reads files and makes directories on a copy of the disk, and compares the dates in the FAT directory: only what was created or written to may have a new one. It also reads them with C-function 102. It needs `tests/build.sh` first, takes the same image as `pctest.py` and does not change it.
 - `prompttest.py IMAGE TDFSD` checks the prompt, `CD` and the user areas on a FAT, a CP/M and a `tdfsd` drive, on the master and on AP 1. It takes the same image as `pctest.py`.
 - `--base` and `--ether` pick the ports, so that several runs can go on at once. A port in use is an error.

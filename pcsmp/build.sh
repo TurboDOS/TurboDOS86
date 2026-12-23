@@ -35,8 +35,8 @@ PKGMST=${PKGMST:-$REPO/pkg/STDMASTR.PKG}
 RESERIAL=${RESERIAL:-$REPO/build/tools/reserial16.py}
 [ -f "$RESERIAL" ] || RESERIAL="$LAB/tools/bin/reserial16.py"
 # Packages with FANLED, the line editor with recall, in the place of INPLN.
-# For the masters too: FANLED="STDSLAVE STDMASTR"
-FANLED=${FANLED-STDSLAVE}
+# Not in the masters: FANLED=STDSLAVE
+FANLED=${FANLED-STDSLAVE STDMASTR}
 WORK=$REPO/work/pcsmpbuild
 rm -rf "$WORK" && mkdir -p "$WORK"
 

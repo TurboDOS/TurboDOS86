@@ -4,7 +4,7 @@
 ;
 ;	After FANLED 1.40 by S. Kluger (Eskay Software, 13 Jul 85), with the
 ;	same name, keys and patch points. Written again for size. build.sh puts
-;	it into the slaves, and into the masters only if asked to.
+;	it into the masters and the slaves; it can leave out either.
 ;
 ;	  ^A Home    to the beginning of the line
 ;	  ^E End     to the end

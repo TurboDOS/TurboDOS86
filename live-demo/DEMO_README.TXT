@@ -12,7 +12,7 @@ DRIVE MAP (Local drives first):
   K:-N:   Optional local RomWBW hd1k CP/M slices 0..3
   O:-P:   tdfsd network drives G:-H:
 
-COMMAND LINE (Alt-F1..F11):
+COMMAND LINE:
   Up or Ctrl-R calls back the last command. Left, Right, Home, End and Del edit
   it. Ctrl-K, Ctrl-X and Ctrl-U cut text, Ctrl-Y puts it back.
 
