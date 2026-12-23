@@ -84,6 +84,10 @@ os.makedirs(f'{RUN}/work')
 shutil.copy(f'{REPO}/live-demo/run-qemu.sh', f'{RUN}/live-demo/')
 name = f'work/turbodos86-demo.{opt.mode}'
 shutil.copyfile(f'{REPO}/{name}', f'{RUN}/{name}')
+if opt.mode == 'img':       # an .EXE in the root
+    disk = f'{RUN}/{name}@@1048576'
+    subprocess.run(['mcopy', '-i', disk, '::/DEMO/TPC3CHLD.EXE', RUN], check=True)
+    subprocess.run(['mcopy', '-i', disk, f'{RUN}/TPC3CHLD.EXE', '::/ROOTCHLD.EXE'], check=True)
 args = [f'{RUN}/live-demo/run-qemu.sh', opt.mode, '--telnet', str(TELNET)]
 server = None
 if opt.tdfsd:
@@ -122,9 +126,14 @@ try:
     run('CD ..')
     run('RMDIR TEST')
     run('CD TEST', 'Invalid directory', what='CD TEST: it is gone')
-    run('FASM DEMO/HELLO386.ASM HELLO386.386', 'passes', seconds=60)
+    run('CD DEMO')
+    run('FASM HELLO386.ASM HELLO386.386', 'passes', seconds=60, what='FASM.386 in the root runs from DEMO')
     run('HELLO386', 'FASM386_HELLO:OK')
-    run('CD LIB')
+    if opt.mode == 'img':
+        run('ROOTCHLD', 'CHILD_EXE:OK', what='an .EXE in the root runs from DEMO')
+    run('TYPE TCPIP.CFG', 'File not found', what='a file in the root that is no program is not found from DEMO')
+    run('NOSUCH', 'Command not found')
+    run('CD /LIB')
     run('TLINK86 -M 512 -O TSTLIBC.386 CRT0_386.O TSTLIBC.O LIBC386.A', 'TSTLIBC.386 (', seconds=60)
     run('TSTLIBC', 'LIBC386_TEST:PASS', seconds=60)
     run('CD /DEMO')
