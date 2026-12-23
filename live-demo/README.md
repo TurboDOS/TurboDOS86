@@ -220,7 +220,7 @@ bash pcsmp/tests/build.sh
 # 3. Build the flat assembler, TCP/IP and the Zig demo (fetches fasm and lwIP once;
 #    mkdemo.sh leaves out, with a note, what is not built)
 make -C tools/fasm386 fetch && make -C tools/fasm386
-make -C tools/tcpip386 fetch && make -C tools/tcpip386
+make -C tools/tcpip386 fetch-lwip && make -C tools/tcpip386 TCPIP.386
 ZIG=zig bash tools/zig386/build.sh      # Zig 0.13 or 0.14, see tools/zig386/README.md
 
 # 4. Build 64 MB HD/USB FAT16 image -> work/turbodos86-demo.img

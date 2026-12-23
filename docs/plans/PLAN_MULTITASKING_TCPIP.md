@@ -39,7 +39,7 @@ privileged session, including the tdfsd drives.
 | 2 | IP frames through the network drivers and `MON32` | **Landed for virtio-net** (`CKTANY`, `0x140000` 128-slot RX ring, `INT 0x30` `242..244`, PR `#20`/`#22`); UNDI/`CKTUND` still open |
 | 3 | `TCPIP.386` with a fixed address answers a ping | **Landed** (`tools/tcpip386`, lwIP 2.2.1, PR `#21`) |
 | 4 | Telnet: menu, sessions, detach and reconnect | **Landed** (`INT 0x30` `245..247`, `0xFE40`/`0xFE50`, `TELNET <aps>` in `TCPIP.CFG`, PR `#24`/`#25`); AP-initiated reset & idle timeout still open |
-| 5 | Login for Telnet: **landed** (PR `#40`); FTP server for the files of all drives: **built** (branch `ftp-server`, section 6b); then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools; then perhaps SSH | PRs to `main` |
+| 5 | Login for Telnet: **landed** (PR `#40`); FTP server for the files of all drives: **landed** (PR `#41`, section 6b); SSH and SFTP in `TCPIPS.386`: part 1 of 3 **built** (branch `ssh-random`, section 6c); then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools | PRs to `main` |
 | 6a | Virtual interrupt flag for 8086 code in `MON32` (`IOPL=0`), see section 7 | Open, own PR to `main`, before 6 |
 | 6 | Several slaves sharing one CPU (`vslave`) | long-term branch proposed |
 
@@ -316,7 +316,7 @@ line. Not built yet: the session timeout, and resetting the AP when a session en
 
 ## 6b. Step 5: FTP
 
-**Built** (branch `ftp-server`). Off unless `TCPIP.CFG` has an `FTP` line, and
+**Landed** (PR `#41`). Off unless `TCPIP.CFG` has an `FTP` line, and
 for the users of Telnet. `tools/tcpip386/README.md` says how it behaves.
 
 - `ftp.c` has the commands and connections, `files.c` the files. `files.c` knows
@@ -327,6 +327,51 @@ for the users of Telnet. `tools/tcpip386/README.md` says how it behaves.
   its work and puts it back. An open file does not depend on it.
 - The speed is that of `INT 0x30`: one call for each 128 bytes. A call for
   several records would help all `.386` programs. Not needed for this step.
+
+## 6c. Step 5: SSH and SFTP, `TCPIPS.386`
+
+John, 2026-12-23: a second program from the same source, for a Pentium or
+later. The GPL (wolfSSL, wolfSSH) is fine there. Three PRs:
+
+1. CPU check, random numbers, host key. **Built** (branch `ssh-random`).
+2. SSH to the menu of Telnet.
+3. SFTP, with `files.c`.
+
+### Part 1
+
+`tools/tcpip386/README.md` ("TCPIPS.386") says how it behaves, what was measured
+and what is assumed. `TCPIP.386` does not change by a byte.
+
+Read for it: 8086 Programmer's Guide, chapter 2 ("Buffer Management" and
+T-function 26, when a write is on the disk) and the User's Guide (`LOGON`). No
+system file changes. What decided the design:
+
+- **Where a write is on the disk when the call returns.** `FATMGR` does it
+  (`UNLKF` calls `CFLUSH` at the end of each operation). `BUFMGR`, for CP/M
+  drives, writes seconds later, and T-function 26 cannot be reached through
+  `INT 0x30`. So the seed and the key may only be on FAT drives. `FATMGR` ignores
+  an error of that write, so the program reads back what it wrote, after a
+  directory search has taken the driver's only sector buffer.
+- **`FATDIR` says "not found" for a directory that it cannot read.** So "there is
+  no key" can be wrong on a failing disk. The program looks again before it writes
+  and never replaces a file. A better answer needs a change in `FATMGR`.
+- **`MON32` allows `RDTSC`** in ring 3 (`CR4.TSD` is clear). It does not set
+  `CR4.OSFXSR`, so there is no SSE and no AES instructions.
+- **A disk that forgets** cannot be recognised. So no source is enough alone, and
+  64 bits must always be from events of this run.
+
+### For part 2
+
+- `wolfSSH_Init()` sets the seed callback of wolfSSL again. Set ours after it, or
+  wolfSSH has no random numbers.
+- Ask `random_rng()` for each connection and refuse SSH while it is `NULL`. After a
+  VM snapshot with memory two copies have the same generator: mix in the last
+  events before each key exchange.
+- The private key must stay in memory then. Part 1 keeps only the fingerprint.
+- One call of wolfSSH took up to 6 to 15 million instructions in a test (60 to 150
+  ms on a 100 MHz Pentium), a whole login 7 to 16 million. ChaCha20 or AES in
+  plain C: there is no SSE.
+- Until there is a System Manager every user can read the key.
 
 ## 7. Step 6: several slaves on one CPU
 
