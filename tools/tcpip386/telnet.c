@@ -338,7 +338,9 @@ bool telnet_start(uint32_t aps)
 
     server.aps = aps;
     if (pcb == NULL || tcp_bind(pcb, IP_ADDR_ANY, PORT) != ERR_OK) return false;
-    listener = tcp_listen_with_backlog(pcb, 4);
+    /* lwIP drops a request for a connection when so many others are not complete yet, and
+     * the client comes back only after seconds */
+    listener = tcp_listen_with_backlog(pcb, SESSIONS);
     if (listener == NULL) return false;
     tcp_accept(listener, on_accept);
     return true;
