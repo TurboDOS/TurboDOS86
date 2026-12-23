@@ -26,7 +26,7 @@ Outputs:
 - `work/pcsmpbuild/OSSLAVEC.SYS`, `OSSLAVFC.SYS`, `bootsmc.0` — the same boot images and PXE NBP with serial consoles
 - `images/bootsmp.0` — PXE NBP (`tdfsd/boot/bootser.asm -DUNDI -DSUFX="'P'"`)
 - `work/OSSLAVEF.SYS` & `work/TDOSBOOT.BIN` — standalone FAT16 SMP image (`OSMASTFT.SYS` + `SMPMAIN.SYS`) and SYSLINUX real-mode bzImage loader
-- `drives/A/PCSLIST.CMD`, `PCSRESET.CMD`, `TDFDISK.CMD`, `CD.CMD`, `DATE.CMD`, `TPC3.CMD`
+- `drives/A/PCSLIST.CMD`, `PCSRESET.CMD`, `TDFDISK.CMD`, `CD.CMD`, `DATE.CMD`, `DIR.CMD`, `TPC3.CMD`
 
 On a real PC (needs ≥ 16 MB RAM for 11 APs), press **F8** at `pxe01`'s PXE prompt and choose **"TurboDOS 86 SMP: master + one slave per CPU (Alt-F1..F11, Alt-F12)"**.
 
@@ -201,6 +201,11 @@ Patch points in the master's `.PAR` file: `LODMAX` (2) APs load at the same time
   - Directly manages CP/M partitions (`0x2E` RomWBW hd1k, `0xD8` CP/M-86, `0x52` CP/M-80, `0xDB` CP/M / CCP/M-86) in 2048-sector-aligned whole 8 MB slices (up to 16 slices per partition).
   - Also allows creating (`5) Hex`), retyping (`T`), and deleting (`D`) non-CP/M partitions with explicit warnings; `C)lear` (directory wipe with `0xE5`) is restricted to CP/M partitions. Refuses GPT (`0xEE`) disks.
 - **`DATE.CMD`** replaces the one of TurboDOS 1.43, which shows 2026 as `<6` and stores a typed `26` as 1926. A two-digit year is 1978-1999 for `78`-`99` and 2000-2077 for `00`-`77`; four digits work too. Wrong input is asked for again.
+- **`DIR.CMD`** replaces the one of TurboDOS 1.43. The listing is the same, with these changes:
+  - The year in the heading is right (1.43 shows 2026 as `<6`).
+  - On FAT and `tdfsd` drives, in user area 0, directories are listed first, as `<DIR>`, and a line under the heading names the directory, with the number of its subdirectories. This line is left out in a root without directories.
+  - `DIR SUB`, `DIR SUB/*.TXT`, `DIR E:/JRL/SUB` and `DIR ..` list another directory. The current directory stays as it is. Use `/`: TurboDOS takes `\` as the end of the command here.
+  - `;D` shows the date and time of the last change after each size. Files on CP/M drives and in the user areas above 0 of `tdfsd` have no dates, so nothing is shown for them. `;L` prints, as before.
 - **`CD.CMD`, `MKDIR.CMD`, `RMDIR.CMD`** (run on BSP or any AP): change/display, create, or remove subdirectories on local FAT12/FAT16 drives (`A:`–`D:` / `O:`–`P:`) and `tdfsd` drives (`E:`–`J:` / `A:`–`J:`).
   - Uses TurboDOS T-function 41 module `"FATDIR  "` so each AP console and the BSP have independent current directories per drive.
   - Programs (`.CMD`, `.386`, `.EXE`) in the root of `A:` are found from any directory of `A:`, on FAT and `tdfsd` drives alike. Other files are not.
@@ -285,9 +290,9 @@ pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 - `--secure` runs `ping`, `telnet` and `ftp` with `TCPIPS.386` instead of `TCPIP.386`.
 - `pctest.py` checks the same change of hands on the PC screen (`CONVC`) through QEMU's monitor. It needs an image made without `CONSOLE=serial`: `pcsmp/mkfatimg.sh work/pcsmp-pc.img`.
 - `clocktest.py IMAGE` checks the date and time after a cold start, `DATE` and the dates of files on FAT, on the master and on AP 1, with the battery clock at four dates (2026, 29 February 2000, and just before midnight at the end of 1999 and 2028). Then it creates, copies, overwrites, renames and reads files and makes directories on a copy of the disk, and compares the dates in the FAT directory: only what was created or written to may have a new one. It also reads them with C-function 102. It needs `tests/build.sh` first, takes the same image as `pctest.py` and does not change it.
-- `prompttest.py IMAGE TDFSD` checks the prompt, `CD` and the user areas on a FAT, a CP/M and a `tdfsd` drive, on the master and on AP 1. It takes the same image as `pctest.py`.
+- `prompttest.py IMAGE TDFSD` checks the prompt, `CD`, `DIR` and the user areas on a FAT, a CP/M and a `tdfsd` drive, on the master and on AP 1. It takes the same image as `pctest.py`.
 - `--base` and `--ether` pick the ports, so that several runs can go on at once. A port in use is an error.
-- It needs `mcopy` (mtools), `gcc` with 32-bit support for `STRES386`, and the TurboDOS `COPY`, `DIR`, `DELETE` and `TYPE` commands (`--dist86` or `DIST86`).
+- It needs `mcopy` (mtools), `gcc` with 32-bit support for `STRES386`, and the TurboDOS `COPY`, `DELETE` and `TYPE` commands (`--dist86` or `DIST86`).
 
 ## FAT12/FAT16 Filesystem Support (`FATMGR.A` + `TPCSUP.A`)
 

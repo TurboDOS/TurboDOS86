@@ -1,0 +1,1188 @@
+;==============================================================================
+;  DIR.A - Display or print an alphabetized disk directory.
+;
+;  Usage:
+;    DIR filename {;options}     as in the User's Guide: DIR *.TXT, DIR B:,
+;    DIR prefix: {;options}      DIR 5B:*.DAT, DIR
+;    DIR {;options}
+;    DIR path {;options}         FAT and tdfsd drives: DIR SUB, DIR SUB/*.TXT,
+;                                DIR E:/SUB/DEEP, DIR ..
+;  Options:
+;    ;L   print the directory
+;    ;D   show the date and time of the last change of each file
+;
+;  Replaces the 1.43 DIR.CMD, for which there is no source, and shows the same
+;  listing, with these differences: years after 1999 are right (1.43 shows
+;  2026 as "<6"), and on FAT and tdfsd drives directories are listed, first,
+;  as <DIR>, with a line that names the directory shown if it is not the root.
+;  TurboDOS takes "\" as the separator of commands, so paths have "/".
+;
+;  On drives with directories (user 0) the files come from the "FATDIR  "
+;  module of T-function 41: function 5 (find) gives sizes and dates, and it
+;  takes the number of a directory, so the current directory is changed only
+;  for a moment, to find that number. On all other drives, and in the other
+;  user areas, the files come from C-functions 17 and 18, without dates.
+;
+;  Patch points, as in 1.43: CS+4 left margin for ;L, CS+5 clear-screen
+;  character.
+;  Assembles with TASM.CMD. Link with TLINK option -D: the files are sorted in
+;  memory, so the data group has to get what there is, up to 64K.
+;==============================================================================
+	MODULE	"DIR"
+
+BASEPG	==	0			; base page: +6 length of the data group
+FCB	==	0x5C			; +13 user, valid if +15 is not 0
+TAIL	==	0x80			; command tail, then the DMA record
+ROWS	==	19			; lines of files on a screen
+
+; What is kept of a file. The first 12 bytes are the sort key.
+KEY	==	0			; 0 = directory, 1 = file, then the name
+RO	==	12			; 1 = read-only
+SIZE	==	14			; in K, 32 bits
+TIME	==	18			; DOS format, both 0 = none
+DATE	==	20
+RECLEN	==	22
+
+	LOC	Data#
+
+LSTFLG:	BYTE	0			; ;L
+DATFLG:	BYTE	0			; ;D
+OLDUSR:	BYTE	0			; user number at the start
+USER:	BYTE	0			; user number to list
+DRIVE:	BYTE	0			; 0 = A
+FATBAS:	BYTE	0			; first function of FATDIR, 0 = none
+FATCH:	BYTE	0			; its CH: 0x10 + drive
+HOST:	BYTE	0			; 0xFA = FATMGR, else tdfsd
+DIRID:	WORD	0xFFFF			; directory to list, 0xFFFF = current
+INDEX:	WORD	0			; next entry for find
+KSHIFT:	BYTE	0			; block size = 1K << KSHIFT
+WORDAL:	BYTE	0			; 1: allocation map has words
+RDONLY:	BYTE	0			; 1: disk read only
+FREE:	WORD	0,0			; K
+TOTAL:	WORD	0,0			; K
+NFILES:	WORD	0
+NDIRS:	WORD	0
+NREC:	WORD	0			; files and directories
+MAXREC:	WORD	0
+PTRS:	WORD	0			; table of pointers to records, sorted
+RECS:	WORD	0
+BIG:	BYTE	0			; a size needs more than three digits
+COLS:	WORD	0
+LINES:	WORD	0			; lines on a screen, or all of them
+LINE:	WORD	0
+BASE:	WORD	0			; first file on this screen
+COL:	WORD	0
+JDAY:	WORD	0
+HOUR:	BYTE	0
+MINUTE:	BYTE	0
+SECOND:	BYTE	0
+YEAR:	WORD	0
+MONTH:	BYTE	0
+DAY:	BYTE	0
+ARG:	RES	80			; argument without its prefix
+ARGP:	WORD	0
+SLASH:	WORD	0			; its last "/", or 0
+WILD:	BYTE	0
+SAVCWD:	RES	64
+PATH:	RES	64			; directory that is listed
+PARSE:	WORD	0,FCB2			; packet of C-function 152
+FCB2:	RES	36
+PATTRN:	RES	11
+NEW:	RES	RECLEN
+LABEL:	RES	16			; directory label entry
+LABFCB:	BYTE	"????????????\0\0\0\0"
+	RES	20
+DIGBUF:	RES	12
+DIGEND:	BYTE	0
+FATNAM:	BYTE	"FATDIR  "
+MNAMES:	BYTE	"JanFebMarAprMayJunJulAugSepOctNovDec"
+MONLEN:	BYTE	31,28,31,30,31,30,31,31,30,31,30,31
+HASHED:	BYTE	"    (H)    \0"
+REMAIN:	BYTE	"K REMAINING\0"
+DSKRO:	BYTE	"    DISK READ ONLY\0"
+FILTXT:	BYTE	" FILE\0"
+DISPLD:	BYTE	"K DISPLAYED\0"
+DIRTXT:	BYTE	"    Directory \0"
+SUBTXT:	BYTE	" SUBDIRECTOR\0"
+YTXT:	BYTE	"Y\0"
+IESTXT:	BYTE	"IES\0"
+DIRSIZ:	BYTE	"<DIR>\0"
+MORE:	BYTE	13,10,"<CR> to Continue \0"
+CRLF:	BYTE	13,10,"\0"
+ENOMEM:	BYTE	13,10,"Insufficient memory",7,13,10,"\0"
+ENET:	BYTE	13,10,"Network error",7,13,10,"\0"
+EPRIV:	BYTE	13,10,"Non-privileged user",7,13,10,"\0"
+ENODIR:	BYTE	13,10,"Directory not found",7,13,10,"\0"
+ENOSUP:	BYTE	13,10,"No directories on this drive",7,13,10,"\0"
+	RES	256
+STACK:	WORD	0
+
+	LOC	Code#
+
+DIR::	JMP	START
+	NOP
+MARGIN:	BYTE	3
+CLRSCN:	BYTE	0x0C
+
+START:	MOV	AX,DS
+	MOV	SS,AX
+	MOV	SP,&STACK
+	CLD
+	MOV	CL,=32
+	MOV	DL,=0xFF
+	INT	0xE0
+	MOV	OLDUSR,AL
+	MOV	USER,AL
+	CMP	BYTE FCB+15,=0
+	JZ	__1
+	MOV	AL,FCB+13
+	MOV	USER,AL
+__1:	MOV	AL,FCB
+	DEC	AL
+	JNS	__2
+	MOV	CL,=25
+	INT	0xE0
+__2:	MOV	DRIVE,AL
+	CALL	GETARG
+	CALL	DISK
+	CALL	ROOM
+	MOV	AL,USER
+	CALL	SETUSR
+	CALL	FINDFD
+	CMP	FATBAS,=0
+	JZ	__CPM
+	CALL	CHOOSE			; which directory and names
+	CALL	LSTFAT
+	JMPS	__SHOW
+__CPM:	MOV	SI,&ENOSUP
+	CMP	SLASH,=0
+	JNZ	FAIL
+	CALL	LSTCPM
+__SHOW:	MOV	AL,OLDUSR
+	CALL	SETUSR
+	CALL	SHOW
+EXIT:	MOV	CL,=0
+	MOV	DL,=0
+	INT	0xE0
+
+FAIL:	MOV	LSTFLG,=0		; message SI, then the end
+	CALL	PUTS
+	MOV	DL,OLDUSR
+	MOV	CL,=32
+	INT	0xE0
+	JMPS	EXIT
+
+;------------------------------------------------------------------------------
+;  SETUSR - set user number AL.
+;------------------------------------------------------------------------------
+SETUSR:	MOV	DL,AL
+	PUSH	DX
+	MOV	CL,=32
+	INT	0xE0
+	MOV	CL,=32
+	MOV	DL,=0xFF
+	INT	0xE0
+	POP	DX
+	CMP	AL,DL
+	MOV	SI,&EPRIV
+	JNZ	FAIL
+	RET
+
+;------------------------------------------------------------------------------
+;  GETARG - copy the argument from the command tail to ARG in capitals, without
+;  the user and drive prefix (that is in the FCB), and read the options.
+;------------------------------------------------------------------------------
+GETARG:	MOV	BL,TAIL
+	MOV	BH,=0
+	CMP	BL,=79
+	JC	__LEN
+	MOV	BL,=79
+__LEN:	MOV	BYTE TAIL+1[BX],=0
+	MOV	SI,&TAIL+1
+	MOV	DI,&ARG
+	MOV	ARGP,DI
+__SK:	MOV	AL,[SI]
+	CMP	AL,=' '
+	JZ	__SP
+	CMP	AL,=9
+	JNZ	__CH
+__SP:	INC	SI
+	JMPS	__SK
+__CH:	MOV	AL,[SI]
+	CMP	AL,=' '+1		; the end, or a blank
+	JC	__END
+	CMP	AL,=';'
+	JZ	__END
+	INC	SI
+	CALL	UPPER
+	MOV	[DI],AL
+	INC	DI
+	CMP	AL,=':'
+	JNZ	__NC
+	MOV	DI,&ARG			; that was the prefix
+	JMPS	__CH
+__NC:	CMP	AL,='\\'
+	JZ	__SL
+	CMP	AL,='/'
+	JNZ	__WI
+__SL:	LEA	AX,-1[DI]
+	MOV	SLASH,AX
+	JMPS	__CH
+__WI:	CMP	AL,='*'
+	JZ	__W1
+	CMP	AL,='?'
+	JNZ	__CH
+__W1:	MOV	WILD,=1
+	JMPS	__CH
+__END:	MOV	BYTE [DI],=0
+__OPT:	MOV	AL,[SI]			; options: letters after ";"
+	INC	SI
+	TEST	AL,AL
+	JZ	__X
+	CMP	AL,=';'
+	JNZ	__OPT
+__LET:	MOV	AL,[SI]
+	TEST	AL,AL
+	JZ	__X
+	INC	SI
+	CALL	UPPER
+	CMP	AL,='L'
+	JNZ	__D
+	MOV	LSTFLG,=1
+__D:	CMP	AL,='D'
+	JNZ	__LET
+	MOV	DATFLG,=1
+	JMPS	__LET
+__X:	RET
+
+UPPER:	CMP	AL,='a'
+	JC	__X
+	CMP	AL,='z'+1
+	JNC	__X
+	SUB	AL,=0x20
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  DISK - free space, block size, label, date and time.
+;------------------------------------------------------------------------------
+DISK:	MOV	DL,DRIVE
+	MOV	CL,=19			; return allocation information
+	INT	0xDF
+	CMP	AL,=0xFF
+	JNZ	__OK
+	MOV	SI,&ENET
+	JMP	FAIL
+__OK:	AND	AL,=7
+	SUB	AL,=3
+	MOV	KSHIFT,AL
+	DEC	BX			; 256 blocks or fewer: map of bytes
+	TEST	BH,BH
+	JZ	__BY
+	INC	WORDAL
+__BY:	CMP	DX,=0xFFFF
+	JNZ	__FR
+	INC	RDONLY
+__FR:	MOV	AX,DX
+	XOR	DX,DX
+	CALL	BLOCKS
+	MOV	FREE,AX
+	MOV	FREE+2,DX
+	MOV	DI,&LABEL		; a disk without a label
+	MOV	CX,=12
+	MOV	AL,=' '
+	PUSH	DS
+	POP	ES
+	REP	STOS	BYTE
+	MOV	DX,&TAIL
+	MOV	CL,=26			; DMA address
+	INT	0xE0
+	MOV	CL,=25			; the label is found on the current drive
+	INT	0xE0
+	PUSH	AX
+	MOV	DL,DRIVE
+	MOV	CL,=14
+	INT	0xE0
+	MOV	DX,&LABFCB
+	MOV	CL,=17
+	INT	0xE0
+	CMP	AL,=0xFF
+	JZ	__NL
+	CMP	BYTE TAIL,=0xE5
+	JNZ	__NL
+	CMP	BYTE TAIL+15,=0xFF
+	JNZ	__NL
+	MOV	SI,&TAIL
+	MOV	DI,&LABEL
+	MOV	CX,=8
+	PUSH	DS
+	POP	ES
+	REP	MOVS	WORD
+__NL:	POP	DX
+	MOV	CL,=14
+	INT	0xE0
+	MOV	CL,=10			; return date and time
+	INT	0xDF
+	TEST	AL,AL
+	JZ	__TIM
+	MOV	SI,&ENET
+	JMP	FAIL
+__TIM:	MOV	JDAY,BX
+	MOV	HOUR,DH
+	MOV	MINUTE,DL
+	MOV	SECOND,CH
+	RET
+
+BLOCKS:	MOV	CL,KSHIFT		; DX:AX blocks to K
+	MOV	CH,=0
+	JCXZ	__X
+__L:	SHL	AX,=1
+	RCL	DX,=1
+	LOOP	__L
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  ROOM - divide the free memory: pointers (2 bytes a file), then records.
+;------------------------------------------------------------------------------
+ROOM:	MOV	AX,BASEPG+6
+	CMP	BYTE BASEPG+8,=0
+	JZ	__1
+	MOV	AX,=0xFFF0
+__1:	SUB	AX,&EndData#
+	JC	__NO
+	XOR	DX,DX
+	MOV	CX,=RECLEN+2
+	DIV	CX
+	MOV	MAXREC,AX
+	SHL	AX,=1
+	MOV	BX,&EndData#
+	MOV	PTRS,BX
+	ADD	BX,AX
+	MOV	RECS,BX
+	RET
+__NO:	MOV	SI,&ENOMEM
+	JMP	FAIL
+
+;------------------------------------------------------------------------------
+;  FINDFD - look for the FATDIR module of the drive; FATBAS stays 0 if there is
+;  none, or if this user area or drive has no directories.
+;------------------------------------------------------------------------------
+FINDFD:	CMP	USER,=0
+	JNZ	__X
+	MOV	AL,DRIVE
+	OR	AL,=0x10
+	MOV	FATCH,AL
+	MOV	SI,&FATNAM
+	CALL	PUTREC
+	MOV	BL,=0
+	CALL	USRFN
+	TEST	AL,AL
+	JZ	__X
+	MOV	FATBAS,AL
+	MOV	AL,=1			; get current directory
+	CALL	FATFN
+	MOV	HOST,DH
+	TEST	AL,AL
+	JZ	__CWD
+	MOV	FATBAS,=0		; a CP/M drive
+	RET
+__CWD:	MOV	DI,&SAVCWD
+	CALL	GETREC
+	MOV	DI,&PATH
+	CALL	GETREC
+__X:	RET
+
+PUTREC:	MOV	DI,&TAIL		; string or name at SI to the record
+	MOV	CX,=80
+	JMPS	COPY
+GETREC:	MOV	SI,&TAIL		; path in the record to DI
+	MOV	CX,=64
+COPY:	PUSH	DS
+	POP	ES
+	REP	MOVS	BYTE
+	RET
+
+FATFN:	MOV	BL,FATBAS		; function AL of FATDIR
+	ADD	BL,AL
+USRFN:	MOV	CL,=41
+	MOV	CH,FATCH
+	MOV	DL,DRIVE
+	MOV	DH,=0
+	INT	0xDF
+	RET
+
+;------------------------------------------------------------------------------
+;  CHOOSE - from the argument: the directory (DIRID, PATH) and the names
+;  (PATTRN) to list. A name without wild cards can be a directory.
+;------------------------------------------------------------------------------
+CHOOSE:	MOV	SI,&FCB+1		; names as the system has parsed them
+	CMP	BYTE ARG,=0
+	JNZ	__ARG
+	CALL	ALLNAM
+	JMP	ALLFCB
+__ARG:	CMP	WILD,=0
+	JNZ	__PAT
+	MOV	SI,&ARG
+	CALL	CHDIR
+	JNZ	__PAT
+	CALL	ENTER			; all of it is a directory
+	CALL	ALLNAM
+	JMP	ALLFCB
+__PAT:	MOV	SI,&FCB+1
+	MOV	DI,SLASH
+	TEST	DI,DI
+	JZ	__NAM			; names in the current directory
+	INC	DI			; path/names
+	MOV	PARSE,DI
+	MOV	AL,[DI]
+	PUSH	AX
+	MOV	BYTE [DI],=0		; the path, with its last "/" ...
+	CMP	DI,&ARG+1
+	JZ	__CD
+	MOV	BYTE -1[DI],=0		; ... only if that is the root
+__CD:	PUSH	DI
+	MOV	SI,&ARG
+	CALL	CHDIR
+	POP	DI
+	POP	AX
+	MOV	[DI],AL
+	JNZ	__NOD
+	CALL	ENTER
+	MOV	DX,&PARSE		; parse the names
+	MOV	CL,=152
+	INT	0xE0
+	MOV	SI,&FCB2+1
+	CMP	BYTE [SI],=' '
+	JNZ	__NAM
+	CALL	ALLNAM
+	JMPS	__FCB
+__NAM:	MOV	DI,&PATTRN
+	MOV	CX,=11
+	CALL	COPY
+__FCB:	MOV	SI,&PATTRN		; shown in the heading
+	MOV	DI,&FCB+1
+	MOV	CX,=11
+	JMP	COPY
+__NOD:	MOV	SI,&ENODIR
+	JMP	FAIL
+
+ALLNAM:	MOV	DI,&PATTRN
+	JMPS	FILLQ
+ALLFCB:	MOV	DI,&FCB+1
+FILLQ:	PUSH	DS
+	POP	ES
+	MOV	CX,=11
+	MOV	AL,='?'
+	REP	STOS	BYTE
+	RET
+
+CHDIR:	CALL	PUTREC			; change to path SI, Z set if done
+	MOV	AL,=0
+	CALL	FATFN
+	TEST	AL,AL
+	RET
+
+ENTER:	MOV	AL,=1			; now in the directory: get its path
+	CALL	FATFN
+	MOV	DI,&PATH
+	CALL	GETREC
+	CALL	ALLNAM
+	CALL	FIND			; and its number (the root is 0)
+	MOV	AX,=0
+	JNZ	__1
+	MOV	AX,TAIL+22
+__1:	MOV	DIRID,AX
+	MOV	INDEX,=0
+	MOV	SI,&SAVCWD		; and go back
+	JMP	CHDIR
+
+;------------------------------------------------------------------------------
+;  FIND - next entry for PATTRN in DIRID to the record, Z set if there is one.
+;------------------------------------------------------------------------------
+FIND:	MOV	AX,INDEX
+	MOV	TAIL,AX
+	MOV	BYTE TAIL+2,=0x16	; with hidden, system, directories
+	MOV	SI,&PATTRN
+	MOV	DI,&TAIL+3
+	MOV	CX,=11
+	CALL	COPY
+	MOV	AX,DIRID
+	MOV	TAIL+22,AX
+	MOV	AL,=5
+	CALL	FATFN
+	MOV	DX,TAIL
+	MOV	INDEX,DX
+	TEST	AL,AL
+	RET
+
+;------------------------------------------------------------------------------
+;  LSTFAT - collect the entries of a directory.
+;------------------------------------------------------------------------------
+LSTFAT:	CALL	FIND
+	JZ	__1
+	RET
+__1:	CMP	BYTE TAIL+2,='.'	; "." and ".."
+	JZ	LSTFAT
+	MOV	SI,&TAIL+2
+	MOV	DI,&NEW+KEY+1
+	MOV	CX,=11
+	CALL	COPY
+	MOV	AL,TAIL+13
+	MOV	AH,AL
+	AND	AL,=1
+	MOV	NEW+RO,AL
+	MOV	CX,TAIL+14
+	MOV	NEW+TIME,CX
+	MOV	CX,TAIL+16
+	MOV	NEW+DATE,CX
+	TEST	AH,=0x10
+	JNZ	__DIR
+	MOV	BYTE NEW+KEY,=1
+	MOV	AX,TAIL+18		; size in whole blocks
+	MOV	DX,TAIL+20
+	ADD	AX,=1023
+	ADC	DX,=0
+	MOV	CX,=10
+__K:	SHR	DX,=1
+	RCR	AX,=1
+	LOOP	__K
+	MOV	CL,KSHIFT
+	MOV	BX,=1
+	SHL	BX,CL
+	DEC	BX
+	ADD	AX,BX
+	ADC	DX,=0
+	NOT	BX
+	AND	AX,BX
+	CALL	ADDK
+	JMPS	__ADD
+__DIR:	CALL	ISAREA
+	JZ	LSTFAT
+	XOR	AX,AX
+	MOV	NEW+KEY,AL
+	MOV	NEW+SIZE,AX
+	MOV	NEW+SIZE+2,AX
+__ADD:	CALL	INSERT
+	JMP	LSTFAT
+
+ADDK:	MOV	NEW+SIZE,AX		; size of this file, and the sum
+	MOV	NEW+SIZE+2,DX
+	ADD	TOTAL,AX
+	ADC	TOTAL+2,DX
+	RET
+
+;  ISAREA - Z set if the entry is a user area of tdfsd: a directory 1 to 31 in
+;  the root. It cannot be entered.
+ISAREA:	CMP	HOST,=0xFA
+	JZ	__NO
+	CMP	BYTE PATH+1,=0
+	JNZ	__X			; not the root
+	CMP	WORD TAIL+4,=0x2020	; one or two characters
+	JNZ	__X
+	MOV	AL,TAIL+2
+	SUB	AL,='0'
+	CMP	AL,=10
+	JNC	__NO
+	MOV	AH,TAIL+3
+	CMP	AH,=' '
+	JZ	__1
+	SUB	AH,='0'
+	CMP	AH,=10
+	JNC	__NO
+	MOV	BL,AH
+	MOV	BH,=10
+	MUL	BH
+	ADD	AL,BL
+__1:	DEC	AL
+	CMP	AL,=31
+	JNC	__NO
+	XOR	AL,AL
+__X:	RET
+__NO:	OR	AL,=1
+	RET
+
+;------------------------------------------------------------------------------
+;  LSTCPM - collect files with C-functions 17 and 18, extent by extent.
+;------------------------------------------------------------------------------
+LSTCPM:	MOV	BYTE FCB+12,='?'	; all extents
+	MOV	SI,&FCB+1
+	CMP	BYTE ARG,=0
+	JNZ	__1
+	CALL	ALLFCB
+__1:	MOV	CL,=17
+__NX:	MOV	DX,&FCB
+	INT	0xE0
+	CMP	AL,=0xFF
+	JNZ	__GOT
+	RET
+__GOT:	MOV	CL,=5
+	MOV	AH,=0
+	SHL	AX,CL
+	ADD	AX,&TAIL
+	MOV	SI,AX
+	CMP	BYTE [SI],=0xE5
+	JZ	__SK
+	MOV	BYTE NEW+KEY,=1
+	MOV	DI,&NEW+KEY+1
+	MOV	AL,9[SI]		; read-only bit
+	ROL	AL,=1
+	AND	AL,=1
+	MOV	NEW+RO,AL
+	XOR	AX,AX
+	MOV	NEW+TIME,AX
+	MOV	NEW+DATE,AX
+	INC	SI
+	MOV	CX,=11
+__N:	MOV	AL,[SI]
+	AND	AL,=0x7F
+	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__N
+	ADD	SI,=4			; allocation map: count the blocks
+	XOR	AX,AX
+	MOV	CX,=16
+__B:	MOV	DL,[SI]
+	INC	SI
+	CMP	WORDAL,=0
+	JZ	__B1
+	OR	DL,[SI]
+	INC	SI
+	DEC	CX
+__B1:	TEST	DL,DL
+	JZ	__B2
+	INC	AX
+__B2:	LOOP	__B
+	XOR	DX,DX
+	CALL	BLOCKS
+	CALL	ADDK
+	CALL	INSERT
+__SK:	MOV	CL,=18
+	JMPS	__NX
+
+;------------------------------------------------------------------------------
+;  INSERT - put NEW in its place in the sorted table. If the name is there
+;  already (another extent), only its size is added.
+;------------------------------------------------------------------------------
+INSERT:	XOR	BX,BX			; place is between BX and DX
+	MOV	DX,NREC
+__BIN:	CMP	BX,DX
+	JNC	__HERE
+	MOV	BP,BX
+	ADD	BP,DX
+	SHR	BP,=1			; middle
+	MOV	DI,BP
+	SHL	DI,=1
+	ADD	DI,PTRS
+	MOV	DI,[DI]
+	PUSH	DI
+	MOV	SI,&NEW+KEY
+	PUSH	DS
+	POP	ES
+	MOV	CX,=12
+	REPE	CMPS	BYTE		; NEW - middle
+	POP	DI
+	JZ	__SAME
+	JC	__LOW
+	LEA	BX,1[BP]
+	JMPS	__BIN
+__LOW:	MOV	DX,BP
+	JMPS	__BIN
+__SAME:	MOV	AX,NEW+SIZE
+	MOV	DX,NEW+SIZE+2
+	ADD	SIZE[DI],AX
+	ADC	SIZE+2[DI],DX
+	JMPS	__WID
+__HERE:	MOV	AX,NREC
+	CMP	AX,MAXREC
+	JC	__FIT
+	MOV	SI,&ENOMEM
+	JMP	FAIL
+__FIT:	MOV	CX,AX
+	SUB	CX,BX			; pointers to move up
+	MOV	DI,AX
+	SHL	DI,=1
+	ADD	DI,PTRS
+	LEA	SI,-2[DI]
+	STD
+	REP	MOVS	WORD
+	CLD
+	MOV	CX,=RECLEN		; DI = place of the pointer
+	MUL	CX
+	ADD	AX,RECS
+	MOV	[DI],AX
+	MOV	DI,AX
+	PUSH	DI
+	MOV	SI,&NEW
+	CALL	COPY
+	POP	DI
+	INC	NREC
+	CMP	BYTE NEW+KEY,=0
+	JZ	__DIR
+	INC	NFILES
+__WID:	CMP	WORD SIZE+2[DI],=0
+	JNZ	__BIG
+	CMP	WORD SIZE[DI],=1000
+	JC	__X
+__BIG:	MOV	BIG,=1
+__X:	RET
+__DIR:	INC	NDIRS
+	RET
+
+;------------------------------------------------------------------------------
+;  SHOW - display or print the listing.
+;------------------------------------------------------------------------------
+SHOW:	MOV	AL,=4			; columns
+	SUB	AL,BIG
+	CMP	DATFLG,=0
+	JZ	__1
+	MOV	AL,=2
+__1:	MOV	AH,=0
+	MOV	COLS,AX
+	MOV	SI,&CRLF
+	CALL	PUTS
+__PAGE:	CALL	HEAD
+	MOV	AX,NREC
+	SUB	AX,BASE
+	JNZ	__2
+	RET				; no files
+__2:	ADD	AX,COLS			; lines for the files that are left
+	DEC	AX
+	XOR	DX,DX
+	DIV	COLS
+	CMP	LSTFLG,=0
+	JNZ	__3
+	MOV	BX,=ROWS
+	CMP	NDIRS,=0		; one line less with the directory line
+	JNZ	__D1
+	CMP	BYTE PATH+1,=0
+	JZ	__D2
+__D1:	DEC	BX
+__D2:	CMP	AX,BX
+	JC	__3
+	MOV	AX,BX
+__3:	MOV	LINES,AX
+	MOV	LINE,=0
+__LINE:	CALL	MARG
+	MOV	COL,=0
+	MOV	BX,LINE
+	ADD	BX,BASE
+__COL:	CMP	BX,NREC
+	JNC	__EOL
+	PUSH	BX
+	SHL	BX,=1
+	ADD	BX,PTRS
+	MOV	BX,[BX]
+	CALL	CELL
+	POP	BX
+	INC	COL
+	ADD	BX,LINES
+	MOV	AX,COL
+	CMP	AX,COLS
+	JC	__COL
+__EOL:	MOV	SI,&CRLF
+	CALL	PUTS
+	INC	LINE
+	MOV	AX,LINE
+	CMP	AX,LINES
+	JC	__LINE
+	MOV	AX,LINES		; next screen
+	MUL	COLS
+	ADD	BASE,AX
+	MOV	AX,BASE
+	CMP	AX,NREC
+	JC	__MORE
+	RET
+__MORE:	MOV	SI,&MORE
+	CALL	PUTS
+__KEY:	MOV	CL,=6
+	MOV	DL,=0xFF
+	INT	0xE0
+	CMP	AL,=3
+	JZ	__X
+	CMP	AL,=13
+	JZ	__NEXT
+	TEST	AL,AL
+	JZ	__WAIT
+	MOV	AL,=7			; another key
+	CALL	PUTC
+__WAIT:	MOV	CL,=2			; let others run
+	MOV	DX,=1
+	INT	0xDF
+	JMPS	__KEY
+__NEXT:	CS MOV	AL,CLRSCN
+	CALL	PUTC
+	JMP	__PAGE
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  CELL - one file, record BX. COL is its column: a separator comes first.
+;------------------------------------------------------------------------------
+CELL:	CMP	COL,=0
+	JZ	__NAM
+	MOV	CX,=4
+	CMP	DATFLG,=0
+	JNZ	__SEP
+	INC	CX
+	CMP	BIG,=0
+	JZ	__S1
+	MOV	CL,=9
+	JMPS	__SEP
+__S1:	SUB	CL,OVER			; after <DIR>, which is wider
+__SEP:	CALL	SPACES
+__NAM:	MOV	OVER,=0
+	LEA	SI,KEY+1[BX]
+	MOV	AL,RO[BX]
+	CALL	PUTNAM
+	CMP	BYTE KEY[BX],=0
+	JZ	__DIR
+	MOV	AX,SIZE[BX]
+	MOV	DX,SIZE+2[BX]
+	MOV	CX,=3
+	CMP	DATFLG,=0
+	JNZ	__WID
+	CMP	BIG,=0
+	JZ	__NUM
+__WID:	MOV	CL,=7
+__NUM:	CALL	PUTNUM
+	MOV	AL,='K'
+	CALL	PUTC
+	JMPS	__DAT
+__DIR:	MOV	CX,=3
+	CMP	DATFLG,=0
+	JNZ	__D1
+	CMP	BIG,=0
+	JNZ	__D1
+	INC	OVER
+	MOV	CL,=0
+__D1:	CALL	SPACES
+	MOV	SI,&DIRSIZ
+	CALL	PUTS
+__DAT:	CMP	DATFLG,=0
+	JNZ	__D2
+__X:	RET
+__D2:	MOV	AX,DATE[BX]
+	MOV	DX,AX
+	AND	AX,=0x001F
+	MOV	DAY,AL
+	MOV	AX,DX
+	MOV	CL,=5
+	SHR	AX,CL
+	AND	AX,=0x000F
+	MOV	MONTH,AL
+	JZ	__NODT			; no date
+	CMP	AL,=13
+	JNC	__NODT
+	MOV	AL,DH
+	SHR	AL,=1
+	ADD	AX,=1980		; (AH is 0)
+	MOV	YEAR,AX
+	MOV	CX,=2
+	CALL	SPACES
+	CALL	PUTDAT
+	MOV	AL,=' '
+	CALL	PUTC
+	MOV	AX,TIME[BX]
+	MOV	AL,AH
+	MOV	CL,=3
+	SHR	AL,CL
+	CALL	PUT2
+	MOV	AL,=':'
+	CALL	PUTC
+	MOV	AX,TIME[BX]
+	MOV	CL,=5
+	SHR	AX,CL
+	AND	AL,=0x3F
+	JMP	PUT2
+__NODT:	MOV	CX,=17
+	JMP	SPACES
+
+	LOC	Data#
+OVER:	BYTE	0			; the last cell was one wider
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  HEAD - the lines above the files.
+;------------------------------------------------------------------------------
+HEAD:	CALL	MARG
+	MOV	SI,&LABEL+1
+	MOV	AL,=0
+	CALL	PUTNAM
+	MOV	CX,=11
+	CALL	SPACES
+	CALL	FROMJD
+	CALL	PUTDAT
+	MOV	CX,=11
+	TEST	BYTE LABEL+12,=0x80
+	JZ	__NH
+	MOV	SI,&HASHED		; hashed directory
+	CALL	PUTS
+	MOV	CL,=0
+__NH:	CALL	SPACES
+	MOV	AL,HOUR
+	CALL	PUT2
+	MOV	AL,=':'
+	CALL	PUTC
+	MOV	AL,MINUTE
+	CALL	PUT2
+	MOV	AL,=':'
+	CALL	PUTC
+	MOV	AL,SECOND
+	CALL	PUT2
+	MOV	SI,&DSKRO
+	CMP	RDONLY,=0
+	JNZ	__FR
+	MOV	CX,=10
+	CALL	SPACES
+	MOV	AX,FREE
+	MOV	DX,FREE+2
+	MOV	CX,=7
+	CALL	PUTNUM
+	MOV	SI,&REMAIN
+__FR:	CALL	PUTS
+	MOV	SI,&CRLF
+	CALL	PUTS
+	CALL	MARG
+	MOV	AX,NFILES
+	XOR	DX,DX
+	MOV	CX,=13
+	CALL	PUTNUM
+	MOV	SI,&FILTXT
+	CALL	PUTS
+	MOV	AL,=' '
+	CMP	NFILES,=1
+	JZ	__ONE
+	MOV	AL,='S'
+__ONE:	CALL	PUTC
+	MOV	CX,=10
+	CALL	SPACES
+	MOV	AL,USER
+	XOR	DX,DX
+	MOV	AH,=0
+	MOV	CX,=2
+	CALL	PUTNUM
+	CALL	PUTDRV
+	MOV	SI,&FCB+1
+	MOV	AL,=0
+	CALL	PUTNAM
+	MOV	CX,=8
+	CALL	SPACES
+	MOV	AX,TOTAL
+	MOV	DX,TOTAL+2
+	MOV	CX,=7
+	CALL	PUTNUM
+	MOV	SI,&DISPLD
+	CALL	PUTS
+	MOV	SI,&CRLF
+	CALL	PUTS
+	CMP	NDIRS,=0		; directory line: if there is more than
+	JNZ	__DIR			; the files of the root
+	CMP	BYTE PATH+1,=0
+	JZ	__END
+__DIR:	CALL	MARG
+	MOV	SI,&DIRTXT
+	CALL	PUTS
+	CALL	PUTDRV
+	MOV	SI,&PATH
+	CALL	PUTS
+	CMP	NDIRS,=0
+	JZ	__DE
+	MOV	SI,&COMMA
+	CALL	PUTS
+	MOV	AX,NDIRS
+	XOR	DX,DX
+	MOV	CX,=0
+	CALL	PUTNUM
+	MOV	SI,&SUBTXT
+	CALL	PUTS
+	MOV	SI,&YTXT
+	CMP	NDIRS,=1
+	JZ	__DS
+	MOV	SI,&IESTXT
+__DS:	CALL	PUTS
+__DE:	MOV	SI,&CRLF
+	CALL	PUTS
+__END:	MOV	SI,&CRLF
+	JMP	PUTS
+
+	LOC	Data#
+COMMA:	BYTE	", \0"
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  Output. All of these preserve BX.
+;------------------------------------------------------------------------------
+MARG:	CMP	LSTFLG,=0		; left margin of a printed line
+	JZ	__X
+	CS MOV	CL,MARGIN
+	MOV	CH,=0
+	JMPS	SPACES
+__X:	RET
+
+SPACES:	JCXZ	__X			; CX blanks
+__L:	MOV	AL,=' '
+	CALL	PUTC
+	LOOP	__L
+__X:	RET
+
+PUTDRV:	MOV	AL,DRIVE
+	ADD	AL,='A'
+	CALL	PUTC
+	MOV	AL,=':'
+	JMP	PUTC
+
+PUTNAM:	PUSH	AX			; name at SI, ":" for "." if AL is 1
+	MOV	CX,=8
+	CALL	__N
+	POP	AX
+	TEST	AL,AL
+	MOV	AL,='.'
+	JZ	__1
+	MOV	AL,=':'
+__1:	CALL	PUTC
+	MOV	CX,=3
+__N:	MOV	AL,[SI]
+	INC	SI
+	AND	AL,=0x7F
+	CALL	PUTC
+	LOOP	__N
+	RET
+
+PUTDAT:	MOV	AL,DAY			; DAY, MONTH, YEAR; day 0 = not set
+	TEST	AL,AL
+	JZ	__NO
+	CALL	PUT2
+	MOV	AL,=' '
+	CALL	PUTC
+	MOV	AL,MONTH
+	DEC	AL
+	MOV	AH,=3
+	MUL	AH
+	ADD	AX,&MNAMES
+	MOV	SI,AX
+	MOV	CX,=3
+__M:	MOV	AL,[SI]
+	INC	SI
+	CALL	PUTC
+	LOOP	__M
+	MOV	AL,=' '
+	CALL	PUTC
+	MOV	AX,YEAR			; its last two digits
+	MOV	CL,=100
+	DIV	CL
+	MOV	AL,AH
+	JMPS	PUT2
+__NO:	MOV	CX,=9
+__S:	MOV	AL,='*'
+	CALL	PUTC
+	LOOP	__S
+	RET
+
+PUT2:	MOV	AH,=0			; AL as two digits
+	MOV	CL,=10
+	DIV	CL
+	ADD	AX,=0x3030
+	PUSH	AX
+	CALL	PUTC
+	POP	AX
+	MOV	AL,AH
+	JMPS	PUTC
+
+PUTNUM:	PUSH	BX			; DX:AX with commas, CX wide at least
+	MOV	DI,&DIGEND
+	PUSH	CX
+	MOV	BX,=10
+	MOV	CH,=3
+__D:	MOV	SI,AX			; 32 bits / 10
+	MOV	AX,DX
+	XOR	DX,DX
+	DIV	BX
+	XCHG	AX,SI
+	DIV	BX
+	ADD	DL,='0'
+	DEC	DI
+	MOV	[DI],DL
+	MOV	DX,SI
+	MOV	SI,AX
+	OR	SI,DX
+	JZ	__PAD
+	DEC	CH
+	JNZ	__D
+	DEC	DI
+	MOV	BYTE [DI],=','
+	MOV	CH,=3
+	JMPS	__D
+__PAD:	POP	CX
+	ADD	CX,DI
+	SUB	CX,&DIGEND
+	JBE	__OUT
+	CALL	SPACES
+__OUT:	MOV	SI,DI
+	POP	BX
+
+PUTS:	MOV	AL,[SI]			; text at SI, ended by 0
+	INC	SI
+	TEST	AL,AL
+	JZ	__X
+	CALL	PUTC
+	JMPS	PUTS
+__X:	RET
+
+PUTC:	PUSH	AX			; AL to the console or printer;
+	PUSH	BX			; preserves all registers but the flags
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DI
+	MOV	DL,AL
+	MOV	CL,=4
+	ADD	CL,LSTFLG		; 4 = console, 5 = list
+	INT	0xE0
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	RET
+
+;------------------------------------------------------------------------------
+;  FROMJD - day number JDAY (1 = 1 Jan 1948, 0x8001 = not set) to YEAR, MONTH
+;  and DAY; DAY = 0 if it is not set. As in DATE.A.
+;------------------------------------------------------------------------------
+FROMJD:	MOV	DAY,=0
+	MOV	AX,JDAY
+	CMP	AX,=0x8001
+	JZ	__X
+	DEC	AX
+	XOR	DX,DX
+	MOV	CX,=1461		; four years, a leap year first
+	DIV	CX
+	SHL	AX,=1
+	SHL	AX,=1
+	ADD	AX,=1948
+	MOV	YEAR,AX
+	MOV	BYTE MONLEN+1,=29
+	CMP	DX,=366
+	JC	__MON
+	MOV	BYTE MONLEN+1,=28
+	SUB	DX,=366
+	MOV	AX,DX
+	XOR	DX,DX
+	MOV	CX,=365
+	DIV	CX
+	INC	AX
+	ADD	YEAR,AX
+__MON:	MOV	BX,=0
+	MOV	AH,=0
+__M:	MOV	AL,MONLEN[BX]
+	INC	BX
+	CMP	DX,AX
+	JC	__D
+	SUB	DX,AX
+	JMPS	__M
+__D:	MOV	MONTH,BL
+	INC	DL
+	MOV	DAY,DL
+__X:	RET
+
+	END	DIR
