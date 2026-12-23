@@ -21,6 +21,9 @@ after a failure (or with --keep) the directory with all logs stays.
           file I/O or hang with a full receive ring, asked for on the master
           and on other APs in turn. After each one the files must be free and
           the AP must still be able to open them.
+  watch   the watchdog of CKTSMPM restarts a dead AP (DEADAP, four ways to hang
+          one), at most three times in a row, and leaves alone busy ones and
+          a machine that was paused
   frames  INT 0x30 functions 242-244 (FAT boot only): NETECHO on AP 1 returns
           Ethernet frames to a host in this script (netpeer.py), alone and
           while the other APs run STRES386 and copies over the same card. Then
@@ -72,8 +75,8 @@ ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
 NETTEST = bool({'frames', 'share', 'ping', 'telnet'} & set(TESTS))
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, frames, share, ping, telnet')
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'frames', 'share', 'ping', 'telnet'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, frames, share, ping, telnet')
 if NETTEST and A.boot != 'fat': ap.error('frames, share, ping and telnet need --boot fat (virtio-net)')
 if 'telnet' in TESTS and A.cpus < 4: ap.error('telnet needs at least 4 CPUs')
 APS = list(range(1, A.cpus))
@@ -109,7 +112,8 @@ class Hang(Exception): pass
 
 UNKNOWN = 'Command not found'
 
-PROMPT = re.compile(r'\n\d{1,2}[A-P]\}\s*\Z')
+# a line of CKTSMPM about a stopped AP may come right after the prompt
+PROMPT = re.compile(r'\n\d{1,2}[A-P]\}\s*(?:AP \d+ stopped: [^\n]*\s*)*\Z')
 
 class Console:
     """One telnet console; 0 is the master, k is AP k."""
@@ -220,10 +224,10 @@ def boot():
     drives = {d: f'{RUN}/drives/{d}' for d in 'ABCDEFGHIJ'}
     for d in list(drives.values()) + [f'{RUN}/drives/spool']: os.makedirs(d)
     for f in ('COPY', 'DIR', 'DELETE', 'TYPE') + ('AUTOLOAD', 'RENAME') * ('telnet' in TESTS): shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
-    for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
+    for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS', 'TPC3.CMD'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
     big = os.urandom(300 * 128)
     open(f'{RUN}/BIGFILE.DAT', 'wb').write(big)
-    progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD')] + [f'{RUN}/BIGFILE.DAT']
+    progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
     progs += [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
     if {'ping', 'telnet'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
     image = f'{RUN}/disk.img'
@@ -242,7 +246,8 @@ def boot():
     env = dict(os.environ, CPUS=str(A.cpus), BIND='127.0.0.1', BASE=str(A.base), TDFSD_ETHER=str(A.ether),
                NET_PORT=str(A.ether + 1), NBP=f'{A.build}/bootsmc.0', TFTP=f'{RUN}/tftp',
                MAC=f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:{0x5a if FAT else 0x5b:02x}')
-    if 'pause' in TESTS: env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
+    env['TMPDIR'] = RUN                         # QEMU keeps what the VM writes to its disk there, not in /var/tmp
+    if {'pause', 'watch'} & set(TESTS): env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
     if NETTEST:
         global peer
         peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
@@ -356,20 +361,20 @@ def reset(cons, k, by=0):
     con.until(PROMPT.search, 120, 'prompt after the reset')
     check(True, f'AP{k} is back at its prompt')
 
-def hung_lines(k):
-    return len(re.findall(rf'AP {k} stopped: it took no messages', open(f'{RUN}/console-00.log', errors='replace').read()))
+def hung_lines(k, why='it took no messages', then='Starting it again'):
+    return len(re.findall(rf'AP {k} stopped: {why}\. {then}', open(f'{RUN}/console-00.log', errors='replace').read()))
 
 def hung_checks(cons, k, watch, lines):
-    """CKTSMPM has stopped AP k, says so, and still serves the others."""
+    """CKTSMPM has stopped AP k, says so, starts it again, and serves the others."""
     for c in (cons[watch], cons[0]):
         for d in ('A', NET):
             t = time.time()
             try: o = c.cmd(f'{PROG if c.k else "A:"}DIR {d}:NOSUCH.FIL', 20)
             except Hang as e: check(False, f'{c.name} answers while AP{k} hangs', str(e)); return
         check(time.time() - t < 10, f'{c.name} answers while AP{k} hangs')
+    cons[k].until(PROMPT.search, 60, 'prompt after the automatic restart')
     o = cons[0].cmd('PCSLIST')
-    check(re.search(rf'\n\s*{k}\s+HUNG', o), f'PCSLIST shows AP{k} as HUNG', o)
-    con = cons[0]; con.cmd('PCSLIST')           # the console log is complete now
+    check(re.search(rf'\n\s*{k}\s+UP', o), f'AP{k} is back without PCSRESET', o)
     check(hung_lines(k) == lines, f'one line about AP{k} on the console of the master', f'{hung_lines(k)}, not {lines}')
 
 def reset_one(cons, k, watch):
@@ -403,7 +408,7 @@ def reset_one(cons, k, watch):
         say(f'--- reset AP{k} while it hangs with a full receive ring, file on {drive}:')
         con.cmd('A:')
         lines = hung_lines(k)
-        con.start(f'{PROG}RINGFUL {drive}', 'HUNG'); time.sleep(3)
+        con.start(f'{PROG}RINGFUL {drive}', 'HUNG')
         hung_checks(cons, k, watch, lines + 1)
         reset(cons, k)
         join(parallel([(other, lambda c: copies(c, 'RF', SIZES[:4])), (con, lambda c: copies(c, 'RF', SIZES[:4]))]))
@@ -499,7 +504,7 @@ def selfsum():
 
 def test_pause(cons):
     """An AP that gets no CPU time for longer than STLTIM while its receive
-    ring is full is stopped and shown as HUNG. Nothing shorter, and no pause of
+    ring is full is stopped and started again. Nothing shorter, and no pause of
     the master or of the whole machine, may stop one. Never may an AP go on
     with a message missing. (Pauses above some seconds are left out: tdfsd
     drops a message then, and the AP waits for it for ever.)
@@ -546,7 +551,7 @@ def test_pause(cons):
             check(up == APS and not bad, f'{name}, the others ran for {ran[0]:.1f} s only: all go on', info)
             return False
         if hung:
-            check(stopped == 1 and up == [k for k in APS if k != 2] and list(bad) == [2],
+            check(stopped == 1 and up == APS and list(bad) == [2],
                   f'{name}: only AP2 is stopped, with one line on the console of the master', info)
             old = session(2); reset(cons, 2)
             check(session(2) == old + 1, 'the reset AP has the next session number', f'{old} -> {session(2)}')
@@ -562,6 +567,53 @@ def test_pause(cons):
             tries += 1; say(f'--- {name}, {good + 1} of 2'); good += case(name, pause, hung)
         check(good == 2, f'{name}: 2 good rounds in {tries}')
     for k in (1, 3): cons[k].cmd(f'{PROG}DELETE {CPM}:P{k}.DAT ;N')
+
+# ---- watch -------------------------------------------------------------------
+def test_watch(cons):
+    """The watchdog of CKTSMPM: a dead AP is started again, three times. A busy
+    one, or one that has to wait, is left alone."""
+    qmp = Qmp(); cpu = {c['cpu-index']: c['thread-id'] for c in qmp('query-cpus-fast')}
+    ram = mmap.mmap(os.open(f'{RUN}/ram', os.O_RDONLY), 0, prot=mmap.PROT_READ)
+    ap2 = cpu[ram[0x70020 + 2 * 64]]
+    stops = lambda: len(re.findall(r'AP \d+ stopped: ', open(f'{RUN}/console-00.log', errors='replace').read()))
+    was = stops()
+    say('--- watchdog: programs that compute for 50 s without a system call')
+    def spin(con):
+        for prog in (f'{PROG}SPIN386', f'{PROG}SPIN86', f'{PROG}TPC3 {PROG}SPINDOS.COM')[con.k % 3:][:1 if con.k > 3 else 3]:
+            o = con.cmd(prog, 300); check('SPIN DONE' in o, f'{con.name} {prog} runs to its end', o[-200:])
+    join(parallel([(cons[k], spin) for k in APS]))
+    con, other = cons[2], cons[1]
+    def dead(mode, why, most, then='Starting it again'):
+        lines = hung_lines(2, why, then); con.cmd('A:'); t0 = time.time()
+        o = con.start(f'{PROG}DEADAP {mode}', 'HUNG')
+        while hung_lines(2, why, then) == lines and time.time() < t0 + 60:
+            t = time.time(); other.cmd(f'{PROG}DIR {NET}:NOSUCH.FIL', 20); slow.append(time.time() - t)
+            cons[0].cmd('PCSLIST')              # reads the console of the master, so that the log is complete
+        t = time.time() - t0; check(hung_lines(2, why, then) == lines + 1 and t < most, f'DEADAP {mode}: stopped after {t:.0f} s: {why}. {then}')
+        # after a fatal error the AP can be back before start() returns
+        if then == 'Starting it again' and not PROMPT.search(o): con.until(PROMPT.search, 60, 'prompt after the automatic restart')
+    slow = []
+    for mode, why, most in (('V', 'no sign of life', 25), ('H', 'no sign of life', 25), ('F', 'fatal error', 10)):
+        say(f'--- watchdog: DEADAP {mode} on AP2'); slow = []
+        dead(mode, why, most)
+        check(max(slow) < 5, f'AP1 gets answers all the time, the slowest after {max(slow):.1f} s')
+    say('--- watchdog: DEADAP C on AP2, the 4th time in a row')
+    dead('C', 'no sign of life', 25, 'PCSRESET 2 starts it again'); time.sleep(20)
+    o = cons[0].cmd('PCSLIST'); check(re.search(r'\n\s*2\s+HUNG', o), 'then AP2 stays stopped, and PCSLIST shows HUNG', o)
+    reset(cons, 2)
+    dead('C', 'no sign of life', 25)
+    check(True, 'after PCSRESET the watchdog starts it again'); reset(cons, 2)
+    o = cons[0].cmd('PCSLIST'); up = [k for k in APS if re.search(rf'\n\s*{k}\s+UP', o)]
+    check(up == APS and stops() == was + 5, 'all APs are up, and no other was stopped', o)
+    # Last, and without a command afterwards: after 8 s of silence tdfsd counts its
+    # messages from 0 again, and the next answer can get lost (README, known limit).
+    was = stops()
+    for name, pause in (('AP2 gets no CPU time for 5 s', lambda: hold_threads([ap2], 5)),
+                        ('the master gets no CPU time for 15 s', lambda: hold_threads([cpu[0]], 15)),
+                        ('the machine is paused for 30 s', lambda: (qmp('stop'), time.sleep(30), qmp('cont')))):
+        say(f'--- watchdog: {name}'); pause(); time.sleep(15); cons[0].flush()
+        state = [ram[0x70340 + (k - 1) * 16] for k in APS]              # 1 = up
+        check(state == [1] * len(APS) and stops() == was, f'no AP is stopped when {name}', f'{state} {stops() - was}')
 
 # ---- frames ------------------------------------------------------------------
 FSIZES = (60, 212, 213, 1000, 1514)
@@ -1139,7 +1191,7 @@ def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet'):
+        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'watch'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:

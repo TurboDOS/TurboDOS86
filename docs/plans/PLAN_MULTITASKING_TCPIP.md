@@ -34,7 +34,7 @@ reach port 23 gets a privileged session, including the tdfsd drives.
 | Step | What | Status / Where |
 |---|---|---|
 | 1a | Master AP reset cleanup in `CKTSMPM`; repeatable multi-AP test | Test harness **landed** (`smptest.py`, PR `#18`); reset cleanup **built** (PR `#34`) |
-| 1b | AP watchdog | Open, own PR after 1a |
+| 1b | AP watchdog | **Built** (branch `ap-watchdog`), own PR after 1a |
 | 1c | Slave OS download (`MCNCPS`/`DLC86`/`NETSVC:SVDNLD` model), without a copy in memory | Open, own PR after 1a |
 | 2 | IP frames through the network drivers and `MON32` | **Landed for virtio-net** (`CKTANY`, `0x140000` 128-slot RX ring, `INT 0x30` `242..244`, PR `#20`/`#22`); UNDI/`CKTUND` still open |
 | 3 | `TCPIP.386` with a fixed address answers a ping | **Landed** (`tools/tcpip386`, lwIP 2.2.1, PR `#21`) |
@@ -81,7 +81,7 @@ What the first plan did not have:
   (`STLTIM`) has lost a message, so it is stopped (steps 2 to 4) and stays stopped.
   The master's console says so, and `PCSLIST` shows `HUNG` until `PCSRESET`. The
   other APs keep working. An AP that hangs while nothing is sent to it is not
-  noticed: that is 1b.
+  noticed. 1b notices it, and starts such APs again on its own.
 - **`SEND` to a stopped AP** drops a reply without an error, and a request waits
   until the AP runs again. `NETMGR` makes a crash notice of each `AL=-1`, and a
   late one would close the files of the new session.
@@ -95,26 +95,47 @@ off, so a hung AP may never take a wake IPI.
 
 ### 1b. Watchdog
 
-`CKTSMP` writes a heartbeat on the AP, and `CKTSMPM` watches it and resets a dead
-or hung AP through the path of 1a. `MON32` only flags a fatal stop and a running
-`.386` program. The watchdog needs **two** signs of life, because each has a gap:
+**Built** (branch `ap-watchdog`). The header of `pcsmp/CKTSMPM.A` describes it.
 
-- **Heartbeat** (`CKTSMP`): stops when TurboDOS on the AP stops, but also while a
-  healthy `.386` program computes.
+`CKTSMP` counts a heartbeat on the AP. Once per second `CKTSMPM` looks at each AP
+and stops a dead one through the path of 1a: its files are closed, and it starts
+again. `MON32` only marks a fatal stop and a running `.386` program. The watchdog
+needs **two** signs of life, because each has a gap:
+
+- **Heartbeat** (`CKTSMP`, slot `+0x30`): counts the calls of the poll routine. It
+  stops when TurboDOS on the AP stops, but also while a healthy `.386` program
+  computes.
 - **`MON32` tick counter** (slot `+0x0C`, 50 Hz from the LAPIC timer): keeps
   running during a `.386` program and stops when the CPU is stuck with interrupts
   off. It also keeps running when an AP loops with interrupts on.
 
-| Tick counter | Heartbeat | `.386` program flagged | Meaning |
+| Tick counter | Heartbeat | `.386` program marked (slot `+0x2E`) | Meaning |
 |---|---|---|---|
-| stopped | any | any | dead: reset |
+| stopped | any | any | dead: restart |
 | runs | runs | any | healthy |
 | runs | stopped | yes | busy: leave it alone |
-| runs | stopped | no | hung: reset |
+| runs | stopped | no | hung: restart |
 
-8086 code may switch interrupts off for a short time, and a healthy AP may pause,
-so measure both first and set the time limits from that. After several quick resets
-the AP stays stopped, and `PCSLIST` shows it.
+A fatal stop (slot `+0x2F`, `0x80` + vector) restarts the AP at once.
+
+**The limit is 10 seconds** (`WDTIM`). The longest pauses measured on healthy APs, in
+QEMU without KVM:
+
+| AP does | Tick counter stands | Heartbeat stands |
+|---|---|---|
+| nothing | 0.3 s | 0.3 s |
+| `.386` program computes for 50 s | 1.05 s | 52 s (marked) |
+| 8086 or DOS program computes for 50 s | 0.13 s | 0.13 s |
+| copies files under load | 1.86 s | 1.86 s |
+
+- The time counts in checks of the master, so a pause of the master or of the whole
+  VM does not count.
+- After 3 restarts (`WDMAX`) the AP stays stopped at the next hang, and `PCSLIST`
+  shows `HUNG`. `PCSRESET` or 5 good minutes (`WDGOOD`) set the count back.
+- An AP that takes no messages (1a) is now started again too, with the same limit.
+- `WDTIM` = 0 switches it off. A hung AP of 1a then waits for `PCSRESET`, as before.
+- Not noticed: a program that hangs while TurboDOS on the AP still runs, and a
+  `.386` program in an endless loop with interrupts on. Both need `PCSRESET`.
 
 ### 1c. Slave OS download
 
