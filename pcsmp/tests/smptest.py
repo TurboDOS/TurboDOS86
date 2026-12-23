@@ -254,8 +254,8 @@ def boot():
         if not port_free(socket.SOCK_DGRAM, p): raise SystemExit(f'UDP port {p} is in use')
     drives = {d: f'{RUN}/drives/{d}' for d in 'ABCDEFGHIJ'}
     for d in list(drives.values()) + [f'{RUN}/drives/spool']: os.makedirs(d)
-    for f in ('COPY', 'DIR', 'DELETE', 'TYPE') + ('AUTOLOAD', 'RENAME') * TCPTEST: shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
-    for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS', 'OSSLAVES.SYS', 'TPC3.CMD'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
+    for f in ('COPY', 'DELETE', 'TYPE') + ('AUTOLOAD', 'RENAME') * TCPTEST: shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
+    for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'DIR.CMD', 'OSSLAVEC.SYS', 'OSSLAVES.SYS', 'TPC3.CMD'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
     big = os.urandom(300 * 128)
     open(f'{RUN}/BIGFILE.DAT', 'wb').write(big)
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""prompttest.py - the command prompt, CD and user areas on the three kinds of
+"""prompttest.py - the command prompt, CD, DIR and user areas on the three kinds of
 drives, in QEMU with the PC-screen build (CONVC): A: FAT, K: CP/M, E: tdfsd.
 
 usage: prompttest.py IMAGE TDFSD
@@ -16,9 +16,10 @@ if len(sys.argv) != 3: sys.exit(__doc__)
 IMAGE, TDFSD = map(os.path.abspath, sys.argv[1:])
 RUN = tempfile.mkdtemp(prefix='prompttest-', dir=f'{REPO}/work')
 CHILD = f'{REPO}/work/tpc3test/TPC3CHLD.EXE'
-KEYS = {' ': 'spc', '\r': 'ret', '.': 'dot', ':': 'shift-semicolon', '/': 'slash', '\\': 'backslash', ';': 'semicolon'}
+KEYS = {' ': 'spc', '\r': 'ret', '.': 'dot', ':': 'shift-semicolon', '/': 'slash', '\\': 'backslash', ';': 'semicolon', '*': 'shift-8'}
 PROMPT = re.compile(r'\d{0,2}[A-P](\\\S*)?}$')
 failed = 0
+pages = []                              # full screens of DIR
 
 def monitor(line):
     mon.sendall(line.encode() + b'\n'); out = b''
@@ -35,6 +36,7 @@ def settle(seconds):
     while time.time() < end:
         s = screen()
         if s and s == last and PROMPT.match(s[-1].strip()): return s
+        if s and s == last and s[-1].endswith('<CR> to Continue'): pages.append(s); monitor('sendkey ret'); time.sleep(0.3)
         last = s; time.sleep(0.2)
     return last
 
@@ -61,7 +63,8 @@ for name in ('ONFAT.TXT', 'INSUB.TXT'):
 fat = f'{disk}@@1048576'
 subprocess.run(['mmd', '-i', fat, '::/TSUB', '::/TSUB/DEEP'], check=True)
 subprocess.run(['mcopy', '-o', '-i', fat, f'{RUN}/ONFAT.TXT', '::/'], check=True)
-subprocess.run(['mcopy', '-o', '-i', fat, f'{RUN}/INSUB.TXT', '::/TSUB/'], check=True)
+os.utime(f'{RUN}/INSUB.TXT', (time.mktime((2031, 7, 8, 9, 5, 0, 0, 0, -1)),) * 2)
+subprocess.run(['mcopy', '-o', '-m', '-i', fat, f'{RUN}/INSUB.TXT', '::/TSUB/'], check=True)
 subprocess.run(['mcopy', '-o', '-i', fat, CHILD, '::/CHILD.EXE'], check=True)
 subprocess.run(['mcopy', '-o', '-i', fat, f'{os.path.dirname(CHILD)}/STAMPS.CMD', '::/'], check=True)
 with open(disk, 'r+b') as f:            # an empty 8 MB CP/M slice (type 2Eh) after the FAT partition
@@ -108,6 +111,20 @@ try:
         run('RMDIR \\TSUB\\NEW', 'A}')
         run('CD \\TSUB\\NEW', 'A}', 'Invalid directory')
         run('DIR ONFAT.TXT\\DIR K:', 'A}', '1 FILE', '0 FILES')
+        # DIR: directories, dates, other directories (the current one stays)
+        run('DIR TSUB', 'A}', '1 FILE ', 'Directory A:\\TSUB, 1 SUBDIRECTORY', '\nDEEP    .   <DIR>    INSUB   .TXT  2K', no='<CR>')
+        run('DIR /TSUB/*.TXT ;D', 'A}', 'INSUB   .TXT      2K  08 Jul 31 09:05', '0A:????????.TXT', no='DEEP')
+        run('DIR TSUB/DEEP', 'A}', '0 FILES', 'Directory A:\\TSUB\\DEEP')
+        run('DIR TSUB/NOFILE.TXT', 'A}', '0 FILES', '0A:NOFILE  .TXT')
+        run('DIR NODIR/X.TXT', 'A}', 'Directory not found')
+        run('CD TSUB', r'A\TSUB}')
+        run('DIR', r'A\TSUB}', '1 FILE ', 'Directory A:\\TSUB, 1')
+        run('DIR DEEP', r'A\TSUB}', '0 FILES', 'Directory A:\\TSUB\\DEEP')
+        run('DIR ../ONFAT.TXT', r'A\TSUB}', '1 FILE ')
+        run('DIR ..', r'A\TSUB}', 'Directory A:\\, ', 'TSUB    .   <DIR>', 'ONFAT')
+        run('CD \\', 'A}')
+        pages.clear(); run('DIR ;D', 'A}', 'Directory A:\\, ')
+        check(len(pages) and all(len(p) <= 24 for p in pages), f'DIR ;D stops at a full screen: {len(pages)}', [x for p in pages for x in p])
         # the user number is kept for the drives that have user areas
         run('5:', 'A}')
         run('DIR ONFAT.TXT', 'A}', '1 FILE')
@@ -118,6 +135,10 @@ try:
         run('COPY 0A:ONFAT.TXT ONCPM.TXT', '5K}', 'copied')
         run('DIR', '5K}', '1 FILE')
         run('A:DIR', '5K}', '1 FILE')
+        run('DIR ;D', '5K}', 'ONCPM   .TXT', no='Directory')
+        run('DIR SUB/X', '5K}', 'No directories on this drive')
+        run('DIR A:TSUB', '5K}', '0 FILES')                 # user 5 has no directories
+        run('DIR 0A:TSUB', '5K}', '1 FILE ', 'Directory A:\\TSUB, 1')
         run('A:STAMPS ONCPM.TXT', '5K}', '00 0000 0000 0000 0000')  # C-function 102: a file, but no dates
         run('A:STAMPS NOFILE.TXT', '5K}', 'FF')
         run('CHILD', '5K}', 'CHILD_EXE:OK')                 # an .EXE from A:
@@ -132,6 +153,9 @@ try:
         run('CD \\SUB\\DEEP', r'0E\SUB\DEEP}')
         run('CD ..', r'0E\SUB}')
         run('DIR', r'0E\SUB}', 'NETSUB')
+        run('DIR ../ROOT0.TXT ;D', r'0E\SUB}', '29 Feb 24 23:58')
+        run('DIR DEEP', r'0E\SUB}', '0 FILES', 'Directory E:\\SUB\\DEEP')
+        run('DIR 5:', r'0E\SUB}', 'USER5', no='Directory')
         run('5:', '5E}')
         run('DIR', '5E}', 'USER5')
         run('A:STAMPS USER5.TXT', '5E}', '00 0000 0000 0000 0000')
@@ -142,6 +166,7 @@ try:
         run('CD \\', '0E}')
         run('CD 5', '0E}', 'Invalid directory')
         run('DIR', '0E}', 'ROOT0', no='USER5')
+        run('DIR', '0E}', 'Directory E:\\, 1 SUBDIRECTORY', 'SUB     .   <DIR>', no='5       .')   # user areas are not listed
         run('A:STAMPS ROOT0.TXT', '0E}', '00 0000 0000 41DD 2358')  # 29 Feb 2024
         run('A:STAMPS SUB', '0E}', 'FF')
         run('A:', 'A}')
