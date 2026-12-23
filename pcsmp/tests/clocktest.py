@@ -1,30 +1,33 @@
 #!/usr/bin/env python3
-"""clocktest.py - the battery clock at cold start (RTCPC) and DATE, in QEMU
-with the PC-screen build: one VM per date, on the master and on AP 1.
+"""clocktest.py - the battery clock at cold start (RTCPC), DATE and the dates of
+files on FAT, in QEMU with the PC-screen build, on the master and on AP 1: one
+VM per date, and one more that changes files.
 
 usage: clocktest.py IMAGE
 IMAGE   made by pcsmp/mkfatimg.sh (it is not changed)
+It needs work/tpc3test/REWRITE.CMD (tests/build.sh) and mtools.
 Keys go in through QEMU's monitor, the text comes out of the video memory.
-The VMs run two at a time, without a network.
+The VMs run three at a time, without a network.
 """
-import os, re, socket, subprocess, sys, tempfile, time
+import os, re, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 if len(sys.argv) != 2: sys.exit(__doc__)
 IMAGE = os.path.abspath(sys.argv[1])
+REWRITE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../work/tpc3test/REWRITE.CMD')
 RUN = tempfile.TemporaryDirectory(prefix='clocktest-')
-KEYS = {' ': 'spc', '\r': 'ret', ':': 'shift-semicolon'}
+KEYS = {' ': 'spc', '\r': 'ret', ':': 'shift-semicolon', '.': 'dot', ';': 'semicolon'}
 # What the battery clock says at power on. The last two pass midnight.
 DATES = ('2026-12-23T21:15:00', '2000-02-29T12:00:00', '1999-12-31T23:59:40', '2028-12-31T23:59:40')
 
 class VM:
-    def __init__(self, n, base):
+    def __init__(self, n, base, disk=None):
         self.base, self.lines, self.failed = datetime.fromisoformat(base), [], 0
         self.dump, mon = f'{RUN.name}/screen{n}', f'{RUN.name}/mon{n}'
         self.start = time.time()
         self.qemu = subprocess.Popen(['qemu-system-i386', '-machine', 'pc', '-m', '64', '-smp', '2', '-display', 'none',
-                                      '-boot', 'c', '-drive', f'file={IMAGE},format=raw,if=ide,snapshot=on', '-nic', 'none',
+                                      '-boot', 'c', '-drive', f'file={disk or IMAGE},format=raw,if=ide,snapshot={"off" if disk else "on"}', '-nic', 'none',
                                       '-rtc', f'base={base},clock=vm', '-monitor', f'unix:{mon},server=on,wait=off'],
                                      stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.mon = socket.socket(socket.AF_UNIX)
@@ -92,10 +95,53 @@ class VM:
             self.check(False, f'{self.base}: {e}')
         finally:
             self.qemu.terminate(); self.qemu.wait()
+        return self.report()
+
+    def report(self):
         print('\n'.join(self.lines), flush=True)
         return self.failed
 
-with ThreadPoolExecutor(2) as pool:
-    failed = sum(pool.map(lambda a: VM(*a).run(), enumerate(DATES)))
+def fat_dates():
+    """Change files on a copy of the disk, then look at its directory with mtools."""
+    disk, old, base = f'{RUN.name}/disk.img', datetime(1994, 5, 6, 7, 8, 10), datetime(2026, 12, 23, 21, 15)
+    shutil.copyfile(IMAGE, disk)
+    env = dict(os.environ, TZ='UTC', MTOOLSRC='/dev/null')
+    def mtool(*args): return subprocess.run(args, check=True, env=env, capture_output=True, text=True).stdout
+    def date(name):
+        name, _, ext = name.partition('.')
+        m = re.search(rf'^{name} +{ext} +(\S+) +(\S+) +(\S+)', mtool('mdir', '-i', f'{disk}@@1048576', '::/'), re.M)
+        return (m[1], datetime.strptime(f'{m[2]} {m[3]}', '%Y-%m-%d %H:%M')) if m else (None, datetime.min)
+    f = f'{RUN.name}/f'
+    open(f, 'wb').write(b'x' * 1000); os.utime(f, (old.timestamp() - time.timezone,) * 2)
+    names = [k + n for n in '01' for k in ('SRC', 'SAME', 'REN', 'READ', 'DEL')]
+    for n in names: mtool('mcopy', '-m', '-i', f'{disk}@@1048576', f, f'::/{n}.TXT')
+    mtool('mcopy', '-i', f'{disk}@@1048576', REWRITE, '::/')
+    vm = VM('fat', base.isoformat(), disk)
+    try:
+        for n, key in (('0', 'alt-f12'), ('1', 'alt-f1')):
+            time.sleep(1); vm.monitor(f'sendkey {key}'); time.sleep(0.5); vm.wait('}$', 90)
+            for line in (f'COPY SRC{n}.TXT NEW{n}.TXT', f'REWRITE SAME{n}.TXT', f'RENAME REN{n}.TXT REND{n}.TXT',
+                         f'TYPE READ{n}.TXT', f'COPY SRC{n}.TXT DEL{n}.TXT ;N', f'MKDIR SUB{n}'):
+                s = vm.type(line)
+                if line.startswith('REWRITE'): vm.check('rewritten' in s, line, s[-6:])
+        time.sleep(12)                                      # the buffer flusher
+        end = base + timedelta(seconds=time.time() - vm.start + 5)
+    finally:
+        vm.qemu.terminate(); vm.qemu.wait()
+    for n, who in (('0', 'the master'), ('1', 'AP 1')):
+        for name, size, new in ((f'NEW{n}.TXT', '1024', True), (f'SAME{n}.TXT', '1000', True), (f'DEL{n}.TXT', '1024', True),
+                                (f'SUB{n}', '<DIR>', True), (f'REND{n}.TXT', '1000', False), (f'READ{n}.TXT', '1000', False),
+                                (f'SRC{n}.TXT', '1000', False)):
+            got, d = date(name)
+            vm.check(got == size and (base <= d <= end if new else d == old.replace(second=0)),
+                     f'{who}: {name} {got} {d}, ' + ('changed' if new else 'date kept'))
+    # "." and ".." of a new directory, and fsck
+    out = mtool('mdir', '-i', f'{disk}@@1048576', '::/SUB0')
+    vm.check(len(re.findall(r'^\.\.? .*2026-12-23', out, re.M)) == 2, 'dates of . and ..', out.split('\n'))
+    return vm.report()
+
+with ThreadPoolExecutor(3) as pool:
+    fat = pool.submit(fat_dates)
+    failed = sum(pool.map(lambda a: VM(*a).run(), enumerate(DATES))) + fat.result()
 print('RESULT', 'FAIL' if failed else 'PASS', f'failed={failed}')
 sys.exit(1 if failed else 0)

@@ -21,7 +21,7 @@ Everything TurboDOS-side builds purely with TurboDOS 86's `TASM.CMD`, `PACKAGE.C
 Outputs:
 - `drives/A/OSSLAVEP.SYS` — concatenated boot image fetched by `bootsmp.0` from `tdfsd`:
   - `SMPMAIN.SYS`, whole 128-byte records (relocates itself to `6000:0000`; ≤ 56 KB, because the start code of the APs is at `0x6F000`)
-  - after it `OSMASTRS.SYS` (≤ 60 KB, moved to `0050:0000` for the BSP)
+  - after it `OSMASTRS.SYS` (≤ 64 KB, moved to `0050:0000` for the BSP)
 - `drives/A/OSSLAVES.SYS` — the system of the APs. **It must be on `A:` of the master**: every AP loads it from there, at boot and after each reset. It is not part of the boot image
 - `work/pcsmpbuild/OSSLAVEC.SYS`, `OSSLAVFC.SYS`, `bootsmc.0` — the same boot images and PXE NBP with serial consoles
 - `images/bootsmp.0` — PXE NBP (`tdfsd/boot/bootser.asm -DUNDI -DSUFX="'P'"`)
@@ -97,7 +97,7 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 
 ### INIT code: one-time code outside the resident system
 
-Code that runs only at cold start does not have to stay in the code segment. The 8086 TLINK has no `?INIT?` segment as the Z80 `GEN` has, but `LOC Extra#` does the same: in a system (link options `HB`) TLINK puts the extra segment right after the data segment, at `EndData`, where the dynamic workspace begins. The code is loaded there, runs once during `HDWNIT`, and the workspace takes the memory afterwards. `RTCPC.A` is the example: a stub in `Code#` makes a far call to segment `DS + EndData/16`, and the code there ends in `RETF`, reads its own data with a `CS` prefix and calls nothing in `Code#`. INIT code still counts for the 60 KB limit of the file.
+Code that runs only at cold start does not have to stay in the code segment. The 8086 TLINK has no `?INIT?` segment as the Z80 `GEN` has, but `LOC Extra#` does the same: in a system (link options `HB`) TLINK puts the extra segment right after the data segment, at `EndData`, where the dynamic workspace begins. The code is loaded there, runs once during `HDWNIT`, and the workspace takes the memory afterwards. `RTCPC.A` is the example: a stub in `Code#` makes a far call to segment `DS + EndData/16`, and the code there ends in `RETF`, reads its own data with a `CS` prefix and calls nothing in `Code#`. INIT code still counts for the 64 KB limit of the file (`SMPMAIN` moves that much).
 
 ## How an AP gets its system
 
@@ -284,7 +284,7 @@ pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 - `--tests random` (FAT boot only, at least 4 CPUs, alone) tests what [`TCPIPS.386`](../tools/tcpip386/README.md#tcpips386) has more than `TCPIP.386`: it starts the machine about 30 times, with several kinds of CPU, a new, missing, damaged and read-only seed file and host key, a full disk, the power failing in the middle of a write, and a disk that forgets. `ssh-keygen` checks the key, and wolfSSL's own tests run too. It needs `make -C tools/tcpip386 all test`, `ssh-keygen` and `mtools`, and takes about 8 minutes.
 - `--secure` runs `ping`, `telnet` and `ftp` with `TCPIPS.386` instead of `TCPIP.386`.
 - `pctest.py` checks the same change of hands on the PC screen (`CONVC`) through QEMU's monitor. It needs an image made without `CONSOLE=serial`: `pcsmp/mkfatimg.sh work/pcsmp-pc.img`.
-- `clocktest.py IMAGE` checks the date and time after a cold start and `DATE`, on the master and on AP 1, with the battery clock at four dates (2026, 29 February 2000, and just before midnight at the end of 1999 and 2028). It takes the same image as `pctest.py` and does not change it.
+- `clocktest.py IMAGE` checks the date and time after a cold start, `DATE` and the dates of files on FAT, on the master and on AP 1, with the battery clock at four dates (2026, 29 February 2000, and just before midnight at the end of 1999 and 2028). Then it creates, copies, overwrites, renames and reads files and makes directories on a copy of the disk, and compares the dates in the FAT directory: only what was created or written to may have a new one. It needs `tests/build.sh` first, takes the same image as `pctest.py` and does not change it.
 - `prompttest.py IMAGE TDFSD` checks the prompt, `CD` and the user areas on a FAT, a CP/M and a `tdfsd` drive, on the master and on AP 1. It takes the same image as `pctest.py`.
 - `--base` and `--ether` pick the ports, so that several runs can go on at once. A port in use is an error.
 - It needs `mcopy` (mtools), `gcc` with 32-bit support for `STRES386`, and the TurboDOS `COPY`, `DIR`, `DELETE` and `TYPE` commands (`--dist86` or `DIST86`).
@@ -294,6 +294,7 @@ pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 `FATMGR.A` hooks `FILMGR.A` and `TPCSUP.A` (`T-44..T-49`) on the BSP master so both local AP slaves and remote `TPCRDR` DOS clients can access FAT12/FAT16 MBR partitions (`O:` and `P:`):
 - **User 0**: all FAT files belong to user `0` (searches with `?` match regardless of user; open/make/delete/rename require user `0`). `CMDINT38` runs commands as user `0` when the current drive is FAT. The check itself has to stay: without it `COPY 5A:X 0A:X` would delete `X`, because `COPY` sees two files where FAT has one.
 - **Attributes**: FAT Read-Only (`0x01`) ↔ `F1'`, Hidden|System (`0x06`) ↔ `F2'`, Archive (`0x20`) ↔ `F3'`.
+- **Modified date and time**: the system date and time go into the directory entry, as in DOS (offsets `0x16` and `0x18`), when a file or directory is created and when a file that was written to is flushed or closed. Reading, renaming, moving and changing attributes keep the date. While the system date is not set, dates stay as they are. The creation-time field (`0x0E`) holds the serial number of the entry, not a time.
 - **128-byte CP/M records & byte-exact `TPCSUP`**: mapped directly to exact FAT byte sizes (`0x1A` `^Z` padded on partial final record reads; `T-44..T-49` `TOFFCN`/`TMFFCN`/`SFLFCN`/`RFLFCN` expose exact 32-bit byte lengths). Open-file handles store `0xFA71, WDIRCL, WDIRIX` in `FCB+16..21` so `FINDOF`/`REOPENF` stay consistent across `NMBSVC=11` server processes.
 - **Native DOS/directory operations (`T-41` `"FATDIR  "`)**:
   - `BL=0`: `CHDIR` (per-node/console working directory cluster)
