@@ -36,10 +36,11 @@ NATIVE 32-BIT .386 PROTECTED MODE (switch to Alt-F1..Alt-F11):
                            (it ends in the root directory: CD DEMO again)
   Other guides: LIBC386.TXT, FASM386.TXT, TCPIP.TXT, TPC3.TXT
 
-32-BIT TOOLS (APs only; start FASM and TCPIP from the root, CD /):
-  FASM DEMO/HELLO386.ASM HELLO386.386    Assemble with the flat assembler
+32-BIT TOOLS (APs only):
+  CD /DEMO
+  FASM HELLO386.ASM HELLO386.386    Assemble with the flat assembler
   HELLO386
-  CD LIB                   C library, with a copy of the linker
+  CD /LIB                  C library
   TLINK86 -M 512 -O TSTLIBC.386 CRT0_386.O TSTLIBC.O LIBC386.A
   TSTLIBC                  (headers for C programs are in A:\INC)
 

@@ -7,7 +7,7 @@
 #                 CMDINT38 + LOD386 + MPMSUP), all stock TurboDOS 86 .CMD
 #                 utilities + PCSMP tools + TLINK86 (.386 & .CMD) + FASM.386 +
 #                 TCPIP.386 (TCPIP.CFG: no Telnet, TELNET.CFG: Telnet) + FreeDOS
-#   A:\INC\, A:\LIB\  C headers, CRT0_386.O and LIBC386.A, with TLINK86
+#   A:\INC\, A:\LIB\  C headers, CRT0_386.O and LIBC386.A
 #   A:\BUILD\     Full self-hosting PC SMP build kit (.O, .PKG, .A/.GEN/.PAR)
 #   A:\SRC\       All 114 core TurboDOS 86 OS .A sources (+ board subdirs & SMP)
 #   A:\DEMO\      On-disk README.TXT, HELLO.A, TPC3 tests, STRES386 (.386/.C),
@@ -181,10 +181,8 @@ for f in "$TOOLS"/libc386/include/*.h; do
 done
 put "$TOOLS/libc386/crt0_386.o" LIB/CRT0_386.O
 put "$TOOLS/libc386/libc386.a" LIB/LIBC386.A
-# A program to link there. TLINK86 takes files from the current directory only,
-# and a .386 in the root is not found from a subdirectory of a FAT drive.
+# A program to link there: TLINK86 takes files from the current directory only
 put "$TOOLS/libc386/test_libc.o" LIB/TSTLIBC.O
-put "$TLINK_DIR/TLINK86.386" LIB/TLINK86.386
 
 # 5. Populate A:\DEMO\ (README, HELLO.A, TPC3 tests, 32-bit STRES386 + docs)
 mmd -i "$TMP_PART" "::/DEMO"
