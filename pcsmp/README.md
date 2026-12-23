@@ -26,7 +26,7 @@ Outputs:
 - `work/pcsmpbuild/OSSLAVEC.SYS`, `OSSLAVFC.SYS`, `bootsmc.0` — the same boot images and PXE NBP with serial consoles
 - `images/bootsmp.0` — PXE NBP (`tdfsd/boot/bootser.asm -DUNDI -DSUFX="'P'"`)
 - `work/OSSLAVEF.SYS` & `work/TDOSBOOT.BIN` — standalone FAT16 SMP image (`OSMASTFT.SYS` + `SMPMAIN.SYS`) and SYSLINUX real-mode bzImage loader
-- `drives/A/PCSLIST.CMD`, `PCSRESET.CMD`, `TDFDISK.CMD`, `CD.CMD`, `TPC3.CMD`
+- `drives/A/PCSLIST.CMD`, `PCSRESET.CMD`, `TDFDISK.CMD`, `CD.CMD`, `DATE.CMD`, `TPC3.CMD`
 
 On a real PC (needs ≥ 16 MB RAM for 11 APs), press **F8** at `pxe01`'s PXE prompt and choose **"TurboDOS 86 SMP: master + one slave per CPU (Alt-F1..F11, Alt-F12)"**.
 
@@ -93,6 +93,11 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 2. It calibrates the Local APIC timer against the BIOS 18.2 Hz tick (`0040:006C`) and stores the 50 Hz initial count at `0x7000C` (read by APs via the `0xF000C` IPC alias after paging is enabled).
 3. It copies the 16-bit trampoline to `0x6F000` (SIPI vector `0x6F`) and the 32-bit V86 monitor (`MON32`) to `0x100000`, sends directed `INIT`–`SIPI`–`SIPI` to each discovered AP, waits for `ap_count`, and starts `OSMASTRS.SYS` on the BSP. An AP only takes its slot in the IPC block then and halts.
 4. `NITSMU.A` keeps the BIOS 18.2 Hz IRQ0 running (chaining to `OLD8`) because the PXE UNDI stack times its own operations via `0040:006C`.
+5. `RTCPC.A`, called first by `HDWNIT` (`NITSMU.A`), sets the date and time of the master from the PC's battery clock, as the Implementor's Guide describes for clock drivers (chapter 5). The APs ask the master. The clock is read once and taken as it is, with no time zone. Without a clock, with a dead battery or an impossible date, the date stays "not set" until `DATE SET`.
+
+### INIT code: one-time code outside the resident system
+
+Code that runs only at cold start does not have to stay in the code segment. The 8086 TLINK has no `?INIT?` segment as the Z80 `GEN` has, but `LOC Extra#` does the same: in a system (link options `HB`) TLINK puts the extra segment right after the data segment, at `EndData`, where the dynamic workspace begins. The code is loaded there, runs once during `HDWNIT`, and the workspace takes the memory afterwards. `RTCPC.A` is the example: a stub in `Code#` makes a far call to segment `DS + EndData/16`, and the code there ends in `RETF`, reads its own data with a `CS` prefix and calls nothing in `Code#`. INIT code still counts for the 60 KB limit of the file.
 
 ## How an AP gets its system
 
@@ -195,6 +200,7 @@ Patch points in the master's `.PAR` file: `LODMAX` (2) APs load at the same time
 - **`TDFDISK.CMD`** (runs on BSP `Alt-F12` only): interactive MBR partitioning utility for BIOS drives `0x80`–`0x83`.
   - Directly manages CP/M partitions (`0x2E` RomWBW hd1k, `0xD8` CP/M-86, `0x52` CP/M-80, `0xDB` CP/M / CCP/M-86) in 2048-sector-aligned whole 8 MB slices (up to 16 slices per partition).
   - Also allows creating (`5) Hex`), retyping (`T`), and deleting (`D`) non-CP/M partitions with explicit warnings; `C)lear` (directory wipe with `0xE5`) is restricted to CP/M partitions. Refuses GPT (`0xEE`) disks.
+- **`DATE.CMD`** replaces the one of TurboDOS 1.43, which shows 2026 as `<6` and stores a typed `26` as 1926. A two-digit year is 1978-1999 for `78`-`99` and 2000-2077 for `00`-`77`; four digits work too. Wrong input is asked for again.
 - **`CD.CMD`, `MKDIR.CMD`, `RMDIR.CMD`** (run on BSP or any AP): change/display, create, or remove subdirectories on local FAT12/FAT16 drives (`A:`–`D:` / `O:`–`P:`) and `tdfsd` drives (`E:`–`J:` / `A:`–`J:`).
   - Uses TurboDOS T-function 41 module `"FATDIR  "` so each AP console and the BSP have independent current directories per drive.
   - Programs (`.CMD`, `.386`, `.EXE`) in the root of `A:` are found from any directory of `A:`, on FAT and `tdfsd` drives alike. Other files are not.
@@ -278,6 +284,7 @@ pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 - `--tests random` (FAT boot only, at least 4 CPUs, alone) tests what [`TCPIPS.386`](../tools/tcpip386/README.md#tcpips386) has more than `TCPIP.386`: it starts the machine about 30 times, with several kinds of CPU, a new, missing, damaged and read-only seed file and host key, a full disk, the power failing in the middle of a write, and a disk that forgets. `ssh-keygen` checks the key, and wolfSSL's own tests run too. It needs `make -C tools/tcpip386 all test`, `ssh-keygen` and `mtools`, and takes about 8 minutes.
 - `--secure` runs `ping`, `telnet` and `ftp` with `TCPIPS.386` instead of `TCPIP.386`.
 - `pctest.py` checks the same change of hands on the PC screen (`CONVC`) through QEMU's monitor. It needs an image made without `CONSOLE=serial`: `pcsmp/mkfatimg.sh work/pcsmp-pc.img`.
+- `clocktest.py IMAGE` checks the date and time after a cold start and `DATE`, on the master and on AP 1, with the battery clock at four dates (2026, 29 February 2000, and just before midnight at the end of 1999 and 2028). It takes the same image as `pctest.py` and does not change it.
 - `prompttest.py IMAGE TDFSD` checks the prompt, `CD` and the user areas on a FAT, a CP/M and a `tdfsd` drive, on the master and on AP 1. It takes the same image as `pctest.py`.
 - `--base` and `--ether` pick the ports, so that several runs can go on at once. A port in use is an error.
 - It needs `mcopy` (mtools), `gcc` with 32-bit support for `STRES386`, and the TurboDOS `COPY`, `DIR`, `DELETE` and `TYPE` commands (`--dist86` or `DIST86`).
