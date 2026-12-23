@@ -738,11 +738,13 @@ def test_load(cons):
             qmp('stop')
             for ring in (0x70400, 0x70C00):                     # the answer, or the request
                 if loading(1) and word(ring) != word(ring + 2):
-                    ram[ring + 2:ring + 4] = ram[ring:ring + 2]; qmp('cont'); time.sleep(1); n = records(1); time.sleep(2)
-                    if loading(1) and records(1) == n: return True
-                    break                                       # its reader had it already
+                    ram[ring + 2:ring + 4] = ram[ring:ring + 2]; n = records(1); qmp('cont'); end = time.time() + 30
+                    while loading(1) and records(1) == n and time.time() < end:
+                        if ram[0x70053 + 64] == 4: return True  # LDERR: no answer
+                        time.sleep(0.1)
+                    break                                       # its reader had it already: once more
             else: qmp('cont'); time.sleep(0.003)
-    since = len(log()); check(lose(), 'one message of the download is taken away')
+    since = len(log()); check(lose(), 'one message of the download is taken away, and AP1 misses it')
     check(wait(lambda: lines([1], 'no answer from the file server', since), 30), 'the console of the master tells that AP1 gets no answer', log()[since:])
     time.sleep(20); check(loading(1) and stops() == was, 'AP1 waits, and the watchdog leaves it alone')
     cons[1].flush(); o = master.cmd('PCSRESET 1'); check('AP restarted' in o, 'PCSRESET 1 starts it again', o); back([1], 30, 'it is back')
