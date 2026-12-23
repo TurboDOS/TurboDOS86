@@ -4,6 +4,7 @@
 #   1. TurboDOS 86 SMP (standalone FAT16: TDOSBOOT.BIN + OSSLAVEF.SYS)
 #   2. FreeDOS 1.4 (KERNEL.SYS + COMMAND.COM via chain.c32)
 #   3. TurboDOS 86 SMP with serial consoles (TDOSBOOT.BIN + OSSLAVFC.SYS)
+# The APs load OSSLAVES.SYS from the same partition, A: of TurboDOS.
 #
 # Requires: syslinux, syslinux-common, mtools, dosfstools (mkfs.vfat), python3.
 # Runs completely unprivileged (no sudo / no loop mount needed!).
@@ -36,7 +37,7 @@ for bin in syslinux mcopy mmd mattrib; do
 done
 MKFS_VFAT=$(command -v mkfs.vfat 2>/dev/null || echo /sbin/mkfs.vfat)
 [ -x "$MKFS_VFAT" ] || { echo "Missing mkfs.vfat (apt install dosfstools)" >&2; exit 1; }
-[ -f "$WORK/OSSLAVEF.SYS" ] && [ -f "$WORK/OSSLAVFC.SYS" ] && [ -f "$WORK/TDOSBOOT.BIN" ] || { echo "Run pcsmp/build.sh first to build OSSLAVEF.SYS, OSSLAVFC.SYS and TDOSBOOT.BIN" >&2; exit 1; }
+[ -f "$WORK/OSSLAVES.SYS" ] && [ -f "$WORK/OSSLAVEF.SYS" ] && [ -f "$WORK/OSSLAVFC.SYS" ] && [ -f "$WORK/TDOSBOOT.BIN" ] || { echo "Run pcsmp/build.sh first to build OSSLAVES.SYS, OSSLAVEF.SYS, OSSLAVFC.SYS and TDOSBOOT.BIN" >&2; exit 1; }
 [ -f "$SYSLINUX_MBR" ] || { echo "Missing $SYSLINUX_MBR" >&2; exit 1; }
 
 PART_START=2048
@@ -104,6 +105,7 @@ mcopy -i "$TMP_PART" "$TMP_STAGE/SYSLINUX.CFG" "::/SYSLINUX.CFG"
 mcopy -i "$TMP_PART" "$WORK/TDOSBOOT.BIN" "::/TDOSBOOT.BIN"
 mcopy -i "$TMP_PART" "$WORK/OSSLAVEF.SYS" "::/OSSLAVEF.SYS"
 mcopy -i "$TMP_PART" "$WORK/OSSLAVFC.SYS" "::/OSSLAVFC.SYS"
+mcopy -i "$TMP_PART" "$WORK/OSSLAVES.SYS" "::/OSSLAVES.SYS"   # every AP loads it from here
 for u in PCSLIST.CMD PCSRESET.CMD TDFDISK.CMD CD.CMD MKDIR.CMD RMDIR.CMD CPM386.CMD TPC3.CMD; do
     [ -f "$WORK/$u" ] && mcopy -i "$TMP_PART" "$WORK/$u" "::/$u"
 done

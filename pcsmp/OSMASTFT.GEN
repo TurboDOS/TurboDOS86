@@ -9,6 +9,7 @@ CPMSUP		; CP/M support functions
 MPMSUP		; MP/M & CDOS compatibility C-functions (134-142, 153, 159-161)
 CKTANY		; CKTDRA: auto-detect PXE UNDI -> virtio-net -> standalone offline
 CKTSMPM		; CKTDRB: shared-memory ring driver to the AP slaves
+DLCSMP		; loader that CKTSMPM puts into each AP
 DSKBIO		; DSKDRA: BIOS INT 13h, FAT12/FAT16 (A:-D:) + RomWBW hd1k (K:-N:)
 CONVC		; CONDRA: PC screen + keyboard, virtual consoles Alt-F1..F12
 NITSMU		; HDWNIT, BIOS 18.2 Hz clock tick (chained)

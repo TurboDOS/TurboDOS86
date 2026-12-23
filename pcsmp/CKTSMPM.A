@@ -25,7 +25,20 @@
 ;    3. TurboDOS closes the files and locks of the AP and sends it a message
 ;       with MSGLEN 0. If a server was busy or in the middle of a
 ;       conversation in step 2, steps 2 and 3 are done once more.
-;    4. RESTRT clears the rings, copies OSSLAVES again and starts the AP.
+;    4. RESTRT clears the rings, copies the loader DLCSMP into the memory of
+;       the AP and starts it.
+;  At boot every AP begins with step 2, as in MCNCPS: SMPMAIN only makes the
+;  APs known, and they wait (MON32) until the master runs.
+;
+;  Loading: DLCSMP asks NETSVC for OSSLAVEx.SYS (x from SSTCSB) on the system
+;  disk of the master, record by record, over the rings. LDST in the slot of the
+;  AP is 1 until it jumps to the file. Meanwhile requests to the AP wait, as for
+;  one that is stopped. RECV takes requests of at most LODMAX loading APs at a
+;  time; the others wait in their rings, so no server process waits for them.
+;  DLCSMP keeps trying and says why in LDERR; LODPRC tells it on the master's
+;  console, once for all APs, and again only when something changes or after
+;  LDAGN seconds. An AP that loads or waits for the file server has ticks and a
+;  heartbeat, so the watchdog leaves it alone.
 ;  An AP that takes nothing from its full ring for STLTIM ticks hangs. It has
 ;  lost a message then, so it must not go on: it gets steps 1 to 4 without a
 ;  request (HUNG), and a line on the master's console.
@@ -49,8 +62,8 @@
 ;  MSGPID of each request carries the session of the AP in bits 5-7 (SESS),
 ;  and a reply has the MSGPID of its request. So the reply of a server that
 ;  was blocked for a long time never reaches a later session. The bits come
-;  from the 16-bit session number (SESNUM), which SMPMAIN sets to 1 and which
-;  only RESTRT changes. It is in the slot of the AP (SESNO) before it starts.
+;  from the 16-bit session number (SESNUM), which only RESTRT changes: 1 after
+;  boot, then one more for each restart. It is in the slot of the AP (SESNO) before it starts.
 ;==============================================================================
 	MODULE	"CKTSMPM"
 
@@ -60,7 +73,8 @@ SLOTSZ	==	192
 WAKVEC	==	0xF6			; interrupt the APs send to the BSP
 APWVEC	==	0x41			; interrupt the BSP sends to an AP (MON32)
 MAXAP	==	11
-SESNO	==	0x4C			; session number of AP k, 1..65535, WORD:
+SESNO	==	0x4C			; session number of AP k, 1..65535 (0 = never
+					;  started), WORD:
 					;  IPCSEG:SESNO+k*64
 RSTREQ	==	0x48			; reset request of AP k: IPCSEG:RSTREQ+k*64
 					;  0 none, 1 wanted (PCSRESET), 2 under
@@ -71,7 +85,9 @@ SLFATL	==	0x4F			; + k*64: 0x80 + vector: MON32 has stopped the AP
 BEAT	==	0x50			; + k*64: heartbeat of CKTSMP, WORD
 CUSE	==	0xFE50			; + k: bit 1 = MON32 must keep off the console
 					;  rings of AP k (functions 245-247)
-OSSIZE	==	0x6000			; OSSLAVES copy at 0x1E8000 (SMPMAIN)
+LDST	==	0x52			; + k*64: 1 = DLCSMP has not loaded the system
+					;  yet, BYTE. PCSRESET looks at it too
+LDERR	==	0x53			; + k*64: why not (DLCSMP), BYTE, 0 = no error
 
 	LOC	Data#
 
@@ -92,12 +108,15 @@ WDTIM::	BYTE	10			; an AP without a sign of life for so many
 					;  seconds is dead. 0 = no watchdog
 WDMAX::	BYTE	3			; it is started again so many times
 WDGOOD::WORD	300			; good seconds after which that count is 0
+LODMAX::BYTE	2			; so many APs load at the same time, 1..11
+LDAGN::	WORD	300			; seconds until an unchanged message is repeated
+SSTCSB::BYTE	"SSSSSSSSSSS"		; AP 1..11: suffix x of its OSSLAVEx.SYS
 WDLAST:	WORD	0			; tick of the last check
 RSTMX:	WORD	1			; one restart at a time (reset_slot)
 	WORD	RSTMX+2
 	WORD	RSTMX+2
 ; per AP, index k (0 is not used)
-APST:	RES	MAXAP+1			; 0 runs, 1 stopped, servers finish,
+APST:	BYTE	1,1,1,1,1,1,1,1,1,1,1,1	; 0 runs or loads, 1 stopped, servers finish,
 					;  2 reported to TurboDOS, 3 restarting,
 					;  4 hung, waits for PCSRESET
 HUNG:	RES	MAXAP+1			; to be stopped, not yet reported:
@@ -105,12 +124,16 @@ HUNG:	RES	MAXAP+1			; to be stopped, not yet reported:
 					;  life, 3 fatal error
 WDBAD:	RES	MAXAP+1			; seconds without a sign of life
 WDRST:	RES	MAXAP+1			; times it was started by the watchdog
-SESNUM:	WORD	1,1,1,1,1,1,1,1,1,1,1,1	; session number, also at SESNO
+SESNUM:	RES	2*MAXAP+2		; session number, also at SESNO
 SESS:	BYTE	0x20,0x20,0x20,0x20,0x20,0x20	; its 3 bits, 0x20..0xC0
 	BYTE	0x20,0x20,0x20,0x20,0x20,0x20
 REQOUT:	RES	MAXAP+1			; requests of this session without reply
 PARTRQ:	RES	MAXAP+1			; more of the last request was to come
 AGAIN:	RES	MAXAP+1			; report the AP once more
+LODING:	RES	MAXAP+1			; it is one of the LODMAX APs that load
+LODCNT:	BYTE	0			; how many of them
+NOWCD:	BYTE	0			; LODCHK: highest LDERR now,
+SAIDCD:	BYTE	0			;  in the last message
 	ALIGN
 STLTAI:	WORD	0xFFFF,0xFFFF,0xFFFF,0xFFFF	; tail of its full ring,
 	WORD	0xFFFF,0xFFFF,0xFFFF,0xFFFF	;  0xFFFF = not full
@@ -121,14 +144,25 @@ WDOK:	RES	2*MAXAP+2		; good seconds
 STLSIN:	RES	2*MAXAP+2		; full with that tail since this tick
 MINTIM:	RES	2*MAXAP+2		; not reported before this tick
 MAXTIM:	RES	2*MAXAP+2		; reported at this tick, busy or not
+NOWMK:	WORD	0			; bit k: AP k has this error now,
+LASTMK:	WORD	0			;  a second ago,
+SAIDMK:	WORD	0			;  has been told about
+SAYSEC:	WORD	0x7FFF			; seconds since the last message
+LDAP:	BYTE	13,10,"AP",0
+LDNUM:	BYTE	" ",1,0
+LDMSG1:	BYTE	" cannot load OSSLAVE",2,".SYS: ",0
+LDMSG2:	BYTE	" Trying again.",13,10,0
+LDMOK:	BYTE	" loaded OSSLAVE",2,".SYS.",13,10,0
+LDE1:	BYTE	"not found on A:, or A: is not ready.",0
+LDE2:	BYTE	"the length of the file is wrong.",0
+LDE3:	BYTE	"the file is not for this version of the system.",0
+LDE4:	BYTE	"no answer from the file server.",0
 HNGMSG:	BYTE	13,10,"AP ",1," stopped: ",0
 HNG1:	BYTE	"it took no messages. ",0
 HNG2:	BYTE	"no sign of life. ",0
 HNG3:	BYTE	"fatal error. ",0
 HNGAUT:	BYTE	"Starting it again.",13,10,0
 HNGMAN:	BYTE	"PCSRESET ",1," starts it again.",13,10,0
-	ALIGN
-COPOFF:	WORD	0			; RESTRT: offset in OSSLAVES
 	ALIGN
 FGDT:	WORD	0,0,0,0			; flat GDT for FLAT
 	WORD	0xFFFF,0x0000,0x9200,0x00CF
@@ -140,6 +174,18 @@ FGDTR:	WORD	15			; limit = 2 descriptors - 1
 CKTINB::
 	MOV	DX,&POLND
 	CALL	LNKPOL#
+	MOV	DX,&LODPRC		; messages about loading
+	MOV	BX,=0
+	CALL	CRPROC#
+	PUSH	ES
+	MOV	AX,=IPCSEG		; no AP has been started yet: as after
+	MOV	ES,AX			;  PCSRESET, step 2
+	MOV	BX,=RSTREQ+64
+	MOV	CX,=MAXAP
+__R:	ES MOV	BYTE [BX],=2
+	ADD	BX,=64
+	LOOP	__R
+	POP	ES
 	; Wake-up interrupt from the APs: vector WAKVEC -> WAKISR
 	PUSHF
 	CLI
@@ -312,8 +358,8 @@ __R1:	; AP k = BX -> TX ring base = 0x0C00 + (k-1)*0x1000
 	BYTE	0x26,0x8B,0x05			; AX = head (ES:[DI])
 	BYTE	0x26,0x3B,0x45,0x02		; CMP AX, tail (ES:[DI+2])
 	JZ	__RSKP
-	CMP	BYTE APST[BX],=0		; stopped: ignore its messages
-	JZ	__RHIT
+	CALL	TAKE				; stopped: ignore its messages
+	JNC	__RHIT
 __RSKP:	INC	BX
 	POP	AX				; attempts remaining
 	DEC	AX
@@ -380,6 +426,7 @@ __CP:	BYTE	0x26,0x8A,0x04			; MOV AL, ES:[SI]
 	BYTE	0x26,0xFF,0x47,0x0E	; INC WORD ES:[BX+14]
 	BYTE	0xC1,0xEF,0x04		; SHR DI, 4
 	INC	DI			; DI = k
+	CALL	LODBEG
 	CALL	TAGREQ
 
 	POP	ES
@@ -428,6 +475,8 @@ __S2:	MOV	BX,DX
 	MOV	BX,CX			; a request to an AP that is stopped
 	MOV	AL,APST[BX]		;  waits until it runs again
 	OR	AL,HUNG[BX]
+	BYTE	0xC1,0xE3,0x06		; SHL BX, 6
+	ES OR	AL,LDST[BX]
 	JZ	__S4
 	PUSH	DX
 	MOV	BX,&TXMX
@@ -468,6 +517,13 @@ __SW1:	BYTE	0x26,0x8B,0x07		; AX = head
 
 __SF:	CALL	SENT
 	CALL	KOFBX
+	PUSH	BX
+	MOV	BX,DX
+	CMP	BYTE 4[BX],=0x8B	; not a record: the last answer to DLCSMP
+	JZ	__SR
+	MOV	BX,DI
+	CALL	LODEND
+__SR:	POP	BX
 	SHL	DI,=1
 	MOV	WORD STLTAI[DI],=0xFFFF	; the next full ring starts a new time
 	PUSH	AX			; save next_head
@@ -558,6 +614,49 @@ TAGREQ:	MOV	BX,DX
 	JNZ	__X
 	INC	BYTE REQOUT[DI]
 __X:	RET
+
+;------------------------------------------------------------------------------
+;  TAKE - may RECV take a message of AP BX? CF=1: no, the AP is stopped, or it
+;  wants to load and LODMAX others do. ES = IPCSEG. AX destroyed.
+;------------------------------------------------------------------------------
+TAKE:	CMP	BYTE APST[BX],=0
+	JNZ	__N
+	PUSH	BX
+	BYTE	0xC1,0xE3,0x06		; SHL BX, 6
+	ES CMP	BYTE LDST[BX],=0
+	POP	BX
+	JZ	__Y
+	CMP	BYTE LODING[BX],=0
+	JNZ	__Y
+	MOV	AL,LODCNT
+	CMP	AL,LODMAX
+	JB	__Y
+__N:	STC
+	RET
+__Y:	CLC
+	RET
+
+;	LODBEG: a message of AP DI has been taken: if it loads, count it
+LODBEG:	PUSH	DI
+	BYTE	0xC1,0xE7,0x06		; SHL DI, 6
+	ES CMP	BYTE LDST[DI],=0
+	POP	DI
+	JZ	__X
+	CMP	BYTE LODING[DI],=0
+	JNZ	__X
+	INC	BYTE LODING[DI]
+	INC	BYTE LODCNT
+__X:	RET
+
+;	LODEND: AP BX does not load any more, or starts again: let another one.
+;	A server process and RECV may both come here for the same AP: only one of
+;	them gets the 1
+LODEND:	PUSH	AX
+	XOR	AL,AL
+	XCHG	AL,LODING[BX]
+	SUB	LODCNT,AL
+	POP	AX
+	RET
 
 ;------------------------------------------------------------------------------
 ;  KOFBX - DI = k of the AP with RX ring BX
@@ -736,6 +835,7 @@ RSTGO:	CMP	BYTE APST[BX],=1	; 0 or 4: stop it
 	JZ	__R
 	MOV	BYTE APST[BX],=1
 	MOV	BYTE AGAIN[BX],=1
+	CALL	LODEND
 	ES OR	BYTE CUSE[BX],=2	; until RESTRT has cleared the rings
 	PUSH	DX
 	PUSH	BX
@@ -881,14 +981,18 @@ __2:	CALL	SAYSTR
 	POP	BX
 	RET
 
-;	SAYSTR: text DI, up to a 0. 1 = the number of AP BX
+;	SAYSTR: text DI, up to a 0. 1 = the number of AP BX, 2 = its suffix
 SAYSTR:
 __L:	MOV	CL,[DI]
 	INC	DI
-	CMP	CL,=1
+	CMP	CL,=0
+	JZ	__X
+	CMP	CL,=2
 	JA	__C
-	JB	__X
-	MOV	CL,BL			; the number of the AP, 1..11
+	JB	__K
+	MOV	CL,SSTCSB-1[BX]
+	JMPS	__C
+__K:	MOV	CL,BL			; the number of the AP, 1..11
 	CMP	CL,=10
 	JB	__1
 	MOV	CL,='1'
@@ -918,6 +1022,10 @@ RESTRT:	MOV	BYTE APST[BX],=3
 	PUSH	BX
 	MOV	BX,&RSTMX
 	CALL	WAIT#
+	POP	CX
+	PUSH	CX
+	MOV	DX,=0x4500		; INIT: at boot it halts, and RSTGO has not
+	CALL	IPI			;  done it. A second one does no harm
 	MOV	BX,=2			; at least one whole tick after INIT
 	CALL	DELAY#
 	POP	BX
@@ -933,6 +1041,7 @@ RESTRT:	MOV	BYTE APST[BX],=3
 	MOV	CX,=8
 	XOR	AX,AX
 	REP	STOS	WORD
+	ES MOV	WORD -16[DI],=4		; loading; CKTSMP makes it 1
 	; packet rings: 0x0400 + (k-1)*0x1000
 	MOV	DI,BX
 	DEC	DI
@@ -960,7 +1069,7 @@ RESTRT:	MOV	BYTE APST[BX],=3
 	BYTE	0x67,0x26,0x89,0x07		; MOV ES:[EDI], AX
 	POP	SI
 	POPF
-	CALL	LOADOS
+	CALL	LOADER
 	; a new session; MON32 takes the number of the AP from reset_slot
 	MOV	AX,=IPCSEG
 	MOV	ES,AX
@@ -977,6 +1086,7 @@ __S:	MOV	AX,SESNUM[DI]
 	ES MOV	SLR3[DI],DX		; SLFATL too
 	ES MOV	BEAT[DI],DX
 	MOV	WDBAD[BX],DL
+	ES MOV	WORD LDST[DI],=1	; LDERR = 0
 	DEC	AX
 	XOR	DX,DX
 	MOV	CX,=6
@@ -1017,6 +1127,11 @@ __V:	MOV	BX,=1
 	POP	BX
 	ES MOV	WORD 0x1C,=0
 	ES MOV	BYTE 0x10,=0		; the lock around it
+	MOV	DI,BX
+	BYTE	0xC1,0xE7,0x04		; SHL DI, 4
+	ES MOV	WORD 0x0330[DI],=0	; status table: down
+	BYTE	0xC1,0xE7,0x02		; SHL DI, 2
+	ES MOV	WORD LDST[DI],=0
 	MOV	AL,=3
 	JMPS	__E
 __O:	MOV	AL,=0
@@ -1026,34 +1141,32 @@ __E:	BYTE	0xC1,0xE3,0x06		; SHL BX, 6
 	JMP	SIGNAL#
 
 ;------------------------------------------------------------------------------
-;  LOADOS - put OSSLAVES into the memory of AP BX, which is stopped: from the
-;  copy at 1E8000h, 1 KB at a time with interrupts off. BX, SI kept.
+;  LOADER - put the loader DLCSMP at 0010:0000 in the memory of AP BX, which is
+;  stopped, and at 04F2h what it needs: the network address and the suffix of
+;  the file. (04F0h is the number of the AP.) BX, SI kept.
 ;------------------------------------------------------------------------------
-LOADOS:	MOV	WORD COPOFF,=0
-__C:	PUSHF
+LOADER:	PUSHF
 	PUSH	SI
-	PUSH	BX
 	CALL	FLAT
 	CALL	SLICE
-	BYTE	0x66,0x05,0x00,0x05,0x00,0x00	; ADD EAX, 500h
-	BYTE	0x66,0x31,0xDB			; XOR EBX, EBX
-	MOV	BX,COPOFF
-	BYTE	0x66,0x01,0xD8			; ADD EAX, EBX
+	BYTE	0x66,0x05,0xF2,0x04,0x00,0x00	; ADD EAX, 4F2h
 	BYTE	0x66,0x89,0xC7			; MOV EDI, EAX
-	BYTE	0x66,0xBE,0x00,0x80,0x1E,0x00	; MOV ESI, 1E8000h
-	BYTE	0x66,0x01,0xDE			; ADD ESI, EBX
-	MOV	CX,=256
-__D:	BYTE	0x67,0x26,0x66,0x8B,0x06	; MOV EAX, ES:[ESI]
-	BYTE	0x67,0x26,0x66,0x89,0x07	; MOV ES:[EDI], EAX
-	BYTE	0x66,0x83,0xC6,0x04		; ADD ESI, 4
-	BYTE	0x66,0x83,0xC7,0x04		; ADD EDI, 4
-	LOOP	__D
-	POP	BX
+	MOV	AX,BX
+	OR	AX,=0x0200
+	BYTE	0x67,0x26,0x89,0x07		; MOV ES:[EDI], AX
+	MOV	AL,SSTCSB-1[BX]
+	BYTE	0x67,0x26,0x88,0x47,0x02	; MOV ES:[EDI+2], AL
+	BYTE	0x66,0x81,0xEF,0xF2,0x03,0x00,0x00	; SUB EDI, 3F2h: 100h
+	MOV	SI,&DLCSMP#
+	MOV	CX,&DLCEND#
+	SUB	CX,SI
+	CLD
+__L:	CS LODS	BYTE
+	BYTE	0x67,0x26,0x88,0x07		; MOV ES:[EDI], AL
+	BYTE	0x66,0x47			; INC EDI
+	LOOP	__L
 	POP	SI
 	POPF
-	ADD	WORD COPOFF,=1024
-	CMP	WORD COPOFF,=OSSIZE
-	JB	__C
 	RET
 
 ;	SLICE: EAX = memory of AP BX, (k+1) MB
@@ -1061,6 +1174,151 @@ SLICE:	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
 	MOV	AX,BX
 	INC	AX
 	BYTE	0x66,0xC1,0xE0,0x14		; SHL EAX, 20
+	RET
+
+;------------------------------------------------------------------------------
+;  LODPRC - a process that tells on the master's console which APs can not load
+;  their system, and why (LDERR). One line for all of them. It waits until
+;  nothing has changed for a second, and at least 10 s between two lines.
+;------------------------------------------------------------------------------
+LODPRC:	MOV	BX,=18
+	CALL	DELAY#
+	CALL	LODCHK
+	JMPS	LODPRC
+
+LODCHK:	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	CMP	WORD SAYSEC,=0x7FFF
+	JZ	__0
+	INC	WORD SAYSEC
+__0:	MOV	AX,NOWMK
+	MOV	LASTMK,AX
+	MOV	WORD NOWMK,=0
+	MOV	DL,NOWCD		; DL = the code of a second ago
+	MOV	BYTE NOWCD,=0
+	XOR	CX,CX			; CX: bit k = AP k runs its system
+	MOV	BX,=1
+__L:	ES CMP	BX,6			; ap_count
+	JA	__E
+	CMP	BYTE APST[BX],=0
+	JNZ	__N
+	MOV	DI,BX
+	BYTE	0xC1,0xE7,0x06		; SHL DI, 6
+	CALL	BITBX
+	ES CMP	BYTE LDST[DI],=0
+	JNZ	__1
+	OR	CX,AX
+	JMPS	__N
+__1:	ES MOV	DH,LDERR[DI]
+	CMP	DH,=0
+	JZ	__N
+	CMP	DH,NOWCD
+	JB	__N
+	JZ	__2
+	MOV	NOWCD,DH
+	MOV	WORD NOWMK,=0
+__2:	OR	NOWMK,AX
+__N:	INC	BX
+	JMPS	__L
+
+__E:	MOV	AX,NOWMK
+	TEST	AX,AX
+	JNZ	__B
+	AND	CX,SAIDMK		; no more errors: which of the APs of the
+	JZ	__X			;  last message run now?
+	CMP	CX,SAIDMK
+	JZ	__O
+	CMP	WORD SAYSEC,=10		; the others are stopped, or on their way
+	JB	__X
+__O:	MOV	AX,SAIDMK
+	SUB	AX,CX
+	MOV	SAIDMK,AX
+	MOV	BYTE SAIDCD,=0
+	MOV	DX,&LDMOK
+	MOV	DI,=0
+	MOV	AX,CX
+	JMPS	SAYLOD
+
+__B:	MOV	DH,NOWCD
+	CMP	AX,LASTMK		; still changing?
+	JNZ	__X
+	CMP	DH,DL
+	JNZ	__X
+	MOV	CX,SAYSEC
+	CMP	DH,SAIDCD
+	JNZ	__C
+	MOV	BX,SAIDMK		; one more AP than in the last message?
+	NOT	BX
+	TEST	BX,AX
+	JNZ	__C
+	CMP	CX,LDAGN
+	JB	__X
+__C:	CMP	CX,=10
+	JB	__X
+	OR	SAIDMK,AX
+	MOV	SAIDCD,DH
+	MOV	WORD SAYSEC,=0
+	MOV	DI,&LDE1
+	CMP	DH,=2
+	JB	__U
+	MOV	DI,&LDE2
+	JZ	__U
+	MOV	DI,&LDE3
+	CMP	DH,=3
+	JZ	__U
+	MOV	DI,&LDE4
+__U:	MOV	DX,&LDMSG1
+	JMPS	SAYLOD
+__X:	RET
+
+;	SAYLOD: "AP", the numbers in mask AX, text DX, then text DI and
+;	LDMSG2 if DI is not 0
+SAYLOD:	PUSH	DI
+	PUSH	DX
+	PUSH	AX
+	MOV	BX,&RSTMX
+	CALL	WAIT#
+	POP	AX
+	MOV	DI,&LDAP
+	PUSH	AX
+	CALL	SAYSTR
+	POP	DX			; the mask
+	MOV	BX,=0
+	MOV	CX,=0			; the first AP in it
+__L:	INC	BX
+	CMP	BX,=MAXAP
+	JA	__E
+	CALL	BITBX
+	TEST	AX,DX
+	JZ	__L
+	TEST	CX,CX
+	JNZ	__1
+	MOV	CX,BX
+__1:	PUSH	CX
+	PUSH	DX
+	MOV	DI,&LDNUM
+	CALL	SAYSTR
+	POP	DX
+	POP	CX
+	JMPS	__L
+__E:	MOV	BX,CX
+	POP	DI
+	CALL	SAYSTR
+	POP	DI
+	TEST	DI,DI
+	JZ	__2
+	CALL	SAYSTR
+	MOV	DI,&LDMSG2
+	CALL	SAYSTR
+__2:	MOV	BX,&RSTMX
+	JMP	SIGNAL#
+
+;	BITBX: AX = 1 << BX
+BITBX:	PUSH	CX
+	MOV	CL,BL
+	MOV	AX,=1
+	SHL	AX,CL
+	POP	CX
 	RET
 
 ;------------------------------------------------------------------------------
@@ -1161,8 +1419,10 @@ POLL:
 __PL:	BYTE	0x26,0x8B,0x07			; head
 	BYTE	0x26,0x3B,0x47,0x02		; CMP AX, tail
 	JZ	__PK
-	CMP	BYTE APST[DI],=0		; not of an AP that is stopped
-	JZ	__PH
+	XCHG	BX,DI
+	CALL	TAKE
+	XCHG	BX,DI				; flags kept
+	JNC	__PH
 __PK:	INC	DI
 	ADD	BX,=0x1000
 	LOOP	__PL

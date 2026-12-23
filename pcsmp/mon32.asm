@@ -1,6 +1,11 @@
 ; pcsmp/mon32.asm - 32-bit V86 + Ring-3 CP/M-386 Monitor for PC SMP APs.
 ; Loaded at physical/linear 0x00100000 by SMPMAIN.
 ;
+; At boot SMPMAIN starts every AP once. It takes a slot and stops: it has no
+; system yet. Later CKTSMPM on the master puts the number of the slot in
+; reset_slot and the loader DLCSMP at 0010:0000 in the AP's memory, and starts
+; the AP again. Then it goes on to V86 mode there.
+;
 ; Per-AP private structures at struct_base = 0x00110000 + k * 0x4000 (k=1..11):
 ;   +0x0000..+0x0FFF  Page Directory (PD)
 ;   +0x1000..+0x1FFF  Page Table 0 (PT0: 0x00000..0xFFFFF V86 + IPC, 0x100000..0x3FFFFF mon)
@@ -96,12 +101,14 @@ mon_entry:
         jnz     .lock
 
         ; Claim slot k: reuse reset_slot (+0x1C) if non-zero, else ++ap_count (+0x06)
+        xor     ebp, ebp
         movzx   ecx, word [IPC_PHYS + 0x1C]
         test    ecx, ecx
         jz      .claim
         mov     word [IPC_PHYS + 0x1C], 0
         jmp     .gotk
-.claim: movzx   ecx, word [IPC_PHYS + 0x06]
+.claim: inc     ebp                             ; first start: only be counted
+        movzx   ecx, word [IPC_PHYS + 0x06]
         inc     ecx
         mov     word [IPC_PHYS + 0x06], cx
 .gotk:  mov     byte [IPC_PHYS + 0x10], 0       ; release spinlock
@@ -145,6 +152,8 @@ mon_entry:
         mov     dword [edi + 0x08], 0x00100000  ; slice_len = 1 MB
         mov     word [edi + 0x1C], 0xF000       ; ipc_seg
         mov     word [edi + 0x2E], 0            ; no Ring-3 program, no fatal stop
+        test    ebp, ebp
+        jnz     .park                           ; until CKTSMPM starts it with INIT and SIPI
 
         push    ecx                             ; [esp+12] = k
         push    esi                             ; [esp+8]  = struct_base
@@ -328,22 +337,22 @@ mon_entry:
         mov     eax, [IPC_V86 + 0x0C]           ; calibrated count (paging on: IPC alias)
         mov     [LAPIC + 0x380], eax
 
-        ; Pop saved registers; set EAX = 0 (boot drive A: for SYSNIT!)
+        ; Pop saved registers; set EAX = 0
         pop     eax                             ; discard slice_base
         pop     edi                             ; slot_ptr
         pop     esi                             ; struct_base
         pop     ebx                             ; k
         xor     eax, eax
 
-        ; Enter V86 mode at CS:IP = 0050:0000 (TurboDOS SYSNIT)
+        ; Enter V86 mode at CS:IP = 0010:0000: the loader DLCSMP, interrupts off
         push    dword 0x00                      ; GS
         push    dword 0x00                      ; FS
-        push    dword 0x50                      ; DS
-        push    dword 0x50                      ; ES
-        push    dword 0x50                      ; SS
-        push    dword 0x00000040                ; ESP
+        push    dword 0x10                      ; DS
+        push    dword 0x10                      ; ES
+        push    dword 0x10                      ; SS
+        push    dword 0x000003E0                ; ESP
         push    dword 0x00023002                ; EFLAGS (VM=1, IOPL=3, IF=0)
-        push    dword 0x50                      ; CS
+        push    dword 0x10                      ; CS
         push    dword 0x00                      ; EIP
         iretd
 

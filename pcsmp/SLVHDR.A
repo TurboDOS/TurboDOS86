@@ -1,0 +1,23 @@
+;==============================================================================
+;  SLVHDR.A - header of OSSLAVES.SYS, checked by the loader DLCSMP.
+;
+;  It must be the first module in OSSLAVES.GEN. TLINK puts a JMP and a NOP in
+;  front, so the header is at offset 4 of the file. TLINK defines EndCode and
+;  EndData; their sum is the length of the file, up to a whole record.
+;
+;  The version is that of the ring layout: the same number as at IPC + 4, which
+;  SMPMAIN writes (mksmpmain.py). Change both when a file of the one kind can
+;  not work with a boot image of the other. A new ability that both sides can
+;  do without gets a feature bit instead, so that older files stay usable.
+;==============================================================================
+	MODULE	"SLVHDR"
+
+	LOC	Code#
+
+SLVHDR::
+	BYTE	"TDSLVHDR"
+	WORD	3			; version of the ring layout
+	WORD	&EndCode#
+	WORD	&EndData#
+
+	END

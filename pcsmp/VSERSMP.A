@@ -8,9 +8,9 @@
 ;  instead, which shows the same rings on the screen.
 ;
 ;  Uses no RAM below 1 MB for virtqueues or buffers. The queues follow the
-;  RAM slice of AP 11 (end 0xD00000), the buffers sit below the pristine
-;  OSSLAVES.SYS (0x1E8000). Newer QEMU gives legacy devices 1024-entry
-;  queues, so 26 queues need 832 KB and do not fit below 0x1E8000.
+;  RAM slice of AP 11 (end 0xD00000), the buffers sit at
+;  0x1E0000. Newer QEMU gives legacy devices 1024-entry queues, so 26 queues
+;  need 832 KB and do not fit below the slice of AP 1 (0x200000).
 ;  Both are reached through a flat 4 GB ES (unreal mode). BIOS and UNDI
 ;  calls that switch to protected mode reset that limit, so FLAT sets it again
 ;  on every entry, with interrupts off until the work is done.

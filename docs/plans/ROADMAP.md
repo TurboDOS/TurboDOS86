@@ -25,9 +25,9 @@
                         TCPIP.386 fixed-IP ARP/ping (#21), AP console share INT 0x30 245..247 (#24),
                         Native Telnet port 23 menu/detach/reconnect (#25), batch worker AP (#16, tdfsd #19)
                 • REMAINING, in this order, each its own PR:
-                    1. AP reset cleanup in CKTSMPM (built, PR #34; keeps INIT and the copy at 0x1E8000)
-                    2. AP watchdog
-                    3. Slave OS download (DLCSMP/SVDNLD): OSSLAVES.SYS only from A:, copy at 0x1E8000 removed
+                    1. AP reset cleanup in CKTSMPM (built, PR #34)
+                    2. AP watchdog (built, PR #35)
+                    3. Slave OS download (built, branch ap-download): OSSLAVES.SYS only from A:, no copy in memory
                 • ALSO OPEN: UNDI/CKTUND IP frames (real PCs), AP-initiated reset for Telnet
                       │
                       ▼  (TPCRDR Phases 1–2 can run in parallel on tpcnet/tdfsd)
@@ -95,7 +95,6 @@ Classic 184-byte `FT_DATA` messages remain **100% unchanged** for Z80, SC126, vi
 | `0x0014_0000` – `0x0016_FFFF` | `CKTANY` → `MON32` | 128-slot × 1,536 B received Ethernet IP frame ring *(landed on `main`, written via BSP unreal mode)* |
 | `0x0017_0000` – `0x001D_FFFF` | `CKTSMPM` / `MON32` | *Proposed:* large-message buffers (Stage B, `PLAN_MULTITASKING_TCPIP.md` 1d): master and APs up to `0x001C_7FFF`, AP to AP above. Free today, keep it free |
 | `0x001E_0000` – `0x001E_1BFF` | `VSERSMP` | Buffers (serial consoles only) |
-| `0x001E_8000` | `SMPMAIN` / `CKTSMPM` | Clean copy of `OSSLAVES.SYS`, used to restart an AP. **In use until the slave OS download lands**; that PR removes it, with no copy in memory and no fallback |
 | `0x0020_0000` – `0x00CF_FFFF` | `MON32` (`k = 1..11`) | Current AP 1..11 private 1 MB V86 RAM slices (`v >= 12` allocated from `E820` above `0x0100_0000`) |
 | `0x00D0_0000` – `0x00DC_FFFF` | `VSERSMP` | Virtual serial port virtqueues `0..25` (32 KB each, serial consoles only) |
 | `0x00E1_0000` – `0x00E1_FFFF` | `MON64` | *Proposed:* 64-bit tables shared by all slaves: high-half `PDPT` + 4 `PD` (20 KB, maps the low 4 GB), IDT (256 × 16 B = 4 KB) |
@@ -123,11 +122,11 @@ The 64-bit rows are a proposal that has never been built. Check them again when 
 - **Room for large messages:** the reset and download PRs follow `PLAN_MULTITASKING_TCPIP.md` 1d (one stop-and-clear routine, session number published in the IPC slot, areas left free).
 - **AP reset (one slave per CPU):** `CKTSMPM` stops the AP with `INIT`, lets the server processes finish the old session, reports `AL=-1, DX=0x0200+k`, and starts the AP again only after `NETMGR` has cleaned up (`CRASH`/`FNRESET`) and sent `MSGLEN=0`. Replies to the old session are recognised and dropped. An AP that takes nothing from its full ring for 1.5 s is stopped too, and `PCSLIST` shows it as `HUNG` until `PCSRESET`. Built in PR `#34`. **Keep `INIT`:** 8086 code runs with `IOPL=3` and can switch interrupts off, so a hung AP may never take a wake IPI.
 - **Reset with several slaves on one CPU (`vslave`):** `INIT` would stop them all, so `reset_req[v]` plus a wake IPI resets one. A slave that hangs with interrupts off would block its whole CPU, scheduler tick included. So first, as its own PR, run V86 at `IOPL=0` (`CR4.VME` is already on): `CLI`/`STI` then change only a virtual flag. `MON32` needs several changes for it, listed in `PLAN_MULTITASKING_TCPIP.md` 6a. `INIT` stays as the last resort, for when `MON32` itself hangs.
-- **Slave OS download (`DLCSMP` + `NETSVC:SVDNLD`, after the reset PR):** the download code belongs in the circuit driver, as in `MCNCPS` with its loader `DLC86`: `CKTSMPM` holds the restart logic and the suffix table, and `DLCSMP` is linked with it. At the point where the AP would be restarted, `CKTSMPM` copies the ~200-byte `DLCSMP` to `0010:0000` in the slave's memory, and that loads `OSSLAVE<x>.SYS` from `A:` (suffix table `SSTCS_`: `'S'` → `OSSLAVES.SYS`, `'6'` → `OSSLAVE6.SYS`). There is no copy in memory and no fallback (John, 2026-12-23). If the download fails, a message goes to the master's console and the AP keeps retrying. The file must match `MON32` in the boot image, so its version is checked before it starts.
+- **Slave OS download (`DLCSMP` + `NETSVC:SVDNLD`, built on branch `ap-download`):** the code is in the circuit driver, as in `MCNCPS` with its loader `DLC86`: `CKTSMPM` holds the restart logic and the suffix table `SSTCSB` (`'S'` → `OSSLAVES.SYS`, `'6'` → `OSSLAVE6.SYS`), and `DLCSMP` is linked with it. `CKTSMPM` copies `DLCSMP` to `0010:0000` in the slave's memory, and that loads `OSSLAVE<x>.SYS` from `A:`. There is no copy in memory and no fallback (John, 2026-12-23). If the download fails, a message goes to the master's console and the AP keeps retrying. The header `SLVHDR` in the file must match the ring layout of the boot image before the file starts.
 - **Global clock:** Single monotonic 64-bit `global_ticks` (50 Hz) in IPC so descheduled V86 vslaves catch up ticks and `.X64` never drifts.
 
 ### 3.5 Binary Size, CPU & Toolchain Floors
-- **16-bit SMP binaries (`pcsmp/build.sh` checks):** Currently `SMPMAIN.SYS <= 8,192 B` and `OSSLAVES.SYS <= 24,576 B` due to fixed bundle splice offsets — `OSSLAVES.SYS` is now 22,144 B. **Both ceilings go once `OSSLAVES.SYS` is downloaded via `NETSVC:SVDNLD`**; `SMPMAIN.SYS` then needs a new checked limit, because it runs at `0x60000`, below the AP start code at `0x6F000` (masters remain `<= 61,440 B`, `TASM` symbols `<= 6` chars).
+- **16-bit SMP binaries (`pcsmp/build.sh` checks):** `SMPMAIN.SYS <= 57,344 B`, because it runs at `0x60000`, below the AP start code at `0x6F000`; `OSSLAVES.SYS <= 131,072 B` (22,144 B now), since the slave OS download removed the fixed places in the boot image; masters `<= 61,440 B` (`OSMASTFT.SYS` has 60,416 B, so only 1 KB is left; `TASM` symbols `<= 6` chars).
 - **16-bit DOS redirector (`tpcnet`):** `cpu 8086` clean (no 186+ instructions); base `TPCRDR.COM < 16 KB` resident; `TPCLFN.COM` optional (`~4–5 KB`).
 - **64-bit toolchain standard:** One pinned **Zig** version (`fetch-zig.sh`, `-OReleaseSafe`), chosen when Stage D starts, for `zig64`, `KER64`, and `BOOTX64.EFI`; NASM for the ~450-line `MON64` mode-switch trampoline; `tlink86` for both `ELF32` (`.386`) and `ELF64` (`.X64`).
 

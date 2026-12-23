@@ -200,7 +200,7 @@ sudo apt install syslinux syslinux-common isolinux xorriso mtools dosfstools nas
 Build everything:
 
 ```bash
-# 1. Assemble and link PC SMP binaries (OSSLAVEF.SYS, TDOSBOOT.BIN, utilities)
+# 1. Assemble and link PC SMP binaries (OSSLAVEF.SYS, OSSLAVES.SYS, TDOSBOOT.BIN, utilities)
 bash pcsmp/build.sh
 
 # 2. Build native TLINK86 (.386 and .CMD) and test binaries (STRES386.386, TPC3TEST)

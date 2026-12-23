@@ -3,10 +3,11 @@
 #             FAT16 HD/USB image (unprivileged, no sudo/mount required).
 #
 # Contents on A: (shared FAT16 partition with FreeDOS C:):
-#   A:\           SYSLINUX boot menu, TDOSBOOT.BIN, OSSLAVEF.SYS (CKTANY +
-#                 CMDINT38 + LOD386 + MPMSUP), all stock TurboDOS 86 .CMD
-#                 utilities + PCSMP tools + TLINK86 (.386 & .CMD) + FASM.386 +
-#                 TCPIP.386 (TCPIP.CFG: no Telnet, TELNET.CFG: Telnet) + FreeDOS
+#   A:\           SYSLINUX boot menu, TDOSBOOT.BIN, OSSLAVEF.SYS and OSSLAVFC.SYS
+#                 (master), OSSLAVES.SYS (APs: CMDINT38 + LOD386 + MPMSUP), all
+#                 stock TurboDOS 86 .CMD utilities + PCSMP tools + TLINK86
+#                 (.386 & .CMD) + FASM.386 + TCPIP.386 (TCPIP.CFG: no
+#                 Telnet, TELNET.CFG: Telnet) + FreeDOS
 #   A:\INC\, A:\LIB\  C headers, CRT0_386.O and LIBC386.A
 #   A:\BUILD\     Full self-hosting PC SMP build kit (.O, .PKG, .A/.GEN/.PAR)
 #   A:\SRC\       All 114 core TurboDOS 86 OS .A sources (+ board subdirs & SMP)
@@ -50,7 +51,7 @@ for bin in syslinux mcopy mmd mattrib; do
 done
 MKFS_VFAT=$(command -v mkfs.vfat 2>/dev/null || echo /sbin/mkfs.vfat)
 [ -x "$MKFS_VFAT" ] || { echo "Missing mkfs.vfat (apt install dosfstools)" >&2; exit 1; }
-[ -f "$WORK/OSSLAVEF.SYS" ] && [ -f "$WORK/OSSLAVFC.SYS" ] && [ -f "$WORK/TDOSBOOT.BIN" ] || { echo "Run pcsmp/build.sh first" >&2; exit 1; }
+[ -f "$WORK/OSSLAVES.SYS" ] && [ -f "$WORK/OSSLAVEF.SYS" ] && [ -f "$WORK/OSSLAVFC.SYS" ] && [ -f "$WORK/TDOSBOOT.BIN" ] || { echo "Run pcsmp/build.sh first" >&2; exit 1; }
 [ -f "$SYSLINUX_MBR" ] || { echo "Missing $SYSLINUX_MBR" >&2; exit 1; }
 
 PART_START=2048
@@ -144,6 +145,7 @@ mcopy -i "$TMP_PART" "$TMP_STAGE/SYSLINUX.CFG" "::/SYSLINUX.CFG"
 mcopy -i "$TMP_PART" "$WORK/TDOSBOOT.BIN" "::/TDOSBOOT.BIN"
 mcopy -i "$TMP_PART" "$WORK/OSSLAVEF.SYS" "::/OSSLAVEF.SYS"
 mcopy -i "$TMP_PART" "$WORK/OSSLAVFC.SYS" "::/OSSLAVFC.SYS"
+mcopy -i "$TMP_PART" "$WORK/OSSLAVES.SYS" "::/OSSLAVES.SYS"   # every AP loads it from here
 
 if [ -d "$DIST86" ]; then
     for f in "$DIST86"/*.CMD; do

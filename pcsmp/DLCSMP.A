@@ -1,0 +1,231 @@
+;==============================================================================
+;  DLCSMP.A - loader that brings the operating system of an AP over the ring.
+;
+;  Linked with the circuit driver CKTSMPM, as DLC86 is with MCNCPS (8086
+;  Implementor's Guide 5-12). CKTSMPM copies it to 0010:0000 in the memory of
+;  an AP and starts the AP; MON32 enters it there in V86 mode, interrupts off.
+;  It asks the master (NETSVC, SVDNLD) for OSSLAVEx.SYS record by record:
+;
+;    request   MSGLEN 0x0C, DID 0x0200, PID 0, SID = the AP, OID 0, FCD 0,
+;              body = suffix character x
+;    answer    MSGLEN 0x8B and 128 bytes, or MSGLEN 0x0C: end of the file, or
+;              it could not be opened or read. Body = system disk
+;
+;  The file must have the header SLVHDR: name, version of the ring layout (the
+;  same as in the IPC block, which comes from the boot image with MON32), and
+;  its length. Only then the loader jumps to it, at 0050:0000 with AL = system
+;  disk. Otherwise it sets LDERR and starts from the first record again, after
+;  1 s the first time and then every 5 s, for ever. The first failure is not
+;  reported: a server that was busy with this AP before its reset can leave the
+;  file open in the middle, and then only the second try gets all of it.
+;
+;  While it waits it counts the heartbeat, so that the watchdog in CKTSMPM
+;  leaves it alone.
+;
+;  The code must run at any offset: only relative jumps, no labels as data.
+;  Variables are at 0010:03E0-03EF, the stack is below.
+;==============================================================================
+	MODULE	"DLCSMP"
+
+IPCSEG	==	0xF000
+SLOTSZ	==	192
+BEAT	==	0x50			; IPCSEG:x+k*64: heartbeat, WORD
+LDST	==	0x52			;  1 = loading, BYTE
+LDERR	==	0x53			;  why it has not been loaded, BYTE:
+					;  1 no record, 2 wrong length,
+					;  3 wrong header, 4 no answer
+SYSSEG	==	0x0050			; where the system goes
+MAXSEG	==	0x2100			; more than 64 KB code and 64 KB data
+NOANSW	==	500			; timer ticks (50 Hz) without an answer
+
+; from CKTSMPM, at 0000:04F0
+APNO	==	0x3F0			; slot k
+NODE	==	0x3F2			; network address
+SUFX	==	0x3F4			; suffix character, BYTE
+; variables
+VSLOT	==	0x3E0			; k*64
+VRX	==	0x3E2			; RX ring
+VTX	==	0x3E4			; TX ring
+VSEG	==	0x3E6			; segment of the next record
+VREC	==	0x3E8			; records so far
+VTIME	==	0x3EA			; ticks left for the answer
+VFAIL	==	0x3EC			; failures, BYTE
+VDSK	==	0x3ED			; system disk, BYTE
+
+	LOC	Code#
+
+DLCSMP::
+	CLD
+	MOV	AX,CS
+	MOV	DS,AX
+	MOV	SS,AX
+	MOV	SP,=VSLOT
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	AX,APNO
+	MOV	BX,AX
+	BYTE	0xC1,0xE3,0x06		; SHL BX, 6
+	MOV	VSLOT,BX
+	DEC	AX
+	BYTE	0xC1,0xE0,0x0C		; SHL AX, 12
+	ADD	AX,=0x0400
+	MOV	VRX,AX
+	ADD	AX,=0x0800
+	MOV	VTX,AX
+	MOV	BYTE VFAIL,=0
+
+NEWTRY:	MOV	WORD VSEG,=SYSSEG
+	MOV	WORD VREC,=0
+ASK:	MOV	BX,VTX			; the ring is empty: one request at a time
+	ES MOV	AX,[BX]			; head
+	PUSH	AX
+	MOV	CX,=SLOTSZ
+	MUL	CX
+	ADD	AX,=4
+	ADD	AX,BX
+	MOV	DI,AX
+	MOV	AX,=0x000C		; MSGLEN, MSGDID low
+	STOS	WORD
+	MOV	AX,=0x0002		; MSGDID high, MSGPID
+	STOS	WORD
+	MOV	AX,NODE			; MSGSID
+	STOS	WORD
+	XOR	AX,AX
+	STOS	WORD			; MSGOID
+	STOS	WORD			; MSGOPR, MSGLVL
+	STOS	BYTE			; MSGFCD
+	MOV	AL,SUFX
+	STOS	BYTE
+	POP	AX
+	INC	AX
+	AND	AX,=7
+	ES MOV	[BX],AX
+	MOV	AX,=0xC306		; MON32: wake the master
+	INT	0x30
+	MOV	WORD VTIME,=NOANSW
+
+WAITR:	MOV	SI,VRX
+	ES MOV	AX,[SI]
+	ES CMP	AX,2[SI]
+	JNZ	GOT
+	CALL	IDLE
+	MOV	BX,VTX			; the time runs from when the master has
+	ES MOV	AX,[BX]			;  taken the request: only a few APs load
+	ES CMP	AX,2[BX]		;  at the same time
+	JNZ	WAITR
+	CMP	WORD VTIME,=0
+	JZ	WAITR
+	DEC	WORD VTIME
+	JNZ	WAITR
+	MOV	AL,=4			; but do not ask twice: the server still
+	CALL	SAYERR			;  has the first request
+	JMPS	WAITR
+
+GOT:	ES MOV	AX,2[SI]		; tail
+	MOV	CX,=SLOTSZ
+	MUL	CX
+	ADD	AX,=4
+	ADD	SI,AX
+	ES MOV	AL,[SI]
+	CMP	AL,=0x8B
+	JNZ	FINAL
+	ADD	SI,=11
+	PUSH	DS
+	PUSH	ES
+	MOV	AX,VSEG
+	PUSH	ES
+	POP	DS
+	MOV	ES,AX
+	XOR	DI,DI
+	MOV	CX,=64
+	REP MOVS WORD
+	POP	ES
+	POP	DS
+	INC	WORD VREC
+	CMP	WORD VSEG,=MAXSEG
+	JAE	__1			; far too long: VREC will tell
+	ADD	WORD VSEG,=8
+__1:	CALL	NEXT
+	JMP	ASK
+
+FINAL:	ES MOV	AL,11[SI]
+	MOV	VDSK,AL
+	CALL	NEXT
+	MOV	CX,VREC
+	MOV	AL,=1
+	JCXZ	BAD
+	MOV	AX,=SYSSEG
+	MOV	DS,AX
+	MOV	AL,=3
+	CMP	WORD 4,=0x4454		; "TDSLVHDR"
+	JNZ	BAD
+	CMP	WORD 6,=0x4C53
+	JNZ	BAD
+	CMP	WORD 8,=0x4856
+	JNZ	BAD
+	CMP	WORD 10,=0x5244
+	JNZ	BAD
+	MOV	BX,12
+	ES CMP	BX,4			; version in the IPC block
+	JNZ	BAD
+	MOV	BX,14			; code and data, whole paragraphs
+	ADD	BX,16
+	RCR	BX,=1
+	BYTE	0xC1,0xEB,0x03		; SHR BX, 3: paragraphs
+	ADD	BX,=7
+	BYTE	0xC1,0xEB,0x03		; SHR BX, 3: records
+	MOV	AL,=2
+	CMP	BX,CX
+	JNZ	BAD
+
+	MOV	AX,CS			; it is good
+	MOV	DS,AX
+	MOV	BX,VSLOT
+	MOV	CL,VDSK
+	XOR	AX,AX
+	ES MOV	BEAT[BX],AX		; TurboDOS has not begun to beat
+	ES MOV	LDST[BX],AX		; LDERR too
+	MOV	AX,=SYSSEG
+	MOV	DS,AX
+	MOV	ES,AX
+	MOV	SS,AX
+	MOV	SP,=0x40
+	XOR	AX,AX
+	MOV	AL,CL
+	BYTE	0xEA			; JMPF 0050:0000
+	WORD	0,SYSSEG
+
+BAD:	MOV	BX,CS			; AL = why
+	MOV	DS,BX
+	MOV	CX,=50			; 1 s
+	CMP	BYTE VFAIL,=0
+	JZ	__1
+	CALL	SAYERR
+	MOV	CX,=250			; 5 s
+__1:	MOV	BYTE VFAIL,=1
+__2:	CALL	IDLE
+	LOOP	__2
+	JMP	NEWTRY
+
+;	SAYERR: AL = why the AP does not load, for CKTSMPM
+SAYERR:	MOV	BX,VSLOT
+	ES MOV	LDERR[BX],AL
+	RET
+
+;	IDLE: heartbeat (0 = none yet), then wait for the timer or the master
+IDLE:	MOV	BX,VSLOT
+	ES INC	WORD BEAT[BX]
+	JNZ	__1
+	ES INC	WORD BEAT[BX]
+__1:	HLT
+	RET
+
+;	NEXT: the message in the RX ring is done
+NEXT:	MOV	BX,VRX
+	ES MOV	AX,2[BX]
+	INC	AX
+	AND	AX,=7
+	ES MOV	2[BX],AX
+	RET
+DLCEND::
+	END
