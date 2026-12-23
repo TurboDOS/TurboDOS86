@@ -11,7 +11,7 @@ bool telnet_start(uint32_t aps);
  * be more at once. */
 bool telnet_poll(void);
 void telnet_counts(void);
-/* Close every connection and give every console back. */
+/* Close every connection. sessions_stop() of session.h then gives the consoles back. */
 void telnet_stop(void);
 
 #endif

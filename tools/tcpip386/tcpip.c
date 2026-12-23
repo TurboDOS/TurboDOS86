@@ -5,7 +5,7 @@
  * It claims the virtio-net card (INT 0x30 functions 242-244 of MON32) and takes
  * over its AP: it halts the CPU while there is nothing to do. It answers ARP and
  * ping. With a TELNET line in the config file it is a Telnet server for the
- * consoles of other APs (telnet.c), with an FTP line an FTP server for the files
+ * consoles of other APs (telnet.c, session.c), with an FTP line an FTP server for the files
  * of all drives (ftp.c, files.c), both for the users in A:USERID.SYS (users.c).
  * Q ends it.
  *
@@ -20,6 +20,7 @@
 
 #include "ftp.h"
 #include "hooks.h"
+#include "session.h"
 #include "tdos386.h"
 #include "telnet.h"
 #include "users.h"
@@ -287,6 +288,7 @@ static void counts(void)
            (unsigned)(lwip_stats.icmp.chkerr + lwip_stats.ip.chkerr),
            (unsigned)lwip_stats.memp[MEMP_PBUF_POOL]->err);
     telnet_counts();
+    sessions_counts(telnet_aps);
     ftp_counts();
 #ifdef TCPIPS
     random_counts();
@@ -321,9 +323,11 @@ static void start_telnet(void)
         printf("TCPIP: Telnet cannot use AP %u, TCPIP runs on it\n", con.self);
         telnet_aps &= ~(1u << con.self);
     }
-    if (telnet_aps == 0 || !have_users("Telnet")) return;
+    if (telnet_aps != 0 && !have_users("Telnet")) telnet_aps = 0;
+    if (telnet_aps == 0) return;
     if (!telnet_start(telnet_aps)) {
         printf("TCPIP: cannot start Telnet\n");
+        telnet_aps = 0;
         return;
     }
     printf("TCPIP: Telnet on port 23 for the users in %s, AP", users);
@@ -390,6 +394,7 @@ int main(int argc, char **argv)
         u32_t now = sys_now();
         sys_check_timeouts();
         busy = telnet_poll();
+        if (sessions_poll()) busy = true;
         if (ftp_poll()) busy = true;
 #ifdef TCPIPS
         if (random_poll()) busy = true;
@@ -408,6 +413,7 @@ int main(int argc, char **argv)
     }
     counts();
     telnet_stop();
+    sessions_stop();
     ftp_stop();
 #ifdef TCPIPS
     random_stop();

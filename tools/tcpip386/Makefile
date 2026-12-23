@@ -20,9 +20,9 @@ CORE = init def inet_chksum ip mem memp netif pbuf stats sys tcp tcp_in tcp_out 
 IPV4 = etharp icmp ip4 ip4_addr ip4_frag
 # not warnings about the lwIP sources themselves
 LWFLAGS = $(CFLAGS) -Wno-unused-parameter
-OWN  = tcpip telnet ftp files users notes
+OWN  = tcpip session telnet ftp files users notes
 OBJS = $(OWN:%=build/%.o) build/ethernet.o $(CORE:%=build/%.o) $(IPV4:%=build/%.o)
-HDRS = lwipopts.h telnet.h ftp.h files.h users.h notes.h hooks.h arch/cc.h $(LIBC)/include/tdos386.h
+HDRS = lwipopts.h session.h telnet.h ftp.h files.h users.h notes.h hooks.h arch/cc.h $(LIBC)/include/tdos386.h
 
 # TCPIPS.386. What runs before its CPU check must run on a 386, and only wolfSSL is
 # worth more. No unix macros: wolfSSL would believe them.
