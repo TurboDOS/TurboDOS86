@@ -1,0 +1,919 @@
+;==============================================================================
+;  MODULE FFOMGR - FIFO file management (pipes and RAM queues)
+;
+;  PC SMP copy of ../FFOMGR.A with one change, marked [pcsmp]: a request that
+;  waits for a record (RDFIFO) or for room (WRFIFO) ends when the AP it came
+;  from has been stopped. CKTSMPM calls FFOWAK, which wakes all that wait, and
+;  SESOLD tells each of them whether its AP is gone. Before, the request took
+;  the next record, which was lost, and kept a server process until then.
+;
+;------------------------------------------------------------------------------
+;  Implements the FIFO file attribute f1 (Programmer's Guide p2-15, p2-16) on
+;  top of the ordinary file system: a file whose name has attribute f1 (bit 7
+;  of FCB byte 1) is read/written first-in first-out, record 0 being a
+;  128-byte header (byte 0 type 0=RAM / FF=disk, byte 1 mode 0=error codes /
+;  FF=suspend, words 2-3 max size in records, 4-5 current size, 6-7 last
+;  record read, 8-9 last record written). Called from FILMGR (open, close,
+;  read/write sequential, make/delete hooks) and FILLOK.
+;  While a FIFO is open the module keeps one 0x2D-byte control node per FIFO
+;  on a list (head D0000): +0 fwd, +2 back linkage; +4 user, +5 drive+1,
+;  +6..+0x10 name+type (key compared by CMPFFO); +0x11..+0x1A copy of header
+;  bytes 0-9 (type, mode, max, current, last-read, last-written); for RAM
+;  FIFOs the words +0x17/+0x19 are overwritten by a list head of 0x84-byte
+;  record nodes (4-byte link + 128 data bytes, max 127 records); +0x1B
+;  semaphore 'not empty' (readers wait here), +0x21 semaphore 'not full'
+;  (writers wait), +0x27 semaphore used as mutex (initial count 1) - each
+;  semaphore is count word + list head (fwd/back).
+;  Disk FIFOs keep their body in the file itself: records 1..max used as a
+;  ring buffer, positioned with the random record field of the FCB (+0x21..)
+;  via RESCUR/RDRAND/WRRAND (FILMGR); blocks that have been fully read are
+;  given back (RESBIT). Reading an empty FIFO returns A=1 (EOF) unless the
+;  header mode is -1 (suspend) and the opener did not set interface attribute
+;  f5 (0x8A[SI] bit 0), in which case the process waits on the 'not empty'
+;  semaphore; writing to a full FIFO returns A=2 or waits on 'not full'
+;  likewise.
+;  Return convention of the hooks RDFIFO/WRFIFO: AL=0 means 'not a FIFO -
+;  FILMGR continues normally'; AL=FF means the request was handled and the
+;  C-function return code is in 0x4F[SI] (0 ok, 1 empty, 2 full, FF FIFO not
+;  open).
+;
+;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
+;  Segments      : Code# 0x04A9 bytes, Data# 0x0004 bytes
+;
+;  PUBLIC SYMBOLS
+;    OPNFFO   Code+0000  Open hook: if the FCB has attribute f1, register the
+;                           FIFO (load its header, allocate a control node, link
+;                           on D0000). EXIT AL=0 ok/not a FIFO, nonzero failure.
+;                           Called by FILMGR open/make.
+;    CLSFFO   Code+0086  Close hook: drop one open of the FIFO; on the last
+;                           close of a RAM FIFO purge and delete it (or, for
+;                           disk FIFOs, refresh the header); frees the control
+;                           node. Called by FILMGR.
+;    DRFFO1   Code+0177  Delete-file hook, FIFO test form: returns at once if
+;                           the FCB is a FIFO (deleting a FIFO is ignored);
+;                           otherwise continues into DRFFO2.
+;    DRFFO2   Code+017D  Discard the control node (and any RAM record nodes)
+;                           of the FIFO named by the FCB, if registered. Called
+;                           by FILMGR on delete/rename.
+;    RDFIFO   Code+01AE  Read Sequential hook for FIFOs. EXIT AL=0 not a
+;                           FIFO; AL=FF handled (code in 0x4F[SI]: 0 ok, 1
+;                           EOF/empty, FF not open). Copies the oldest record to
+;                           the DMA address.
+;    WRFIFO   Code+02B0  Write Sequential hook for FIFOs. EXIT AL=0 not a
+;                           FIFO; AL=FF handled (0x4F[SI]: 0 ok, 2 full/no
+;                           memory/not permitted, FF not open). Appends the DMA
+;                           record.
+;    GETF1A   Code+0488  ES:BX = caller FCB + 1 (name byte f1) and ZF=1 if
+;                           attribute f1 (FIFO) is NOT set; AL=0.
+;    GETF1C   Code+048E  As GETF1A but for ES:BX already pointing at the FCB
+;                           (BX := BX+1).
+;
+;  EXTERNAL REFERENCES (resolved by TLINK; undefined ones default to UndCode#/UndData#)
+;    ALLOC#   Allocate memory segment: BX=size(bytes) -> BX=&segment
+;              (length word precedes it), AL=0 ok / <>0 no memory;
+;              segment not zeroed
+;    BUFMGR#  Disk buffer manager request (0x26[SI] code, 0x28..
+;              address)
+;    CKDRO#   FILSUP: drive read-only? CF=1 AL=FF
+;    CKFCBW#  FILLOK: write permission check for this FCB; AL=0 ok
+;    CKFRO#   FILSUP: file read-only attribute check (ZF=1 writable)
+;    CKOPNF#  FILLOK: is this file already open elsewhere? AL<>0 yes
+;    CLSEXT#  FILSUP: write FCB extent back to directory
+;    CMPFFO#  FILLOK: compare FIFO node at DX (key from +4) with the
+;              FCB (user, drive, name/type up to CMPLEN bytes); ZF=1
+;              and AL=FF on match
+;    CMPLEN#  FILLOK data byte: number of key bytes CMPFFO/other
+;              compares use (0x0B for FIFO name+type)
+;    DEALOC#  Deallocate memory segment: BX=&segment (from ALLOC);
+;              merges with free neighbours
+;    DELFIL#  FILMGR: delete the file named by the FCB
+;    FFPCOM#  FILLOK: store user and drive+1 of the FCB at node+4/+5
+;    FLOADC#  FILSUP: load packet record address from the FCB's
+;              current record
+;    FREFIL#  FILLOK: leave file-system critical section
+;    GETBLK#  FILSUP: block number of the current record (DX, ZF=1
+;              none)
+;    GETBLM#  FILSUP: AL = block mask (records per block - 1)
+;    GETCRA#  FILCOM: ES:BX = &FCB.CR
+;    GETFXA#  FILCOM: ES:BX = &FCB.EX
+;    GETMMB#  FILSUP: ZF=0 if 2-byte block numbers
+;    GETRCA#  FILCOM: ES:BX = &FCB.RC
+;    GETS1A#  FILCOM: ES:BX = &FCB.S1
+;    LDIR#    Block move AX:BX -> BP:DX, CX bytes
+;    LNKEND#  Link node at END of list: BX=&list head, DX=&node
+;    LOKFIL#  FILLOK: enter file-system critical section
+;    MAKEXT#  FILSUP: create directory extent
+;    OPNEXT#  FILSUP: open extent
+;    RDRAND#  FILMGR: read random record (record number in FCB)
+;    RDRECC#  FILSUP: check current record readable
+;    RESBIT#  FILSUP: free block DX in ALV
+;    RESCUR#  FILLOK: re-establish current extent/record after a
+;              random access
+;    SAVFCB#  FILLOK: save FCB state for other openers
+;    SIGNAL#  Signal semaphore: BX=&semaphore; increments count, wakes
+;              longest waiter
+;    UNLINK#  Unlink node from its list: BX=&node (no search needed,
+;              doubly linked)
+;    UPDAFP#  FILLOK: refresh other opens' FCB copies
+;    WAIT#    Wait on semaphore: BX=&semaphore; decrements count,
+;              blocks if count<0
+;    WRRAND#  FILMGR: write random record
+;    WRRECC#  FILSUP: prepare current record for writing (allocate
+;              block)
+;==============================================================================
+	MODULE	"FFOMGR"
+Origin::	EQU	2
+Unit::	EQU	0x045E
+
+	LOC	Data#
+
+;------------------------------------------------------------------------------
+;  FFOLST - head of the list of open-FIFO control nodes: two words (fwd,
+;  back) initialised to point at themselves (empty list). Nodes are 0x2D
+;  bytes, linked at +0/+2; see module description.
+;------------------------------------------------------------------------------
+FFOLST:
+	WORD	FFOLST,FFOLST		;0000  FIFO list head: fwd, back (self-linked)
+
+	LOC	Code#
+
+;------------------------------------------------------------------------------
+;  OPNFFO - open (register) a FIFO.
+;  ENTRY: caller FCB (0x55/0x5D[SI]). If f1 is not set return AL=0 at once
+;  (ordinary file). If a node with the same user/drive/name.type is already
+;  on FFOLST (SRCHLST) the FIFO is shared: return AL=0. Otherwise LDHDR loads
+;  record 0 (the header) from the file, a 0x2D node is allocated, the key
+;  (FFPCOM + 11 name/type bytes) and the 10 header bytes copied in, the three
+;  semaphores initialised (not-empty 0, not-full 0, mutex 1) and for RAM
+;  FIFOs (type 0) the max size is limited to 127 and the +0x15 current size
+;  and last-read/last-written words are replaced by an empty record list
+;  head. Node linked at the end of FFOLST.
+;  EXIT: AL=0 ok, AL<>0 not opened (header unreadable, no memory).
+;  CALLED BY: FILMGR open (C-function 15) and make (22).
+;------------------------------------------------------------------------------
+OPNFFO::
+	CALL	GETF1A			;0000  E8 85 04          is the FCB a FIFO (attribute f1)?
+	JE	OFRET			;0003  74 75             no: ordinary file, AL=0
+	CALL	SRCHLST			;0005  E8 62 04          find an existing node for this name
+	INC	AL			;0008  FE C0             AL=0 not found
+	JE	OFRET			;000A  74 6E             AL=FF found: shared open, return 0
+	CALL	LDHDR			;000C  E8 A4 03          load header record 0 into buffer
+	JNE	OFRET			;000F  75 69             unreadable: AL=error
+	MOV	BX,=0x2D		;0011  BB 2D 00          size of control node
+	CALL	ALLOC#			;0014  E8 00 00          allocate node
+	TEST	AL,AL			;0017  84 C0
+	JNE	OFRET			;0019  75 5F             no memory
+	PUSH	BX			;001B  53                save node
+	CALL	FFPCOM#			;001C  E8 00 00          store user + drive+1 at +4/+5
+	MOV	CX,=0xB			;001F  B9 0B 00          11 bytes name+type
+	MOV	AX,ES			;0022  8C C0             AX:BX = FCB name
+	MOV	BP,DS			;0024  8C DD             BP:DX = node+6
+	CALL	LDIR#			;0026  E8 00 00          copy key
+	PUSH	DX			;0029  52                save end of key (= node+0x11)
+	MOV	BX,0x2B[SI]		;002A  8B 5C 2B          header buffer offset
+	MOV	CX,=0xA			;002D  B9 0A 00          10 header bytes
+	MOV	AX,0x2D[SI]		;0030  8B 44 2D          buffer segment
+	MOV	BP,DS			;0033  8C DD             destination segment
+	CALL	LDIR#			;0035  E8 00 00          copy header into node
+	MOV	BX,DX			;0038  89 D3             BX=&node semaphore 1
+	MOV	WORD [BX],=0		;003A  C7 07 00 00       not-empty count := 0
+	ADD	BX,=2			;003E  83 C3 02          BX=&list head
+	CALL	INITLST			;0041  E8 37 00          init list
+	MOV	WORD [BX],=0		;0044  C7 07 00 00       not-full count := 0
+	ADD	BX,=2			;0048  83 C3 02
+	CALL	INITLST			;004B  E8 2D 00          init list
+	MOV	WORD [BX],=1		;004E  C7 07 01 00       mutex count := 1
+	ADD	BX,=2			;0052  83 C3 02
+	CALL	INITLST			;0055  E8 23 00          init list
+	POP	BX			;0058  5B                BX=&header type
+	MOV	AL,[BX]			;0059  8A 07             type
+	TEST	AL,AL			;005B  84 C0             type = 0 (RAM FIFO)?
+	JNE	OFLINK			;005D  75 12             no: disk FIFO keeps header as read
+	INC	BX			;005F  43                RAM FIFO: skip to +0x13 (max size)
+	INC	BX			;0060  43
+	AND	BYTE [BX],=0x7F		;0061  80 27 7F          max <= 127 records
+	INC	BX			;0064  43                current size := 0 (lo, hi) and
+	MOV	[BX],AL			;0065  88 07
+	INC	BX			;0067  43
+	MOV	[BX],AL			;0068  88 07
+	INC	BX			;006A  43
+	MOV	[BX],AL			;006B  88 07
+	INC	BX			;006D  43
+	CALL	INITLST			;006E  E8 0A 00          record list head at +0x17
+OFLINK:
+	POP	DX			;0071  5A                DX=node
+	MOV	BX,&FFOLST		;0072  BB 00 00          BX=&FFOLST
+	CALL	LNKEND#			;0075  E8 00 00          link at end
+	XOR	AL,AL			;0078  30 C0             AL=0 ok
+OFRET:
+	RET				;007A  C3
+
+;------------------------------------------------------------------------------
+;  INITLST - make BX an empty list head (fwd=back=BX) and advance BX by 4.
+;------------------------------------------------------------------------------
+INITLST:
+	MOV	DX,BX			;007B  89 DA             DX=BX
+	MOV	[BX],DX			;007D  89 17             fwd -> self
+	MOV	2[BX],DX		;007F  89 57 02          back -> self
+	ADD	BX,=4			;0082  83 C3 04          next 4 bytes
+	RET				;0085  C3
+
+;------------------------------------------------------------------------------
+;  CLSFFO - close hook for FIFOs (called by FILMGR close, before CLSEXT).
+;  ENTRY: caller FCB. Not f1 (attribute) or no registered node: nothing.
+;  Else: RAM FIFO (type 0): if the opener did not set f5 (0x8A[SI] bit 0),
+;  the file is not open elsewhere (CKOPEN = FILLOK CKOPNF) and the FIFO is
+;  empty, the control node is unlinked and freed (queued data persists across
+;  closes while records remain).
+;  Disk FIFO (type FF): the node header copy is first written to record 0
+;  (FLUSHHD); then, if f5 clear and not open elsewhere: non-empty -> node
+;  dropped only (data stays on disk); EMPTY -> the file is deleted (DELFIL)
+;  and re-created with just the header record (MAKEXT, WRRECC, header copied,
+;  118 bytes zeroed, RC=1) so that the ring-buffer blocks are given back;
+;  node dropped.
+;  EXIT: none. Uses LOKFIL/FREFIL around buffer access.
+;------------------------------------------------------------------------------
+CLSFFO::
+	CALL	GETF1A			;0086  E8 FF 03          FIFO?
+	JE	CFRET			;0089  74 24             no
+	CALL	SRCHLST			;008B  E8 DC 03          find node
+	TEST	AL,AL			;008E  84 C0             node found?
+	JE	CFRET			;0090  74 1D             none: nothing to close
+	MOV	DX,BX			;0092  89 DA             DX = node
+	CALL	HDRTST			;0094  E8 FF 03          CL=type, CH=mode, ZF=empty
+	INC	CL			;0097  FE C1             disk FIFO?
+	JE	CFDISK			;0099  74 15             yes
+	TEST	BYTE 0x8A[SI],=1	;009B  F6 84 8A 00 01    f5 set: keep FIFO
+	JNE	CFRET			;00A0  75 0D
+	CALL	CKOPEN			;00A2  E8 CA 00          open elsewhere?
+	JNE	CFRET			;00A5  75 08             yes: leave
+	CALL	HDRTST			;00A7  E8 EC 03          empty?
+	JNE	CFRET			;00AA  75 03             records left: keep
+	JMP	CFFREE			;00AC  E9 B6 00          drop node
+CFRET:
+	RET				;00AF  C3
+CFDISK:
+	CALL	FLUSHHD			;00B0  E8 CD 02          flush node header to record 0
+	JNE	CFRET			;00B3  75 FA             error
+	TEST	BYTE 0x8A[SI],=1	;00B5  F6 84 8A 00 01    f5 set: keep
+	JNE	CFRET			;00BA  75 F3
+	CALL	CKOPEN			;00BC  E8 B0 00          open elsewhere?
+	JNE	CFRET			;00BF  75 EE             yes: leave
+	CALL	HDRTST			;00C1  E8 D2 03          FIFO empty?
+	JE	CFREORG			;00C4  74 03             empty: re-create the file
+	JMP	CFFREE			;00C6  E9 9C 00          records left: just drop the node
+CFREORG:
+	PUSH	DX			;00C9  52                empty disk FIFO: re-create file
+	CALL	CKDRO#			;00CA  E8 00 00          drive read-only?
+	JAE	L00D2			;00CD  73 03
+	JMP	CFABORT			;00CF  E9 92 00
+L00D2:
+	MOV	BX,0x55[SI]		;00D2  8B 5C 55          BX=FCB
+	MOV	ES,0x5D[SI]		;00D5  8E 44 5D
+	CALL	CKFRO#			;00D8  E8 00 00          file read-only?
+	JE	L00E0			;00DB  74 03
+	JMP	CFABORT			;00DD  E9 84 00
+L00E0:
+	CALL	CKFCBW#			;00E0  E8 00 00          write permission?
+	TEST	AL,AL			;00E3  84 C0
+	JNE	CFABORT			;00E5  75 7D
+	MOV	CL,0x6E[SI]		;00E7  8A 4C 6E          save user
+	PUSH	CX			;00EA  51
+	CALL	GETS1A#			;00EB  E8 00 00          global flag?
+	ES TEST	BYTE [BX],=0x20		;00EE  26 F6 07 20
+	JE	CFDEL			;00F2  74 04
+	MOV	BYTE 0x6E[SI],=0	;00F4  C6 44 6E 00       use user 0
+CFDEL:
+	AND	BYTE 0x89[SI],=0xFB	;00F8  80 A4 89 00 FB    flag 0x89 bit 2 := 0
+	CALL	DELFIL#			;00FD  E8 00 00          delete the file
+	POP	CX			;0100  59
+	MOV	0x6E[SI],CL		;0101  88 4C 6E          restore user
+	TEST	AL,AL			;0104  84 C0
+	JNE	CFABORT			;0106  75 5C
+	CALL	OPNEXT#			;0108  E8 00 00          extent must not exist now
+	TEST	AL,AL			;010B  84 C0
+	JE	CFABORT			;010D  74 55
+	CALL	MAKEXT#			;010F  E8 00 00          create extent 0
+	TEST	AL,AL			;0112  84 C0
+	JNE	CFABORT			;0114  75 4E
+	CALL	LOKFIL#			;0116  E8 00 00          lock
+	CALL	WRRECC#			;0119  E8 00 00          allocate first block
+	CALL	FREFIL#			;011C  E8 00 00          unlock
+	TEST	AL,AL			;011F  84 C0
+	JNE	CFABORT			;0121  75 41
+	CALL	FLOADC#			;0123  E8 00 00          record address of CR
+	OR	BYTE 0x2F[SI],=0x80	;0126  80 4C 2F 80       no pre-read
+	MOV	BYTE 0x26[SI],=2	;012A  C6 44 26 02       request 2: buffer address
+	CALL	LOKFIL#			;012E  E8 00 00          lock
+	CALL	BUFMGR#			;0131  E8 00 00          get buffer
+	CALL	FREFIL#			;0134  E8 00 00          unlock
+	POP	DX			;0137  5A                DX=node
+	PUSH	DX			;0138  52
+	CALL	HDRCPY			;0139  E8 64 02          copy node header into buffer
+	MOV	BX,DX			;013C  89 D3             BX=ES:buffer rest
+	MOV	ES,BP			;013E  8E C5             buffer segment
+	MOV	CX,=0x76		;0140  B9 76 00          118 bytes
+L0143:
+	ES MOV	BYTE [BX],=0		;0143  26 C6 07 00       zero rest of header record
+	INC	BX			;0147  43
+	LOOP	L0143			;0148  E2 F9
+	CALL	LOKFIL#			;014A  E8 00 00          lock
+	MOV	BYTE 0x26[SI],=3	;014D  C6 44 26 03       request 3: write
+	CALL	BUFMGR#			;0151  E8 00 00          write header record
+	CALL	FREFIL#			;0154  E8 00 00          unlock
+	CALL	GETRCA#			;0157  E8 00 00          RC := 1 record in file
+	ES MOV	BYTE [BX],=1		;015A  26 C6 07 01
+	DEC	BX			;015E  4B
+	DEC	BX			;015F  4B                back to S1
+	ES OR	BYTE [BX],=0x80		;0160  26 80 0F 80       S1 bit 7: dirty
+CFABORT:
+	POP	DX			;0164  5A
+CFFREE:
+	MOV	BX,DX			;0165  89 D3             BX=node
+	CALL	UNLINK#			;0167  E8 00 00          unlink from FFOLST
+	MOV	BX,DX			;016A  89 D3
+	JMP	DEALOC#			;016C  E9 00 00          free node
+CKOPEN:
+	PUSH	DX			;016F  52
+	CALL	CKOPNF#			;0170  E8 00 00          file open elsewhere?
+	POP	DX			;0173  5A
+	TEST	AL,AL			;0174  84 C0             AL<>0 yes
+	RET				;0176  C3
+
+;------------------------------------------------------------------------------
+;  DRFFO1 - delete/rename hook, entry 1: returns at once if the FCB carries
+;  the FIFO attribute f1 (Programmer's Guide p2-16: deleting a FIFO is
+;  ignored); a name without f1 falls into DRFFO2.
+;------------------------------------------------------------------------------
+DRFFO1::
+	CALL	GETF1A			;0177  E8 0E 03          FIFO attribute?
+	JE	DRFFO2			;017A  74 01             no: continue with DRFFO2
+	RET				;017C  C3                FIFO: ignore delete
+
+;------------------------------------------------------------------------------
+;  DRFFO2 - discard in-memory RAM-FIFO state for a file about to be
+;  deleted/renamed.
+;  ENTRY: caller FCB. Looks the name up in FFOLST. Not found or disk FIFO
+;  (type FF): nothing. RAM FIFO: every queued record node is unlinked and
+;  deallocated (loop over the current-size count), then the control node
+;  itself (DRFFREE: UNLINK + DEALOC).
+;------------------------------------------------------------------------------
+DRFFO2::
+	CALL	SRCHLST			;017D  E8 EA 02          find node
+	TEST	AL,AL			;0180  84 C0             none
+	JE	DRFRET			;0182  74 29
+	MOV	DX,BX			;0184  89 DA             DX=node
+	CALL	HDRTST			;0186  E8 0D 03          CL=type, ZF=empty
+	INC	CL			;0189  FE C1             disk FIFO: nothing
+	JE	DRFRET			;018B  74 20
+	TEST	AL,AL			;018D  84 C0             no records: just free node
+	JE	DRFFREE			;018F  74 12
+	MOV	CL,AL			;0191  88 C1             CX = record count
+	MOV	CH,=0			;0193  B5 00
+	INC	BX			;0195  43                BX=&record list head
+	PUSH	DX			;0196  52                save node
+L0197:
+	PUSH	CX			;0197  51
+	PUSH	BX			;0198  53
+	MOV	DX,[BX]			;0199  8B 17             DX = first record
+	CALL	DRFFREE			;019B  E8 05 00          unlink + free it
+	POP	BX			;019E  5B
+	POP	CX			;019F  59
+	LOOP	L0197			;01A0  E2 F5             all records
+	POP	DX			;01A2  5A
+DRFFREE:
+	MOV	BX,DX			;01A3  89 D3             BX=node
+	CALL	UNLINK#			;01A5  E8 00 00          unlink
+	MOV	BX,DX			;01A8  89 D3
+	JMP	DEALOC#			;01AA  E9 00 00          free node
+DRFRET:
+	RET				;01AD  C3
+
+;------------------------------------------------------------------------------
+;  RDFIFO - Read Sequential for a FIFO.
+;  ENTRY: caller FCB, DMA address 0x6A/0x6C[SI]. FIND checks f1 and locates
+;  the node (DX). Takes the node mutex (+0x27), tests the header current size
+;  (HDRTST): empty -> mode 0 or f5 set: code 1 (EOF), else wait on the
+;  not-empty semaphore +0x1B and retry; non-empty -> current size--, RAM
+;  FIFO: first record node unlinked, 128 bytes copied to the DMA address,
+;  node freed; disk FIFO: last-read index +1 (wrapping to 1 beyond max),
+;  random record set (SETREC), RDRAND, RSTREC restores the FCB position. When
+;  a disk record was the last of its block the block is released (RDFREE).
+;  The writer waiting on 'not full' (+0x21) is signalled. Mutex released
+;  (MTXSIG).
+;  EXIT: AL=FF handled; 0x4F[SI] = 0 ok, 1 empty, FF not open. AL=0 if not a
+;  FIFO.
+;------------------------------------------------------------------------------
+RDFIFO::
+	CALL	FIND			;01AE  E8 A4 02          FIFO and node?
+	JE	RDRET			;01B1  74 15             not FIFO (AL=0) or not open (AL=FF)
+RDRETRY:
+	CALL	MTXWAIT			;01B3  E8 B5 01          take mutex
+	CALL	HDRTST			;01B6  E8 DD 02          CL=type CH=mode ZF=empty
+	JNE	RDTAKE			;01B9  75 1F             has records
+	MOV	AL,CH			;01BB  88 E8             AL=mode
+	CALL	MTXSIG			;01BD  E8 B3 01          release mutex
+	TEST	AL,AL			;01C0  84 C0             mode 0 = return EOF code
+	JNE	RDWAIT			;01C2  75 05             mode<>0 (suspend): may wait
+RDEOF:
+	MOV	BYTE 0x4F[SI],=1	;01C4  C6 44 4F 01       return code 1: end of file / empty
+RDRET:
+	RET				;01C8  C3
+RDWAIT:
+	TEST	BYTE 0x8A[SI],=1	;01C9  F6 84 8A 00 01    suspend mode: f5 set?
+	JNE	RDEOF			;01CE  75 F4             yes: EOF
+	MOV	BX,=0x1B		;01D0  BB 1B 00
+	ADD	BX,DX			;01D3  01 D3             BX=&not-empty semaphore
+	CALL	WAIT#			;01D5  E8 00 00          wait for writer
+	CALL	SESOLD#			;[pcsmp] AL<>0: its AP was stopped
+	TEST	AL,AL			;[pcsmp]
+	JNE	RDEOF			;[pcsmp] leave the record to the others
+	JMPS	RDRETRY			;01D8  EB D9             retry
+RDTAKE:
+	PUSH	DX			;01DA  52                save node
+	MOV	BX,=0x15		;01DB  BB 15 00
+	ADD	BX,DX			;01DE  01 D3             BX=&current size
+	DEC	WORD [BX]		;01E0  FF 0F             size--
+	ADD	BX,=2			;01E2  83 C3 02          BX=&last-read / list head
+	INC	CL			;01E5  FE C1             disk FIFO?
+	JE	RDDISK			;01E7  74 20             yes
+	MOV	BX,[BX]			;01E9  8B 1F             RAM: first record node
+	CALL	UNLINK#			;01EB  E8 00 00          unlink it
+	MOV	BX,0x6A[SI]		;01EE  8B 5C 6A          DMA offset
+	XCHG	BX,DX			;01F1  87 DA             DX=DMA, BX=node
+	PUSH	BX			;01F3  53                keep node
+	ADD	BX,=4			;01F4  83 C3 04          source = node data
+	MOV	CX,=0x80		;01F7  B9 80 00          128 bytes
+	MOV	AX,DS			;01FA  8C D8             source segment (DS)
+	MOV	BP,0x6C[SI]		;01FC  8B 6C 6C          DMA segment
+	CALL	LDIR#			;01FF  E8 00 00          copy record to caller
+	POP	BX			;0202  5B                BX=node
+	CALL	DEALOC#			;0203  E8 00 00          free it
+	JMP	RDDONE			;0206  E9 8B 00          signal writers
+RDDISK:
+	MOV	CX,[BX]			;0209  8B 0F             CX = last-read + 1
+	INC	CX			;020B  41
+	PUSH	BX			;020C  53                keep counter ptr
+	MOV	BX,=0x13		;020D  BB 13 00
+	ADD	BX,DX			;0210  01 D3             BX=max
+	MOV	BX,[BX]			;0212  8B 1F
+	CMP	BX,CX			;0214  39 CB             beyond max?
+	POP	BX			;0216  5B
+	JAE	RDDSK2			;0217  73 04
+	MOV	WORD [BX],=0		;0219  C7 07 00 00       wrap: counter := 0
+RDDSK2:
+	CALL	SETREC			;021D  E8 EE 01          counter++, set FCB random record, RESCUR
+	CALL	RDRAND#			;0220  E8 00 00          read the record
+	CALL	RSTREC			;0223  E8 12 02          restore FCB
+	POP	DX			;0226  5A                node
+	JE	RDDSK3			;0227  74 03             no error: carry on
+	JMP	RDEXIT			;0229  E9 7F 00          error code already in 0x4F
+RDDSK3:
+	PUSH	DX			;022C  52
+	CALL	RESCUR#			;022D  E8 00 00          re-establish position
+	POP	DX			;0230  5A
+	PUSH	DX			;0231  52
+	CALL	HDRTST			;0232  E8 61 02          FIFO empty now?
+	JNE	RDNEMPT			;0235  75 0C
+	MOV	WORD 1[BX],=0		;0237  C7 47 01 00 00    yes: last-read := 0
+	MOV	WORD 3[BX],=0		;023C  C7 47 03 00 00    last-written := 0
+	JMPS	RDFREE			;0241  EB 11
+RDNEMPT:
+	CALL	GETBLM#			;0243  E8 00 00          BLM
+	CALL	GETCRA#			;0246  E8 00 00          CR++
+	ES INC	BYTE [BX]		;0249  26 FE 07
+	ES AND	AL,[BX]			;024C  26 22 07          at block end?
+	JNE	RDDONE			;024F  75 43             no: keep block
+	ES DEC	BYTE [BX]		;0251  26 FE 0F          CR--
+RDFREE:
+	CALL	GETBLK#			;0254  E8 00 00          block number of record
+	NOT	AL			;0257  F6 D0
+	JE	RDERR			;0259  74 4C             (?) block no. code 0xFF: error, AL=0 returned as code
+	TEST	CX,CX			;025B  85 C9             first map slot?
+	JNE	RDZAP			;025D  75 11             no
+	PUSH	DX			;025F  52
+	PUSH	BX			;0260  53
+	CALL	GETFXA#			;0261  E8 00 00          EX
+	ES MOV	AL,[BX]			;0264  26 8A 07
+	INC	BX			;0267  43
+	INC	BX			;0268  43
+	ES OR	AL,[BX]			;0269  26 0A 07          EX|S2
+	POP	BX			;026C  5B
+	POP	DX			;026D  5A
+	JE	RDDONE			;026E  74 24             record 0 block: never free
+RDZAP:
+	CALL	GETMMB#			;0270  E8 00 00          2-byte map?
+	JE	L027A			;0273  74 05
+	ES MOV	BYTE [BX],=0		;0275  26 C6 07 00       clear map slot hi
+	DEC	BX			;0279  4B
+L027A:
+	ES MOV	BYTE [BX],=0		;027A  26 C6 07 00       clear map slot
+	PUSH	DX			;027E  52
+	CALL	UPDAFP#			;027F  E8 00 00          update other copies
+	TEST	AL,AL			;0282  84 C0
+	JNE	RDUPD			;0284  75 07
+	CALL	GETS1A#			;0286  E8 00 00          S1 bit 7 dirty
+	ES OR	BYTE [BX],=0x80		;0289  26 80 0F 80
+RDUPD:
+	CALL	SAVFCB#			;028D  E8 00 00          save FCB
+	POP	DX			;0290  5A
+	CALL	RESBIT#			;0291  E8 00 00          free block in ALV
+RDDONE:
+	POP	DX			;0294  5A                node
+	MOV	BX,=0x21		;0295  BB 21 00          BX=&not-full semaphore
+	ADD	BX,DX			;0298  01 D3
+	MOV	AL,[BX]			;029A  8A 07
+	TEST	AL,AL			;029C  84 C0             nobody waits?
+	JE	RDEXIT			;029E  74 0B
+	PUSH	DX			;02A0  52                wake a writer
+	CALL	SIGNAL#			;02A1  E8 00 00          Signal semaphore: BX=&semaphore; increments count, wakes longest waiter
+	POP	DX			;02A4  5A
+	JMPS	RDEXIT			;02A5  EB 04
+RDERR:
+	POP	DX			;02A7  5A
+	MOV	0x4F[SI],AL		;02A8  88 44 4F          error code
+RDEXIT:
+	MOV	AL,=0xFF		;02AB  B0 FF             AL=FF handled
+	JMP	MTXSIG			;02AD  E9 C3 00          release mutex, return
+
+;------------------------------------------------------------------------------
+;  FFOWAK - [pcsmp] wake every process that waits for a record or for room in
+;  any FIFO, so that it tests again. AX, BX, CX, DX destroyed.
+;------------------------------------------------------------------------------
+FFOWAK::
+	MOV	BX,&FFOLST
+FWNODE:
+	MOV	BX,[BX]			;next control node
+	CMP	BX,&FFOLST
+	JE	FWRET			;end of the list
+	PUSH	BX
+	ADD	BX,=0x1B		;not-empty semaphore
+	CALL	FWALL
+	ADD	BX,=6			;+0x21: not-full semaphore
+	CALL	FWALL
+	POP	BX
+	JMPS	FWNODE
+FWALL:
+	TEST	BYTE [BX],=0x80		;count negative: somebody waits
+	JE	FWRET
+	PUSH	BX
+	CALL	SIGNAL#
+	POP	BX
+	JMPS	FWALL
+FWRET:
+	RET
+
+;------------------------------------------------------------------------------
+;  WRFIFO - Write Sequential for a FIFO.
+;  ENTRY: caller FCB, DMA 0x6A/0x6C[SI]. Needs write permission (CKFCBW, else
+;  code 2). Under the node mutex: if current size >= max: mode 0 or f5 ->
+;  code 2 (full), else wait on 'not full' (+0x21) and retry. Otherwise
+;  current size++; RAM: ALLOC 0x84 node, LNKEND onto the record list at
+;  +0x17, 128 bytes copied from DMA to node+4 (out of memory: code from
+;  ALLOC, size restored); disk: last-written index +1 (wrapping to 1 beyond
+;  max), SETREC + WRRAND + RSTREC (error restores the count). Then signals
+;  'not empty' (+0x1B) if anybody waits.
+;  EXIT: AL=FF handled with code in 0x4F[SI] (0 ok, 2 full/error, FF not
+;  open); AL=0 not a FIFO.
+;------------------------------------------------------------------------------
+WRFIFO::
+	CALL	FIND			;02B0  E8 A2 01          FIFO and node?
+	JE	WRRET			;02B3  74 0D             no
+	PUSH	DX			;02B5  52
+	CALL	CKFCBW#			;02B6  E8 00 00          write permitted?
+	POP	DX			;02B9  5A
+	TEST	AL,AL			;02BA  84 C0
+	JE	WRCHK			;02BC  74 05             yes
+WRFULL:
+	MOV	BYTE 0x4F[SI],=2	;02BE  C6 44 4F 02       return code 2: full / not permitted
+WRRET:
+	RET				;02C2  C3
+WRCHK:
+	CALL	MTXWAIT			;02C3  E8 A5 00          take mutex
+	MOV	BX,=0x13		;02C6  BB 13 00
+	ADD	BX,DX			;02C9  01 D3
+	MOV	CX,[BX]			;02CB  8B 0F             CX = max
+	MOV	BX,2[BX]		;02CD  8B 5F 02          BX = current size
+	CMP	BX,CX			;02D0  39 CB             room?
+	JB	WRROOM			;02D2  72 1B             yes
+	CALL	MTXSIG			;02D4  E8 9C 00          release mutex
+	CALL	HDRTST			;02D7  E8 BC 01          CH=mode
+	TEST	CH,CH			;02DA  84 ED             mode 0: report full
+	JE	WRFULL			;02DC  74 E0
+	TEST	BYTE 0x8A[SI],=1	;02DE  F6 84 8A 00 01    f5: report full
+	JNE	WRFULL			;02E3  75 D9
+	MOV	BX,=0x21		;02E5  BB 21 00
+	ADD	BX,DX			;02E8  01 D3             BX=&not-full semaphore
+	CALL	WAIT#			;02EA  E8 00 00          wait for reader
+	CALL	SESOLD#			;[pcsmp] AL<>0: its AP was stopped
+	TEST	AL,AL			;[pcsmp]
+	JNE	WRFULL			;[pcsmp]
+	JMPS	WRCHK			;02ED  EB D4             retry
+WRROOM:
+	PUSH	DX			;02EF  52                save node
+	CALL	HDRTST			;02F0  E8 A3 01          CL=type
+	MOV	BX,=0x13		;02F3  BB 13 00
+	ADD	BX,DX			;02F6  01 D3             AX = max
+	MOV	AX,[BX]			;02F8  8B 07
+	ADD	BX,=2			;02FA  83 C3 02
+	INC	WORD [BX]		;02FD  FF 07             size++
+	ADD	BX,=2			;02FF  83 C3 02
+	INC	CL			;0302  FE C1             BX=&last-written / list head
+	JE	WRDISK			;0304  74 2B             disk FIFO?
+	PUSH	BX			;0306  53
+	MOV	BX,=0x84		;0307  BB 84 00
+	CALL	ALLOC#			;030A  E8 00 00          RAM: new record node
+	POP	CX			;030D  59
+	POP	DX			;030E  5A
+	TEST	AL,AL			;030F  84 C0
+	JNE	WRMEM			;0311  75 4A             no memory
+	PUSH	DX			;0313  52
+	PUSH	BX			;0314  53
+	MOV	DX,BX			;0315  89 DA             node = new record
+	MOV	BX,CX			;0317  89 CB             BX=&list head
+	CALL	LNKEND#			;0319  E8 00 00          link at end
+	POP	DX			;031C  5A
+	ADD	DX,=4			;031D  83 C2 04          DX = node+4 (data)
+	MOV	BX,0x6A[SI]		;0320  8B 5C 6A          DMA offset
+	MOV	CX,=0x80		;0323  B9 80 00          128 bytes
+	MOV	AX,0x6C[SI]		;0326  8B 44 6C          DMA segment
+	MOV	BP,DS			;0329  8C DD
+	CALL	LDIR#			;032B  E8 00 00          copy record in
+	POP	DX			;032E  5A
+	JMPS	WRSIG			;032F  EB 1A
+WRDISK:
+	ADD	BX,=2			;0331  83 C3 02          BX=&last-written
+	MOV	CX,[BX]			;0334  8B 0F             CX = last-written +1
+	INC	CX			;0336  41
+	CMP	AX,CX			;0337  39 C8             beyond max?
+	JAE	WRDSK2			;0339  73 04
+	MOV	WORD [BX],=0		;033B  C7 07 00 00       wrap: := 0
+WRDSK2:
+	CALL	SETREC			;033F  E8 CC 00          counter++, random record, RESCUR
+	CALL	WRRAND#			;0342  E8 00 00          write the record
+	CALL	RSTREC			;0345  E8 F0 00          restore FCB
+	POP	DX			;0348  5A
+	JNE	WRBACK			;0349  75 15             error: undo size
+WRSIG:
+	MOV	BX,=0x1B		;034B  BB 1B 00          BX=&not-empty semaphore
+	ADD	BX,DX			;034E  01 D3
+	MOV	AL,[BX]			;0350  8A 07
+	TEST	AL,AL			;0352  84 C0             nobody waits?
+	JE	WREXIT			;0354  74 11
+	PUSH	DX			;0356  52                wake a reader
+	CALL	SIGNAL#			;0357  E8 00 00          Signal semaphore: BX=&semaphore; increments count, wakes longest waiter
+	POP	DX			;035A  5A
+	JMPS	WREXIT			;035B  EB 0A
+WRMEM:
+	MOV	0x4F[SI],AL		;035D  88 44 4F          error code
+WRBACK:
+	MOV	BX,=0x15		;0360  BB 15 00          BX=&current size
+	ADD	BX,DX			;0363  01 D3
+	DEC	WORD [BX]		;0365  FF 0F             size--
+WREXIT:
+	MOV	AL,=0xFF		;0367  B0 FF             AL=FF handled
+	JMPS	MTXSIG			;0369  EB 08
+
+;------------------------------------------------------------------------------
+;  MTXWAIT - WAIT on the FIFO mutex semaphore at node(DX)+0x27 (tail-jumps to
+;  WAIT).
+;------------------------------------------------------------------------------
+MTXWAIT:
+	MOV	BX,=0x27		;036B  BB 27 00          BX=&mutex semaphore
+	ADD	BX,DX			;036E  01 D3
+	JMP	WAIT#			;0370  E9 00 00          WAIT (tail call)
+
+;------------------------------------------------------------------------------
+;  MTXSIG - SIGNAL the mutex node(DX)+0x27, preserving AX (return code) and
+;  DX.
+;------------------------------------------------------------------------------
+MTXSIG:
+	PUSH	AX			;0373  50                keep AX
+	MOV	BX,=0x27		;0374  BB 27 00          BX=&mutex
+	ADD	BX,DX			;0377  01 D3
+	PUSH	DX			;0379  52                keep node
+	CALL	SIGNAL#			;037A  E8 00 00          release
+	POP	DX			;037D  5A
+	POP	AX			;037E  58
+	RET				;037F  C3
+
+;------------------------------------------------------------------------------
+;  FLUSHHD - write the node's header copy back to record 0 of the FIFO file:
+;  LDHDR fetches the record buffer; HDRCPY copies the node's 10 header bytes
+;  into it; request 3 marks it dirty. EXIT AL=0 ok; on failure the code goes
+;  to 0x4F[SI] and NZ is returned.
+;------------------------------------------------------------------------------
+FLUSHHD:
+	PUSH	DX			;0380  52
+	CALL	LDHDR			;0381  E8 2F 00          read header
+	POP	DX			;0384  5A
+	JE	LDHDR3			;0385  74 04             ok
+	MOV	0x4F[SI],AL		;0387  88 44 4F          error code
+	RET				;038A  C3
+LDHDR3:
+	PUSH	DX			;038B  52
+	CALL	HDRCPY			;038C  E8 11 00          copy node header into buffer
+	CALL	LOKFIL#			;038F  E8 00 00          lock
+	MOV	BYTE 0x26[SI],=3	;0392  C6 44 26 03       request 3: write
+	CALL	BUFMGR#			;0396  E8 00 00          Disk buffer manager request (0x26[SI] code, 0x28.. address)
+	CALL	FREFIL#			;0399  E8 00 00          unlock
+	POP	DX			;039C  5A
+	XOR	AL,AL			;039D  30 C0             AL=0
+	RET				;039F  C3
+
+;------------------------------------------------------------------------------
+;  HDRCPY - copy node(DX)+0x11 .. +0x1A (10 header bytes) into the buffer at
+;  0x2D:0x2B[SI]; EXIT DX advanced past the copied area, CX=10 consumed.
+;------------------------------------------------------------------------------
+HDRCPY:
+	MOV	BX,=0x11		;03A0  BB 11 00          BX=&node header
+	ADD	BX,DX			;03A3  01 D3
+	MOV	DX,0x2B[SI]		;03A5  8B 54 2B          DX = buffer offset
+	MOV	CX,=0xA			;03A8  B9 0A 00          10 bytes
+	MOV	AX,DS			;03AB  8C D8
+	MOV	BP,0x2D[SI]		;03AD  8B 6C 2D          buffer segment
+	JMP	LDIR#			;03B0  E9 00 00          copy
+
+;------------------------------------------------------------------------------
+;  LDHDR - read the FIFO header record (record 0) of the FCB's file into the
+;  buffer manager's buffer.
+;  If the FCB is not at extent 0 (EX|S2 nonzero) the extent is closed
+;  (CLSEXT), the FCB saved, EX/S2 cleared and extent 0 opened (OPNEXT). Then
+;  CR := 0, RDRECC and BUFMGR request 2 give the buffer address in
+;  0x2B/0x2D[SI]. EXIT AL=0 ok, AL=FF/err not readable.
+;------------------------------------------------------------------------------
+LDHDR:
+	CALL	GETFXA#			;03B3  E8 00 00          EX
+	ES MOV	AL,[BX]			;03B6  26 8A 07
+	INC	BX			;03B9  43
+	INC	BX			;03BA  43
+	ES OR	AL,[BX]			;03BB  26 0A 07          EX|S2 = 0?
+	JE	LDHDR1			;03BE  74 21             yes: extent 0 already
+	CALL	CLSEXT#			;03C0  E8 00 00          close current extent
+	TEST	AL,AL			;03C3  84 C0
+	JNE	LDRET			;03C5  75 46             error
+	CALL	SAVFCB#			;03C7  E8 00 00          save FCB
+	CALL	GETFXA#			;03CA  E8 00 00          clear EX and S2
+	ES MOV	BYTE [BX],=0		;03CD  26 C6 07 00
+	INC	BX			;03D1  43
+	INC	BX			;03D2  43
+	ES MOV	BYTE [BX],=0		;03D3  26 C6 07 00
+	CALL	OPNEXT#			;03D7  E8 00 00          open extent 0
+	TEST	AL,AL			;03DA  84 C0
+	JNE	LDRET			;03DC  75 2F
+	CALL	SAVFCB#			;03DE  E8 00 00          save FCB
+LDHDR1:
+	CALL	GETCRA#			;03E1  E8 00 00          CR := 0 (record 0 = header)
+	ES MOV	BYTE [BX],=0		;03E4  26 C6 07 00
+	CALL	LOKFIL#			;03E8  E8 00 00          FILLOK: enter file-system critical section
+	CALL	RDRECC#			;03EB  E8 00 00          check record 0 readable
+	CALL	FREFIL#			;03EE  E8 00 00          FILLOK: leave file-system critical section
+	TEST	AL,AL			;03F1  84 C0
+	MOV	AL,=0xFF		;03F3  B0 FF             AL=FF if error
+	JNE	LDRET			;03F5  75 16
+	CALL	FLOADC#			;03F7  E8 00 00          packet record address
+	AND	BYTE 0x2F[SI],=0x7F	;03FA  80 64 2F 7F
+	MOV	BYTE 0x26[SI],=2	;03FE  C6 44 26 02       request 2: buffer address
+	CALL	LOKFIL#			;0402  E8 00 00          FILLOK: enter file-system critical section
+	CALL	BUFMGR#			;0405  E8 00 00          get buffer
+	CALL	FREFIL#			;0408  E8 00 00          FILLOK: leave file-system critical section
+	XOR	AL,AL			;040B  30 C0             AL=0 ok
+LDRET:
+	RET				;040D  C3
+
+;------------------------------------------------------------------------------
+;  SETREC - position a disk FIFO at its next record: increments the counter
+;  word at BX (the node's last-read or last-written index, range-checked and
+;  wrapped by the caller), stores it into the FCB random record R0/R1 (R2 :=
+;  0) after saving the old three bytes on the stack, and jumps to RESCUR to
+;  make that record current. The caller's return address is kept on the
+;  stack: RSTREC (L0438) later pops the saved bytes back into the FCB and, if
+;  0x4F[SI] holds an error code, undoes the counter increment, then returns
+;  via the saved address (JMPI DX).
+;------------------------------------------------------------------------------
+SETREC:
+	INC	WORD [BX]		;040E  FF 07             counter++
+	MOV	CX,[BX]			;0410  8B 0F             CX = new index
+	POP	AX			;0412  58                return address
+	PUSH	BX			;0413  53                save counter ptr
+	PUSH	AX			;0414  50
+	CALL	GETCRA#			;0415  E8 00 00          ES:BX=&CR
+	POP	DX			;0418  5A                DX = return address
+	INC	BX			;0419  43                BX=&R0
+	ES MOV	AL,[BX]			;041A  26 8A 07          save old R0
+	PUSH	AX			;041D  50                R0 := index lo
+	ES MOV	[BX],CL			;041E  26 88 0F          BX=&R1
+	INC	BX			;0421  43
+	ES MOV	AL,[BX]			;0422  26 8A 07          save old R1
+	PUSH	AX			;0425  50                R1 := index hi
+	ES MOV	[BX],CH			;0426  26 88 2F
+	INC	BX			;0429  43                R2
+	ES MOV	AL,[BX]			;042A  26 8A 07
+	PUSH	AX			;042D  50                save old R2
+	ES MOV	BYTE [BX],=0		;042E  26 C6 07 00       R2 := 0
+	PUSH	BX			;0432  53
+	PUSH	ES			;0433  06
+	PUSH	DX			;0434  52
+	JMP	RESCUR#			;0435  E9 00 00          set current record from random record
+
+;------------------------------------------------------------------------------
+;  RSTREC - restore FCB random record bytes saved by SETREC, undo the index
+;  increment on error (0x4F[SI]<>0) and return through the saved address.
+;------------------------------------------------------------------------------
+RSTREC:
+	POP	DX			;0438  5A                return address
+	POP	ES			;0439  07                FCB segment
+	POP	BX			;043A  5B                &R2
+	POP	AX			;043B  58                old R2
+	ES MOV	[BX],AL			;043C  26 88 07          restore
+	DEC	BX			;043F  4B                R1
+	POP	AX			;0440  58                old R1
+	ES MOV	[BX],AL			;0441  26 88 07          restore
+	DEC	BX			;0444  4B                R0
+	POP	AX			;0445  58                old R0
+	ES MOV	[BX],AL			;0446  26 88 07          restore
+	POP	BX			;0449  5B                counter ptr
+	MOV	AL,0x4F[SI]		;044A  8A 44 4F          result code
+	TEST	AL,AL			;044D  84 C0
+	JE	RSTRET			;044F  74 02             ok
+	DEC	WORD [BX]		;0451  FF 0F             error: undo counter++
+RSTRET:
+	JMPI	DX			;0453  FF E2             return
+
+;------------------------------------------------------------------------------
+;  FIND - common prologue of RDFIFO/WRFIFO: ZF=1 AL=0 if the FCB is not a
+;  FIFO; if it is but no node exists, 0x4F[SI]:=FF and ZF=1 (AL=FF); else
+;  DX=BX=control node, ZF=0, AL=0.
+;------------------------------------------------------------------------------
+FIND:
+	CALL	GETF1A			;0455  E8 30 00          FIFO attribute?
+	JE	FNDRET			;0458  74 0F             no: ZF=1, AL=0
+	CALL	SRCHLST			;045A  E8 0D 00          find node
+	TEST	AL,AL			;045D  84 C0             AL=FF if found
+	NOT	AL			;045F  F6 D0             AL=0 if found, FF not found
+	JNE	FNDOK			;0461  75 04             found
+	MOV	0x4F[SI],AL		;0463  88 44 4F          not open: code FF
+	RET				;0466  C3
+FNDOK:
+	MOV	DX,BX			;0467  89 DA             DX=node
+FNDRET:
+	RET				;0469  C3
+
+;------------------------------------------------------------------------------
+;  SRCHLST - search FFOLST for the node matching this FCB: CMPLEN := 0x0B and
+;  CMPFFO compares user, drive and name/type with each node. EXIT
+;  AL=FF,ZF=1,BX=&node when found; AL=0 when not found.
+;------------------------------------------------------------------------------
+SRCHLST:
+	MOV	BYTE CMPLEN#,=0x0B	;046A  C6 06 00 00 0B    compare 11 name/type bytes
+	MOV	DX,FFOLST		;046F  8B 16 00 00       DX=first node
+SRCHLP:
+	MOV	BX,&FFOLST		;0473  BB 00 00          BX=&FFOLST
+	XOR	AL,AL			;0476  30 C0             AL=0 not found
+	CMP	BX,DX			;0478  39 D3             end of list?
+	JE	SRCHRET			;047A  74 0B
+	PUSH	DX			;047C  52
+	CALL	CMPFFO#			;047D  E8 00 00          compare with FCB
+	POP	BX			;0480  5B                BX=node
+	JE	SRCHRET			;0481  74 04             match
+	MOV	DX,[BX]			;0483  8B 17             next node
+	JMPS	SRCHLP			;0485  EB EC
+SRCHRET:
+	RET				;0487  C3
+
+;------------------------------------------------------------------------------
+;  GETF1A - ES:BX = caller FCB (0x55/0x5D[SI]); falls into GETF1C.
+;------------------------------------------------------------------------------
+GETF1A::
+	MOV	BX,0x55[SI]		;0488  8B 5C 55          BX=FCB
+	MOV	ES,0x5D[SI]		;048B  8E 44 5D          ES=FCB seg
+
+;------------------------------------------------------------------------------
+;  GETF1C - BX := BX+1 (name byte 1 = attribute f1 position), AL := 0, ZF=1
+;  if bit 7 clear (not a FIFO).
+;------------------------------------------------------------------------------
+GETF1C::
+	INC	BX			;048E  43                BX=&name byte 1 (f1)
+	XOR	AL,AL			;048F  30 C0             AL=0
+	ES TEST	BYTE [BX],=0x80		;0491  26 F6 07 80       f1 set? ZF=1 no
+	RET				;0495  C3
+
+;------------------------------------------------------------------------------
+;  HDRTST - read header summary of node DX: CL = type (+0x11), CH = mode
+;  (+0x12); ZF=1 if the current size word (+0x15) is zero (FIFO empty).
+;------------------------------------------------------------------------------
+HDRTST:
+	MOV	BX,=0x11		;0496  BB 11 00          BX=&type
+	ADD	BX,DX			;0499  01 D3             CL=type
+	MOV	CL,[BX]			;049B  8A 0F
+	INC	BX			;049D  43                CH=mode
+	MOV	CH,[BX]			;049E  8A 2F
+	INC	BX			;04A0  43
+	INC	BX			;04A1  43
+	INC	BX			;04A2  43
+	MOV	AL,[BX]			;04A3  8A 07             AL=size lo
+	INC	BX			;04A5  43
+	OR	AL,[BX]			;04A6  0A 07             |size hi: ZF=1 empty
+	RET				;04A8  C3
+
+	END

@@ -20,7 +20,8 @@
 ;    2. When the server processes have finished the requests of the old
 ;       session (REQOUT = 0), or after DRNTIM ticks, RECV returns AL=-1 and
 ;       DX=0x0200+k. A server that still works on a request holds the
-;       session context, and FNRESET (NETSVC) would not find it.
+;       session context, and FNRESET (NETSVC) would not find it. One that
+;       waits on a FIFO would never finish: FFOWAK (FFOMGR) wakes it.
 ;    3. TurboDOS closes the files and locks of the AP and sends it a message
 ;       with MSGLEN 0. If a server was busy or in the middle of a
 ;       conversation in step 2, steps 2 and 3 are done once more.
@@ -717,6 +718,11 @@ __H:	MOV	DI,BX
 	ES MOV	0x0330[DI],AX
 	MOV	AX,=0
 	CALL	RSTTIM
+	PUSH	BX
+	PUSH	DX
+	CALL	FFOWAK#			; its requests that wait on a FIFO end now
+	POP	DX
+	POP	BX
 	CLC
 	RET
 __R:	MOV	BYTE APST[BX],=2
@@ -726,6 +732,25 @@ __R:	MOV	BYTE APST[BX],=2
 	MOV	BYTE AGAIN[BX],=0	; nothing was going on: once is enough
 __B:	STC
 	RET
+
+;------------------------------------------------------------------------------
+;  SESOLD - does the server process SI work for an AP that is stopped? AL<>0:
+;  yes. No new request of that AP is taken before its restart, so this one
+;  belongs to the old session. For FFOMGR. BX destroyed.
+;------------------------------------------------------------------------------
+SESOLD::MOV	BX,0x95[SI]		; session context (NETSVC), 0 = none
+	XOR	AL,AL
+	TEST	BX,BX
+	JZ	__X
+	MOV	BX,4[BX]		; address of the requesting processor
+	CMP	BH,=2
+	JNZ	__X
+	XOR	BH,BH
+	CMP	BX,=MAXAP
+	JA	__X
+	MOV	AL,APST[BX]
+	OR	AL,HUNG[BX]
+__X:	RET
 
 ;	RSTTIM: report AP BX in AX ticks, or DRNTIM ticks if servers are busy
 RSTTIM:	PUSH	BX
