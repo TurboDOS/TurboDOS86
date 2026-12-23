@@ -227,7 +227,7 @@ CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img 64
 pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 ```
 
-- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `reset`, `many`, `pause`, `frames`, `share`, `ping` and `telnet`.
+- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `reset`, `many`, `pause`, `watch`, `frames`, `share`, `ping` and `telnet`.
 - `--tests reset` restarts APs while they hold files, in the middle of file I/O and while they hang with a full receive ring, with the other APs at work: files and locks must be free afterwards, and the others must get answers all the time. `--tests many` does 60 resets in random states.
 - `--tests pause` takes the CPU time away from one AP, from the master, from all CPUs and pauses the whole machine, each while messages wait for the AP. Only an AP without CPU time for 5 seconds may be restarted, and none may go on with a message missing. Without KVM, QEMU sometimes stops all CPUs with the one that is held. The test notices that and does the case again. It stops threads of its own QEMU with `ptrace`.
 - `--tests watch` checks the watchdog: programs of all three kinds that compute for 50 seconds must not get their AP restarted. `DEADAP.CMD` ends AP 2 in four ways (interrupts off, halted, TurboDOS stuck with interrupts on, fatal error): it must be back each time, stay stopped the fourth time, and AP 1 must get its answers meanwhile. At the end a pause of the machine for 30 seconds and of the master for 15 seconds must not restart an AP.
