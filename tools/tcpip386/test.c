@@ -14,6 +14,7 @@ enum { H_REAL, H_ONES, H_ZEROS, H_REPEAT, H_NONE };
 
 uint32_t test_no_flags, test_no_features, test_trace;
 int test_hardware;
+uint32_t test_rekey;
 bool test_clock;
 static char stop_at[16];
 
@@ -33,6 +34,7 @@ bool test_config(const char *what, const char *value)
     if (!strcasecmp(what, "HARDWARE"))
         for (int i = 0; i < 5; i++) if (!strcasecmp(value, how[i])) { test_hardware = i; return true; }
     if (!strcasecmp(what, "TRACE")) { test_trace = (uint32_t)atoi(value); return true; }
+    if (!strcasecmp(what, "REKEY")) { test_rekey = (uint32_t)atoi(value); return true; }
     if (!strcasecmp(what, "CLOCK") && !strcasecmp(value, "FIXED")) return test_clock = true;
     if (!strcasecmp(what, "STOP") && strlen(value) < sizeof(stop_at)) { strcpy(stop_at, value); return true; }
     return false;

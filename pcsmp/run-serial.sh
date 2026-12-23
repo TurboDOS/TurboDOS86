@@ -22,6 +22,7 @@
 #   FTP (with TELNET: TCP port on BIND that is forwarded to port 21),
 #   FTP_DATA (with FTP, 50021: this port and the next are forwarded to the same
 #   ones, the FTP line of TCPIP.CFG must have them),
+#   SSH_PORT (with TELNET: TCP port on BIND that is forwarded to port 22),
 #   SNAPSHOT (on: what the machine writes to IMG is lost when QEMU ends),
 #   QMP (path of a socket for QEMU's machine protocol), RAMFILE (path of a file
 #   that holds the memory of the machine, to look at it from outside)
@@ -70,6 +71,7 @@ case $MODE in
         MORE= IP=${TELNET_IP:-192.168.0.36} DATA=${FTP_DATA:-50021}
         [ -z "${FTP:-}" ] ||
             MORE=",hostfwd=tcp:$BIND:$FTP-$IP:21,hostfwd=tcp:$BIND:$DATA-$IP:$DATA,hostfwd=tcp:$BIND:$((DATA + 1))-$IP:$((DATA + 1))"
+        [ -z "${SSH_PORT:-}" ] || MORE+=",hostfwd=tcp:$BIND:$SSH_PORT-$IP:22"
         [ -z "${TELNET:-}" ] ||
             ARGS+=(-netdev "user,id=t0,restrict=on,ipv6=off,net=192.168.0.0/24,host=192.168.0.2,dns=192.168.0.3,dhcpstart=192.168.0.200,hostfwd=tcp:$BIND:$TELNET-$IP:23$MORE"
                    -netdev hubport,id=hpt,hubid=$HUB,netdev=t0)
