@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""fanledtest.py - the line editor FANLED on the PC screen (CONVC) in QEMU, on
-the master and on AP 1: at the command prompt and in C-function 10.
+"""fanledtest.py - the line editor FANLED on the PC screen (CONVC) in QEMU,
+on AP 1: at the command prompt and in C-function 10.
 
-usage: fanledtest.py [master|ap] [IMAGE [READBUF.CMD]]
-master, ap   test only that one (two runs at the same time are fine)
+usage: fanledtest.py [master] [IMAGE [READBUF.CMD]]
+master   test the master, which needs a build with FANLED="STDSLAVE STDMASTR"
 Keys go in through QEMU's monitor, the text comes out of the video memory.
 Defaults: work/pcsmp-pc.img (pcsmp/mkfatimg.sh work/pcsmp-pc.img) and
 work/tpc3test/READBUF.CMD (tests/build.sh). Uses no network port.
@@ -11,7 +11,7 @@ work/tpc3test/READBUF.CMD (tests/build.sh). Uses no network port.
 import os, re, shutil, socket, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-ONLY = sys.argv.pop(1) if sys.argv[1:2] in (['master'], ['ap']) else ''
+MASTER = sys.argv[1:2] == ['master'] and sys.argv.pop(1)
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else f'{REPO}/work/pcsmp-pc.img'
 PROG = sys.argv[2] if len(sys.argv) > 2 else f'{REPO}/work/tpc3test/READBUF.CMD'
 RUN = tempfile.mkdtemp(prefix='fanledtest-', dir=f'{REPO}/work')
@@ -68,8 +68,7 @@ try:
         try: mon.connect(f'{RUN}/mon'); break
         except OSError: time.sleep(0.2)
     while not mon.recv(4096).endswith(b'(qemu) '): pass
-    for key, who in (('alt-f12', 'the master'), ('alt-f1', 'AP 1')):
-        if ONLY and ONLY != ('ap' if who == 'AP 1' else 'master'): continue
+    for key, who in (('alt-f12', 'the master') if MASTER else ('alt-f1', 'AP 1'),):
         time.sleep(1); typed(f'{{{key}}}')
         if not wait(shows('A}'), f'--- {who} boots', 90): break
         # recall

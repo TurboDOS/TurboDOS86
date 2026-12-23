@@ -1,0 +1,222 @@
+;==============================================================================
+;  MODULE FILDAT - C-function 102 Read File Date Stamps
+;------------------------------------------------------------------------------
+;  Not a module of the 1.43 distribution. It adds the CP/M 3 function 102 to
+;  C-functions that OSNTRY knows (OSNTRY calls XSTFCN if it is linked).
+;
+;  ENTRY: CL = 102, DS:DX = FCB with drive, name and type (need not be open).
+;  EXIT:  AL = 0, and in the FCB:
+;           +12      password mode, always 0
+;           +24..27  create/access stamp, always 0 = none
+;           +28..31  update stamp: when the file was last changed, or 0
+;         AL = 0xFF: no such file, or a "?" in the name.
+;         A stamp is a day number (word, 1 = 1 Jan 1978, as in C-functions
+;         104 and 105), the hour and the minute (BCD).
+;
+;  The dates come from the "FATDIR  " module of T-function 41 (function 6,
+;  get attributes) of the machine that has the drive: FATMGR for FAT drives,
+;  tdfsd for its own. All others have no dates: CP/M drives, and the user
+;  areas above 0 of tdfsd. Their files give stamps of 0.
+;
+;  The DMA address is changed for the T-function and put back. If a network
+;  error ends the function (ERRXIT), that does not happen, and the workspace
+;  is lost.
+;
+;  PUBLIC SYMBOLS
+;    XSTFCN   C-function 102 handler (dispatched by OSNTRY)
+;
+;  EXTERNAL REFERENCES
+;    ALLOC#, DEALOC#     [MEMMGR] allocate and free workspace
+;    XCNTRY#, XTNTRY#    [OSNTRY] recursive C- and T-functions
+;==============================================================================
+	MODULE	"FILDAT"
+
+RECORD	==	36			; workspace: a copy of the FCB, then the
+					; 128-byte record of T-function 41
+
+	LOC	Data#
+
+FATNAM:	BYTE	"FATDIR  "
+MONLEN:	BYTE	31,28,31,30,31,30,31,31,30,31,30
+
+	LOC	Code#
+
+XSTFCN::
+	MOV	BX,=RECORD+128
+	CALL	ALLOC#
+	TEST	AL,AL
+	JZ	__ROOM
+	MOV	0x4F[SI],AL
+	RET
+__ROOM:	PUSH	0x6A[SI]		; the DMA address of the caller
+	PUSH	0x6C[SI]
+	PUSH	BX
+	LEA	AX,RECORD[BX]
+	MOV	0x6A[SI],AX
+	MOV	0x6C[SI],DS
+	MOV	DI,BX			; DI = workspace
+	MOV	BX,0x55[SI]		; copy the FCB without attribute bits
+	MOV	ES,0x5D[SI]
+	MOV	CX,=12
+__COPY:	ES MOV	AL,[BX]
+	AND	AL,=0x7F
+	MOV	[DI],AL
+	CMP	AL,='?'
+	JNZ	__CHR
+	JMP	__BAD
+__CHR:	INC	BX
+	INC	DI
+	LOOP	__COPY
+	MOV	CX,=RECORD-12
+__ZERO:	MOV	BYTE [DI],=0
+	INC	DI
+	LOOP	__ZERO
+	SUB	DI,=RECORD
+	MOV	CL,=32			; user number
+	MOV	DL,=0xFF
+	CALL	XCNTRY#
+	TEST	AL,AL
+	JNZ	__NONE
+	MOV	AL,[DI]			; drive
+	DEC	AL
+	JNS	__DRV
+	MOV	CL,=25
+	CALL	XCNTRY#
+__DRV:	MOV	DL,AL
+	MOV	DH,=0			; DX = get attributes, drive
+	OR	AL,=0x10		; the call goes to the drive's machine
+	MOV	CH,AL
+	MOV	BX,&FATNAM		; find the module
+	MOV	AL,=8
+	CALL	SETREC
+	MOV	BL,=0
+	MOV	CL,=41
+	PUSH	CX
+	PUSH	DX
+	CALL	XTNTRY#
+	POP	DX
+	POP	CX
+	TEST	AL,AL
+	JZ	__NONE			; no directories there, so no dates
+	LEA	BX,1[DI]
+	ADD	AL,=6
+	PUSH	AX
+	MOV	AL,=11
+	CALL	SETREC
+	POP	BX
+	CALL	XTNTRY#
+	CMP	AL,=2			; no such file
+	JZ	__BAD
+	TEST	AL,AL
+	JNZ	__NONE			; not a FAT drive
+	TEST	BYTE RECORD+13[DI],=0x18
+	JNZ	__BAD			; a directory or label
+	CALL	CONVRT			; AX = day, DX = BCD time
+	JMPS	__PUT
+__NONE:	MOV	DX,DI			; no dates: is there such a file?
+	MOV	CL,=35			; (compute file size)
+	CALL	XCNTRY#
+	TEST	AL,AL
+	JNZ	__BAD
+	XOR	AX,AX
+	XOR	DX,DX
+__PUT:	MOV	BX,0x55[SI]
+	MOV	ES,0x5D[SI]
+	ES MOV	28[BX],AX
+	ES MOV	30[BX],DX
+	XOR	AX,AX
+	ES MOV	12[BX],AL
+	ES MOV	24[BX],AX
+	ES MOV	26[BX],AX
+	JMPS	__END
+__BAD:	MOV	AL,=0xFF
+__END:	MOV	0x4F[SI],AL
+	POP	BX
+	POP	0x6C[SI]
+	POP	0x6A[SI]
+	JMP	DEALOC#
+
+;------------------------------------------------------------------------------
+;  SETREC - copy AL bytes at BX to the record. Preserves CX, DX.
+;------------------------------------------------------------------------------
+SETREC:	PUSH	DI
+__L:	MOV	AH,[BX]
+	MOV	RECORD[DI],AH
+	INC	BX
+	INC	DI
+	DEC	AL
+	JNZ	__L
+	POP	DI
+	RET
+
+;------------------------------------------------------------------------------
+;  CONVRT - DOS time and date in the record (+14, +16) to a CP/M stamp:
+;  AX = day number, DL = hour, DH = minute (BCD). All 0 for a file without a
+;  date (month or day 0).
+;------------------------------------------------------------------------------
+CONVRT:	MOV	BX,RECORD+16[DI]	; yyyyyyymmmmddddd, year from 1980
+	MOV	AX,BX
+	MOV	CL,=5
+	SHR	AX,CL
+	AND	AX,=0x000F		; month
+	JZ	__NO
+	CMP	AL,=13
+	JNC	__NO
+	TEST	BL,=0x1F
+	JZ	__NO
+	PUSH	AX
+	MOV	AL,BH
+	SHR	AL,=1			; years since 1980
+	MOV	CX,AX
+	MOV	DX,=365
+	MUL	DX
+	MOV	DX,CX
+	ADD	DX,=3			; + the leap days of those years
+	SHR	DX,=1
+	SHR	DX,=1
+	ADD	AX,DX
+	ADD	AX,=730			; 1 Jan 1980 is day 731
+	AND	BX,=0x1F
+	ADD	AX,BX
+	POP	DX			; DL = month
+	CMP	DL,=3
+	JC	__ADD
+	TEST	CL,=3
+	JNZ	__ADD
+	INC	AX			; 29 February is over
+__ADD:	MOV	BX,&MONLEN
+	MOV	CH,=0
+__M:	DEC	DL			; + the months before
+	JZ	__TIME
+	MOV	CL,[BX]
+	ADD	AX,CX
+	INC	BX
+	JMPS	__M
+__TIME:	PUSH	AX
+	MOV	AX,RECORD+14[DI]	; hhhhhmmmmmmsssss
+	MOV	CL,=3
+	SHR	AH,CL			; hours
+	XCHG	AL,AH
+	CALL	BCD
+	MOV	DL,AL
+	MOV	AX,RECORD+14[DI]
+	MOV	CL,=5
+	SHR	AX,CL
+	AND	AL,=0x3F		; minutes
+	CALL	BCD
+	MOV	DH,AL
+	POP	AX
+	RET
+__NO:	XOR	AX,AX
+	XOR	DX,DX
+	RET
+
+BCD:	MOV	AH,=0			; AL to BCD
+	MOV	CL,=10
+	DIV	CL			; AL = tens, AH = ones
+	MOV	CL,=4
+	SHL	AL,CL
+	OR	AL,AH
+	RET
+
+	END

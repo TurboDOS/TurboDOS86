@@ -8,7 +8,8 @@
 ;	tick (DLYTIC# every tick, RTCSEC# once a second, PCTICK for the
 ;	drivers' timeouts) and leaves through ISRXIT#.
 ;
-;	HDWNIT starts the virtual consoles (CONVC), the BIOS disk driver
+;	HDWNIT sets the date and time (RTCPC), then starts the virtual
+;	consoles (CONVC), the BIOS disk driver
 ;	(DSKBIO, which probes lazily), circuit A (CKTUND, PXE UNDI to
 ;	tdfsd) and circuit B (CKTSMPM, shared-memory rings to the APs).
 ;
@@ -43,6 +44,7 @@ HDWNIT::
 	AND	AL,=0xFC
 	OUT	=PIC1M,AL
 ;
+	CALL	RTCNIT#			; date and time from the battery clock
 	CALL	CONNIT#			; virtual consoles (screen, keyboard)
 	CALL	DSKINA#			; BIOS disk (RomWBW hd1k partition)
 	CALL	CKTINA#			; circuit 01: PXE UNDI -> tdfsd

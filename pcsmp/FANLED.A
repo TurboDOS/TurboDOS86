@@ -3,8 +3,8 @@
 ;	line editor of the command prompt and of C-function 10.
 ;
 ;	After FANLED 1.40 by S. Kluger (Eskay Software, 13 Jul 85), with the
-;	same name, keys and patch points. Written again for size: the master
-;	that boots from FAT has only a few hundred bytes left.
+;	same name, keys and patch points. Written again for size. build.sh puts
+;	it into the slaves, and into the masters only if asked to.
 ;
 ;	  ^A Home    to the beginning of the line
 ;	  ^E End     to the end

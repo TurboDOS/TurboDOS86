@@ -7,6 +7,7 @@ NETLOD		; remote program loader
 MSGFMT		; message format tables (required by NETREQ in a master)
 CPMSUP		; CP/M support functions
 MPMSUP		; MP/M & CDOS compatibility C-functions (134-142, 153, 159-161)
+FILDAT		; C-function 102: file date stamps
 CKTUND		; CKTDRA: PXE UNDI to tdfsd
 CKTSMPM		; CKTDRB: shared-memory ring driver to the AP slaves
 DLCSMP		; loader that CKTSMPM puts into each AP
@@ -14,6 +15,7 @@ DSKBIO		; DSKDRA: BIOS INT 13h, RomWBW hd1k partition slices K:-N:
 CONBSM		; CONDRA: master console on COM1 (115200 8N1)
 VSERSMP		; virtio-serial ports 1..11 -> AP CONSMP rings
 NITSMU		; HDWNIT, BIOS 18.2 Hz clock tick (chained)
+RTCPC		; RTCNIT: date and time from the PC battery clock at cold start
 IDLSMU		; idle routine: HLT unless an AP sent a wake-up interrupt
 MSTSMU		; memory table (0x0050 - 0x6380) and sign-on
 NETFWD		; forwarding: AP slaves A:-J: -> BSP -> tdfsd

@@ -1,0 +1,430 @@
+;==============================================================================
+;  DATE.A - Display or set the system date and time.
+;
+;  Usage:
+;    DATE          display the date and time
+;    DATE SET      show each and let it be typed over; RETURN keeps it
+;
+;  Replaces the 1.43 DATE.CMD, which has two year 2000 errors: it shows 2026
+;  as "<6", and stores a typed 26 as 1926. Here a two-digit year is
+;  1978-1999 for 78-99 and 2000-2077 for 00-77, as in RTCPC.A; a four-digit
+;  year from 1948 to 2099 is accepted too.
+;
+;  The date is typed "dd mmm yy" (a part that is left out keeps its value),
+;  the time "hh:mm:ss" (a part that is left out is 0). Wrong input is asked
+;  for again.
+;
+;  T-functions 9 and 10 (set and get date and time): BX = day number, base
+;  31-Dec-1947, 0x8001 = not set; DH = hours, DL = minutes, CH = seconds.
+;  The day number is taken as unsigned.
+;  Assembles with TASM.CMD / TLINK.CMD.
+;==============================================================================
+	MODULE	"DATE"
+
+NOTSET	==	0x8001
+
+	LOC	Data#
+
+DLABEL:	BYTE	13,"Date: $"
+TLABEL:	BYTE	13,"Time: $"
+NODATE:	BYTE	"_________$"
+BACKUP:	BYTE	8,8,8,8,8,8,8,8
+BACK1:	BYTE	8,"$"			; 9 columns; BACKUP+1 is 8
+CRLF:	BYTE	13,10,"$"
+NETERR:	BYTE	13,"Network error",13,10,"$"
+USAGE:	BYTE	"Usage: DATE {SET}",13,10,"$"
+MNAMES:	BYTE	"JanFebMarAprMayJunJulAugSepOctNovDec"
+MLEN:	BYTE	31,28,31,30,31,30,31,31,30,31,30,31
+DATTXT:	BYTE	"dd mmm yy$"
+TIMTXT:	BYTE	"hh:mm:ss$"
+JDAY:	WORD	0			; day number
+HMS:	BYTE	0,0,0			; hours, minutes, seconds
+DIRTY:	BYTE	0			; something was typed
+YEAR:	WORD	0			; from FROMJD, or typed
+MONTH:	BYTE	0			; 1-12
+DAY:	BYTE	0
+LINE:	RES	16			; C-function 10 buffer
+
+	LOC	Code#
+
+START::	CLD
+	MOV	AL,0x5D			; first letter of the argument
+	CMP	AL,=' '
+	JZ	__SHOW
+	CMP	AL,='S'
+	JZ	__SET
+	MOV	DX,&USAGE
+	CALL	PRINT
+	JMP	EXIT
+
+__SHOW:	CALL	GETNOW
+	CALL	SHODAT
+	CALL	SHOTIM
+	JMP	EXIT
+
+__SET:	CALL	GETNOW
+__ASKD:	MOV	DX,&DLABEL
+	CALL	PRINT
+	CALL	FMTDAT			; the current date, or underscores
+	CALL	PRINT
+	MOV	DX,&BACKUP
+	CALL	PRINT
+	MOV	AL,=11			; room for "dd mmm yyyy"
+	CALL	INPUT
+	JZ	__DOK			; RETURN: keep it
+	CALL	GETDAT
+	JC	__ASKD
+	OR	DIRTY,=1
+__DOK:	CALL	SHODAT
+__ASKT:	CALL	TICK			; a clock that is not being set runs on
+	MOV	DX,&TLABEL
+	CALL	PRINT
+	CALL	FMTTIM
+	CALL	PRINT
+	MOV	DX,&BACK1-7
+	CALL	PRINT
+	MOV	AL,=8
+	CALL	INPUT
+	JZ	__TOK
+	CALL	GETTIM
+	JC	__ASKT
+	OR	DIRTY,=2
+__TOK:	CALL	TICK
+	CALL	SHOTIM
+	TEST	DIRTY,=3
+	JZ	EXIT
+	CALL	TICK
+	MOV	BX,JDAY
+	MOV	DH,HMS
+	MOV	DL,HMS+1
+	MOV	CH,HMS+2
+	MOV	CL,=9			; set date and time
+	INT	0xDF
+EXIT:	MOV	CL,=0
+	INT	0xE0
+	RET
+
+;------------------------------------------------------------------------------
+;  GETNOW - system date and time to JDAY and HMS.
+;  TICK   - the same for the parts that have not been typed.
+;------------------------------------------------------------------------------
+GETNOW:	MOV	DIRTY,=0
+TICK:	MOV	CL,=10			; return date and time
+	INT	0xDF
+	TEST	AL,AL
+	JZ	__1
+	MOV	DX,&NETERR
+	CALL	PRINT
+	JMP	EXIT
+__1:	TEST	DIRTY,=1
+	JNZ	__2
+	MOV	JDAY,BX
+__2:	TEST	DIRTY,=2
+	JNZ	__3
+	MOV	HMS,DH
+	MOV	HMS+1,DL
+	MOV	HMS+2,CH
+__3:	RET
+
+;------------------------------------------------------------------------------
+;  Output: PRINT the string at DX; SHODAT and SHOTIM a whole line.
+;------------------------------------------------------------------------------
+SHODAT:	MOV	DX,&DLABEL
+	CALL	PRINT
+	CALL	FMTDAT
+	JMPS	SHOLIN
+SHOTIM:	MOV	DX,&TLABEL
+	CALL	PRINT
+	CALL	FMTTIM
+SHOLIN:	CALL	PRINT
+	MOV	DX,&CRLF
+PRINT:	MOV	CL,=9
+	INT	0xE0
+	RET
+
+;------------------------------------------------------------------------------
+;  INPUT - read up to AL characters. Z set: only RETURN was typed.
+;  Else SI = text, ended by a 0.
+;------------------------------------------------------------------------------
+INPUT:	INC	AL			; the limit counts the RETURN
+	MOV	LINE,AL
+	MOV	BYTE LINE+1,=0
+	MOV	DX,&LINE
+	MOV	CL,=10
+	INT	0xE0
+	MOV	BL,LINE+1
+	MOV	BH,=0
+	MOV	BYTE LINE+2[BX],=0
+	MOV	SI,&LINE+2
+	TEST	BL,BL
+	RET
+
+;------------------------------------------------------------------------------
+;  FMTDAT, FMTTIM - JDAY or HMS as text, DX = &text.
+;------------------------------------------------------------------------------
+FMTDAT:	MOV	DX,&NODATE
+	CMP	JDAY,=NOTSET
+	JZ	__X
+	CALL	FROMJD
+	MOV	DI,&DATTXT
+	MOV	AL,DAY
+	CALL	DIGITS
+	INC	DI
+	MOV	AL,MONTH
+	DEC	AL
+	MOV	AH,=3
+	MUL	AH
+	ADD	AX,=&MNAMES
+	MOV	SI,AX
+	MOV	CX,=3
+__M:	MOV	AL,[SI]
+	MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__M
+	INC	DI
+	MOV	AX,YEAR			; its last two digits
+	MOV	CL,=100
+	DIV	CL
+	MOV	AL,AH
+	CALL	DIGITS
+	MOV	DX,&DATTXT
+__X:	RET
+
+FMTTIM:	MOV	DI,&TIMTXT
+	MOV	SI,&HMS
+	MOV	CX,=3
+__T:	MOV	AL,[SI]
+	INC	SI
+	CALL	DIGITS
+	INC	DI
+	LOOP	__T
+	MOV	DX,&TIMTXT
+	RET
+
+DIGITS:	MOV	AH,=0			; AL (0-99) as two digits at DI
+	MOV	BL,=10
+	DIV	BL
+	ADD	AX,=0x3030
+	MOV	[DI],AX
+	INC	DI
+	INC	DI
+	RET
+
+;------------------------------------------------------------------------------
+;  FROMJD - day number JDAY (1 = 1 Jan 1948) to YEAR, MONTH and DAY.
+;  Leap years are the multiples of 4: right from 1948 to 2099.
+;------------------------------------------------------------------------------
+FROMJD:	MOV	AX,JDAY
+	DEC	AX
+	XOR	DX,DX
+	MOV	CX,=1461		; four years, a leap year first
+	DIV	CX
+	SHL	AX,=1
+	SHL	AX,=1
+	ADD	AX,=1948
+	MOV	YEAR,AX
+	CMP	DX,=366
+	JC	__MON
+	SUB	DX,=366
+	MOV	AX,DX
+	XOR	DX,DX
+	MOV	CX,=365
+	DIV	CX
+	INC	AX
+	ADD	YEAR,AX
+__MON:	CALL	FEB			; DX = day of the year, from 0
+	MOV	BX,=0
+	MOV	AH,=0
+__M:	MOV	AL,MLEN[BX]
+	INC	BX
+	CMP	DX,AX
+	JC	__D
+	SUB	DX,AX
+	JMPS	__M
+__D:	MOV	MONTH,BL
+	INC	DL
+	MOV	DAY,DL
+	RET
+
+FEB:	MOV	BYTE MLEN+1,=28	; length of February in YEAR
+	TEST	BYTE YEAR,=3
+	JNZ	__X
+	INC	BYTE MLEN+1
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  GETDAT - date at SI to JDAY, carry if it is wrong. The digits before the
+;  month are the day, those after it the year; case and what stands between
+;  the parts do not matter.
+;------------------------------------------------------------------------------
+GETDAT:	CMP	JDAY,=NOTSET		; parts that are left out
+	JZ	__NEW
+	CALL	FROMJD
+	JMPS	__DAY
+__NEW:	MOV	YEAR,=0
+	MOV	MONTH,=0
+	MOV	DAY,=0
+__DAY:	CALL	NUMBER
+	JZ	__MON
+	CMP	AX,=32
+	CMC
+	JC	__BAD
+	MOV	DAY,AL
+__MON:	CALL	LETTER			; first letter of the month
+	JC	__YEAR
+	MOV	BP,&MNAMES
+	MOV	CH,=1
+__TRY:	MOV	BX,SI			; compare as many letters as typed
+	MOV	DI,BP
+	MOV	CL,=3
+__CMP:	MOV	AL,[BX]
+	AND	AL,=0xDF		; upper case
+	CMP	AL,='A'
+	JC	__FND
+	CMP	AL,='['
+	JNC	__FND
+	MOV	AH,[DI]
+	AND	AH,=0xDF
+	CMP	AL,AH
+	JNZ	__NXT
+	INC	BX
+	INC	DI
+	DEC	CL
+	JNZ	__CMP
+__FND:	MOV	MONTH,CH
+__SKIP:	CALL	LETTER			; pass the rest of the name
+	JC	__YEAR
+	INC	SI
+	JMPS	__SKIP
+__NXT:	ADD	BP,=3
+	INC	CH
+	CMP	CH,=13
+	JC	__TRY
+__BAD:	STC
+	RET
+__YEAR:	CALL	NUMBER
+	JZ	__CHK
+	CMP	AX,=100
+	JNC	__4
+	CMP	AX,=78
+	JNC	__19
+	ADD	AX,=100
+__19:	ADD	AX,=1900
+__4:	CMP	AX,=1948
+	JC	__BAD
+	CMP	AX,=2100
+	CMC
+	JC	__BAD
+	MOV	YEAR,AX
+__CHK:	CMP	BYTE [SI],=0		; nothing may follow
+	JNZ	__BAD
+	CMP	YEAR,=0			; no date yet: every part is needed
+	JZ	__BAD
+	CALL	FEB
+	MOV	BL,MONTH
+	MOV	BH,=0
+	DEC	BX
+	JS	__BAD
+	MOV	AL,DAY
+	DEC	AL
+	CMP	AL,MLEN[BX]
+	JNC	__BAD
+	MOV	AH,=0
+	INC	AX
+	MOV	DI,AX			; DI = day number
+	MOV	AH,=0
+__SUM:	DEC	BX			; + the months before
+	JS	__YRS
+	MOV	AL,MLEN[BX]
+	ADD	DI,AX
+	JMPS	__SUM
+__YRS:	MOV	AX,YEAR			; + 365 a year + the leap days
+	SUB	AX,=1948
+	MOV	BX,AX
+	ADD	BX,=3
+	SHR	BX,=1
+	SHR	BX,=1
+	ADD	DI,BX
+	MOV	BX,=365
+	MUL	BX
+	ADD	DI,AX
+	CMP	DI,=NOTSET		; 18 Sep 2037 cannot be stored
+	JZ	__BAD2
+	MOV	JDAY,DI
+	CLC
+	RET
+__BAD2:	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  GETTIM - time at SI to HMS, carry if it is wrong.
+;------------------------------------------------------------------------------
+GETTIM:	MOV	DI,&LINE+12		; keep HMS until all of it is right
+	MOV	BP,=24
+	MOV	CX,=3
+__N:	CALL	NUMBER
+	CMP	AX,BP
+	JNC	__BAD
+	MOV	[DI],AL
+	INC	DI
+	MOV	BP,=60
+	LOOP	__N
+	CMP	BYTE [SI],=0
+	JNZ	__BAD
+	MOV	AX,WORD LINE+12
+	MOV	WORD HMS,AX
+	MOV	AL,LINE+14
+	MOV	HMS+2,AL
+	CLC
+	RET
+__BAD:	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  NUMBER - skip to a digit, letter or the end, then read digits.
+;  AX = value (0 and Z set if there is no digit).
+;  LETTER - skip likewise; carry if SI is not at a letter.
+;------------------------------------------------------------------------------
+NUMBER:	CALL	TOKEN
+	XOR	AX,AX
+	XOR	DX,DX
+__D:	MOV	BL,[SI]
+	SUB	BL,='0'
+	CMP	BL,=10
+	JNC	__E
+	MOV	BH,=0
+	MOV	DX,=10
+	MUL	DX			; at most 11 digits: may wrap
+	JO	__BIG
+	ADD	AX,BX
+	JC	__BIG
+	MOV	DX,=1
+	INC	SI
+	JMPS	__D
+__BIG:	MOV	AX,=0xFFFF		; too large for any part
+	MOV	DX,=1
+__E:	TEST	DX,DX
+	RET
+
+LETTER:	CALL	TOKEN
+	CMP	AL,='A'
+	RET
+
+TOKEN:	MOV	AL,[SI]			; AL = 0, a digit or a capital
+	TEST	AL,AL
+	JZ	__X
+	CMP	AL,='0'
+	JC	__NO
+	CMP	AL,=':'
+	JC	__X
+	AND	AL,=0xDF
+	CMP	AL,='A'
+	JC	__NO
+	CMP	AL,='['
+	JC	__X
+__NO:	INC	SI
+	JMPS	TOKEN
+__X:	RET
+
+	END	START

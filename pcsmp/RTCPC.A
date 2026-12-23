@@ -1,0 +1,200 @@
+;==============================================================================
+;  RTCPC.A - Set the system date and time from the PC battery clock.
+;
+;  The Implementor's Guide (chapter 5, "Clock Driver") lets the clock driver
+;  initialize SECS, MINS, HOURS and JDATE of the RTCMGR module at cold start
+;  when the hardware has a battery-powered clock. HDWNIT (NITSMU) calls
+;  RTCNIT, which reads the MC146818 compatible clock (CMOS ports 0x70/0x71)
+;  once. After that RTCSEC# keeps the time, as before.
+;
+;  If there is no clock, its battery is dead (status D) or it holds an
+;  impossible date, nothing is stored: JDATE stays 0x8001 (not set) and the
+;  date has to be entered with DATE SET.
+;
+;  The clock has a two-digit year: 78-99 is 1978-1999, 00-77 is 2000-2077,
+;  as in DATE.A. Its time is taken as it is, with no time zone.
+;
+;  INIT code. The Z80 GEN has an ?INIT? segment for code that runs only at
+;  cold start. TLINK has none, but the extra segment does the same: in a
+;  system (options HB) it follows the data segment, at EndData, which is
+;  the bottom of the dynamic workspace (HEAPBOT in MEMMGR). The code is
+;  loaded there, runs once, and the workspace takes the memory. ALLOC hands
+;  out memory from the top down, so nothing is there yet during HDWNIT.
+;  Rules for code under LOC Extra#: it runs with CS = extra segment, so it
+;  is reached by a far call, ends in RETF, and cannot call Code# routines;
+;  DS is the system data segment as usual; its own data needs a CS prefix.
+;==============================================================================
+	MODULE	"RTCPC"
+;
+CMOSA	==	0x70			; clock register number
+CMOSD	==	0x71			; clock register data
+;
+	LOC	Code#
+;
+;  RTCNIT - called by HDWNIT with interrupts disabled and DS = system data.
+;  Destroys AX, BX, CX, DX, BP, SI, DI.
+;
+RTCNIT::
+	PUSH	CS			; far return address
+	MOV	AX,&__X
+	PUSH	AX
+	MOV	AX,&EndData#		; INIT segment = DS + EndData / 16
+	MOV	CL,=4
+	SHR	AX,CL
+	MOV	BX,DS
+	ADD	AX,BX
+	PUSH	AX
+	MOV	AX,&RTCINI
+	PUSH	AX
+	RETF				; far call to RTCINI
+__X:	RET
+;
+	LOC	Extra#
+;
+RTCINI:
+	MOV	AL,=0x0D		; status D: is the battery good?
+	CALL	RDREG
+	TEST	AL,=0x80
+	JZ	__BAD
+	MOV	DX,=8			; attempts
+__TRY:	XOR	CX,CX
+__UIP:	MOV	AL,=0x0A		; status A: wait until no update runs
+	CALL	RDREG
+	TEST	AL,=0x80
+	JZ	__RD
+	LOOP	__UIP
+	JMPS	__BAD			; it never ends: no clock
+__RD:	MOV	SI,&REGTBL		; read the six registers
+	MOV	DI,&CSEC
+	MOV	CX,=6
+__R1:	CS MOV	AL,[SI]
+	CALL	RDREG
+	CS MOV	[DI],AL
+	INC	SI
+	INC	DI
+	LOOP	__R1
+	XOR	AL,AL			; seconds changed: read all again
+	CALL	RDREG
+	CS CMP	AL,CSEC
+	JZ	__SAME
+	DEC	DX
+	JNZ	__TRY
+__BAD:	RETF
+;
+__SAME:	MOV	AL,=0x0B		; status B: bit 2 binary, bit 1 24 hours
+	CALL	RDREG
+	MOV	DH,AL
+	CS MOV	AL,CHOUR		; keep the PM bit of a 12-hour clock
+	MOV	DL,=0
+	TEST	DH,=0x02
+	JNZ	__24
+	MOV	DL,AL
+	AND	DL,=0x80
+	OR	DL,=1			; DL = 0: 24-hour, 1: AM, 0x81: PM
+	AND	AL,=0x7F
+	CS MOV	CHOUR,AL
+__24:	TEST	DH,=0x04
+	JNZ	__BIN
+	MOV	DI,&CSEC		; BCD to binary
+	MOV	CX,=6
+__B1:	CS MOV	AL,[DI]
+	MOV	BL,AL
+	AND	BL,=0x0F
+	CMP	BL,=10
+	JNC	__BAD
+	PUSH	CX
+	MOV	CL,=4
+	SHR	AL,CL
+	POP	CX
+	CMP	AL,=10
+	JNC	__BAD
+	MOV	AH,=10
+	MUL	AH
+	ADD	AL,BL
+	CS MOV	[DI],AL
+	INC	DI
+	LOOP	__B1
+__BIN:	CS MOV	AL,CHOUR
+	TEST	DL,DL
+	JZ	__H24
+	DEC	AL			; 12-hour clock: 1-12
+	CMP	AL,=12
+	JNC	__BAD
+	INC	AL
+	CMP	AL,=12
+	JNZ	__H12
+	XOR	AL,AL
+__H12:	TEST	DL,=0x80
+	JZ	__H24
+	ADD	AL,=12
+__H24:	CMP	AL,=24
+	JC	__TIM
+	RETF
+__TIM:	CS MOV	CHOUR,AL
+	CS CMP	CMIN,=60
+	JNC	__BAD2
+	CS CMP	CSEC,=60
+	JNC	__BAD2
+	CS MOV	BL,CMON			; month 1-12
+	DEC	BL
+	CMP	BL,=12
+	JNC	__BAD2
+	CS MOV	AL,CYEAR
+	CMP	AL,=100
+	JNC	__BAD2
+	CMP	AL,=78			; 00-77 is 2000-2077
+	JNC	__Y19
+	ADD	AL,=100
+__Y19:	SUB	AL,=48			; AL = years since 1948, a leap year
+	MOV	AH,=0
+	MOV	BP,AX
+	TEST	AL,=3
+	JNZ	__DAY
+	CS INC	BYTE MLEN+1		; February has 29 days (runs once)
+__DAY:	MOV	BH,=0			; day 1 to the length of the month
+	CS MOV	AL,CDAY
+	DEC	AL
+	CS CMP	AL,MLEN[BX]
+	JNC	__BAD2
+	INC	AL
+	MOV	AH,=0
+	MOV	DI,AX			; DI = day number, base 31-Dec-1947
+__M1:	DEC	BL			; add the months before
+	JS	__YR
+	CS MOV	AL,MLEN[BX]
+	MOV	AH,=0
+	ADD	DI,AX
+	JMPS	__M1
+__YR:	MOV	AX,=365			; + 365 a year + the leap days
+	MUL	BP
+	ADD	DI,AX
+	ADD	BP,=3
+	SHR	BP,=1
+	SHR	BP,=1
+	ADD	DI,BP
+	MOV	JDATE#,DI
+	CS MOV	AL,CHOUR
+	MOV	HOURS#,AL
+	CS MOV	AL,CMIN
+	MOV	MINS#,AL
+	CS MOV	AL,CSEC
+	MOV	SECS#,AL
+__BAD2:	RETF
+;
+;  RDREG - read clock register AL into AL.
+;
+RDREG:	OUT	=CMOSA,AL
+	JMPS	__1			; let the chip settle
+__1:	IN	AL,=CMOSD
+	RET
+;
+REGTBL:	BYTE	0,2,4,7,8,9		; registers, in the order below
+CSEC:	BYTE	0
+CMIN:	BYTE	0
+CHOUR:	BYTE	0
+CDAY:	BYTE	0
+CMON:	BYTE	0
+CYEAR:	BYTE	0
+MLEN:	BYTE	31,28,31,30,31,30,31,31,30,31,30,31
+;
+	END
