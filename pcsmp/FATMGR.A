@@ -1840,7 +1840,8 @@ BYT2RC:	PUSH	CX
 ;------------------------------------------------------------------------------
 ;  Open / Make / Close / Delete / Rename / SetAttr / ComputeFileSize
 ;------------------------------------------------------------------------------
-;  DOOPNC - C-15 open with A:\ root fallback for .CMD executables when in subdir
+;  DOOPNC - C-15 open with A:\ root fallback for programs (.CMD, .386 and .EXE)
+;  when in a subdir, like is_program in the fs.c of tdfsd
 DOOPNC:	CALL	DOOPN
 	TEST	AL,AL
 	JZ	__OK
@@ -1848,11 +1849,23 @@ DOOPNC:	CALL	DOOPN
 	JNZ	__OK
 	CMP	WCWD,=0			; only when in a subdir
 	JZ	__OK
-	CMP	WORD WNAM+8,=0x4D43	; "CM"
-	JNZ	__OK
-	CMP	BYTE WNAM+10,='D'	; "D" -> .CMD
-	JNZ	__OK
-	PUSH	WCWD
+	MOV	AX,WNAM+8
+	MOV	CL,WNAM+10
+	CMP	AX,=0x4D43		; "CM"
+	JNZ	__386
+	CMP	CL,='D'
+	JZ	__RT
+__386:	CMP	AX,=0x3833		; "38"
+	JNZ	__EXE
+	CMP	CL,='6'
+	JZ	__RT
+__EXE:	CMP	AX,=0x5845		; "EX"
+	JNZ	__NF
+	CMP	CL,='E'
+	JZ	__RT
+__NF:	MOV	AL,=0xFF
+	RET
+__RT:	PUSH	WCWD
 	MOV	WCWD,=0			; retry in A:\ root
 	CALL	DOOPN
 	POP	WCWD

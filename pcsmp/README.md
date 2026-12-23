@@ -174,6 +174,7 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - Also allows creating (`5) Hex`), retyping (`T`), and deleting (`D`) non-CP/M partitions with explicit warnings; `C)lear` (directory wipe with `0xE5`) is restricted to CP/M partitions. Refuses GPT (`0xEE`) disks.
 - **`CD.CMD`, `MKDIR.CMD`, `RMDIR.CMD`** (run on BSP or any AP): change/display, create, or remove subdirectories on local FAT12/FAT16 drives (`A:`–`D:` / `O:`–`P:`) and `tdfsd` drives (`E:`–`J:` / `A:`–`J:`).
   - Uses TurboDOS T-function 41 module `"FATDIR  "` so each AP console and the BSP have independent current directories per drive.
+  - Programs (`.CMD`, `.386`, `.EXE`) in the root of `A:` are found from any directory of `A:`, on FAT and `tdfsd` drives alike. Other files are not.
   - Note: TurboDOS `CMDINT` treats `\` as a multi-command separator on command lines, so use `/` for multi-component paths (e.g. `CD E:/JRL/SUB`, `MKDIR E:/JRL/SUB`, `RMDIR E:/JRL/SUB`, `CD ..`, `CD /`).
 - **`TPC3.CMD [cmd [args]]`** (runs on BSP, any AP, or stock TurboDOS 86 1.43): clean-room MS-DOS 3.30 (`INT 21h`) emulator, `.COM`/`MZ` `.EXE` loader, and `COMMAND.COM`-like interactive shell (see [TPC3.md](TPC3.md) for architecture, commands, and gotchas).
   - Run a single DOS command/program and return to TurboDOS: `TPC3 PROG [args]`

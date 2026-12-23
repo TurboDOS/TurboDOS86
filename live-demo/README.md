@@ -11,7 +11,7 @@ A self-contained, self-hosting **TurboDOS 86 1.43 SMP** demo system that boots d
   - See [PROGRAMMERS_GUIDE_386.md](../pcsmp/PROGRAMMERS_GUIDE_386.md) (also included on-disk as `A:\DEMO\GUIDE386.TXT`) and [tools/tlink86/README.md](../tools/tlink86/README.md).
 - **32-Bit Tools and C Library** (APs only):
   - **`FASM.386`**: the flat assembler ([tools/fasm386](../tools/fasm386/README.md)). It makes `.386` programs and `.O` files for `TLINK86`.
-  - **`A:\LIB\`** (`CRT0_386.O`, `LIBC386.A`, a copy of `TLINK86.386`) and **`A:\INC\`** (headers): the C library [libc386](../tools/libc386/README.md). C and Zig programs are compiled on another machine and can be linked here.
+  - **`A:\LIB\`** (`CRT0_386.O`, `LIBC386.A`) and **`A:\INC\`** (headers): the C library [libc386](../tools/libc386/README.md). C and Zig programs are compiled on another machine and can be linked here.
 - **TCP/IP (`TCPIP.386`)**: ping, and a Telnet server for the consoles of other APs, over a VirtIO-Net card. It does not start by itself, and Telnet is off unless you start it with `TELNET.CFG`. See [TCP/IP and Telnet](#tcpip-and-telnet).
 - **Background jobs**: an AP can work as a batch worker, with its queue on a `tdfsd` drive or a CP/M slice (not on `A:`, which is FAT). See [Batch Worker](../pcsmp/README.md#batch-worker).
 - **Auto-detecting Network Driver (`CKTANY`)**:
@@ -99,16 +99,17 @@ qemu-system-i386 -machine pc -smp 4 -m 64 \
    TYPE README.TXT      ; read the on-disk cheat sheet (TYPE takes no directory names)
    CD /
    MKDIR TEST           ; create a directory on FAT16 A: (or tdfsd E:)
-   CD TEST              ; change directory (A:\ .CMD tools remain runnable!)
+   CD TEST              ; change directory (programs in A:\ remain runnable!)
    CD ..
    RMDIR TEST
    ```
 4. Try **native 32-bit `.386` mode** on an AP (`Alt-F1`..`Alt-F11`):
    ```text
    TLINK86              ; runs TLINK86.386 natively on APs (TLINK86.CMD on BSP Alt-F12)
-   FASM DEMO/HELLO386.ASM HELLO386.386   ; assemble with the flat assembler
+   CD DEMO
+   FASM HELLO386.ASM HELLO386.386   ; assemble with the flat assembler
    HELLO386
-   CD LIB
+   CD /LIB
    TLINK86 -M 512 -O TSTLIBC.386 CRT0_386.O TSTLIBC.O LIBC386.A   ; link a C program
    TSTLIBC              ; LIBC386_TEST:PASS
    CD /DEMO
@@ -116,8 +117,8 @@ qemu-system-i386 -machine pc -smp 4 -m 64 \
    ZIGHELLO             ; a program written in Zig
    STRES386 0 FAT       ; 12-test Ring-3 API, record lock, T-func & FAT16 stress suite
    ```
-   - Start `FASM` and `TCPIP` from the root directory. From a subdirectory of a FAT drive, only `.CMD` programs in the root are found.
-   - `TLINK86` reads files from the current directory only, so `A:\LIB` has its own copy.
+   - `.386`, `.CMD` and `.EXE` programs in the root of `A:` are found from any directory of `A:`.
+   - `TLINK86` reads files from the current directory only, so link in `A:\LIB`.
    - `STRES386` ends in the root directory.
 5. Assemble and run a program **natively inside TurboDOS 86**:
    ```text
@@ -145,7 +146,7 @@ qemu-system-i386 -machine pc -smp 4 -m 64 \
 
 > **Telnet has no password.** Anyone who can reach port 23 can use the APs in `TELNET.CFG` with full privileges, and nothing is encrypted. Use it only in a network that you trust.
 
-It needs a VirtIO-Net card. The address in both files is `192.168.0.36`, with mask `255.255.255.0`. On a real network, change it to a free address first, for example with `EDIT` under FreeDOS. Then on `Alt-F1`, in the root directory:
+It needs a VirtIO-Net card. The address in both files is `192.168.0.36`, with mask `255.255.255.0`. On a real network, change it to a free address first, for example with `EDIT` under FreeDOS. Then in the root directory on `Alt-F1` (the `.CFG` files are there):
 
 ```text
 TCPIP                ; answers ping; Q ends it
