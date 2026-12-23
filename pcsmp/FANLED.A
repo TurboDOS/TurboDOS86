@@ -1,0 +1,400 @@
+;
+;	FANLED.A - FANcy Line EDitor for TurboDOS, in place of INPLN: the
+;	line editor of the command prompt and of C-function 10.
+;
+;	After FANLED 1.40 by S. Kluger (Eskay Software, 13 Jul 85), with the
+;	same name, keys and patch points. Written again for size: the master
+;	that boots from FAT has only a few hundred bytes left.
+;
+;	  ^A Home    to the beginning of the line
+;	  ^E End     to the end
+;	  ^B left    one character back
+;	  ^F right   one character forward
+;	  ^H DEL     delete the character left of the cursor
+;	  ^D Del     delete the character at the cursor
+;	  ^K         kill from the cursor to the end
+;	  ^X         kill from the beginning to the cursor
+;	  ^U         kill the whole line
+;	  ^Y         insert what was killed last
+;	  ^R up      last command line, on an empty line only
+;	  ^Q         insert the next key as it is
+;	  Return     ends the line, wherever the cursor is
+;
+;	What is different from FANLED 1.40:
+;	  - The cursor goes forward by writing the character again. FORSPC,
+;	    ^L in 1.40, clears an ANSI screen.
+;	  - The cursor and editing keys of an ANSI terminal (ESC [ x, ESC O x,
+;	    ESC [ n ~) work too. Others that send such a sequence do nothing.
+;	  - ^U stays in the line, as with INPLN. 1.40 ended it, so a program
+;	    got an empty line.
+;	  - Only command lines are kept for ^R. An answer to a program, such
+;	    as Y to DELETE, does not replace them, nor does an empty line.
+;	  - Lines up to 255 characters (C-function 10). 1.40 wrote past its
+;	    buffers after 162, and one byte past a full buffer of the caller.
+;	  - The buffers are allocated at the first use: 512 bytes.
+;	  - No ^G and ^T (push and pop of the killed text, "experimental").
+;
+;	The cursor goes back with backspaces, so a line that is longer than
+;	the screen is wide can look wrong on a terminal that stops them at
+;	the left edge. The line itself is right.
+;
+;	Entry INPLN, called by CONMGR (CIBFCN): ES:BX = buffer: [BX] = most
+;	characters, [BX+1] receives the number, the text follows. SI, the
+;	process area, is not touched.
+;
+	MODULE	"FANLED"
+;
+CR	==	0x0D
+ESC	==	0x1B
+;
+	LOC	Data#
+;
+; key -> routine. The keys can be patched in the .PAR file.
+CMDTBL:
+FANBG::	BYTE	'A'-0x40
+	WORD	&CHOME
+FANEL::	BYTE	'E'-0x40
+	WORD	&CEND
+FANBK::	BYTE	'B'-0x40
+	WORD	&CLEFT
+FANFC::	BYTE	'F'-0x40
+	WORD	&CRIGHT
+FANDB::	BYTE	'H'-0x40
+	WORD	&CDELB
+FANDF::	BYTE	'D'-0x40
+	WORD	&CDELF
+FANKF::	BYTE	'K'-0x40
+	WORD	&CKILF
+FANKB::	BYTE	'X'-0x40
+	WORD	&CKILB
+FANAB::	BYTE	'U'-0x40
+	WORD	&CKILA
+FANYA::	BYTE	'Y'-0x40
+	WORD	&CYANK
+FANRC::	BYTE	'R'-0x40
+	WORD	&CRECAL
+FANQU::	BYTE	'Q'-0x40
+	WORD	&CQUOTE
+	BYTE	0x7F
+	WORD	&CDELB
+	BYTE	ESC
+	WORD	&CESC
+	BYTE	CR
+	WORD	&CDONE
+NCMDS	==	($-CMDTBL)/3
+;
+; last character of ESC [ x, or the number in ESC [ n ~ -> routine
+ESCTBL:	BYTE	'A'
+	WORD	&CRECAL
+	BYTE	'C'
+	WORD	&CRIGHT
+	BYTE	'D'
+	WORD	&CLEFT
+	BYTE	'H'
+	WORD	&CHOME
+	BYTE	'F'
+	WORD	&CEND
+	BYTE	'1'
+	WORD	&CHOME
+	BYTE	'4'
+	WORD	&CEND
+	BYTE	'3'
+	WORD	&CDELF
+NESCS	==	($-ESCTBL)/3
+;
+BUFS:	WORD	0			; 256 bytes for the killed text, 256
+					;   for the last line: length, text
+CLEN:	BYTE	0			; most characters in this line
+;
+	LOC	Code#
+;
+; ES:BX = the character at the cursor, CL = its number, CH = characters in
+; the line. The routines for the keys keep to this. DX counts the columns
+; that PUTCH writes.
+;
+INPLN::	ES MOV	AL,[BX]
+	MOV	CLEN,AL
+	INC	BX
+	ES MOV	BYTE [BX],=0
+	PUSH	BX			; &number of characters
+	INC	BX
+	CMP	WORD BUFS,=0
+	JNE	__1
+	PUSH	BX
+	MOV	BX,=512
+	CALL	ALLOC#
+	TEST	AL,AL
+	JNE	__0			; no memory: no ^R and ^Y
+	MOV	BUFS,BX
+	MOV	[BX],AL			; both empty
+	MOV	256[BX],AL
+__0:	POP	BX
+__1:	XOR	CX,CX
+GETNXT:	CALL	GETCH
+DOKEY:	MOV	DX,&CMDTBL
+	MOV	AH,=NCMDS
+	CALL	LOOKUP
+	JE	__2
+	CALLI	DX
+	JMPS	GETNXT
+__2:	CALL	INSCH
+	JMPS	GETNXT
+;
+; Return
+CDONE:	CALL	CEND
+	POP	AX			; not back to GETNXT
+	PUSH	CX
+	PUSH	ES
+	MOV	AL,=CR
+	CALL	ECHO#
+	POP	ES
+	POP	CX
+	POP	BX
+	ES MOV	[BX],CH
+	TEST	CH,CH
+	JE	__9
+	MOV	AX,ES			; a command line is in the system data
+	MOV	BP,DS			;   segment, the buffer of a program is not
+	CMP	AX,BP
+	JNE	__9
+	MOV	DX,BUFS
+	TEST	DX,DX
+	JE	__9
+	INC	DH
+	MOV	CL,CH
+	MOV	CH,=0
+	INC	CX			; with its length
+	CALL	LDIR#
+__9:	RET
+;
+; ESC: a cursor key, or itself
+CESC:	CALL	GETCH
+	CMP	AL,='['
+	JE	__1
+	CMP	AL,='O'
+	JE	__1
+	PUSH	AX
+	MOV	AL,=ESC
+	CALL	INSCH
+	POP	AX
+__0:	POP	DX			; do the key after it as usual
+	JMPS	DOKEY
+__1:	MOV	DL,=0
+__2:	CALL	GETCH
+	CMP	AL,=0x20
+	JB	__0			; broken off
+	CMP	AL,='@'
+	JAE	__3
+	MOV	DL,AL
+	JMPS	__2
+__3:	CMP	AL,='~'
+	JNE	__4
+	MOV	AL,DL
+__4:	MOV	DX,&ESCTBL
+	MOV	AH,=NESCS
+	CALL	LOOKUP
+	JE	__5
+	JMPI	DX
+__5:	RET
+;
+; find AL in the table DX with AH entries: NZ, DX = its routine, or Z
+LOOKUP:	PUSH	BX
+	MOV	BX,DX
+__1:	CMP	AL,[BX]
+	JE	__2
+	ADD	BX,=3
+	DEC	AH
+	JNE	__1
+	POP	BX
+	RET
+__2:	MOV	DX,1[BX]
+	POP	BX
+	TEST	AH,AH			; not 0
+	RET
+;
+CQUOTE:	CALL	GETCH
+	CMP	AL,=CR
+	JNE	INSCH
+	JMP	CDONE			; cannot be in a line
+;
+; insert AL at the cursor
+INSCH:	CALL	PUTIN
+	XOR	DX,DX
+;
+; write the line again from the cursor on, then DX blanks, and go back
+TAIL:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	XOR	DX,DX
+	CALL	CEND
+	POP	CX
+	JCXZ	__2
+__1:	MOV	AL,=0x20
+	CALL	PUTCH
+	LOOP	__1
+__2:	MOV	CX,DX
+	JCXZ	__4
+__3:	CALL	BKSPC
+	LOOP	__3
+__4:	POP	CX
+	POP	BX
+	RET
+;
+; put AL into the line and on the screen, without writing the rest again
+PUTIN:	CMP	CH,CLEN
+	JAE	BEEP
+	PUSH	BX
+	PUSH	CX
+	SUB	CH,CL
+	INC	CH
+__1:	ES XCHG	AL,[BX]			; everything behind it one up
+	INC	BX
+	DEC	CH
+	JNE	__1
+	POP	CX
+	POP	BX
+	INC	CH
+;
+CRIGHT:	CMP	CL,CH
+	JE	RIGHTX
+	ES MOV	AL,[BX]
+	INC	BX
+	INC	CL
+	CMP	AL,=0x20		; a control character is ^ and a letter
+	JAE	PUTCH
+	PUSH	AX
+	MOV	AL,='^'
+	CALL	PUTCH
+	POP	AX
+	ADD	AL,=0x40
+	JMPS	PUTCH
+RIGHTX:	RET
+;
+CEND:	CALL	CRIGHT
+	CMP	CL,CH
+	JNE	CEND
+	RET
+;
+CHOME:	CALL	CLEFT
+	TEST	CL,CL
+	JNE	CHOME
+	RET
+;
+CLEFT:	TEST	CL,CL
+	JE	RIGHTX
+	DEC	CL
+	DEC	BX
+	ES CMP	BYTE [BX],=0x20
+	JAE	BKSPC
+	CALL	BKSPC
+BKSPC:	MOV	AL,=8
+	JMPS	PUTCH
+BEEP:	MOV	AL,=7
+;
+; write AL. All registers but AX are kept, DX counts
+PUTCH:	INC	DX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	ES
+	MOV	CL,AL
+	CALL	CONOUT#
+	JMPS	POPR
+;
+; read a key into AL
+GETCH:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	ES
+	CALL	CONIN#
+POPR:	POP	ES
+	POP	DX
+	POP	CX
+	POP	BX
+	RET
+;
+CDELB:	TEST	CL,CL
+	JE	RIGHTX
+	CALL	CLEFT
+CDELF:	CMP	CL,CH
+	JE	RIGHTX
+	XOR	DX,DX
+	CALL	DELCH
+	JMP	TAIL
+;
+; take the character at the cursor out of the line, DX = DX + its columns
+DELCH:	INC	DX
+	ES CMP	BYTE [BX],=0x20
+	JAE	__1
+	INC	DX
+__1:	PUSH	BX
+	PUSH	CX
+	SUB	CH,CL
+__2:	DEC	CH
+	JE	__3
+	ES MOV	AL,1[BX]
+	ES MOV	[BX],AL
+	INC	BX
+	JMPS	__2
+__3:	POP	CX
+	POP	BX
+	DEC	CH
+	RET
+;
+CKILB:	PUSH	CX
+	CALL	CHOME
+	POP	AX			; AL = characters left of the cursor
+	JMPS	KILL
+CKILA:	CALL	CHOME
+CKILF:	MOV	AL,CH
+	SUB	AL,CL
+KILL:	TEST	AL,AL
+	JE	KILLX
+	MOV	AH,AL
+	XOR	DX,DX
+	MOV	DI,BUFS
+	TEST	DI,DI
+	JE	__1
+	MOV	[DI],AH
+__1:	TEST	DI,DI
+	JE	__2
+	INC	DI
+	ES MOV	AL,[BX]
+	MOV	[DI],AL
+__2:	CALL	DELCH
+	DEC	AH
+	JNE	__1
+	JMP	TAIL
+KILLX:	RET
+;
+CRECAL:	TEST	CH,CH			; in an empty line only
+	JNE	KILLX
+	MOV	DI,BUFS
+	ADD	DI,=256
+	JMPS	INSSTR
+CYANK:	MOV	DI,BUFS
+INSSTR:	CMP	WORD BUFS,=0
+	JE	__9
+	MOV	AL,[DI]
+	TEST	AL,AL
+	JE	__9
+	ADD	AL,CH
+	JB	__8
+	CMP	AL,CLEN
+	JA	__8			; all or nothing
+	MOV	AL,[DI]
+__1:	PUSH	AX
+	INC	DI
+	PUSH	DI
+	MOV	AL,[DI]
+	CALL	PUTIN
+	POP	DI
+	POP	AX
+	DEC	AL
+	JNE	__1
+	XOR	DX,DX
+	JMP	TAIL
+__8:	JMP	BEEP
+__9:	RET
+;
+	END
