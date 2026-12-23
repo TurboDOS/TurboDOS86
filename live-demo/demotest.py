@@ -19,7 +19,7 @@ OFF = 100 if opt.mode == 'iso' else 0
 TELNET, SERVE, ETHER = 2399 + OFF, 7980 + OFF, 7981 + OFF
 RUN = tempfile.mkdtemp(prefix='demotest-', dir=f'{REPO}/work')
 KEYS = {' ': 'spc', '\r': 'ret', '.': 'dot', ':': 'shift-semicolon', '/': 'slash', '-': 'minus',
-        '_': 'shift-minus', ';': 'semicolon', '\x13': 'ctrl-s', '\x03': 'ctrl-c'}
+        '_': 'shift-minus', ';': 'semicolon', ',': 'comma', '>': 'shift-dot', '\\': 'backslash', '\x13': 'ctrl-s', '\x03': 'ctrl-c'}
 failed = 0
 
 
@@ -162,7 +162,18 @@ try:
     typed('Q')
     wait(prompt, 'Q ends TCPIP')
     typed('TCPIP TELNET.CFG\r')
-    wait(lambda s: any('TCPIP: ready' in x for x in s), 'TCPIP TELNET.CFG starts')
+    wait(lambda s: any('Telnet is OFF: A:USERID.SYS' in x for x in s), 'without A:USERID.SYS Telnet stays off, and it says why')
+    typed('Q')
+    wait(prompt, 'Q ends TCPIP')
+    typed('TPC3\r')
+    wait(lambda s: bool(s) and s[-1].strip().endswith('A:\\>'), 'the DOS shell')
+    typed('ECHO demotest,only4tst,0 > \\USERID.SYS\r')
+    time.sleep(1)
+    typed('EXIT\r')
+    wait(prompt, 'EXIT ends the DOS shell')
+    run('TYPE USERID.SYS', 'demotest,only4tst,0', what='it has written USERID.SYS')
+    typed('TCPIP TELNET.CFG\r')
+    wait(lambda s: any('TCPIP: Telnet on port 23' in x for x in s), 'with a user in it Telnet starts')
     con = socket.create_connection(('127.0.0.1', TELNET), 10)
     con.settimeout(10)
 
@@ -177,6 +188,10 @@ try:
         except OSError:
             pass
         return check(text in got, f'Telnet: {text.decode()!r}', [got])
+    until(b'Enter user id: ')
+    con.sendall(b'demotest\r')
+    until(b'Enter password: ')
+    con.sendall(b'only4tst\r')
     until(b'quit: ')
     con.sendall(b'2\r')
     until(b'Connected to AP 2')

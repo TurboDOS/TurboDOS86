@@ -12,7 +12,7 @@ A self-contained, self-hosting **TurboDOS 86 1.43 SMP** demo system that boots d
 - **32-Bit Tools and C Library** (APs only):
   - **`FASM.386`**: the flat assembler ([tools/fasm386](../tools/fasm386/README.md)). It makes `.386` programs and `.O` files for `TLINK86`.
   - **`A:\LIB\`** (`CRT0_386.O`, `LIBC386.A`) and **`A:\INC\`** (headers): the C library [libc386](../tools/libc386/README.md). C and Zig programs are compiled on another machine and can be linked here.
-- **TCP/IP (`TCPIP.386`)**: ping, and a Telnet server for the consoles of other APs, over a VirtIO-Net card. It does not start by itself, and Telnet is off unless you start it with `TELNET.CFG`. See [TCP/IP and Telnet](#tcpip-and-telnet).
+- **TCP/IP (`TCPIP.386`)**: ping, and a Telnet server for the consoles of other APs, over a VirtIO-Net card. It does not start by itself, and Telnet is off unless you make a file of users and start it with `TELNET.CFG`. See [TCP/IP and Telnet](#tcpip-and-telnet).
 - **Background jobs**: an AP can work as a batch worker, with its queue on a `tdfsd` drive or a CP/M slice (not on `A:`, which is FAT). See [Batch Worker](../pcsmp/README.md#batch-worker).
 - **Auto-detecting Network Driver (`CKTANY`)**:
   1. Probes **PXE UNDI** first (`0040:00F0` / `INT 1Ah AX=5650h`) — works with any NIC when PXE/iPXE booted.
@@ -144,7 +144,7 @@ qemu-system-i386 -machine pc -smp 4 -m 64 \
 
 ## TCP/IP and Telnet
 
-> **Telnet has no password.** Anyone who can reach port 23 can use the APs in `TELNET.CFG` with full privileges, and nothing is encrypted. Use it only in a network that you trust.
+> **Telnet asks for a user id and a password, but nothing is encrypted**, and whoever logs on has full privileges on the APs in `TELNET.CFG`. Use it only in a network that you trust.
 
 It needs a VirtIO-Net card. The address in both files is `192.168.0.36`, with mask `255.255.255.0`. On a real network, change it to a free address first, for example with `EDIT` under FreeDOS. Then in the root directory on `Alt-F1` (the `.CFG` files are there):
 
@@ -152,6 +152,16 @@ It needs a VirtIO-Net card. The address in both files is `192.168.0.36`, with ma
 TCPIP                ; answers ping; Q ends it
 TCPIP TELNET.CFG     ; the same, and Telnet to APs 2 and 3
 ```
+
+The demo has no users, so Telnet stays off until you make `A:\USERID.SYS`, with a line for each user: user id, password (up to 8 characters each) and a user number. The DOS shell can write it. Choose your own user id and password:
+
+```text
+TPC3
+ECHO myname,mypasswd,0 > \USERID.SYS
+EXIT
+```
+
+`>>` adds another user. On the ISO, `A:` is in memory, so the file is gone after a restart.
 
 `TCPIP` keeps its AP until it ends. In QEMU, `run-qemu.sh img --telnet 2323` needs no change of address: `telnet 127.0.0.1 2323` reaches the server. Only this machine can connect to that port. `A:\DEMO\TCPIP.TXT` ([README](../tools/tcpip386/README.md)) has the rest.
 

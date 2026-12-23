@@ -7,7 +7,8 @@
 #                 (master), OSSLAVES.SYS (APs: CMDINT38 + LOD386 + MPMSUP), all
 #                 stock TurboDOS 86 .CMD utilities + PCSMP tools + TLINK86
 #                 (.386 & .CMD) + FASM.386 + TCPIP.386 (TCPIP.CFG: no
-#                 Telnet, TELNET.CFG: Telnet) + FreeDOS
+#                 Telnet, TELNET.CFG: Telnet, once there is a
+#                 USERID.SYS; the demo has none) + FreeDOS
 #   A:\INC\, A:\LIB\  C headers, CRT0_386.O and LIBC386.A
 #   A:\BUILD\     Full self-hosting PC SMP build kit (.O, .PKG, .A/.GEN/.PAR)
 #   A:\SRC\       All 114 core TurboDOS 86 OS .A sources (+ board subdirs & SMP)
