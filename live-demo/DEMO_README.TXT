@@ -48,9 +48,14 @@ TCP/IP (VirtIO-Net only; it keeps the AP it runs on until you press Q):
   Set a free address of your network in A:\TCPIP.CFG and A:\TELNET.CFG first,
   with EDIT under FreeDOS. The address in them is 192.168.0.36.
   TCPIP                    Answer ping
-  TCPIP TELNET.CFG         The same, and Telnet to APs 2 and 3.
-                           WARNING: there is NO PASSWORD. Anyone who can reach
-                           the address can use those APs with full privileges.
+  TCPIP TELNET.CFG         The same, and Telnet to APs 2 and 3. It stays off
+                           until A:\USERID.SYS has a user. Choose your own user
+                           id and password (up to 8 characters each):
+                             TPC3
+                             ECHO myname,mypasswd,0 > \USERID.SYS
+                             EXIT
+                           WARNING: nothing is encrypted, and whoever logs on
+                           has full privileges on those APs.
 
 BUILD A PROGRAM NATIVELY INSIDE TURBODOS 86:
   CD DEMO

@@ -41,7 +41,9 @@ after a failure (or with --keep) the directory with all logs stays.
           AP 2 and gives it back in every way
   telnet  the Telnet server of TCPIP.386 on AP 1 (FAT boot only) for AP 2, 3 and,
           with more CPUs, up to 6, through QEMU's user network and from this
-          script's own host, with pings all the time
+          script's own host, with pings all the time. First the login: users
+          and passwords, the file of users missing, wrong, changed and away,
+          the limits, and whose a detached session is
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
@@ -1098,6 +1100,17 @@ class Telnet(Console):
 
     def menu(self): return self.until(lambda b: b.endswith('Q = quit: '), 30, 'the menu')
 
+    def answer(self, seconds=15):
+        """After a user id or a password: what it says, with the next question"""
+        return self.until(lambda b: b.endswith(('Enter user id: ', 'Enter password: ', 'Q = quit: ')), seconds, 'an answer')
+
+    def login(self, user='TEST', password='Secret1'):
+        self.answer(); self.send(user + '\r')
+        o = self.answer()
+        if o.endswith('Enter password: '): self.send(password + '\r'); o = self.answer()
+        if not o.endswith('Q = quit: '): raise Hang(f'{self.name}: no login: {o[-200:]!r}')
+        return o
+
     def join(self, k):
         """Choose AP k; '' or the refusal"""
         self.send(f'{k}\r')
@@ -1108,12 +1121,13 @@ class Telnet(Console):
         if self.how: self.how.reset()
         else: self.sock.close()
 
-def ap_state(menu, k):
+def ap_state(menu, k, who=False):
+    """who: with the user of the session"""
     m = re.search(rf'AP {k} +(\S.*)', menu)
-    return m and m[1].strip()
+    return m and (m[1].strip() if who else re.sub(r'( by|,) [A-Z0-9]+$', '', m[1].strip()))
 
-def telnet(name, k=None, how=None):
-    t = Telnet(name, how); m = t.menu()
+def telnet(name, k=None, how=None, user='TEST', password='Secret1'):
+    t = Telnet(name, how); m = t.login(user, password)
     if k:
         e = t.join(k)
         if e: raise Hang(f'{name}: AP {k}: {e!r}')
@@ -1154,8 +1168,147 @@ def telnet_options():
         check(d.hex() == want, f'options: {what}', d.hex())
     for b in bytes.fromhex('fffd27fffa27ff'): s.sendall(bytes([b])); time.sleep(0.05)
     s.sendall(bytes.fromhex('fffffd05')); d = get(); check(d.hex() == 'fffc27fffc05', 'options: one byte at a time; a subnegotiation without its end stops at the next command', d.hex())
-    s.sendall(bytes.fromhex('fff0')); s.sendall(b'\x08\x08\x7fq\r'); d = get(); check(d.endswith(b'Bye\r\n<closed>'), 'Q ends the connection', str(d))
+    s.sendall(bytes.fromhex('fff0')); s.sendall(b'\x08\x08\x7ftest\rsecret1\rq\r'); d = get(3); check(d.endswith(b'Bye\r\n<closed>'), 'Q ends the connection', str(d))
     s.close()
+
+def users(lines, file='USERS.TXT', end='\r\n'):
+    """A file of users on the tdfsd drive A"""
+    p = f'{host(NET)}/{file}'
+    open(p + '.new', 'wb').write('\r\n'.join(lines).encode('latin1') + end.encode('latin1')); os.rename(p + '.new', p)
+
+def telnet_login(cons, mac, tcp):
+    """Who gets in. The file of users is on the tdfsd drive, so that this script can change it."""
+    a, b, c = cons[1], cons[2], cons[3]
+    head = f'ADDRESS {TELNET_IP}\r\nMASK 255.255.255.0\r\nTELNET 2 3\r\n'
+    def cfg(name, more): open(f'{host(NET)}/{name}', 'w', newline='').write(head + more)
+    say('--- telnet: the file of users')
+    for n, bad in enumerate(('USERS', 'USERS USERID.SYS', 'USERS A:', 'USERS A:X*.SYS', 'USERS Q:X.SYS', 'USERS A:NINECHARS.SYS', 'USERS A:X.SYS B:Y.SYS')):
+        cfg(f'TELU{n}.CFG', bad + '\r\n'); o = a.cmd(f'{PROG}TCPIP {NET}:TELU{n}.CFG')
+        check('line 4: expected one file' in o, f'"{bad}" is refused', o[-200:])
+    cfg('TELD.CFG', ''); cfg('TELU.CFG', f'USERS {NET}:USERS.TXT\r\n')
+    junk = ['no commas', 'NOUU,PW', 'EMPTYUU,PW,', 'BIGUU,PW,32', 'BADP,PW,0X', 'NINECHARS,PW,0', 'LONGPW,123456789,0', 'BADDRV,PW,0,Q', 'BADDRV2,PW,0,AB:',
+            ',PW,0', ';NOTE,PW,0', 'CON\x07TROL,PW,0', 'N\0UL,PW,0', 'LONG,PW,0,A,' + 'x' * 200]
+    for what, file, lines in (('no file', 'TELD', None), ('no file on a tdfsd drive', 'TELU', None), ('an empty file', 'TELU', []), ('only wrong lines', 'TELU', junk),
+                              ('a file of 20 KB', 'TELU', ['TEST,PW,0'] + ['; ' + 'x' * 60] * 330)):
+        if lines is not None: users(lines, end='\r\n' if lines else '')
+        o = a.start(f'{PROG}TCPIP {NET}:{file}.CFG', 'ready'); e = tcp().connect(); t, x = peer.ping(mac, TELNET_IP, 3, 56, os.urandom)
+        check('Telnet is OFF' in o and e == 'refused' and not x, f'{what}: Telnet is off, port 23 closed, ping goes on', f'{o[-300:]} {e} {x}')
+        say('     ' + next((l for l in o.split('\n') if 'OFF' in l), '')); a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386')
+
+    good = junk + ['Test, Secret1 ,0P,A:,DIR', 'jo,pw,5,b', 'JO,OTHER,0P', 'OPEN,,0', 'UU31,PW,31', 'LASTONE,abcdefgh,7,C:,\x1aAFTER,PW,0']
+    users(good, end='')
+    o = a.start(f'{PROG}TCPIP {NET}:TELU.CFG', 'ready'); check(f'users in {NET}:USERS.TXT, AP 2 3\n' in o, 'the file has users: Telnet is on', o[-300:])
+    def attempts(what, rows):
+        """All at once: (user id, password, the answer that is wanted)"""
+        ts = [Telnet(f'login{i}') for i in range(len(rows))]
+        for t, (user, pw, want) in zip(ts, rows):
+            try:
+                t.answer(); t.raw = b''; t.send(user + '\r'); o = t.answer()
+                if pw is not None and o.endswith('password: '): t.send(pw + '\r'); o = t.answer()
+            except Hang as e: o = str(e)
+            check(want in o, f'{what}: {user!r}, {pw!r}: {want}', repr(o))
+            if pw and len(pw) > 2 and b'password: ' in t.raw: check(pw.encode() not in t.raw and re.search(rb'password: \r\n', t.raw), 'and the password is not echoed', str(t.raw))
+        for t in ts: t.close()
+        time.sleep(1)
+    MENU, NO_ID, NO_PW = 'Q = quit', 'Invalid user id', 'Incorrect password'
+    say('--- telnet: right and wrong')
+    attempts('right', [('TEST', 'SECRET1', MENU), ('test', 'secret1', MENU), ('lastone', 'ABCDEFGH', MENU), ('Jo', 'pw', MENU), ('OPEN', None, MENU),
+                       ('UU31', 'PW', MENU), ('TESX\bT', 'secrex\x7ft1', MENU), ('\b\bTEST', '\bSECRET1', MENU)])
+    attempts('wrong', [('NOBODY', None, NO_ID), ('TES', None, NO_ID), ('TESTTESTT', None, NO_ID), ('AFTER', None, NO_ID), ('TEST', '', NO_PW), ('TEST', 'SECRET', NO_PW),
+                       ('TEST', 'SECRET12', NO_PW), ('LASTONE', 'ABCDEFGHI', NO_PW), ('JO', 'OTHER', NO_PW), ('TEST', 'SECRET1\x01', NO_PW)])
+    names = [x.split(',')[0] for x in junk]
+    for i in range(0, len(names), 7): attempts('a wrong line', [(x, None, NO_ID) for x in names[i:i + 7] if x])
+    for end, what in (('\r\n', 'CR LF'), ('\r\0', 'CR NUL'), ('\n', 'LF')):
+        t = Telnet('ends'); t.answer(); t.write(b'TEST' + end.encode()); t.answer(); t.write(b'SECRET1' + end.encode()); o = t.answer()
+        check(MENU in o and o.count('AP 2') == 1, f'{what} ends a line, once', repr(o)); t.close()
+    x = tcp(); t = Telnet('early', x); x.send(b'TEST\r\nSECRET1\r\n3\r\n'); o = t.until(lambda o: 'Connected to AP 3.' in o, 20, 'AP 3')
+    check(True, 'input that comes before the questions works'); t.send('\r'); t.until(PROMPT.search, 30, 'the prompt of AP 3')
+    x = Telnet('empty'); x.answer(); x.send('\r'); o = x.answer(); check(o.endswith('Enter user id: ') and 'Invalid' not in o, 'an empty user id: it asks again', repr(o)); x.close()
+
+    say('--- telnet: the limits')
+    x = Telnet('three'); x.answer(); t0 = time.time(); x.send('NOBODY\r'); x.until(lambda o: NO_ID in o, 10, NO_ID); t1 = time.time() - t0
+    check(1.5 < t1 < 4, f'the answer to a wrong user id comes after about 2 s ({t1:.1f})')
+    x.send('TEST\rWRONG\rWRONG\rSECRET1\r'); o = x.ends(20); check(o is not None and o.count(NO_PW) == 2 and MENU not in o, 'three wrong tries in all: closed', repr(o))
+    idle, busy, junky, begin = Telnet('idle1'), Telnet('idle2'), tcp(), time.time(); junky.connect()
+    worst, over = 0, {}
+    while time.time() < begin + 75 and len(over) < 2:
+        for x in (idle, busy):
+            if x.name in over: continue
+            try:
+                x.read(0.1)
+                if x is busy: x.send('A')
+            except (Hang, OSError): over[x.name] = time.time() - begin
+        if not junky.closed and time.time() < begin + 20: junky.send(os.urandom(300)); junky.recv(0.05)
+        t0 = time.time(); o = t.cmd(f'DIR {PROG}CONTAKE.386', 30); worst = max(worst, time.time() - t0)
+        if '1 FILE' not in o: check(False, 'a session goes on meanwhile', o)
+    check(len(over) == 2 and all(57 < v < 66 for v in over.values()), 'no login after 60 s: closed, whether something is typed or not', str(over))
+    junky.reset(); say(f'     DIR in a session meanwhile, with random bytes on another connection: {worst:.1f} s at most')
+
+    say('--- telnet: many connections without a login')
+    time.sleep(1); many, full, begin = [], 0, time.time()
+    for i in range(16):
+        x = Telnet(f'many{i}')
+        try: x.answer(3); many.append(x)
+        except (Hang, OSError): full += 1
+    check(len(many) == 11 and full == 5, 'with one session: 11 more get in, 5 are refused', f'{len(many)} {full}')
+    stop, tries, worst = time.time() + 20, 0, 0
+    for x in many: x.send('TEST\r')
+    while time.time() < stop:                                   # everyone tries passwords
+        for i, x in enumerate(many):
+            try:
+                if x.read(0.01).endswith('password: '): x.send('WRONG\r'); tries += 1
+            except (Hang, OSError):
+                try: x = many[i] = Telnet(f'again{i}'); x.answer(3); x.send('TEST\r')
+                except (Hang, OSError): pass
+        t0 = time.time(); o = t.cmd(f'DIR {PROG}CONTAKE.386', 30); worst = max(worst, time.time() - t0)
+        if '1 FILE' not in o: check(False, 'a session goes on meanwhile', o)
+    check(tries > 20 and worst < 5, f'{tries} wrong passwords in 20 s: the session goes on, DIR took {worst:.1f} s at most')
+    ms, x = peer.ping(mac, TELNET_IP, 50, 56, os.urandom); check(not x, f'and so does ping, {ms[-1] if ms else 0:.0f} ms at most', str(x))
+    for x in many: x.close()
+    time.sleep(2); x, m = telnet('after'); x.close(); check(True, 'when they are gone a login works')
+
+    say('--- telnet: the file changes while it runs')
+    users(['TEST,NEWPASS,0', 'JO,PW,5']); attempts('changed', [('TEST', 'SECRET1', NO_PW), ('TEST', 'NEWPASS', MENU), ('OPEN', None, NO_ID)])
+    os.rename(f'{host(NET)}/USERS.TXT', f'{host(NET)}/USERS.OLD'); attempts('no file any more', [('TEST', 'NEWPASS', 'Unable to log on'), ('OPEN', None, 'Unable to log on')])
+    users([]); attempts('an empty file', [('TEST', 'NEWPASS', 'Unable to log on')])
+    users(good, end=''); attempts('and back', [('TEST', 'SECRET1', MENU)])
+    procs[0].send_signal(signal.SIGSTOP); x = Telnet('away'); x.answer(); x.send('TEST\r'); t0 = time.time(); slow, late = 0, 0
+    while time.time() < t0 + 20:
+        t1 = time.time(); ms, bad = peer.ping(mac, TELNET_IP, 1, 56, os.urandom, timeout=15); slow = max(slow, time.time() - t1); late += len(bad); time.sleep(0.2)
+    try: o = x.read(1)
+    except Hang as e: o = str(e)
+    procs[0].send_signal(signal.SIGCONT)
+    check(MENU not in o and 'password' not in o, f'tdfsd stops answering: no login; everything waits for {slow:.1f} s, {late} pings lost', repr(o)); x.close(); time.sleep(35)
+    attempts('tdfsd is back', [('TEST', 'SECRET1', MENU)])
+    o = t.cmd(f'DIR {PROG}CONTAKE.386', 60); check('1 FILE' in o, 'and the session goes on', o[-200:])
+    t.close(); check(wait_state(3, 'detached', 10), 'it is detached')
+
+    say('--- telnet: whose session it is')
+    j = telnet('jo', 2, user='JO', password='PW'); m = telnet('x'); m[0].close(); check(ap_state(m[1], 2, True) == 'in use by JO', 'the menu shows the user', m[1])
+    j.close(); wait_state(2, 'detached', 10)
+    o, m = telnet('open', user='OPEN'); check(ap_state(m, 2, True) == 'detached, JO' and ap_state(m, 3, True) == 'detached, TEST', 'and whose the detached ones are', m)
+    for what in ('2', 'R 2', '3', 'r3'): o.send(what + '\r'); m = o.menu(); check('belongs to another user' in m, f'another user is refused: {what}', m)
+    x = telnet('priv', 2); o.send('\r'); m = o.menu(); check(ap_state(m, 2, True) == 'in use by TEST', 'a privileged user can connect', m); x.close(); wait_state(2, 'detached', 10)
+    o.send('\r'); m = o.menu(); check(ap_state(m, 2, True) == 'detached, JO', 'and it stays the session of its user', m)
+    j = telnet('jo', 2, user='JO', password='PW'); check(True, 'who can connect again'); j.close(); wait_state(2, 'detached', 10)
+    j, m = telnet('jo', user='JO', password='PW'); j.send('R 2\r'); m = j.menu(); check('Given back' in m and ap_state(m, 2, True) == 'free', 'and give it back', m)
+    check(o.join(2) == '', 'then it is free for another user'); o.close(); wait_state(2, 'detached', 10); j.send('2\r'); m = j.menu()
+    check('another user' in m and ap_state(m, 2, True) == 'detached, OPEN', 'whose session it is now', m); j.close()
+    x, m = telnet('priv')
+    for k in (2, 3): x.send(f'R {k}\r'); m = x.menu(); check('Given back' in m, f'a privileged user gives back AP {k}', m)
+    x.close()
+
+    say('--- telnet: the console of TCPIP.386')
+    out = ''
+    while d := a.read(0.5): out += d
+    lines = [l for l in out.split('\n') if l.strip()]
+    check(re.search(r'TEST logged on from 192\.168\.0\.\d+\n', out) and re.search(r'no login from 192\.168\.0\.\d+, 3 wrong\n', out), 'it shows logins and failed connections', out[-500:])
+    check(re.search(r'\d+ more connections without a login\n', out), 'when there are many, only their number', out[-500:])
+    check(not re.search(r'[^\n -~]', out) and all(l.startswith('TCPIP: Telnet: ') for l in lines), 'nothing else, no control characters', repr([l for l in lines if not l.startswith('TCPIP: Telnet: ')][:5]))
+    check(not re.search('NOBODY|WRONG|(?i:secret|newpass)', out), 'and nothing that was typed', out[-500:]); say(f'     {len(lines)} lines')
+    a.send('S'); o = a.until(lambda x: 'AP 3 ' in x, 30, 'counts'); say('     ' + ' / '.join(l[7:] for l in o.split('\n') if 'Telnet' in l))
+    m = re.search(r'logins (\d+), wrong user ids (\d+), wrong passwords (\d+), connections without a login (\d+)', o); check(m and all(int(x) > 5 for x in m.groups()), 'S shows the counts', o)
+    a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386'); gets_back(b, 'Telnet has ended'); gets_back(c, 'Telnet has ended')
 
 def test_telnet(cons):
     a, b, c, master = cons[1], cons[2], cons[3], cons[0]
@@ -1172,8 +1325,11 @@ def test_telnet(cons):
     a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386')
     open(f'{RUN}/drives/A/TEL.CFG', 'w', newline='').write(f'ADDRESS {TELNET_IP}\r\nMASK 255.255.255.0\r\ntelnet 1 {" ".join(map(str, ks))} ; test\r\n')
     start = f'{PROG}TCPIP {NET}:TEL.CFG'
+    telnet_login(cons, mac, tcp)
+    users(('Test,Secret1,0P,A:,DIR', 'JO,PW,5'))
+    o = b.cmd(f'COPY {NET}:USERS.TXT A:USERID.SYS ;N'); a.flush()
     o = a.start(start, 'ready')
-    check('cannot use AP 1' in o and f'NO PASSWORD, for AP {" ".join(map(str, ks))}\n' in o, 'Telnet is on, not for its own AP', o[-300:])
+    check('cannot use AP 1' in o and f'users in A:USERID.SYS, AP {" ".join(map(str, ks))}\n' in o, 'Telnet is on, not for its own AP', o[-300:])
 
     stop, sent, bad = threading.Event(), [0], []
     def ping_all_the_time():
@@ -1253,24 +1409,25 @@ def test_telnet(cons):
 
     say('--- telnet: malformed input')
     rnd = random.Random(1)
-    for i in range(30):
+    for i in range(40):                                        # in the menu, then before the login
         junk = b''.join(rnd.choice((b'\xff', b'\xff\xfa', b'\xff\xf0', b'\xff\xfb', b'\xff\xfd', b'\xff\xff', bytes([rnd.choice([x for x in range(256) if x not in b'0123456789'])]))) for _ in range(3000))
-        x = tcp(); e = x.connect()
-        if e: check(False, 'a connection for malformed input', e); break
+        x = tcp(); t = Telnet('junk', x)
+        if i < 30: t.login()
         while junk and not x.closed: n = rnd.choice((1, 2, 3, 100, 1460)); x.send(junk[:n]); junk = junk[n:]; x.recv(0.002)
-        x.recv(0.05); x.reset()
-    x = tcp(); x.connect(); x.recv(0.5); x.send(b'\xff\xfa\x18')
+        x.recv(0.05); x.reset(); junk_end = time.time()
+    x = tcp(); Telnet('sub', x).login(); x.recv(0.5); x.send(b'\xff\xfa\x18')
     for i in range(70): x.send(bytes(1400)); x.recv(0.02)
     x.send(b'\xff\xf0Q\r'); d = x.recv(3); check(b'Bye' in d, 'a subnegotiation of 98,000 bytes is skipped', str(d[-60:]) + x.closed); x.vanish()
-    x = tcp(); x.connect(); x.recv(0.5)
+    x = tcp(); Telnet('sum', x).login(); x.recv(0.5)
     x.segment(24, b'Q\r', bad=True); d = x.recv(0.5); check(not d and not x.closed, 'a segment with a bad checksum is ignored', str(d))
     x.segment(24, b'Q\r', options=b'\x02\xff\x05\x00'); x.segment(24, b'Q\r', options=b'\x08\x00\x01\x01'); x.segment(24, b'Q\r', seq=x.seq + 100000); x.recv(1); x.reset()
-    v = tcp(); q = Telnet('split', v); q.menu(); v.send(b'\r', 1); q.menu()
+    v = tcp(); q = Telnet('split', v); q.login(); v.send(b'\r', 1); q.menu()
     u.flush(); u.write(bytes.fromhex('fffa18' + '00' * 50 + 'fff0fffd18fffb1f')); o = u.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, 'a session goes on after options and a subnegotiation', o[-200:])
     u.close(); wait_state(3, 'detached', 10); q.send('3\r'); q.until(lambda x: 'Connected to AP 3.' in x, 30, 'AP 3')
     q.flush(); v.send(f'DIR {PROG}CONTAKE.386\r\n'.encode(), 1); o = q.until(PROMPT.search, 30, 'DIR'); check('1 FILE' in o, 'a command in segments of one byte', o[-200:]); q.close()
 
     say('--- telnet: too many connections')
+    time.sleep(max(0, junk_end + 125 - time.time()))           # some ignored our reset, sent beyond their closed window: until the menu closes them
     many = []
     for i in range(40): many.append(socket.create_connection(('127.0.0.1', A.ether + 5), timeout=10))
     end, seen = time.time() + 8, [b''] * 40
@@ -1281,8 +1438,8 @@ def test_telnet(cons):
             except OSError: d = b''
             if d: seen[i] += d
             else: x.close()
-    n, r = sum(b'Q = quit: ' in x for x in seen), sum(b'in use. Try' in x for x in seen)
-    check(8 <= n <= 12 and n + r <= 40 and r > 0, f'40 at once: {n} get the menu, {r} are told that all are in use, {40 - n - r} get nothing')
+    n, r = sum(b'user id: ' in x for x in seen), sum(b'in use. Try' in x for x in seen)
+    check(8 <= n <= 12 and n + r <= 40 and r > 0, f'40 at once: {n} are asked for a user id, {r} are told that all are in use, {40 - n - r} get nothing')
     for x in many: x.close()
     time.sleep(1); check(state(3) == 'detached', 'after that a new one gets the menu')
     for i in range(300): tcp().segment(netpeer.SYN); time.sleep(0.002)
@@ -1314,7 +1471,7 @@ def test_telnet(cons):
     say('--- telnet: resets and the end')
     t.flush(); master.cmd('PCSRESET 2', 120); o = t.until(PROMPT.search, 120, 'AP 2 after its reset'); check('TurboDOS' in o, 'AP 2 is reset: its sign-on comes over Telnet', o[-300:])
     o = t.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, 'and it works', o[-200:])
-    b.flush(); a.send('S'); o = a.until(lambda x: 'AP 3 ' in x, 30, 'counts'); check('AP 2 in use by 192.168.0.2' in o, 'S shows who uses what', o); say('     ' + ' / '.join(l[7:] for l in o.split('\n') if l.startswith('TCPIP:')))
+    b.flush(); a.send('S'); o = a.until(lambda x: 'AP 3 ' in x, 30, 'counts'); check('AP 2 in use by TEST from 192.168.0.2' in o, 'S shows who uses what', o); say('     ' + ' / '.join(l[7:] for l in o.split('\n') if l.startswith('TCPIP:') and 'Telnet: ' not in l))
     c.flush(); a.send('Q'); o = t.ends(20); check(o is not None and 'is ending' in o, 'Q on AP1: the client is told and the connection closed', str(o))
     stop.set(); pinger.join()
     a.until(PROMPT.search, 60, 'end of TCPIP.386'); gets_back(b, 'TCPIP.386 has ended'); gets_back(c, 'TCPIP.386 has ended')

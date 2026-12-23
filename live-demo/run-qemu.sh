@@ -6,7 +6,7 @@
 #
 # --telnet passes 127.0.0.1:port (default 2323) on to the Telnet server of the
 # machine, port 23 of 192.168.0.36. It answers once "TCPIP TELNET.CFG" runs on
-# an AP. Telnet has no password.
+# an AP and A:\USERID.SYS has a user (README.md, "TCP/IP and Telnet").
 # QEMU_ARGS: more arguments for QEMU.
 set -euo pipefail
 

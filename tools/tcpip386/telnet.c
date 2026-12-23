@@ -1,14 +1,16 @@
 /* telnet.c - the Telnet server of TCPIP.386.
  *
- * A connection gets a menu of the APs that TCPIP.CFG allows and is then joined
- * to the console of one of them (INT 0x30 functions 245-247 of MON32). When the
- * connection ends, the AP is detached: it goes on, and we read its output and
- * throw it away, until someone connects to it again or gives it back to the
- * machine's own console with the menu's R command.
+ * A connection asks for a user id and a password (users.c), gets a menu of the
+ * APs that TCPIP.CFG allows and is then joined to the console of one of them
+ * (INT 0x30 functions 245-247 of MON32). When the connection ends, the AP is
+ * detached: it goes on, and we read its output and throw it away, until its user
+ * or a privileged one connects to it again or gives it back to the machine's own
+ * console with the menu's R command.
  *
- * Nothing here waits. Input that an AP does not take stays in the connection's
- * receive buffer, which closes the TCP window; output that the client does not
- * take stays in the AP's console ring, which holds up that AP's program.
+ * Nothing here waits, except for the disk when the users are read. Input that an
+ * AP does not take stays in the connection's receive buffer, which closes the TCP
+ * window; output that the client does not take stays in the AP's console ring,
+ * which holds up that AP's program.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +18,7 @@
 
 #include "tdos386.h"
 #include "telnet.h"
+#include "users.h"
 #include "lwip/tcp.h"
 #include "lwip/sys.h"
 
@@ -23,6 +26,12 @@
 #define SESSIONS    12          /* connections at once; the APs that can be used are at most 10 */
 #define CLAIM_MS    5000        /* the console driver should let go within a clock tick */
 #define MENU_MS     120000      /* a connection that has chosen nothing must not keep its place */
+#define LOGIN_MS    60000       /* from connecting until the login */
+#define WRONG_MS    2000        /* from a wrong user id or password until the answer */
+#define TRIES       3
+#define CLOSE_MS    5000        /* for the client to take our last words */
+#define NOTES       10          /* lines of each kind on our console in NOTES_MS */
+#define NOTES_MS    60000
 
 enum { IAC = 255, DONT = 254, DO = 253, WONT = 252, WILL = 251, SB = 250, AYT = 246, SE = 240 };
 enum { OPT_ECHO = 1, OPT_SGA = 3 };
@@ -30,14 +39,26 @@ enum { OPT_ECHO = 1, OPT_SGA = 3 };
 /* the parser: what the next byte is */
 enum { P_DATA, P_IAC, P_OPTION, P_SUB, P_SUB_IAC };
 /* a connection */
-enum { S_FREE, S_MENU, S_CLAIM, S_JOINED, S_CLOSE };
+enum { S_FREE, S_ASK, S_CHECK, S_WRONG, S_MENU, S_CLAIM, S_JOINED, S_CLOSE };
 
 struct session {
     int state;
     struct tcp_pcb *pcb;            /* NULL: lost, the session is still to be ended */
     bool gone;                      /* the other side has closed */
     int ap;                         /* S_CLAIM, S_JOINED */
-    u32_t since;                    /* S_MENU: last key; S_CLAIM: start */
+    u32_t since;                    /* S_MENU: last key; S_CHECK, S_WRONG, S_CLAIM, S_CLOSE: start */
+    ip_addr_t from;
+
+    char user[USER_MAX + 1];        /* who has logged in; "" = nobody yet */
+    bool privileged;
+    char name[USER_MAX + 1];        /* as typed: for no one else to see */
+    char password[USER_MAX + 1];
+    bool second;                    /* the password is asked, not the user id */
+    unsigned typed;                 /* characters typed, also those too many */
+    bool bad;                       /* it cannot be right */
+    const char *why;                /* S_WRONG: the answer */
+    int tries;
+    u32_t connected;
 
     uint8_t rx[TCP_WND];            /* as received; the TCP window is its free space */
     unsigned rx_at, rx_len;
@@ -62,7 +83,9 @@ static struct session sessions[SESSIONS];
 static struct tcp_pcb *listener;
 static uint32_t allowed;            /* bit k = AP k */
 static uint32_t ours;               /* bit k = we have claimed the console of AP k */
-static unsigned n_accepted, n_refused, n_dropped;
+static char owner[TDOS_CON_MAX + 1][USER_MAX + 1];     /* whose session it is, while it is ours */
+static unsigned n_accepted, n_refused, n_dropped, n_logins, n_wrong_id, n_wrong_password, n_nobody;
+static u32_t slowest;              /* ms that reading the users took */
 static bool ending;                 /* no new connections */
 
 /* ---- the consoles of the APs --------------------------------------------- */
@@ -96,6 +119,34 @@ static void give_back(int ap)
 {
     console(2, ap);
     ours &= ~(1u << ap);
+    owner[ap][0] = '\0';
+}
+
+/* ---- lines on our own console -------------------------------------------- */
+
+/* Anyone who can connect can cause them, and printing takes time: only NOTES in
+ * a minute, then one line with the number of the rest. They never have anything
+ * that was typed, which could be a password or control characters. */
+static struct notes {
+    const char *what;
+    u32_t start;
+    unsigned shown, hidden;
+} logins = { "logins", 0, 0, 0 }, failures = { "connections without a login", 0, 0, 0 };
+
+static bool may_print(struct notes *n)
+{
+    if (n->hidden == 0 && sys_now() - n->start >= NOTES_MS) { n->start = sys_now(); n->shown = 0; }
+    if (n->shown < NOTES) { n->shown++; return true; }
+    n->hidden++;
+    return false;
+}
+
+static void print_hidden(struct notes *n)
+{
+    if (n->hidden == 0 || sys_now() - n->start < NOTES_MS) return;
+    printf("TCPIP: Telnet: %u more %s\n", n->hidden, n->what);
+    n->hidden = n->shown = 0;
+    n->start = sys_now();
 }
 
 /* ---- output -------------------------------------------------------------- */
@@ -182,6 +233,7 @@ static int next_key(struct session *s)
 {
     while (s->rx_len != 0 && s->reply_len + 9 <= sizeof(s->reply)) {
         uint8_t c = s->rx[s->rx_at];
+        s->rx[s->rx_at] = 0;                    /* it can be from a password */
         s->rx_at = (s->rx_at + 1) % sizeof(s->rx);
         s->rx_len--;
         if (s->pcb != NULL) tcp_recved(s->pcb, 1);
@@ -220,8 +272,13 @@ static int next_key(struct session *s)
 
 static const char *condition(int ap)
 {
-    if (user_of(ap) != NULL) return "in use";
-    if (ours & 1u << ap) return "detached";
+    static char text[32];
+    struct session *s = user_of(ap);
+
+    if (s != NULL || (ours & 1u << ap)) {
+        snprintf(text, sizeof(text), "%s%s", s ? "in use by " : "detached, ", s ? s->user : owner[ap]);
+        return text;
+    }
     console(0, ap);
     return !con.up ? "not running" : con.owner != 0 ? "used by another program" : "free";
 }
@@ -238,6 +295,13 @@ static void menu(struct session *s)
     }
     say(s, "\r\nNumber = connect to that AP, R number = give a detached AP back to the\r\n"
            "machine's own console, Q = quit: ");
+}
+
+static void closing(struct session *s, const char *why)
+{
+    say(s, why);
+    s->since = sys_now();
+    s->state = S_CLOSE;
 }
 
 static void to_menu(struct session *s, const char *why)
@@ -270,12 +334,16 @@ static void choose(struct session *s)
     while (*t == ' ') t++;
     c = (char)(*t & 0xDF);
     if (*t == '\0') { to_menu(s, ""); return; }
-    if (c == 'Q' && t[1] == '\0') { say(s, "\r\nBye\r\n"); s->state = S_CLOSE; return; }
+    if (c == 'Q' && t[1] == '\0') { closing(s, "\r\nBye\r\n"); return; }
     ap = which(c == 'R' ? t + 1 : t);
     if (ap == 0) { to_menu(s, "\r\nNot a choice.\r\n"); return; }
     if (user_of(ap) != NULL) { to_menu(s, "\r\nThat AP is in use.\r\n"); return; }
+    if (c == 'R' && !(ours & 1u << ap)) { to_menu(s, "\r\nThat AP is not detached.\r\n"); return; }
+    if ((ours & 1u << ap) && !s->privileged && strcmp(owner[ap], s->user) != 0) {
+        to_menu(s, "\r\nThat session belongs to another user.\r\n");
+        return;
+    }
     if (c == 'R') {
-        if (!(ours & 1u << ap)) { to_menu(s, "\r\nThat AP is not detached.\r\n"); return; }
         give_back(ap);
         to_menu(s, "\r\nGiven back.\r\n");
         return;
@@ -287,6 +355,7 @@ static void choose(struct session *s)
             return;
         }
         ours |= 1u << ap;
+        strcpy(owner[ap], s->user);             /* it stays theirs, also when a privileged user connects */
     }
     s->ap = ap;
     s->since = sys_now();
@@ -311,6 +380,91 @@ static bool menu_keys(struct session *s)
         }
     }
     return some;
+}
+
+/* ---- the login ----------------------------------------------------------- */
+
+static void ask(struct session *s, bool password)
+{
+    s->state = S_ASK;
+    s->second = password;
+    s->typed = 0;
+    s->bad = false;
+    say(s, password ? "Enter password: " : "Enter user id: ");
+}
+
+/* Keys for the two questions of LOGON. Input that comes early waits in rx. What is
+ * too long or has a control character in it is wrong, not cut. */
+static bool login_keys(struct session *s)
+{
+    char *to = s->second ? s->password : s->name;
+    bool some = false, echo = s->echo && !s->second;
+    int c;
+
+    while (s->state == S_ASK && s->out_len == 0 && (c = next_key(s)) >= 0) {
+        uint8_t k = (uint8_t)c;
+        some = true;
+        if (k == '\r' || k == '\n') {
+            say(s, "\r\n");
+            if (s->typed > USER_MAX) s->bad = true;
+            else to[s->typed] = '\0';
+            if (s->typed == 0 && !s->bad && !s->second) { ask(s, false); break; }
+            s->since = sys_now();
+            s->state = S_CHECK;
+        } else if (k == 8 || k == 127) {
+            if (s->typed == 0) continue;
+            s->typed--;
+            if (echo) say(s, "\b \b");
+        } else if (k < ' ' || k > '~') s->bad = true;
+        else {
+            if (s->typed < USER_MAX) to[s->typed] = (char)k;
+            s->typed++;
+            if (echo) put(s, &k, 1);
+        }
+    }
+    return some;
+}
+
+/* Check what the connection that has waited longest has typed. Everything stops
+ * while the file is read, so that takes at most a tenth of the time, also when
+ * someone tries passwords on all connections. If its drive is away a read takes
+ * seconds; then there is one in half a minute. */
+static bool check_one(void)
+{
+    static u32_t last, pause;
+    struct session *s = NULL;
+    u32_t now = sys_now(), took;
+    int r;
+
+    for (struct session *t = sessions; t < sessions + SESSIONS; t++)
+        if (t->state == S_CHECK && t->pcb != NULL && !t->gone && (s == NULL || now - t->since > now - s->since)) s = t;
+    if (s == NULL) return false;
+    if (s->bad) r = s->second ? USERS_PASSWORD : USERS_UNKNOWN;
+    else {
+        if (now - last < pause) return false;
+        r = users_check(s->name, s->second ? s->password : NULL, &s->privileged);
+        last = sys_now();
+        took = last - now;
+        pause = took < 10 ? 100 : took > 3000 ? 30000 : took * 10;
+        if (took > slowest) slowest = took;
+    }
+    memset(s->password, 0, sizeof(s->password));
+    if (r == USERS_OK) {
+        strcpy(s->user, s->name);
+        n_logins++;
+        if (may_print(&logins)) printf("TCPIP: Telnet: %s logged on from %s\n", s->user, ipaddr_ntoa(&s->from));
+        to_menu(s, "");
+    } else if (r == USERS_PASSWORD && !s->second) ask(s, true);
+    else {
+        if (r == USERS_PASSWORD) { s->why = "Incorrect password\r\n"; n_wrong_password++; }
+        else {
+            s->why = r == USERS_UNKNOWN ? "Invalid user id\r\n" : "Unable to log on\r\n";
+            s->second = false;                  /* also when the user has just been taken out */
+            if (r == USERS_UNKNOWN) n_wrong_id++;
+        }
+        s->state = S_WRONG;
+    }
+    return true;
 }
 
 /* ---- the connected AP ---------------------------------------------------- */
@@ -352,6 +506,7 @@ static err_t on_receive(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t er
     for (struct pbuf *q = p; q != NULL; q = q->next)
         for (unsigned i = 0; i < q->len && s->rx_len < sizeof(s->rx); i++)
             s->rx[(s->rx_at + s->rx_len++) % sizeof(s->rx)] = ((uint8_t *)q->payload)[i];
+    for (struct pbuf *q = p; q != NULL; q = q->next) memset(q->payload, 0, q->len);     /* a password? */
     pbuf_free(p);
     return ERR_OK;
 }
@@ -383,6 +538,8 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err)
     n_accepted++;
     memset(s, 0, sizeof(*s));
     s->pcb = pcb;
+    ip_addr_copy(s->from, pcb->remote_ip);
+    s->connected = sys_now();
     tcp_arg(pcb, s);
     tcp_recv(pcb, on_receive);
     tcp_err(pcb, on_error);
@@ -394,7 +551,8 @@ static err_t on_accept(void *arg, struct tcp_pcb *pcb, err_t err)
     s->echo = s->sga = true;
     reply(s, WILL, OPT_ECHO);
     reply(s, WILL, OPT_SGA);
-    to_menu(s, "\r\nTurboDOS\r\n");
+    say(s, "\r\nSystem log on\r\n");
+    ask(s, false);
     return ERR_OK;
 }
 
@@ -409,8 +567,12 @@ static void end(struct session *s)
         if (s->rx_len != 0) tcp_recved(s->pcb, (u16_t)s->rx_len);
         if (tcp_close(s->pcb) != ERR_OK) tcp_abort(s->pcb);
     }
-    s->pcb = NULL;
-    s->state = S_FREE;
+    if (s->user[0] == '\0' && !ending) {
+        n_nobody++;
+        if (may_print(&failures))
+            printf("TCPIP: Telnet: no login from %s, %d wrong\n", ipaddr_ntoa(&s->from), s->tries);
+    }
+    memset(s, 0, sizeof(*s));                   /* S_FREE, and nothing left of what was typed */
 }
 
 /* -------------------------------------------------------------------------- */
@@ -422,13 +584,21 @@ static bool serve(struct session *s)
 
     if (s->pcb == NULL || s->gone) { end(s); return true; }
     flush(s);
+    if (s->state < S_MENU && sys_now() - s->connected > LOGIN_MS) closing(s, "\r\nNo login in time, closing.\r\n");
     switch (s->state) {
+    case S_ASK:
+        some = login_keys(s);
+        break;
+    case S_WRONG:
+        if (sys_now() - s->since < WRONG_MS) break;
+        if (++s->tries == TRIES) closing(s, s->why);
+        else { say(s, s->why); ask(s, s->second); }
+        some = true;
+        break;
     case S_MENU:
         some = menu_keys(s);
-        if (s->state == S_MENU && sys_now() - s->since > MENU_MS && s->out_len == 0) {
-            say(s, "\r\nNothing chosen, closing.\r\n");
-            s->state = S_CLOSE;
-        }
+        if (s->state == S_MENU && sys_now() - s->since > MENU_MS && s->out_len == 0)
+            closing(s, "\r\nNothing chosen, closing.\r\n");
         break;
     case S_CLAIM:
         r = console(0, s->ap);
@@ -447,7 +617,7 @@ static bool serve(struct session *s)
         some = join(s);
         break;
     case S_CLOSE:
-        if (s->out_len == 0 || sys_now() - s->since > MENU_MS + 5000) { end(s); return true; }
+        if (s->out_len == 0 || sys_now() - s->since > CLOSE_MS) { end(s); return true; }
         break;
     }
     flush(s);
@@ -462,6 +632,9 @@ bool telnet_poll(void)
     if (listener == NULL) return false;
     for (struct session *s = sessions; s < sessions + SESSIONS; s++)
         if (s->state != S_FREE && serve(s)) some = true;
+    if (check_one()) some = true;
+    print_hidden(&logins);
+    print_hidden(&failures);
     for (int ap = 1; ap <= TDOS_CON_MAX; ap++)      /* detached: let their programs go on */
         if ((ours & 1u << ap) && user_of(ap) == NULL && console_io(TDOS_CON_READ, ap, away, sizeof(away)) > 0)
             some = true;
@@ -484,11 +657,13 @@ void telnet_counts(void)
 {
     if (listener == NULL) return;
     printf("TCPIP: Telnet connections %u, refused %u, lost %u\n", n_accepted, n_refused, n_dropped);
+    printf("TCPIP: Telnet logins %u, wrong user ids %u, wrong passwords %u, connections without a login %u, slowest check %u ms\n",
+           n_logins, n_wrong_id, n_wrong_password, n_nobody, (unsigned)slowest);
     for (int ap = 1; ap <= TDOS_CON_MAX; ap++) {
         struct session *s = user_of(ap);
         if (!(allowed & 1u << ap)) continue;
-        printf("TCPIP: AP %d %s%s%s\n", ap, condition(ap), s && s->pcb ? " by " : "",
-               s && s->pcb ? ipaddr_ntoa(&s->pcb->remote_ip) : "");
+        printf("TCPIP: AP %d %s%s%s\n", ap, condition(ap), s ? " from " : "",
+               s ? ipaddr_ntoa(&s->from) : "");
     }
 }
 
