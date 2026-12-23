@@ -157,7 +157,7 @@ SEED    A:TCPIPS.SED
 A}TCPIPS
 TCPIP: address 192.168.0.36 mask 255.255.255.0 gateway none
 TCPIPS: this version has no SSH yet, only its random numbers and its host key
-TCPIPS: no seed file: no such file
+TCPIPS: no seed file: No such file or directory
 TCPIPS: no host key A:TCPIPS.KEY yet, it is made when there are random numbers
 TCPIP: ready, Q ends it, S shows counts
 TCPIPS: random numbers ready after 2180 ms: events 256 bits, seed file 0, CPU 0
@@ -199,7 +199,7 @@ They come from wolfSSL's generator (Hash_DRBG with SHA-256, NIST SP 800-90A). It
 - An event counts only if its time does not follow from those before it (the first three differences are all over 64 cycles). A source that fails this 32 times in a row loses what it had.
 - **The seed file is used once.** At the start a new one, made from the old one and all the rest, is written over it and read back from the disk. Only then does the old one count. If that fails, for example because the file is read-only or damaged, it is mixed in and counts for nothing. A file that is no seed at all, because the line `SEED` has a wrong name, is never written to. The seed is also written when the numbers are ready, each hour, and at `Q`.
 - **A disk that forgets** gives the same seed at each start, and the program cannot see that. The 64 bits from events of this run are for that case. The same goes for a copied image and for someone who has read the file.
-- Every 10 minutes the generator gets new material: at least 128 more bits from events, and from the CPU.
+- Every 10 minutes, or up to 3 later in a quiet network, the generator gets new material: at least 128 more bits from events, and from the CPU.
 - If wolfSSL ever returns an error, there are no more random numbers until the next start.
 
 #### Measured
