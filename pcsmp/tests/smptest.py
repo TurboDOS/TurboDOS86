@@ -38,7 +38,7 @@ after a failure (or with --keep) the directory with all logs stays.
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
 """
-import argparse, os, random, re, select, shutil, signal, socket, struct, subprocess
+import argparse, ctypes, json, mmap, os, random, re, select, shutil, signal, socket, struct, subprocess
 import sys, tempfile, threading, time, traceback
 import netpeer
 from netpeer import ARP, BCAST, IPV4
@@ -72,8 +72,8 @@ ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
 NETTEST = bool({'frames', 'share', 'ping', 'telnet'} & set(TESTS))
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'frames', 'share', 'ping', 'telnet'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, frames, share, ping, telnet')
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, frames, share, ping, telnet')
 if NETTEST and A.boot != 'fat': ap.error('frames, share, ping and telnet need --boot fat (virtio-net)')
 if 'telnet' in TESTS and A.cpus < 4: ap.error('telnet needs at least 4 CPUs')
 APS = list(range(1, A.cpus))
@@ -242,6 +242,7 @@ def boot():
     env = dict(os.environ, CPUS=str(A.cpus), BIND='127.0.0.1', BASE=str(A.base), TDFSD_ETHER=str(A.ether),
                NET_PORT=str(A.ether + 1), NBP=f'{A.build}/bootsmc.0', TFTP=f'{RUN}/tftp',
                MAC=f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:{0x5a if FAT else 0x5b:02x}')
+    if 'pause' in TESTS: env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
     if NETTEST:
         global peer
         peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
@@ -451,6 +452,94 @@ def test_many(cons):
             con.cmd(f'{PROG}HOLD386 D {con.k}')
         con.cmd('A:')
     check(True, f'{n} resets, and every AP still opens files on both drives')
+
+# ---- pause -------------------------------------------------------------------
+class Qmp:
+    def __init__(self):
+        self.s = socket.socket(socket.AF_UNIX); self.s.connect(f'{RUN}/qmp')
+        self.f = self.s.makefile('rw'); self.f.readline(); self('qmp_capabilities')
+    def __call__(self, what, **args):
+        self.f.write(json.dumps({'execute': what, 'arguments': args}) + '\n'); self.f.flush()
+        while True:
+            r = json.loads(self.f.readline())
+            if 'return' in r: return r['return']
+            if 'error' in r: raise OSError(str(r['error']))
+
+def hold_threads(tids, seconds, wanted=lambda: True):
+    """Stop threads of QEMU from outside: the host gives a virtual CPU no time.
+    If wanted() is not true soon after, let them go on and try again."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.ptrace.argtypes, libc.ptrace.restype = [ctypes.c_long] * 4, ctypes.c_long
+    libc.waitpid.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    def ptrace(req, tid):
+        if libc.ptrace(req, tid, 0, 0) < 0: raise OSError(ctypes.get_errno(), f'ptrace {req:#x}')
+    end = time.time() + 20
+    while time.time() < end:
+        for t in tids: ptrace(0x4206, t); ptrace(0x4207, t)     # SEIZE, INTERRUPT
+        for t in tids: libc.waitpid(t, None, 0x40000000)        # __WALL
+        time.sleep(0.05); ok = wanted()
+        if ok: time.sleep(seconds)
+        for t in tids: ptrace(17, t)                            # DETACH
+        if ok: return
+        time.sleep(0.02)
+    check(False, 'the ring of the AP that gets no CPU time fills up')
+
+def selfsum():
+    """A 48 KB CP/M-86 program that adds up its own bytes: LOADED OK or DAMAGED."""
+    pad = os.urandom(0xBC00); at = 0x200
+    total = sum(struct.unpack(f'<{len(pad) // 2}H', pad)) & 0xFFFF
+    code = bytes.fromhex('8cc88ed8be') + struct.pack('<H', at)          # DS = CS, SI = pad
+    code += b'\xb9' + struct.pack('<H', len(pad) // 2) + bytes.fromhex('31dbfcad01c3e2fb')
+    code += b'\xba' + struct.pack('<H', 0x180) + b'\x81\xfb' + struct.pack('<H', total)
+    code += b'\x74\x03\xba' + struct.pack('<H', 0x190) + bytes.fromhex('b109cde0b100b200cde0')
+    image = bytes(0x100) + code.ljust(0x80, b'\0') + b'LOADED OK\r\n$'.ljust(16, b'\0') + b'DAMAGED\r\n$'
+    image = image.ljust(at, b'\0') + pad
+    return struct.pack('<BHHHH', 1, len(image) // 16, 0, len(image) // 16, 0xFFF).ljust(128, b'\0') + image
+
+def test_pause(cons):
+    """An AP that gets no CPU time for longer than STLTIM while its receive
+    ring is full is stopped and shown as HUNG. Nothing shorter, and no pause of
+    the master or of the whole machine, may stop one. Never may an AP go on
+    with a message missing. (Pauses above some seconds are left out: tdfsd
+    drops a message then, and the AP waits for it for ever.)"""
+    open(f'{RUN}/drives/A/PAUSE.DAT', 'wb').write(os.urandom(300 * 128))
+    open(f'{RUN}/drives/A/SELFSUM.CMD', 'wb').write(selfsum())
+    qmp = Qmp(); cpu = [c['thread-id'] for c in qmp('query-cpus-fast')]
+    ram = mmap.mmap(os.open(f'{RUN}/ram', os.O_RDONLY), 0, prot=mmap.PROT_READ)
+    def waiting():                              # messages in the receive ring of AP 2
+        head, tail = struct.unpack('<HH', ram[0x71400:0x71404])
+        return (head - tail) & 7
+    full7 = lambda: waiting() == 7
+    def machine(seconds): qmp('stop'); time.sleep(seconds); qmp('cont')
+    for name, pause, hung in (('AP2 gets no CPU time for 1 s', lambda: hold_threads(cpu[2:3], 1, full7), False),
+                              ('AP2 gets no CPU time for 5 s', lambda: hold_threads(cpu[2:3], 5, full7), True),
+                              ('the master gets no CPU time for 5 s', lambda: hold_threads(cpu[:1], 5), False),
+                              ('no CPU gets time for 5 s', lambda: hold_threads(cpu, 5), False),
+                              ('the machine is paused for 5 s', lambda: machine(5), False)):
+        for n in (1, 2):
+            say(f'--- {name}, {n} of 2'); res, lines = {}, hung_lines(2)
+            def work(con):
+                try:
+                    # AP 2 only loads programs: more messages follow than the ring holds
+                    for _ in range(12 if con.k == 2 else 3):
+                        o = con.cmd(f'{NET}:SELFSUM' if con.k == 2 else
+                                    f'{PROG}COPY {NET}:PAUSE.DAT {CPM}:P{con.k}.DAT ;N', 60)
+                        if ('LOADED OK' if con.k == 2 else 'copied') not in o: res[con.k] = o[-200:]; return
+                    res[con.k] = 'ok'
+                except Hang as e: res[con.k] = str(e)[-200:]
+            ts = parallel([(cons[k], work) for k in APS[:3]])
+            end = time.time() + 20
+            while (full := waiting()) < 3 and time.time() < end: pass
+            check(full >= 3, 'messages wait for AP2', f'{full}')
+            pause(); join(ts)
+            o = cons[0].cmd('PCSLIST'); up = [k for k in APS if re.search(rf'\n\s*{k}\s+UP', o)]
+            bad = {k: v for k, v in res.items() if v != 'ok'}
+            if hung:
+                check(up == [k for k in APS if k != 2] and list(bad) == [2], f'{name}: only AP2 is stopped', f'{up} {bad}\n{o}')
+                check(hung_lines(2) == lines + 1, 'one line about AP2 on the console of the master')
+                reset(cons, 2)
+            else: check(up == APS and not bad, f'{name}: all go on', f'{up} {bad}\n{o}')
+    for k in (1, 3): cons[k].cmd(f'{PROG}DELETE {CPM}:P{k}.DAT ;N')
 
 # ---- frames ------------------------------------------------------------------
 FSIZES = (60, 212, 213, 1000, 1514)
@@ -1028,7 +1117,7 @@ def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset', 'many', 'frames', 'share', 'ping', 'telnet'):
+        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:
@@ -1041,7 +1130,7 @@ def main():
         f'passed={npass} failed={nfail} seconds={time.time() - t0:.0f}')
     if ok and not A.keep: shutil.rmtree(RUN)
     else:
-        for f in ('disk.img', 'tftp'):          # large, and can be made again
+        for f in ('disk.img', 'tftp', 'ram'):          # large, and can be made again
             p = f'{RUN}/{f}'
             if os.path.isdir(p): shutil.rmtree(p)
             elif os.path.exists(p) and not A.keep: os.unlink(p)

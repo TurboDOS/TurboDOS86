@@ -17,7 +17,9 @@
 #   TELNET (fat only: TCP port on BIND that QEMU forwards to port 23 of
 #   TELNET_IP, 192.168.0.36, on the VM's network; nothing else gets out or in),
 #   TELNET_PEER (with TELNET: UDP port of the peer that passes the frames
-#   between the forwarding and the network; QEMU's own port is TELNET_PEER - 1)
+#   between the forwarding and the network; QEMU's own port is TELNET_PEER - 1),
+#   QMP (path of a socket for QEMU's machine protocol), RAMFILE (path of a file
+#   that holds the memory of the machine, to look at it from outside)
 set -euo pipefail
 
 PC=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -37,6 +39,8 @@ if [ "$APS" -ge 1 ]; then
                -device "virtserialport,bus=vs0.0,nr=$p,chardev=ap$p,name=ap$p")
     done
 fi
+[ -z "${RAMFILE:-}" ] || ARGS+=(-object "memory-backend-file,id=ram0,size=${MEM}M,mem-path=$RAMFILE,share=on" -machine memory-backend=ram0)
+[ -z "${QMP:-}" ] || ARGS+=(-qmp "unix:$QMP,server=on,wait=off")
 [ -z "$DISK" ] || ARGS+=(-drive "file=$DISK,format=raw,if=ide,snapshot=on")
 
 case $MODE in
@@ -70,7 +74,7 @@ case $MODE in
         ARGS+=(-boot n -netdev "user,id=u0,tftp=$TFTP,bootfile=boot.ipxe" -netdev "dgram,id=m0,$LINK"
                -netdev hubport,id=hpu,hubid=0,netdev=u0 -netdev hubport,id=hpm,hubid=0,netdev=m0
                -netdev hubport,id=hpn,hubid=0 -device e1000e,netdev=hpn,mac=${MAC:-52:54:00:12:34:5b}) ;;
-    *)  sed -n '2,21p' "$0" >&2; exit 1 ;;
+    *)  sed -n '2,23p' "$0" >&2; exit 1 ;;
 esac
 
 echo "Consoles: master telnet $BIND $((BASE + 1)), AP 1..$APS telnet $BIND $((BASE + 2))..$((BASE + 1 + APS))"
