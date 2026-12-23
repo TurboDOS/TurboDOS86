@@ -198,7 +198,21 @@ Patch points in the master's `.PAR` file: `LODMAX` (2) APs load at the same time
 - **`CD.CMD`, `MKDIR.CMD`, `RMDIR.CMD`** (run on BSP or any AP): change/display, create, or remove subdirectories on local FAT12/FAT16 drives (`A:`–`D:` / `O:`–`P:`) and `tdfsd` drives (`E:`–`J:` / `A:`–`J:`).
   - Uses TurboDOS T-function 41 module `"FATDIR  "` so each AP console and the BSP have independent current directories per drive.
   - Programs (`.CMD`, `.386`, `.EXE`) in the root of `A:` are found from any directory of `A:`, on FAT and `tdfsd` drives alike. Other files are not.
-  - Note: TurboDOS `CMDINT` treats `\` as a multi-command separator on command lines, so use `/` for multi-component paths (e.g. `CD E:/JRL/SUB`, `MKDIR E:/JRL/SUB`, `RMDIR E:/JRL/SUB`, `CD ..`, `CD /`).
+  - Paths take `/` or `\` (`CD \`, `CD E:\JRL\SUB`). TurboDOS separates commands with `\`, so `CMDINT38` treats it as part of the path for these three commands only, up to the next blank. To put another command after one of them, leave a blank before the separator: `CD DEMO \DIR`, `BATCH CD DEMO |DIR`, `AUTOLOAD CD DEMO |DIR`. After every other command `\` works as always.
+  - `CD` in a user area other than 0 of a `tdfsd` drive says that directories belong to user 0.
+- **Command prompt** (`CMDINT38`): it shows the user number only where that matters, and the current directory if it is not the root.
+
+  | Drive | Prompt | Files |
+  |---|---|---|
+  | FAT | `A}`, `A\DEMO}` | all belong to user 0 |
+  | CP/M | `0K}`, `5K}` | user areas 0 to 31, no directories |
+  | `tdfsd` | `0E}`, `0E\SUB}`, `5E}` | user 0 has directories, users 1 to 31 have one area each |
+
+  - The user number carries over when you change drives, but commands on a FAT drive run as user 0: after `5:` on `A:` the prompt is still `A}`, and `K:` then gives `5K}`. An explicit number is taken as typed: `5A:FILE` finds nothing, because FAT has no user 5.
+  - Programs on a FAT drive are found from every user number (`5K}DIR` runs `A:DIR.CMD`). They run as user 5; a DOS `.EXE` runs as user 0.
+  - All this is for privileged log-ons. Others, and a console after `LOGOFF`, stay in their user number also on FAT drives, and the prompt shows it.
+  - `0:` changes only the user number, never the directory.
+  - The drive's owner is asked at each prompt (T-function 41, module `FATDIR  `, `GETCWD`). If it does not answer, the next prompt appears without directory.
 - **`TPC3.CMD [cmd [args]]`** (runs on BSP, any AP, or stock TurboDOS 86 1.43): clean-room MS-DOS 3.30 (`INT 21h`) emulator, `.COM`/`MZ` `.EXE` loader, and `COMMAND.COM`-like interactive shell (see [TPC3.md](TPC3.md) for architecture, commands, and gotchas).
   - Run a single DOS command/program and return to TurboDOS: `TPC3 PROG [args]`
   - Or launch without arguments for a `COMMAND.COM`-style `A:\>` prompt (`DIR [/W][/P]`, `TYPE`, `COPY`, `DEL`/`ERASE`, `REN`/`RENAME`, `CD`/`CHDIR`, `MD`/`MKDIR`, `RD`/`RMDIR`, `CLS`, `VER`, `VOL`, `DATE`, `TIME`, `MEM`, `ECHO`, `REM`, `PAUSE`, `SET`, `PATH`, `PROMPT`, `EXIT`, `HELP`/`?`, `<drv>:`, `<`/`>`/`>>` redirection, `.BAT` batch files with `@`/`%0`-`%9`/`GOTO`/`IF`, and `INT 21h AH=4Bh` EXEC).
@@ -261,18 +275,19 @@ pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 - `--tests ping` (FAT boot only) runs [`TCPIP.386`](../tools/tcpip386/README.md) on AP 1 with the address in its `TCPIP.CFG`, 192.168.0.36, on the VM's private network: ARP, 1000 pings of 56 bytes and 100 of 1400, wrong addresses and checksums, pings during the load on a `tdfsd` drive, and the load with `TCPIP.386` idle. Every ping must be answered.
 - `--tests telnet` (FAT boot only, at least 4 CPUs) tests the Telnet server of `TCPIP.386` on AP 1, with normal clients through QEMU's user network and hand-made TCP connections from the script: the login (users and passwords, a missing, changed or unreachable file of users, the limits, whose a detached session is), options byte for byte, the menu, all byte values, long output on several sessions, reconnecting, clients that stop reading or vanish, malformed input, too many connections, the load on all other APs, resets, and the start at boot. Pings run all the time and must all be answered.
 - `pctest.py` checks the same change of hands on the PC screen (`CONVC`) through QEMU's monitor. It needs an image made without `CONSOLE=serial`: `pcsmp/mkfatimg.sh work/pcsmp-pc.img`.
+- `prompttest.py IMAGE TDFSD` checks the prompt, `CD` and the user areas on a FAT, a CP/M and a `tdfsd` drive, on the master and on AP 1. It takes the same image as `pctest.py`.
 - `--base` and `--ether` pick the ports, so that several runs can go on at once. A port in use is an error.
 - It needs `mcopy` (mtools), `gcc` with 32-bit support for `STRES386`, and the TurboDOS `COPY`, `DIR`, `DELETE` and `TYPE` commands (`--dist86` or `DIST86`).
 
 ## FAT12/FAT16 Filesystem Support (`FATMGR.A` + `TPCSUP.A`)
 
 `FATMGR.A` hooks `FILMGR.A` and `TPCSUP.A` (`T-44..T-49`) on the BSP master so both local AP slaves and remote `TPCRDR` DOS clients can access FAT12/FAT16 MBR partitions (`O:` and `P:`):
-- **User 0**: all FAT files belong to user `0` (searches with `?` match regardless of user; open/make/delete/rename require user `0`).
+- **User 0**: all FAT files belong to user `0` (searches with `?` match regardless of user; open/make/delete/rename require user `0`). `CMDINT38` runs commands as user `0` when the current drive is FAT. The check itself has to stay: without it `COPY 5A:X 0A:X` would delete `X`, because `COPY` sees two files where FAT has one.
 - **Attributes**: FAT Read-Only (`0x01`) ↔ `F1'`, Hidden|System (`0x06`) ↔ `F2'`, Archive (`0x20`) ↔ `F3'`.
 - **128-byte CP/M records & byte-exact `TPCSUP`**: mapped directly to exact FAT byte sizes (`0x1A` `^Z` padded on partial final record reads; `T-44..T-49` `TOFFCN`/`TMFFCN`/`SFLFCN`/`RFLFCN` expose exact 32-bit byte lengths). Open-file handles store `0xFA71, WDIRCL, WDIRIX` in `FCB+16..21` so `FINDOF`/`REOPENF` stay consistent across `NMBSVC=11` server processes.
 - **Native DOS/directory operations (`T-41` `"FATDIR  "`)**:
   - `BL=0`: `CHDIR` (per-node/console working directory cluster)
-  - `BL=1`: `GETCWD` (ASCIIZ path)
+  - `BL=1`: `GETCWD` (ASCIIZ path). `FATMGR` returns `DH=0xFA`, `tdfsd` does not change `DH`: this is how `CMDINT38` and `CD` tell a FAT drive from a `tdfsd` drive
   - `BL=2`: probe FAT drive (`AL=0` if FAT12/FAT16)
   - `BL=3`: `MKDIR` (`DOMKD`)
   - `BL=4`: `RMDIR` (`DORMD`)

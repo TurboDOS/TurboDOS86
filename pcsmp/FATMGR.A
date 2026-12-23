@@ -126,7 +126,9 @@ WPATH:	RES	64			; buffer for GETCWD path building
 ;------------------------------------------------------------------------------
 ;  T-function 41 registration & handler ("FATDIR  ")
 ;    BL=0: CHDIR  (DL=drive 0..15, ES:CX = ASCIIZ path) -> AL=0 ok, 0xFF err
-;    BL=1: GETCWD (DL=drive 0..15, ES:CX = 64B buffer) -> AL=0 ok, 0xFF err
+;    BL=1: GETCWD (DL=drive 0..15, ES:CX = 64B buffer) -> AL=0 ok, 0xFF err,
+;	   DH = 0xFA: a FAT drive, where all files belong to user 0 (tdfsd
+;	   leaves DH as it was)
 ;------------------------------------------------------------------------------
 USRINA::
 	MOV	AL,=8
@@ -163,7 +165,10 @@ USRFCA::
 __B1:	CMP	BL,=1
 	JNZ	__B2
 	CALL	DOGTWD
-	JMP	__DN
+	CALL	UNLKF
+	POP	DX
+	MOV	DH,=0xFA		; tells CMDINT38: no user areas here
+	JMP	__DX
 __B2:	CMP	BL,=2
 	JNZ	__B3
 	XOR	AL,AL
@@ -187,6 +192,7 @@ __B6:	CMP	BL,=6
 __B7:	CALL	DOMVRN
 __DN:	CALL	UNLKF
 	POP	DX
+__DX:
 	POP	CX
 	POP	BX
 	POP	ES

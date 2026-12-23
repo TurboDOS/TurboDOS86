@@ -97,6 +97,11 @@ MONTAB:	BYTE	31,28,31,30,31,30,31,31,30,31,30,31
 ; Dedicated re-entrant stack for INT 21h / loader / nested 4Bh EXEC (4 x 256B)
 	RES	1024
 STKTOP:
+; Stack of TPC3 itself. The one a program is started with is 96 bytes inside
+; LCLUSR, right above USRSAV: with interrupts on top TPC3 overflows it, which
+; changes the user number
+	RES	512
+MSTACK:
 
 	LOC	Code#
 
@@ -106,6 +111,11 @@ START::
 	MOV	DSEG,DS
 	CS MOV	CS_DSEG,DS
 	MOV	CSEG,CS
+	MOV	AX,DS			; never returns, so the old stack is not needed
+	CLI
+	MOV	SS,AX
+	MOV	SP,&MSTACK
+	STI
 	; NUL-terminate command tail at DS:0080
 	MOV	BL,0x80
 	XOR	BH,BH

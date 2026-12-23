@@ -8,7 +8,7 @@ img also links the system in A:\\BUILD and compares it with pcsmp/build.sh.
 With --tdfsd it starts that tdfsd and uses drive E: too.
 Ports: TCP 2399 and 7980, UDP 7981, 8131 and 8132 of 127.0.0.1 (iso: 100 more).
 """
-import argparse, os, shutil, socket, subprocess, sys, tempfile, time
+import argparse, os, re, shutil, socket, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ap = argparse.ArgumentParser()
@@ -65,7 +65,7 @@ def wait(done, what, seconds=30):
 
 
 def prompt(s):
-    return bool(s) and s[-1].strip().endswith('0A}')
+    return bool(s) and bool(re.search(r'(^|\s)A(\\\S*)?}$', s[-1]))
 
 
 def run(line, *want, seconds=30, what=None):

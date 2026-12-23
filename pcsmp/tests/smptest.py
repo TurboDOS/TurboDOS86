@@ -120,7 +120,7 @@ class Hang(Exception): pass
 UNKNOWN = 'Command not found'
 
 # a line of CKTSMPM about an AP may come right after the prompt
-PROMPT = re.compile(r'\n\d{1,2}[A-P]\}\s*(?:AP \d+ stopped: [^\n]*\s*|AP(?: \d+)+ (?:cannot load|loaded) [^\n]*\s*)*\Z')
+PROMPT = re.compile(r'\n\d{0,2}[A-P](?:\\\S*)?\}\s*(?:AP \d+ stopped: [^\n]*\s*|AP(?: \d+)+ (?:cannot load|loaded) [^\n]*\s*)*\Z')
 
 class Console:
     """One telnet console; 0 is the master, k is AP k."""
@@ -939,7 +939,7 @@ def test_share(cons):
     say('--- share: AP2 prints 3000 lines; AP1 takes its console and gives it back all the time')
     b.flush(); a.flush(); b.send(f'TYPE {SRC}:LINES.TXT\r')
     parts, own, end = [], '', time.time() + 300
-    while time.time() < end and not any(re.search(r'\n\d[A-P]}', x) for x in [own] + parts):      # the prompt after TYPE
+    while time.time() < end and not any(re.search(r'\n\d?[A-P]}', x) for x in [own] + parts):      # the prompt after TYPE
         a.send(f'{PROG}CONTAKE 2\r'); time.sleep(0.4 + os.urandom(1)[0] / 500); a.send('\x1d')
         o = a.until(PROMPT.search, 60, 'CONTAKE 2'); m = re.search(r'TAKEN 2\n(.*)\nRELEASED\n', o, re.S)
         if not m: check(False, 'CONTAKE 2 takes the console and gives it back', o[-300:]); break
@@ -1358,7 +1358,7 @@ def test_telnet(cons):
         o = x.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, f'DIR on {name}', o[-200:])
     for end, what in (('\r\n', 'CR LF'), ('\r\0', 'CR NUL'), ('\r', 'CR')):
         t.flush(); t.write(end.encode()); time.sleep(1); o = ''.join(iter(lambda: t.read(0.3), ''))
-        check(len(re.findall(r'\d[A-P]}', o)) == 1, f'{what} is one Return', repr(o))
+        check(len(re.findall(r'\n\d{0,2}[A-P]}', o)) == 1, f'{what} is one Return', repr(o))
     t.flush(); t.raw = b''; t.send(f'{PROG}CONTAKE E\r'); t.until(lambda x: ']' in x[100:], 30, 'CONTAKE E')
     i = t.raw.find(b'['); want = b''.join(b'\r\0' if x == 13 else bytes([x]) for x in range(256))
     check(t.raw[i + 1:i + 1 + len(want) + 1] == want + b']', 'every byte value comes through, FF as FF FF and CR as CR NUL', t.raw[i:i + 270].hex())
