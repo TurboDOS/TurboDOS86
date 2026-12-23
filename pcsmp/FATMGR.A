@@ -10,6 +10,9 @@
 ;    - 8.3 uppercase filenames; FAT R/O -> F1', HID|SYS -> F2', ARC -> F3'
 ;    - 128-byte CP/M records mapped to exact FAT byte sizes (0x1A ^Z padded
 ;      on partial final record reads; file size extended on writes)
+;    - Modified date and time (entry +22 time, +24 date) as in DOS: set when a
+;      file or directory is created and when a file that was written to is
+;      flushed or closed; left alone while the system date is not set
 ;    - Per-(client_node, drive) current working directory cluster (0 = root)
 ;      managed via T-function 41 module "FATDIR  " (CHDIR / GETCWD)
 ;
@@ -43,7 +46,7 @@ DRVSZ	==	26
 ;   +0  used (0/1)
 ;   +1  drv (0..15)
 ;   +2  attr (FAT attr)
-;   +3  dirty (0/1: size/firstcl changed)
+;   +3  dirty (bit 0: size/firstcl changed, bit 1: written to)
 ;   +4  fcboff (word)
 ;   +6  fcbseg (word)
 ;   +8  dircl (word: dir cluster, 0=root)
@@ -120,6 +123,7 @@ SFONE:	BYTE	0			; SETFAT: write the first FAT only (BEGBAT)
 SFLO:	WORD	0			; first and last FAT sector written so
 SFHI:	WORD	0
 WPATH:	RES	64			; buffer for GETCWD path building
+MONLEN:	BYTE	31,28,31,30,31,30,31,31,30,31,30,31	; for STAMP
 
 	LOC	Code#
 
@@ -2018,6 +2022,7 @@ __PUT:	MOV	WDIRIX,CX
 	REP	STOS	WORD
 	MOV	AX,WSER
 	MOV	SECBUF+14[BX],AX
+	CALL	STAMP
 	MOV	CDIRTY,=1
 	MOV	AX,WCWD
 	MOV	WDIRCL,AX
@@ -2336,15 +2341,95 @@ FLUSHOF:
 	POP	WORD WCWD
 	JC	__X
 	MOV	BX,WOFF
-	MOV	AX,12[DI]
+	TEST	BYTE 3[DI],=1
+	JZ	__DT			; only written over: another handle may
+	MOV	AX,12[DI]		; have made the file longer
 	MOV	SECBUF+26[BX],AX
 	MOV	AX,18[DI]
 	MOV	SECBUF+28[BX],AX
 	MOV	AX,20[DI]
 	MOV	SECBUF+30[BX],AX
+__DT:	CALL	STAMP
 	MOV	CDIRTY,=1
 	MOV	BYTE 3[DI],=0
 __X:	RET
+
+;------------------------------------------------------------------------------
+;  STAMP - system date and time (RTCMGR) to the modified date and time of the
+;  directory entry at SECBUF[BX]. Nothing happens if the date is not set or is
+;  before 1980. Preserves all registers.
+;------------------------------------------------------------------------------
+STAMP:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSHF
+	CLI				; the clock interrupt changes all three
+	MOV	AX,JDATE#
+	MOV	DX,WORD MINS#		; DL = minutes, DH = hours
+	MOV	CL,SECS#
+	POPF
+	CMP	AX,=0x8001		; not set
+	JZ	__X
+	SUB	AX,=11689		; days since 1 Jan 1980
+	JC	__X
+	PUSH	AX
+	SHR	CL,=1			; time: hhhhhmmmmmmsssss, 2 seconds
+	MOV	CH,=0
+	MOV	AL,DH
+	SHL	DL,=1
+	SHL	DL,=1
+	MOV	AH,=0
+	MOV	DH,=0
+	SHL	DX,=1
+	SHL	DX,=1
+	SHL	DX,=1			; minutes * 32
+	OR	DX,CX
+	MOV	CL,=11
+	SHL	AX,CL
+	OR	AX,DX
+	MOV	SECBUF+22[BX],AX
+	POP	AX
+	XOR	DX,DX			; date: yyyyyyymmmmddddd
+	MOV	CX,=1461		; four years, a leap year first
+	DIV	CX
+	SHL	AX,=1
+	SHL	AX,=1
+	MOV	SI,AX			; SI = year - 1980
+	MOV	BYTE MONLEN+1,=29
+	MOV	AX,DX
+	SUB	AX,=366
+	JC	__MON
+	XOR	DX,DX
+	MOV	CX,=365
+	DIV	CX
+	INC	AX
+	ADD	SI,AX
+	MOV	BYTE MONLEN+1,=28
+__MON:	MOV	CL,=4			; DX = day of the year, from 0
+	SHL	SI,CL
+	PUSH	BX
+	MOV	BX,&MONLEN
+	MOV	AH,=0
+__M:	INC	SI			; SI = (year - 1980) * 16 + month
+	MOV	AL,[BX]
+	INC	BX
+	SUB	DX,AX
+	JNC	__M
+	ADD	DX,AX
+	INC	DX			; day
+	POP	BX
+	INC	CX			; CL = 5
+	SHL	SI,CL
+	OR	DX,SI
+	MOV	SECBUF+24[BX],DX
+__X:	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	RET
 
 ;  FLUSHAL - write every unwritten open-file length to its directory entry
 FLUSHAL:
@@ -2594,9 +2679,11 @@ __WR:	; --- WRITE ---
 __EX:	MOV	18[DI],AX
 	MOV	20[DI],DX
 	MOV	BYTE 3[DI],=1
-__NOEX:	TEST	WRES,=2
-	JNZ	__OK
-	CALL	ADVSEQ
+__NOEX:	OR	BYTE 3[DI],=2		; its date changes, too
+	TEST	WRES,=2
+	JZ	__SEQ
+	JMP	__OK
+__SEQ:	CALL	ADVSEQ
 	XOR	AL,AL
 	RET
 
@@ -3219,8 +3306,9 @@ __M4A:
 	MOV	WCWD,AX
 	XOR	CX,CX
 	CALL	DIRAT
-	JC	__MFUL2
-	MOV	BX,WOFF
+	JNC	__M4C
+	JMP	__MFUL2
+__M4C:	MOV	BX,WOFF
 	PUSH	DS
 	POP	ES
 	LEA	DI,SECBUF[BX]
@@ -3234,6 +3322,7 @@ __M4A:
 	MOV	BYTE SECBUF+11[BX],=0x10
 	MOV	AX,WSAV
 	MOV	SECBUF+26[BX],AX
+	CALL	STAMP
 	MOV	CX,=1
 	CALL	DIRAT
 	JNC	__M4B
@@ -3257,6 +3346,7 @@ __M4B:
 	PUSH	AX
 	PUSH	DX
 	MOV	SECBUF+26[BX],AX
+	CALL	STAMP
 	MOV	CDIRTY,=1
 	; Update parent directory entry: attr=0x10, fstcl=WSAV
 	POP	CX			; parent_ix
