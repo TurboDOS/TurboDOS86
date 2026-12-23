@@ -14,6 +14,7 @@ DSKBIO		; DSKDRA: BIOS INT 13h, FAT12/FAT16 (A:-D:) + RomWBW hd1k (K:-N:)
 CONBSM		; CONDRA: master console on COM1 (115200 8N1)
 VSERSMP		; virtio-serial ports 1..11 -> AP CONSMP rings
 NITSMU		; HDWNIT, BIOS 18.2 Hz clock tick (chained)
+RTCPC		; RTCNIT: date and time from the PC battery clock at cold start
 IDLSMU		; idle routine: HLT unless an AP sent a wake-up interrupt
 MSTSMU		; memory table (0x0050 - 0x6380) and sign-on
 NETFWD		; forwarding
