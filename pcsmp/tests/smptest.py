@@ -1427,7 +1427,7 @@ def test_telnet(cons):
     q.flush(); v.send(f'DIR {PROG}CONTAKE.386\r\n'.encode(), 1); o = q.until(PROMPT.search, 30, 'DIR'); check('1 FILE' in o, 'a command in segments of one byte', o[-200:]); q.close()
 
     say('--- telnet: too many connections')
-    time.sleep(max(0, junk_end + 62 - time.time()))            # some of the last ones ignored our reset, sent beyond their closed window
+    time.sleep(max(0, junk_end + 125 - time.time()))           # some ignored our reset, sent beyond their closed window: until the menu closes them
     many = []
     for i in range(40): many.append(socket.create_connection(('127.0.0.1', A.ether + 5), timeout=10))
     end, seen = time.time() + 8, [b''] * 40
