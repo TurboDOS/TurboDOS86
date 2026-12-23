@@ -265,6 +265,7 @@ FATSFF::
 	MOV	AX,0x55[BX]
 	MOV	0x7A[BX],AX
 	MOV	WORD 0x7C[BX],=0
+	MOV	WORD 0x7E[BX],=0
 	CALL	DOSRCH
 	JMPS	__OK
 __NF:	POP	SI
@@ -1589,6 +1590,10 @@ __NO:	STC
 
 ;------------------------------------------------------------------------------
 ;  DOSRCH - SFFFCN / SNFFCN implementation
+;    A FAT file has one entry. If the FCB asks for every extent (EX or the
+;    drive byte = '?', as DIR does), it is returned as several CP/M entries,
+;    so that their disk maps add up to its size; else as its last one only.
+;    0x7C[PCB] = FAT directory index, 0x7E[PCB] = next entry of that file.
 ;------------------------------------------------------------------------------
 DOSRCH:	MOV	BX,WPCB
 	MOV	ES,WFCBS
@@ -1620,8 +1625,7 @@ __L:	PUSH	CX
 __NX:	INC	CX
 	JMPS	__L
 __NN1:	JMP	__NONE
-__FND:	INC	CX
-	MOV	BX,WPCB
+__FND:	MOV	BX,WPCB
 	MOV	0x7C[BX],CX
 	; Format 32-byte CP/M dir entry at DMA (0x6A/0x6C[WPCB])
 	MOV	DI,0x6A[BX]
@@ -1649,9 +1653,101 @@ __A3:	TEST	AL,=0x20
 	JZ	__SZ
 	ES OR	BYTE 2[DI],=0x80
 __SZ:	ADD	DI,=3			; DI -> byte 12 (EX)
+	PUSH	DI
 	MOV	AX,SECBUF+28[SI]	; file_size
 	MOV	DX,SECBUF+30[SI]
-	CALL	SZ2EXT			; CL=EX, CH=S2, BL=RC
+	CALL	BYT2RC
+	MOV	WRECL,AX
+	MOV	WRECH,DX
+	; Block size and count as DORAV gives them: CL = log2(records/block)
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	DX,20[BX]		; maxcl
+	DEC	DX			; clusters
+	MOV	AL,2[BX]		; spc
+	MOV	CL,=3			; 1K
+	CMP	AL,=1
+	JNZ	__K1
+	SHR	DX,=1			; 512B -> 1K
+	JMPS	__K3
+__K1:	SHR	AL,=1
+__K2:	CMP	AL,=1
+	JBE	__K3
+	CMP	CL,=7
+	JAE	__K4
+	SHR	AL,=1
+	INC	CL
+	JMPS	__K2
+__K4:	SHL	DX,=1			; 32K -> 16K
+	JNC	__K3
+	MOV	DX,=0xFFFF
+__K3:	MOV	CH,=3			; 8 words in a map
+	CMP	DX,=256
+	JAE	__K5
+	MOV	CH,=4			; or 16 bytes
+__K5:	MOV	WCNT,CX
+	; All extents wanted?
+	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	ES CMP	BYTE 12[BX],='?'
+	JZ	__ALL
+	ES MOV	AL,[BX]
+	AND	AL,=0x7F
+	CMP	AL,='?'
+	JZ	__ALL
+	MOV	AX,WRECL
+	MOV	DX,WRECH
+	MOV	BX,=2048		; the most a map can hold
+	TEST	DX,DX
+	JNZ	__LST
+	CMP	AX,BX
+	JAE	__LST
+	MOV	BX,AX
+	JMPS	__LST
+__PST:	POP	DI			; the file has become shorter
+	MOV	BX,WPCB
+	INC	WORD 0x7C[BX]
+	MOV	WORD 0x7E[BX],=0
+	JMP	DOSRCH
+__ALL:	ADD	CL,CH			; CL = log2(records/entry)
+	XOR	CH,CH
+	MOV	DI,=1
+	SHL	DI,CL			; DI = records per entry
+	MOV	BX,WPCB
+	MOV	AX,0x7E[BX]
+	XOR	DX,DX
+__SH:	SHL	AX,=1
+	RCL	DX,=1
+	LOOP	__SH			; DX:AX = records in the entries before
+	MOV	BX,WRECL
+	MOV	CX,WRECH
+	SUB	BX,AX
+	SBB	CX,DX			; CX:BX = records left
+	JC	__PST
+	JNZ	__MOR
+	CMP	BX,DI
+	JA	__MOR
+	TEST	BX,BX
+	JNZ	__END
+	MOV	CX,AX
+	OR	CX,DX
+	JNZ	__PST
+__END:	ADD	AX,BX
+	ADC	DX,=0
+__LST:	MOV	WSAV,BX			; records in this entry
+	MOV	BX,WPCB
+	INC	WORD 0x7C[BX]
+	MOV	WORD 0x7E[BX],=0
+	JMPS	__OUT
+__MOR:	MOV	WSAV,DI
+	ADD	AX,DI
+	ADC	DX,=0
+	MOV	BX,WPCB
+	INC	WORD 0x7E[BX]
+__OUT:	POP	DI
+	MOV	BX,WPCB
+	MOV	ES,0x6C[BX]
+	CALL	REC2EX			; CL=EX, CH=S2, BL=RC
 	ES MOV	[DI],CL
 	ES MOV	BYTE 1[DI],=0
 	ES MOV	2[DI],CH
@@ -1664,49 +1760,18 @@ __ZR:	ES MOV	[DI],AL
 	INC	DI
 	LOOP	__ZR
 	POP	DI
-	; Populate dummy DM entries so DIR.CMD shows file KB
-	MOV	AX,SECBUF+28[SI]
-	MOV	DX,SECBUF+30[SI]
-	MOV	CX,AX
-	OR	CX,DX
-	JZ	__DMOK			; 0-byte file or subdir -> 0K
-	CALL	BYT2RC			; DX:AX = 128B records
-	TEST	DX,DX
-	JNZ	__BIG
-	CMP	AX,=4096
-	JB	__NBG
-__BIG:	MOV	AX,=4096		; fills the map with any block size
-__NBG:	PUSH	AX
-	MOV	AL,WDRV
-	CALL	DRVPTR
-	MOV	CL,2[BX]		; spc
-	MOV	DX,20[BX]		; maxcl
-	DEC	DX			; total_blocks (approx)
-	POP	AX
-	MOV	CH,=3			; shift=3 (1K = 8 recs)
-	CMP	CL,=2
-	JBE	__SH
-	MOV	CH,=4			; 2K
-	CMP	CL,=4
-	JZ	__SH
-	MOV	CH,=5			; 4K
-	CMP	CL,=8
-	JZ	__SH
-	MOV	CH,=6			; 8K
-	CMP	CL,=16
-	JZ	__SH
-	MOV	CH,=7			; 16K
-__SH:	MOV	BX,=1
-	MOV	CL,CH
-	SHL	BX,CL			; BX = recs per block
+	; Dummy map entries: DIR.CMD counts them
+	MOV	CX,WCNT
+	MOV	DL,CH
+	MOV	BX,=1
+	SHL	BX,CL
 	DEC	BX
+	MOV	AX,WSAV
 	ADD	AX,BX
-	SHR	AX,CL			; AX = blocks
-	TEST	AX,AX
-	JNZ	__BNZ
-	INC	AX
-__BNZ:	CMP	DX,=256
-	JB	__DM8
+	SHR	AX,CL			; AX = blocks in this entry
+	JZ	__DMOK			; 0-byte file or subdir -> 0K
+	CMP	DL,=3
+	JNZ	__DM8
 	CMP	AX,=8
 	JBE	__D16
 	MOV	AX,=8
@@ -1727,9 +1792,8 @@ __DMOK:	XOR	AL,AL
 __NONE:	MOV	AL,=0xFF
 	RET
 
-;  SZ2EXT - DX:AX byte size -> CL=EX(0..31), CH=S2, BL=RC(0..128)
-SZ2EXT:	CALL	BYT2RC			; DX:AX = 128B records
-	MOV	BX,AX
+;  REC2EX - DX:AX record count -> CL=EX(0..31), CH=S2, BL=RC(0..128)
+REC2EX:	MOV	BX,AX
 	OR	BX,DX
 	JNZ	__NZ
 	XOR	CX,CX
