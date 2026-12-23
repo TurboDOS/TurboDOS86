@@ -114,7 +114,7 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 
 - `0x0000`–`0x001F`: header (`"TDOS"`, version `3`, `ap_count` `+6`, `ap_max` `+8`, LAPIC 50 Hz count `+0x0C`, spinlock `+0x10`, `reset_slot` `+0x1C`)
 - `0x0020`: slot 0, the BSP: its APIC ID, then the wake-up vector at `+1` (0 until `CKTSMPM` is ready)
-- `0x0020 + k*64`: `MON32` per-AP slot (APIC ID `+0`, wake-up pending `+2`, ticks `+0x0C`, HLTs `+0x10`, wake-ups received `+0x20` and sent `+0x24`)
+- `0x0020 + k*64`: `MON32` per-AP slot (APIC ID `+0`, wake-up pending `+2`, ticks `+0x0C`, HLTs `+0x10`, wake-ups received `+0x20` and sent `+0x24`, reset request `+0x28`, 16-bit session number `+0x2C`: 1 after boot, one more before each restart, never 0)
 - `0x0340 + (k-1)*16`: `CKTSMP`/`CKTSMPM` status table (`state`, `node`, `com`, `ticks`, `ap_rx`, `ap_tx`, `bsp_tx`, `bsp_rx`)
 - `0x0400 + (k-1)*0x1000`: SPSC packet rings (`RX` at `+0x000`, `TX` at `+0x800`)
 - `0xC000 + (k-1)*0x0400`: `CONSMP` console rings, served by `CONVC` or `VSERSMP` (256-byte `IN` at `+0x000`, 256-byte `OUT` at `+0x200`)

@@ -35,7 +35,9 @@
 ;  session.
 ;  MSGPID of each request carries the session of the AP in bits 5-7 (SESS),
 ;  and a reply has the MSGPID of its request. So the reply of a server that
-;  was blocked for a long time never reaches a later session.
+;  was blocked for a long time never reaches a later session. The bits come
+;  from the 16-bit session number (SESNUM), which SMPMAIN sets to 1 and which
+;  only RESTRT changes. It is in the slot of the AP (SESNO) before it starts.
 ;==============================================================================
 	MODULE	"CKTSMPM"
 
@@ -45,6 +47,8 @@ SLOTSZ	==	192
 WAKVEC	==	0xF6			; interrupt the APs send to the BSP
 APWVEC	==	0x41			; interrupt the BSP sends to an AP (MON32)
 MAXAP	==	11
+SESNO	==	0x4C			; session number of AP k, 1..65535, WORD:
+					;  IPCSEG:SESNO+k*64
 RSTREQ	==	0x48			; reset request of AP k: IPCSEG:RSTREQ+k*64
 					;  0 none, 1 wanted (PCSRESET), 2 under
 					;  way, 3 the AP did not start
@@ -75,7 +79,8 @@ APST:	RES	MAXAP+1			; 0 runs, 1 stopped, servers finish,
 					;  2 reported to TurboDOS, 3 restarting,
 					;  4 hung, waits for PCSRESET
 HUNG:	RES	MAXAP+1			; it took no messages, not yet reported
-SESS:	BYTE	0x20,0x20,0x20,0x20,0x20,0x20	; session, 0x20..0xC0
+SESNUM:	WORD	1,1,1,1,1,1,1,1,1,1,1,1	; session number, also at SESNO
+SESS:	BYTE	0x20,0x20,0x20,0x20,0x20,0x20	; its 3 bits, 0x20..0xC0
 	BYTE	0x20,0x20,0x20,0x20,0x20,0x20
 REQOUT:	RES	MAXAP+1			; requests of this session without reply
 PARTRQ:	RES	MAXAP+1			; more of the last request was to come
@@ -890,12 +895,22 @@ RESTRT:	MOV	BYTE APST[BX],=3
 	; a new session; MON32 takes the number of the AP from reset_slot
 	MOV	AX,=IPCSEG
 	MOV	ES,AX
-	MOV	AL,SESS[BX]
-	ADD	AL,=0x20
-	CMP	AL,=0xE0
+	MOV	DI,BX
+	SHL	DI,=1
+	INC	WORD SESNUM[DI]
 	JNZ	__S
-	MOV	AL,=0x20
-__S:	MOV	SESS[BX],AL
+	INC	WORD SESNUM[DI]		; 0 is no session
+__S:	MOV	AX,SESNUM[DI]
+	MOV	DI,BX
+	BYTE	0xC1,0xE7,0x06		; SHL DI, 6
+	ES MOV	SESNO[DI],AX
+	DEC	AX
+	XOR	DX,DX
+	MOV	CX,=6
+	DIV	CX
+	INC	DX
+	BYTE	0xC1,0xE2,0x05		; SHL DX, 5
+	MOV	SESS[BX],DL
 	MOV	BYTE REQOUT[BX],=0
 	MOV	BYTE PARTRQ[BX],=0
 	ES MOV	0x1C,BX

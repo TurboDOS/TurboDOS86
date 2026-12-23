@@ -510,6 +510,8 @@ def test_pause(cons):
         head, tail = struct.unpack('<HH', ram[0x71400:0x71404])
         return (head - tail) & 7
     full7 = lambda: waiting() == 7
+    def session(k): return struct.unpack_from('<H', ram, 0x7004C + k * 64)[0]
+    check(all(session(k) > 0 for k in APS), 'every AP has a session number', f'{[session(k) for k in APS]}')
     def machine(seconds): qmp('stop'); time.sleep(seconds); qmp('cont')
     for name, pause, hung in (('AP2 gets no CPU time for 1 s', lambda: hold_threads(cpu[2:3], 1, full7), False),
                               ('AP2 gets no CPU time for 5 s', lambda: hold_threads(cpu[2:3], 5, full7), True),
@@ -537,7 +539,8 @@ def test_pause(cons):
             if hung:
                 check(up == [k for k in APS if k != 2] and list(bad) == [2], f'{name}: only AP2 is stopped', f'{up} {bad}\n{o}')
                 check(hung_lines(2) == lines + 1, 'one line about AP2 on the console of the master')
-                reset(cons, 2)
+                old = session(2); reset(cons, 2)
+                check(session(2) == old + 1, 'the reset AP has the next session number', f'{old} -> {session(2)}')
             else: check(up == APS and not bad, f'{name}: all go on', f'{up} {bad}\n{o}')
     for k in (1, 3): cons[k].cmd(f'{PROG}DELETE {CPM}:P{k}.DAT ;N')
 
