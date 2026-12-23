@@ -168,6 +168,7 @@ In addition to BDOS functions 0-40 supported by CP/M 2.2, a number of additional
 | 152 | Parse Filename |
 | 153 | Get Console No. |
 | 155 | Get Date/Time |
+| 159 | Detach List Dev. |
 | 160 | Set List |
 | 161 | Cond. Attach List |
 

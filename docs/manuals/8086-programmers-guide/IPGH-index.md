@@ -276,6 +276,7 @@ _Page numbers refer to the original printed manual._
 - raw console input (C3), 4-5
 - raw console output (C4), 4-6
 - read console buffer (C10), 4-13
+- read file date stamps (C102), Chapter 4
 - read queue (C137), 4-69
 - read random (C33), 4-37
 - read sequential (C20), 4-24
