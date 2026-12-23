@@ -9,7 +9,7 @@
 
 | Plan Document | Scope & Repositories | Read When Working On… |
 |---|---|---|
-| **[`PLAN_MULTITASKING_TCPIP.md`](PLAN_MULTITASKING_TCPIP.md)** | `TurboDOS86` (`pcsmp/`, `tools/tcpip386/`) | **Active Now:** AP reset cleanup (built, PR `#34`), then the AP watchdog and the slave OS download; UNDI IP frames; Step 5 `LOGON`/DHCP/sockets; Step 6 `vslave` CPU sharing. The IP bridge, ping, Telnet and the multi-AP test have landed |
+| **[`PLAN_MULTITASKING_TCPIP.md`](PLAN_MULTITASKING_TCPIP.md)** | `TurboDOS86` (`pcsmp/`, `tools/tcpip386/`) | **Active Now:** AP reset cleanup (built, PR `#34`), then the AP watchdog and the slave OS download; UNDI IP frames; Step 5 `LOGON`/FTP/SSH/DHCP/sockets; Step 6 `vslave` CPU sharing. The IP bridge, ping, Telnet and the multi-AP test have landed |
 | **[`PLAN_TPCRDR_DOS_FILESERVER.md`](PLAN_TPCRDR_DOS_FILESERVER.md)** | `tpcnet` (`src/tpcrdr.asm`, `src/link.inc`), `tdfsd` (`src/*.c`), `turbodos-lab` | DOS redirector correctness (byte locks, `mtime`, `COMMIT`, `DIR` cache), `LPT` printing + `TPCNET.COM`, **Unified Big Message v2 (`FT_MSG2`)**, multi-user auth/ACLs/`mangle83`, modular `TPCLFN.COM` LFN |
 | **[`PLAN_TURBODOS_1_5.md`](PLAN_TURBODOS_1_5.md)** | `TurboDOS86` (`pcsmp/`, `tools/tlink86/`, `tools/libc64/`, `tools/zig64/`, `tools/fasm64/`) | **TurboDOS 1.5** 64-bit `.X64` mode (`MON64`, `ELF64`, Zig, `LUA.X64`/`TCC.X64`/`WASM3.X64`) and **TurboDOS 2.0** slow-roll 64-bit Zig kernel (`KER64`, `EMU86.X64`, `BOOTX64.EFI`) |
 
@@ -33,7 +33,9 @@
                       ▼  (TPCRDR Phases 1–2 can run in parallel on tpcnet/tdfsd)
 [STAGE B: NEXT] LOGON, then Unified Big Message v2 (FT_MSG2 = 0x07, LK_HF_BIGMSG = 0x10)
                 • FIRST: login for Telnet (landed, PR #40: USERID.SYS, asked by TCPIP.386)
-                • FTP server in TCPIP.386 (built, branch ftp-server), for the same users
+                • FTP server in TCPIP.386 (landed, PR #41), for the same users
+                • SSH and SFTP in TCPIPS.386 (Pentium or later, GPLv3), three PRs: random numbers and host key
+                  (built, branch ssh-random), SSH to the Telnet menu, SFTP
                 • Before any FT_MSG2 code: ACK/retry/duplicate rules (3.1) and a 32-bit AP-to-AP path for big messages
                 • TPCRDR Phase 3: 1,024 B OP_BULK_READ/WRITE + OP_DIR_BATCH (0x01xx)
                 • TCPIP  Step 5:  Socket API (0x03xx, up to 1,408 B/pkt), DHCP, tools

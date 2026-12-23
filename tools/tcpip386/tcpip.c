@@ -8,6 +8,10 @@
  * consoles of other APs (telnet.c), with an FTP line an FTP server for the files
  * of all drives (ftp.c, files.c), both for the users in A:USERID.SYS (users.c).
  * Q ends it.
+ *
+ * With TCPIPS defined this is TCPIPS.386, for a Pentium or later: the same and what
+ * SSH will need, random numbers (random.c) and a host key (hostkey.c). SSH itself is
+ * not in it yet. Its config file is A:TCPIPS.CFG.
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -26,6 +30,16 @@
 #include "lwip/stats.h"
 #include "lwip/timeouts.h"
 #include "netif/ethernet.h"
+#ifdef TCPIPS
+#include "cpu.h"
+#include "files.h"
+#include "hostkey.h"
+#include "random.h"
+#include "test.h"
+#define CONFIG "A:TCPIPS.CFG"
+#else
+#define CONFIG "A:TCPIP.CFG"
+#endif
 
 #define C_READ 1
 #define C_STAT 11
@@ -103,6 +117,9 @@ static bool card_input(bool wait)
         exit(1);
     }
     if (len == 0) return false;
+#ifdef TCPIPS
+    random_event(EVENT_CARD);
+#endif
     p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
     if (p == NULL) return true;                 /* counted by lwIP */
     pbuf_take(p, frame, (u16_t)len);
@@ -133,6 +150,9 @@ static bool ftp;                /* FTP */
 static u16_t ftp_port = FTP_DATA_PORT;
 static ip4_addr_t ftp_address;
 static char users[16] = "A:USERID.SYS";         /* USERS */
+#ifdef TCPIPS
+static char seed[16], hostkey[16];              /* SEED, HOSTKEY */
+#endif
 
 static void bad_config(const char *file, int line, const char *why)
 {
@@ -220,6 +240,23 @@ static void read_config(const char *file)
             strcpy(users, word[1]);
             continue;
         }
+#ifdef TCPIPS
+        if (!strcasecmp(word[0], "SEED") || !strcasecmp(word[0], "HOSTKEY")) {
+            bool key = strcasecmp(word[0], "SEED") != 0;
+            char *to = key ? hostkey : seed;
+            int r = n == 2 && *to == '\0' ? file_secret(key ? FILE_KEY : FILE_SEED, word[1]) : FILE_NAME;
+            if (r == FILE_EXISTS) bad_config(file, line, "SEED and HOSTKEY must be two files");
+            if (r != FILE_OK) bad_config(file, line, "expected one file like B:TCPIPS.KEY, without a directory");
+            strcpy(to, word[1]);
+            continue;
+        }
+#ifdef TCPIPS_TEST
+        if (!strcasecmp(word[0], "TEST")) {
+            if (n != 3 || !test_config(word[1], word[2])) bad_config(file, line, "what test?");
+            continue;
+        }
+#endif
+#endif
         ip4_addr_t *to = !strcasecmp(word[0], "ADDRESS") ? &address
                        : !strcasecmp(word[0], "MASK") ? &mask
                        : !strcasecmp(word[0], "GATEWAY") ? &gateway : NULL;
@@ -251,6 +288,10 @@ static void counts(void)
            (unsigned)lwip_stats.memp[MEMP_PBUF_POOL]->err);
     telnet_counts();
     ftp_counts();
+#ifdef TCPIPS
+    random_counts();
+    hostkey_counts();
+#endif
 }
 
 /* Is there a file of users? Without one a server stays off. */
@@ -304,7 +345,20 @@ int main(int argc, char **argv)
     bool busy = false;                          /* a server has more to do: do not halt */
     int r;
 
-    read_config(argc > 1 ? argv[1] : "A:TCPIP.CFG");
+#ifdef TCPIPS
+    const char *lacks;
+#ifdef TCPIPS_TEST
+    printf(TEST_BANNER "\n");
+    if (argc > 2) test_argument(argv[2]);
+#endif
+    lacks = cpu_check();                        /* first of all */
+    if (lacks != NULL) {
+        printf("TCPIPS: this CPU %s. TCPIPS needs a Pentium or later.\n"
+               "TCPIPS: use TCPIP.386 here: it has Telnet and FTP and runs on any 386.\n", lacks);
+        return 1;
+    }
+#endif
+    read_config(argc > 1 ? argv[1] : CONFIG);
     r = control(1);
     if (r == NET_ENONE) printf("TCPIP: no virtio-net card (or a PXE boot)\n");
     else if (r == NET_EBUSY) printf("TCPIP: AP %u already uses the card\n", net.owner);
@@ -323,6 +377,11 @@ int main(int argc, char **argv)
            ip4_addr_isany_val(gateway) ? "none" : text[2]);
     start_telnet();
     start_ftp();
+#ifdef TCPIPS
+    printf("TCPIPS: this version has no SSH yet, only its random numbers and its host key\n");
+    random_start(seed[0] != '\0', net.mac, argc > 1 ? argv[1] : CONFIG);
+    if (hostkey[0] != '\0') hostkey_start(hostkey);
+#endif
     printf("TCPIP: ready, Q ends it, S shows counts\n");
 
     looked = sys_now();
@@ -332,10 +391,17 @@ int main(int argc, char **argv)
         sys_check_timeouts();
         busy = telnet_poll();
         if (ftp_poll()) busy = true;
+#ifdef TCPIPS
+        if (random_poll()) busy = true;
+        hostkey_poll();
+#endif
         if ((got || busy) && now - looked < KEY_MS) continue;
         looked = now;
         if ((tdos_bdos(C_STAT, 0) & 0xFFu) == 0) continue;
         r = (int)(tdos_bdos(C_READ, 0) & 0xDFu);
+#ifdef TCPIPS
+        random_event(EVENT_KEY);
+#endif
         printf("\n");
         if (r == 'S') counts();
         if (r == 'Q') break;
@@ -343,6 +409,9 @@ int main(int argc, char **argv)
     counts();
     telnet_stop();
     ftp_stop();
+#ifdef TCPIPS
+    random_stop();
+#endif
     for (looked = sys_now(); sys_now() - looked < 500; sys_check_timeouts()) card_input(true);
     control(2);
     return 0;

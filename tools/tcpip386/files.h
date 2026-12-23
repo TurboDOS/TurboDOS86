@@ -35,6 +35,9 @@ struct file_list {
     bool first;                 /* found has the first entry already */
     bool hide;                  /* the root of a tdfsd drive: not the user areas */
     struct file_info found;
+#ifdef TCPIPS
+    bool secrets;               /* the root of a FAT drive: leave them out */
+#endif
     unsigned count;             /* a drive without: all names, read at the start */
     uint8_t names[FILE_NAMES][11];
 };
@@ -64,5 +67,20 @@ int file_delete(const char *path);
 int file_rename(const char *from, const char *to);
 int file_mkdir(const char *path);
 int file_rmdir(const char *path);
+
+#ifdef TCPIPS
+/* The files with the host key and the seed. All functions above refuse them. */
+enum { FILE_KEY, FILE_SEED, FILE_SECRETS };
+#define FILE_SECRET_MAX 2048
+int file_secret(int which, const char *name);   /* "B:NAME.EXT"; EXISTS: the other one has it */
+/* DENIED: that is not a FAT drive. NONE: there is no such file. FULL: over max. */
+int file_read_secret(int which, uint8_t *buf, unsigned max, unsigned *len);
+/* Put one record in place of what the file has. OK: it is on the disk and was read
+ * again from there. After a crash in the middle the file has the old or the new
+ * record, or, if the disk did not finish the sector, neither. */
+int file_put_secret(int which, const uint8_t rec[FILE_REC]);
+/* Make the file, which must not exist yet. It has its name only when all is there. */
+int file_new_secret(int which, const uint8_t *data, unsigned len);
+#endif
 
 #endif

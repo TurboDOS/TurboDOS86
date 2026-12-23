@@ -1,0 +1,52 @@
+/* wolfSSL options for TCPIPS.386. Only what it uses: SHA-256, SHA-512, Ed25519,
+ * base64 and the random generator (Hash_DRBG with SHA-256, NIST SP 800-90A). */
+#ifndef USER_SETTINGS_H
+#define USER_SETTINGS_H
+
+#include <stddef.h>
+
+#define WOLFCRYPT_ONLY
+#define SINGLE_THREADED
+#define WOLFSSL_NO_ATOMICS
+#define SIZEOF_LONG             4
+#define SIZEOF_LONG_LONG        8
+
+/* libc386 has no time, no signals and only some of the files */
+#define NO_FILESYSTEM
+#define NO_WRITEV
+#define WOLFSSL_USER_IO
+#define NO_ASN_TIME
+#define WOLFSSL_NO_FLOAT_FMT
+#define NO_MAIN_DRIVER
+#define NO_ERROR_STRINGS
+
+#define NO_ASN
+#define NO_CERTS
+#define NO_RSA
+#define NO_DH
+#define NO_DSA
+#define NO_RC4
+#define NO_MD4
+#define NO_MD5
+#define NO_SHA
+#define NO_DES3
+#define NO_AES
+#define NO_PSK
+#define NO_PWDBASED
+#define NO_OLD_TLS
+#define NO_PKCS7
+#define NO_PKCS8
+#define NO_PKCS12
+#define NO_BIG_INT
+
+#define WOLFSSL_SHA512
+#define HAVE_ED25519
+#define WOLFSSL_BASE64_ENCODE
+
+/* The generator, which can only take what random.c gives it */
+#define HAVE_HASHDRBG
+#define WC_RNG_SEED_CB
+
+char *strtok_r(char *s, const char *delim, char **save);    /* only declared: unused */
+
+#endif
