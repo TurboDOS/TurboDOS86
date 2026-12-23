@@ -224,7 +224,7 @@ def boot():
     drives = {d: f'{RUN}/drives/{d}' for d in 'ABCDEFGHIJ'}
     for d in list(drives.values()) + [f'{RUN}/drives/spool']: os.makedirs(d)
     for f in ('COPY', 'DIR', 'DELETE', 'TYPE') + ('AUTOLOAD', 'RENAME') * ('telnet' in TESTS): shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
-    for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
+    for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS', 'TPC3.CMD'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
     big = os.urandom(300 * 128)
     open(f'{RUN}/BIGFILE.DAT', 'wb').write(big)
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
@@ -581,12 +581,6 @@ def test_watch(cons):
         for prog in (f'{PROG}SPIN386', f'{PROG}SPIN86', f'{PROG}TPC3 {PROG}SPINDOS.COM')[con.k % 3:][:1 if con.k > 3 else 3]:
             o = con.cmd(prog, 300); check('SPIN DONE' in o, f'{con.name} {prog} runs to its end', o[-200:])
     join(parallel([(cons[k], spin) for k in APS]))
-    for name, pause in (('the machine is paused for 30 s', lambda: (qmp('stop'), time.sleep(30), qmp('cont'))),
-                        ('the master gets no CPU time for 15 s', lambda: hold_threads([cpu[0]], 15)),
-                        ('AP2 gets no CPU time for 5 s', lambda: hold_threads([ap2], 5))):
-        say(f'--- watchdog: {name}'); pause(); time.sleep(3)
-        o = cons[0].cmd('PCSLIST'); up = [k for k in APS if re.search(rf'\n\s*{k}\s+UP', o)]
-        check(up == APS and stops() == was, f'no AP is stopped while {name}', o)
     con, other = cons[2], cons[1]
     def dead(mode, why, most, then='Starting it again'):
         lines = hung_lines(2, why, then); con.cmd('A:'); t0 = time.time()
@@ -610,6 +604,15 @@ def test_watch(cons):
     check(True, 'after PCSRESET the watchdog starts it again'); reset(cons, 2)
     o = cons[0].cmd('PCSLIST'); up = [k for k in APS if re.search(rf'\n\s*{k}\s+UP', o)]
     check(up == APS and stops() == was + 5, 'all APs are up, and no other was stopped', o)
+    # Last, and without a command afterwards: after 8 s of silence tdfsd counts its
+    # messages from 0 again, and the next answer can get lost (README, known limit).
+    was = stops()
+    for name, pause in (('AP2 gets no CPU time for 5 s', lambda: hold_threads([ap2], 5)),
+                        ('the master gets no CPU time for 15 s', lambda: hold_threads([cpu[0]], 15)),
+                        ('the machine is paused for 30 s', lambda: (qmp('stop'), time.sleep(30), qmp('cont')))):
+        say(f'--- watchdog: {name}'); pause(); time.sleep(15); cons[0].flush()
+        state = [ram[0x70340 + (k - 1) * 16] for k in APS]              # 1 = up
+        check(state == [1] * len(APS) and stops() == was, f'no AP is stopped when {name}', f'{state} {stops() - was}')
 
 # ---- frames ------------------------------------------------------------------
 FSIZES = (60, 212, 213, 1000, 1514)
@@ -1187,7 +1190,7 @@ def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'watch', 'frames', 'share', 'ping', 'telnet'):
+        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'watch'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:
