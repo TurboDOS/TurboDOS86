@@ -7,7 +7,7 @@
 # Outputs (work/pcsmpbuild):
 #   OSSLAVEP.SYS  boot image fetched by bootsmp.0 from tdfsd:
 #                   SMPMAIN.SYS, whole records (relocates itself to 6000:0)
-#                   OSMASTRS.SYS (<= 60 KB, moved to 0050:0 for the BSP)
+#                   OSMASTRS.SYS (<= 64 KB, moved to 0050:0 for the BSP)
 #   OSSLAVES.SYS  system of the APs: install it on A: of the master, from where
 #                   every AP loads it (CKTSMPM, DLCSMP)
 #   OSSLAVEF.SYS  the same for booting from FAT16 (OSMASTFT, see mkfatimg.sh)
@@ -62,7 +62,7 @@ done
 cp "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$WORK"/
 
 cd "$WORK"
-for m in DSPCHRID IDLEPC IDLSMU CKTUND CKTVIO CKTANY NETREQ CKTSMPM DLCSMP SLVHDR DSKBIO FATMGR FILMGR DOMGR FFOMGR TPCSUP CONVC CONBSM VSERSMP NITSMU MSTSMU CKTSMP CONSMP NITSMP MSTSMP CMDINT38 LOD386 SMPMAIN SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR CPM386 TPC3 TPC3FS TPC3SH; do
+for m in DSPCHRID IDLEPC IDLSMU CKTUND CKTVIO CKTANY NETREQ OSNTRY FILDAT CKTSMPM DLCSMP SLVHDR DSKBIO FATMGR FILMGR DOMGR FFOMGR TPCSUP CONVC CONBSM VSERSMP NITSMU RTCPC MSTSMU CKTSMP CONSMP NITSMP MSTSMP CMDINT38 LOD386 SMPMAIN SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE CPM386 TPC3 TPC3FS TPC3SH; do
     out=$(emu TASM.CMD $m.A)
     echo "$out" | grep -q "No errors" || { echo "TASM FAILED on $m.A"; echo "$out" | grep -B2 -A1 "\^" | head -n 40; echo "$out" | tail -n 5; exit 1; }
     o=$(ls | grep -i "^${m}\.o$" | head -n 1)
@@ -85,7 +85,7 @@ for s in SMPMAIN OSSLAVES OSMASTRS OSMASTFT OSMASTRC OSMASTFC; do
     [ -n "$sf" ] || { echo "TLINK FAILED on $s.SYS"; echo "$tout"; exit 1; }
     [ "$sf" = "$s.SYS" ] || mv "$sf" "$s.SYS"
 done
-for u in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR CPM386; do
+for u in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE CPM386; do
     echo "$u" > $u.GEN
     tout=$(emu TLINK.CMD $u.CMD)
     uc=$(ls | grep -i "^${u}\.cmd$" | head -n 1)
@@ -104,10 +104,10 @@ cp SMPRESET.CMD PCSRESET.CMD
 chk() { local n; n=$(stat -c %s "$1"); [ "$n" -le "$2" ] || { echo "$1 is $n bytes, limit $2"; exit 1; }; echo "$1: $n bytes (limit $2)"; }
 chk SMPMAIN.SYS 57344          # runs at 0x60000: its stack, then the AP start code at 0x6F000
 chk OSSLAVES.SYS 131072         # DLCSMP: 64 KB code and 64 KB data
-chk OSMASTRS.SYS 61440
-chk OSMASTFT.SYS 61440
-chk OSMASTRC.SYS 61440
-chk OSMASTFC.SYS 61440
+chk OSMASTRS.SYS 65536
+chk OSMASTFT.SYS 65536
+chk OSMASTRC.SYS 65536
+chk OSMASTFC.SYS 65536
 
 python3 - <<'EOF'
 for outname, mst in (("OSSLAVEP.SYS", "OSMASTRS.SYS"), ("OSSLAVEF.SYS", "OSMASTFT.SYS"),

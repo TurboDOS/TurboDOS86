@@ -250,7 +250,7 @@ __WD:	PUSH	ES
 	CALL	PRNL
 	POP	ES
 
-BSPGO:	; Move OSMASTRS.SYS (up to 60 KB) to 0050:0000 and start it
+BSPGO:	; Move OSMASTRS.SYS (up to 64 KB) to 0050:0000 and start it
 	MOV	SI,&SDON
 	CALL	PRSTR
 	CLI
@@ -264,9 +264,9 @@ BSPGO:	; Move OSMASTRS.SYS (up to 60 KB) to 0050:0000 and start it
 	MOV	AX,=0x0050
 	MOV	ES,AX
 	XOR	DI,DI
-	MOV	CX,=0xF000
+	MOV	CX,=0x8000
 	CLD
-	REP MOVS BYTE			; downward: no overlap problem
+	REP MOVS WORD			; downward: no overlap problem
 	XOR	AX,AX			; AL = 0 (boot drive A:)
 	BYTE	0xEA,0x00,0x00,0x50,0x00	; JMP FAR 0050:0000
 

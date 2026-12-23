@@ -1252,6 +1252,47 @@ The Program Load function loads the .CMD file specified by the FCB into the TPA.
 
 Note that this function does not affect the current DMA base or offset addresses.
 
+### C-Function 102
+
+**Read File Date Stamps**
+
+**Entry Arguments**
+
+| Register | Value |
+|---|---|
+| CL | 102 |
+| DS:DX | FCB address |
+
+**Returned Value**
+
+| Register | Value |
+|---|---|
+| AL | 0 if successful<br>0xFF if the file was not found, or its name has a "?" |
+
+### Explanation
+
+> **Update (TurboDOS86):** This function of CP/M 3 was added by the TurboDOS86 project. It is not in release 1.43.
+
+The Read File Date Stamps function returns the date and time when a file was last changed. The FCB needs the drive, name and type of the file. The file does not have to be open. If the function is successful, it sets these fields of the FCB:
+
+| Offset | Description |
+|---|---|
+| 12 | Password mode, always zero |
+| 24-27 | Create or access stamp, always zero |
+| 28-31 | Update stamp: when the file was last changed, or zero if there is no date |
+
+A stamp has the same structure as the date/time packet of C-function 104 (Set Date and Time):
+
+| Offset | Description |
+|---|---|
+| 0-1 | Date, represented as a 16-bit<br>Julian date with zero corresponding to 31 December 1977. |
+| 2 | Hours, represented as two binary coded decimal (BCD) digits |
+| 3 | Minutes, represented as two binary coded decimal (BCD) digits |
+
+Files on FAT drives have dates, and so do files on the drives of the Linux file server tdfsd (user number 0 only). TurboDOS keeps no dates on its own (CP/M format) disks: for files there, the function is successful and the update stamp is zero.
+
+NOTE: This function is supported only if the module FILDAT and the OSNTRY of TurboDOS86 "pcsmp" are included during TurboDOS system generation. Any other TurboDOS returns AL=0 and leaves the FCB unchanged. A program that must also run there should first set FCB bytes 24 through 31 to a value that is not a date, such as 0xFF.
+
 ### C-Function 104
 
 **Set Date and Time**

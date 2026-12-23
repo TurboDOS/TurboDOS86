@@ -488,6 +488,8 @@ If "SET" is specified, the DATE command prompts you interactively to enter the n
 
 If "SET" is not specified, the DATE command simply displays the current system date and time.
 
+> **Update (TurboDOS86):** The DATE command of release 1.43 shows the years after 1999 wrongly ("<6" for 2026) and takes a typed 26 as 1926. The DATE command of TurboDOS86 corrects this. A year of two digits is 1978 to 1999 for 78 to 99, and 2000 to 2077 for 00 to 77. You may also type four digits, from 1948 to 2099. Wrong input is asked for again.
+
 **Examples**
 
 ```

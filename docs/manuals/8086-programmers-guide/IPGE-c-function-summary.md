@@ -58,6 +58,7 @@
 | 57 | Free Memory | DS:DX = &MCB | AL = (-1 if err) |
 | 58 | Free All Memory | - | - |
 | 59 | Program Load | DS:DX = &FCB | BX = BP para/-1 |
+| 102 | Read File Dates | DS:DX = &FCB | AL = (-1 if err)<br>FCB+28 = date/time |
 | 104 | Set Date and Time | DS:DX = &DTP | - |
 | 105 | Get Date and Time | DS:DX = &DTP | AL = seconds/BCD |
 | 107 | Return Serial Nbr | DS:DX = &SN | - |

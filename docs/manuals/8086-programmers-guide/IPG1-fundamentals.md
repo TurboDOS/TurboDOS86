@@ -163,6 +163,8 @@ TurboDOS supports 119 different functions that may be invoked by an application 
 
 Functions supported by TurboDOS fall into two categories: CP/M-compatible functions, and TurboDOS-unique functions. We will refer to them as "C-functions" and "T-functions", respectively. TurboDOS supports 76 C-functions and 43 T-Functions.
 
+> **Update (TurboDOS86):** C-functions 102 (Read File Date Stamps) and 159 (Detach List Device), and T-functions 44 through 49, are not in these numbers. 159 and 44 through 49 came with release 1.43, and 102 with TurboDOS86. With them, there are 78 C-functions and 49 T-functions.
+
 ### C-Functions
 
 To invoke a C-function, a program executes an interrupt instruction INT 224 (or INT 0xE0) with a function number in the CL-register. TurboDOS supports all CP/M-86 BDOS functions:
@@ -231,6 +233,7 @@ TurboDOS also supports certain functions of MP/M-86 and Concurrent CP/M-86:
 | 44 | Set Multi-Sector |
 | 46 | Get Free Space |
 | 47 | Chain to Program |
+| 102 | Read File Dates |
 | 104 | Set Date/Time |
 | 105 | Get Date/Time |
 | 107 | Return Serial No. |
@@ -251,6 +254,7 @@ TurboDOS also supports certain functions of MP/M-86 and Concurrent CP/M-86:
 | 152 | Parse Filename |
 | 153 | Get Console No. |
 | 155 | Get Date/Time |
+| 159 | Detach List Dev. |
 | 160 | Set List |
 | 161 | Cond. Attach List |
 
@@ -267,10 +271,11 @@ However, the following rarely-used functions are _not_ implemented in 8086 Turbo
 | 99 | Truncate File |
 | 100 | Set Dir. Label |
 | 101 | Get Dir. Label |
-| 102 | Read Passw'd Mode |
 | 103 | Write File XFCB |
 | 106 | Set Def. Passw'd |
 | 109 | Get/Set Cons Mode |
+
+> **Update (TurboDOS86):** C-function 102 was in this list up to release 1.43. The TurboDOS86 systems for PCs support it now, for the file dates but not for passwords. See C-function 102 in Chapter 4.
 
 ### T-Functions
 

@@ -5,7 +5,7 @@ drives, in QEMU with the PC-screen build (CONVC): A: FAT, K: CP/M, E: tdfsd.
 usage: prompttest.py IMAGE TDFSD
 IMAGE   made by pcsmp/mkfatimg.sh or live-demo/mkdemo.sh (a copy is used)
 TDFSD   path of the tdfsd program
-It needs work/tpc3test/TPC3CHLD.EXE (tests/build.sh).
+It needs TPC3CHLD.EXE and STAMPS.CMD in work/tpc3test (tests/build.sh).
 Keys go in through QEMU's monitor, the text comes out of the video memory.
 Ports: TCP 7960, UDP 7961 and 8111 of 127.0.0.1.
 """
@@ -63,6 +63,7 @@ subprocess.run(['mmd', '-i', fat, '::/TSUB', '::/TSUB/DEEP'], check=True)
 subprocess.run(['mcopy', '-o', '-i', fat, f'{RUN}/ONFAT.TXT', '::/'], check=True)
 subprocess.run(['mcopy', '-o', '-i', fat, f'{RUN}/INSUB.TXT', '::/TSUB/'], check=True)
 subprocess.run(['mcopy', '-o', '-i', fat, CHILD, '::/CHILD.EXE'], check=True)
+subprocess.run(['mcopy', '-o', '-i', fat, f'{os.path.dirname(CHILD)}/STAMPS.CMD', '::/'], check=True)
 with open(disk, 'r+b') as f:            # an empty 8 MB CP/M slice (type 2Eh) after the FAT partition
     start = (f.seek(0, 2) // 512 + 2047) // 2048 * 2048
     f.seek(start * 512); f.write(b'\xE5' * (16384 * 512))
@@ -70,6 +71,7 @@ with open(disk, 'r+b') as f:            # an empty 8 MB CP/M slice (type 2Eh) af
 for d in ('A/SUB/DEEP', 'A/5', 'spool'): os.makedirs(f'{RUN}/{d}')
 for d, name in (('.', 'ROOT0'), ('SUB', 'NETSUB'), ('5', 'USER5')):
     open(f'{RUN}/A/{d}/{name}.TXT', 'w').write(name + '\r\n')
+os.utime(f'{RUN}/A/ROOT0.TXT', (time.mktime((2024, 2, 29, 23, 58, 0, 0, 0, -1)),) * 2)
 open(f'{RUN}/tdfsd.conf', 'w').write('node = 0x0101\nlisten = 127.0.0.1:7960\nether = udp:127.0.0.1:7961\nsysdir = A\n'
                                      'sysdrive = A\ndrive A = A\nspooldir = spool\n')
 
@@ -116,6 +118,8 @@ try:
         run('COPY 0A:ONFAT.TXT ONCPM.TXT', '5K}', 'copied')
         run('DIR', '5K}', '1 FILE')
         run('A:DIR', '5K}', '1 FILE')
+        run('A:STAMPS ONCPM.TXT', '5K}', '00 0000 0000 0000 0000')  # C-function 102: a file, but no dates
+        run('A:STAMPS NOFILE.TXT', '5K}', 'FF')
         run('CHILD', '5K}', 'CHILD_EXE:OK')                 # an .EXE from A:
         run('5:DIR', '5K}', 'not found')
         run('CD', '5K}', 'Not a FAT drive')
@@ -130,12 +134,16 @@ try:
         run('DIR', r'0E\SUB}', 'NETSUB')
         run('5:', '5E}')
         run('DIR', '5E}', 'USER5')
+        run('A:STAMPS USER5.TXT', '5E}', '00 0000 0000 0000 0000')
+        run('A:STAMPS ROOT0.TXT', '5E}', 'FF')
         run('CD', '5E}', 'belong to user 0')
         run('CD \\', '5E}', 'belong to user 0')
         run('0:', r'0E\SUB}')
         run('CD \\', '0E}')
         run('CD 5', '0E}', 'Invalid directory')
         run('DIR', '0E}', 'ROOT0', no='USER5')
+        run('A:STAMPS ROOT0.TXT', '0E}', '00 0000 0000 41DD 2358')  # 29 Feb 2024
+        run('A:STAMPS SUB', '0E}', 'FF')
         run('A:', 'A}')
         check(open(f'{RUN}/tdfsd.log').read().count('error') == 0, 'no errors in the log of tdfsd')
 finally:
