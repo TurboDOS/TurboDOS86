@@ -1,0 +1,68 @@
+/* Files and directories of all drives, for the servers of TCPIP.386: see files.c */
+#ifndef FILES_H
+#define FILES_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define FILE_PATH 120           /* the longest path, with its NUL */
+#define FILE_REC  128
+#define FILE_NAMES 1024         /* files of a drive without directories that a list can have */
+
+/* What went wrong. FILE_END is not an error. */
+enum { FILE_OK, FILE_END, FILE_NONE, FILE_NAME, FILE_EXISTS, FILE_ISDIR, FILE_READONLY, FILE_DENIED, FILE_FULL, FILE_ERROR };
+const char *file_error(int error);
+
+struct file_info {
+    char name[13];
+    bool dir, readonly;
+    uint32_t length;
+    uint16_t date, time;        /* as DOS has them; date 0: the drive keeps none */
+};
+
+struct file {
+    uint8_t fcb[36];
+    uint32_t length;
+    uint8_t rec[FILE_REC];      /* writing: the last record while it is not full */
+    char path[FILE_PATH];
+    int digit;                  /* writing: of the temporary name */
+};
+
+struct file_list {
+    int kind;
+    uint8_t drive;
+    unsigned base, next, dir;   /* the position on a drive with directories */
+    bool first;                 /* found has the first entry already */
+    bool hide;                  /* the root of a tdfsd drive: not the user areas */
+    struct file_info found;
+    unsigned count;             /* a drive without: all names, read at the start */
+    uint8_t names[FILE_NAMES][11];
+};
+
+/* A path is "/" (the list of drives) or like "/A/DIR/NAME.EXT", in capitals.
+ * Make one of what a user typed in the directory from. */
+int file_path(char path[FILE_PATH], const char *from, const char *typed);
+
+int file_info(const char *path, struct file_info *info);
+int file_list(struct file_list *l, const char *path);
+int file_next(struct file_list *l, struct file_info *info);     /* FILE_END: that was all */
+
+int file_open(struct file *f, const char *path);
+/* At most one record. *got = 0 at the end of the file. */
+int file_read(struct file *f, uint32_t at, uint8_t buf[FILE_REC], unsigned *got);
+void file_close(struct file *f);
+
+/* Write a new file. It has a temporary name until file_commit, which puts it in
+ * the place of an old one; file_abandon deletes it. slot: 0 or 1, not the same
+ * for two files at once. */
+int file_create(struct file *f, const char *path, int slot);
+int file_write(struct file *f, const uint8_t *data, unsigned len);
+int file_commit(struct file *f);
+void file_abandon(struct file *f);
+
+int file_delete(const char *path);
+int file_rename(const char *from, const char *to);
+int file_mkdir(const char *path);
+int file_rmdir(const char *path);
+
+#endif

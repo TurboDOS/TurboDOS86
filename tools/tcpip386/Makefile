@@ -16,8 +16,9 @@ CORE = init def inet_chksum ip mem memp netif pbuf stats sys tcp tcp_in tcp_out 
 IPV4 = etharp icmp ip4 ip4_addr ip4_frag
 # not warnings about the lwIP sources themselves
 LWFLAGS = $(CFLAGS) -Wno-unused-parameter
-OBJS = build/tcpip.o build/telnet.o build/users.o build/ethernet.o $(CORE:%=build/%.o) $(IPV4:%=build/%.o)
-HDRS = lwipopts.h telnet.h users.h arch/cc.h $(LIBC)/include/tdos386.h
+OWN  = tcpip telnet ftp files users notes
+OBJS = $(OWN:%=build/%.o) build/ethernet.o $(CORE:%=build/%.o) $(IPV4:%=build/%.o)
+HDRS = lwipopts.h telnet.h ftp.h files.h users.h notes.h hooks.h arch/cc.h $(LIBC)/include/tdos386.h
 
 .PHONY: all clean fetch libc
 
@@ -39,7 +40,7 @@ libc:
 $(TLINK):
 	$(MAKE) -C ../tlink86 tlink86
 
-build/tcpip.o build/telnet.o build/users.o: build/%.o: %.c $(HDRS) $(LWIP)/src/include/lwip/init.h | build
+$(OWN:%=build/%.o): build/%.o: %.c $(HDRS) $(LWIP)/src/include/lwip/init.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 $(CORE:%=build/%.o): build/%.o: $(LWIP)/src/core/%.c $(HDRS) | build
 	$(CC) $(LWFLAGS) -c $< -o $@

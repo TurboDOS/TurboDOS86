@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "notes.h"
 #include "tdos386.h"
 #include "telnet.h"
 #include "users.h"
@@ -30,8 +31,6 @@
 #define WRONG_MS    2000        /* from a wrong user id or password until the answer */
 #define TRIES       3
 #define CLOSE_MS    5000        /* for the client to take our last words */
-#define NOTES       10          /* lines of each kind on our console in NOTES_MS */
-#define NOTES_MS    60000
 
 enum { IAC = 255, DONT = 254, DO = 253, WONT = 252, WILL = 251, SB = 250, AYT = 246, SE = 240 };
 enum { OPT_ECHO = 1, OPT_SGA = 3 };
@@ -85,7 +84,6 @@ static uint32_t allowed;            /* bit k = AP k */
 static uint32_t ours;               /* bit k = we have claimed the console of AP k */
 static char owner[TDOS_CON_MAX + 1][USER_MAX + 1];     /* whose session it is, while it is ours */
 static unsigned n_accepted, n_refused, n_dropped, n_logins, n_wrong_id, n_wrong_password, n_nobody;
-static u32_t slowest;              /* ms that reading the users took */
 static bool ending;                 /* no new connections */
 
 /* ---- the consoles of the APs --------------------------------------------- */
@@ -122,32 +120,8 @@ static void give_back(int ap)
     owner[ap][0] = '\0';
 }
 
-/* ---- lines on our own console -------------------------------------------- */
-
-/* Anyone who can connect can cause them, and printing takes time: only NOTES in
- * a minute, then one line with the number of the rest. They never have anything
- * that was typed, which could be a password or control characters. */
-static struct notes {
-    const char *what;
-    u32_t start;
-    unsigned shown, hidden;
-} logins = { "logins", 0, 0, 0 }, failures = { "connections without a login", 0, 0, 0 };
-
-static bool may_print(struct notes *n)
-{
-    if (n->hidden == 0 && sys_now() - n->start >= NOTES_MS) { n->start = sys_now(); n->shown = 0; }
-    if (n->shown < NOTES) { n->shown++; return true; }
-    n->hidden++;
-    return false;
-}
-
-static void print_hidden(struct notes *n)
-{
-    if (n->hidden == 0 || sys_now() - n->start < NOTES_MS) return;
-    printf("TCPIP: Telnet: %u more %s\n", n->hidden, n->what);
-    n->hidden = n->shown = 0;
-    n->start = sys_now();
-}
+static struct notes logins = { "Telnet", "logins", 0, 0, 0 };
+static struct notes failures = { "Telnet", "connections without a login", 0, 0, 0 };
 
 /* ---- output -------------------------------------------------------------- */
 
@@ -425,34 +399,24 @@ static bool login_keys(struct session *s)
     return some;
 }
 
-/* Check what the connection that has waited longest has typed. Everything stops
- * while the file is read, so that takes at most a tenth of the time, also when
- * someone tries passwords on all connections. If its drive is away a read takes
- * seconds; then there is one in half a minute. */
+/* Check what the connection that has waited longest has typed */
 static bool check_one(void)
 {
-    static u32_t last, pause;
     struct session *s = NULL;
-    u32_t now = sys_now(), took;
+    u32_t now = sys_now();
     int r;
 
     for (struct session *t = sessions; t < sessions + SESSIONS; t++)
         if (t->state == S_CHECK && t->pcb != NULL && !t->gone && (s == NULL || now - t->since > now - s->since)) s = t;
     if (s == NULL) return false;
     if (s->bad) r = s->second ? USERS_PASSWORD : USERS_UNKNOWN;
-    else {
-        if (now - last < pause) return false;
-        r = users_check(s->name, s->second ? s->password : NULL, &s->privileged);
-        last = sys_now();
-        took = last - now;
-        pause = took < 10 ? 100 : took > 3000 ? 30000 : took * 10;
-        if (took > slowest) slowest = took;
-    }
+    else r = users_login(s->name, s->second ? s->password : NULL, &s->privileged);
+    if (r == USERS_LATER) return false;
     memset(s->password, 0, sizeof(s->password));
     if (r == USERS_OK) {
         strcpy(s->user, s->name);
         n_logins++;
-        if (may_print(&logins)) printf("TCPIP: Telnet: %s logged on from %s\n", s->user, ipaddr_ntoa(&s->from));
+        if (notes_may_print(&logins)) printf("TCPIP: Telnet: %s logged on from %s\n", s->user, ipaddr_ntoa(&s->from));
         to_menu(s, "");
     } else if (r == USERS_PASSWORD && !s->second) ask(s, true);
     else {
@@ -569,7 +533,7 @@ static void end(struct session *s)
     }
     if (s->user[0] == '\0' && !ending) {
         n_nobody++;
-        if (may_print(&failures))
+        if (notes_may_print(&failures))
             printf("TCPIP: Telnet: no login from %s, %d wrong\n", ipaddr_ntoa(&s->from), s->tries);
     }
     memset(s, 0, sizeof(*s));                   /* S_FREE, and nothing left of what was typed */
@@ -633,8 +597,8 @@ bool telnet_poll(void)
     for (struct session *s = sessions; s < sessions + SESSIONS; s++)
         if (s->state != S_FREE && serve(s)) some = true;
     if (check_one()) some = true;
-    print_hidden(&logins);
-    print_hidden(&failures);
+    notes_poll(&logins);
+    notes_poll(&failures);
     for (int ap = 1; ap <= TDOS_CON_MAX; ap++)      /* detached: let their programs go on */
         if ((ours & 1u << ap) && user_of(ap) == NULL && console_io(TDOS_CON_READ, ap, away, sizeof(away)) > 0)
             some = true;
@@ -658,7 +622,7 @@ void telnet_counts(void)
     if (listener == NULL) return;
     printf("TCPIP: Telnet connections %u, refused %u, lost %u\n", n_accepted, n_refused, n_dropped);
     printf("TCPIP: Telnet logins %u, wrong user ids %u, wrong passwords %u, connections without a login %u, slowest check %u ms\n",
-           n_logins, n_wrong_id, n_wrong_password, n_nobody, (unsigned)slowest);
+           n_logins, n_wrong_id, n_wrong_password, n_nobody, users_slowest());
     for (int ap = 1; ap <= TDOS_CON_MAX; ap++) {
         struct session *s = user_of(ap);
         if (!(allowed & 1u << ap)) continue;

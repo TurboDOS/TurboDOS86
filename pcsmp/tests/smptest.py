@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -44,11 +44,18 @@ after a failure (or with --keep) the directory with all logs stays.
           script's own host, with pings all the time. First the login: users
           and passwords, the file of users missing, wrong, changed and away,
           the limits, and whose a detached session is
+  ftp     the FTP server of TCPIP.386 on AP 1 (FAT boot only) through QEMU's
+          user network, with ftplib, curl and wget and by hand: logins, paths
+          and lists, files of many lengths to and from a FAT, a tdfsd and a
+          CP/M drive, compared byte for byte, two users with Telnet and ping at
+          once, aborted and lost transfers, a full disk, a file that is open
+          elsewhere, wrong input. At the end fsck.fat looks at the FAT drive,
+          which keeps what was written to it in this test
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
 """
-import argparse, ctypes, json, mmap, os, random, re, select, shutil, signal, socket, struct, subprocess
+import argparse, ctypes, ftplib, io, json, mmap, os, random, re, select, shutil, signal, socket, struct, subprocess
 import sys, tempfile, threading, time, traceback
 import netpeer
 from netpeer import ARP, BCAST, IPV4
@@ -62,7 +69,7 @@ ap.add_argument('--boot', choices=('fat', 'pxe'), default='fat')
 ap.add_argument('--cpus', type=int, default=4, help='3 to 12 (default 4)')
 ap.add_argument('--tests', default='stress,copy,reset')
 ap.add_argument('--base', type=int, default=4350, help='console port base: master base+1, AP k base+1+k')
-ap.add_argument('--ether', type=int, default=7811, help='tdfsd UDP port; +1 (QEMU), +2 (tdfsd TCP) and for the network tests +3 to +7 (+5 TCP) are used too')
+ap.add_argument('--ether', type=int, default=7811, help='tdfsd UDP port; +1 (QEMU), +2 (tdfsd TCP) and for the network tests +3 to +10 (+5, +8 to +10 TCP) are used too')
 ap.add_argument('--image', default=f'{REPO}/work/pcsmp-serial.img')
 ap.add_argument('--build', default=f'{REPO}/work/pcsmpbuild', help='output directory of pcsmp/build.sh')
 ap.add_argument('--programs', default=f'{REPO}/work/tpc3test', help='output directory of pcsmp/tests/build.sh')
@@ -81,11 +88,12 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-NETTEST = bool({'frames', 'share', 'ping', 'telnet'} & set(TESTS))
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet')
-if NETTEST and A.boot != 'fat': ap.error('frames, share, ping and telnet need --boot fat (virtio-net)')
-if 'telnet' in TESTS and A.cpus < 4: ap.error('telnet needs at least 4 CPUs')
+NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp'} & set(TESTS))
+TCPTEST = bool({'telnet', 'ftp'} & set(TESTS))
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp')
+if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet and ftp need --boot fat (virtio-net)')
+if TCPTEST and A.cpus < 4: ap.error('telnet and ftp need at least 4 CPUs')
 APS = list(range(1, A.cpus))
 IDS = '0123456789AB'
 FAT = A.boot == 'fat'
@@ -229,24 +237,25 @@ def start_tdfsd():
     procs[:1] = [p]
 
 def boot():
-    for p in [A.ether + 2] + [A.ether + 5] * ('telnet' in TESTS) + [A.base + 1 + k for k in range(A.cpus)]:
+    for p in [A.ether + 2] + [A.ether + 5] * TCPTEST + [A.ether + n for n in (8, 9, 10) if 'ftp' in TESTS] + [A.base + 1 + k for k in range(A.cpus)]:
         if not port_free(socket.SOCK_STREAM, p): raise SystemExit(f'TCP port {p} is in use')
-    for p in (A.ether, A.ether + 1) + ((A.ether + 3, A.ether + 4) if NETTEST else ()) + ((A.ether + 6, A.ether + 7) if 'telnet' in TESTS else ()):
+    for p in (A.ether, A.ether + 1) + ((A.ether + 3, A.ether + 4) if NETTEST else ()) + ((A.ether + 6, A.ether + 7) if TCPTEST else ()):
         if not port_free(socket.SOCK_DGRAM, p): raise SystemExit(f'UDP port {p} is in use')
     drives = {d: f'{RUN}/drives/{d}' for d in 'ABCDEFGHIJ'}
     for d in list(drives.values()) + [f'{RUN}/drives/spool']: os.makedirs(d)
-    for f in ('COPY', 'DIR', 'DELETE', 'TYPE') + ('AUTOLOAD', 'RENAME') * ('telnet' in TESTS): shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
+    for f in ('COPY', 'DIR', 'DELETE', 'TYPE') + ('AUTOLOAD', 'RENAME') * TCPTEST: shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
     for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS', 'OSSLAVES.SYS', 'TPC3.CMD'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
     big = os.urandom(300 * 128)
     open(f'{RUN}/BIGFILE.DAT', 'wb').write(big)
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
     progs += [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
-    if {'ping', 'telnet'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
+    if {'ping', 'telnet', 'ftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
     image = f'{RUN}/disk.img'
     shutil.copyfile(A.image, image); add_cpm(image)
     for f in progs:
         shutil.copyfile(f, f'{drives["A"]}/{os.path.basename(f)}')
         subprocess.run(['mcopy', '-o', '-i', f'{image}@@1048576', f, '::/'], check=True)
+    if 'ftp' in TESTS: ftp_image(image)
     with open(f'{RUN}/tdfsd.conf', 'w') as f:
         f.write(f'node = 0x0101\nlisten = 127.0.0.1:{A.ether + 2}\nether = udp:127.0.0.1:{A.ether}\n'
                 f'sysdir = {drives["A"]}\nsysdrive = A\nspooldir = {RUN}/drives/spool\nnodefile = {RUN}/nodes\n')
@@ -263,9 +272,10 @@ def boot():
         global peer
         peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
         env['PEER'] = str(A.ether + 4)
-        if 'telnet' in TESTS:
+        if TCPTEST:
             env['TELNET'], env['TELNET_PEER'] = str(A.ether + 5), str(A.ether + 7)
             peer.bridge(A.ether + 7)
+        if 'ftp' in TESTS: env['FTP'], env['FTP_DATA'], env['SNAPSHOT'] = str(A.ether + 8), str(A.ether + 9), 'off'
     procs.append(subprocess.Popen([f'{REPO}/pcsmp/run-serial.sh', A.boot, image], env=env, stdin=subprocess.DEVNULL,
                                   stdout=open(f'{RUN}/qemu.log', 'w'), stderr=subprocess.STDOUT))
     say(f'tdfsd pid {procs[0].pid}, QEMU pid {procs[1].pid}, logs in {RUN}')
@@ -1489,11 +1499,493 @@ def test_telnet(cons):
     a.send('Q'); a.until(lambda x: 'TCPIP: ready' in x, 60, 'TCPIP.386 again after Q'); check(state(2) == 'free', 'after Q it starts again')
     b.cmd('DELETE WARMST01.AUT ;N'); a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386'); check(True, 'without the file it does not')
 
+# ---- ftp ---------------------------------------------------------------------
+FTP_FREE = 6 << 20                      # what the test ftp leaves free on the FAT drive
+
+def ftp_image(image):
+    """A read-only file on A:, and one that fills most of it"""
+    at = f'{image}@@1048576'
+    open(f'{RUN}/RO.TXT', 'wb').write(b'do not touch\r\n')
+    subprocess.run(['mcopy', '-i', at, f'{RUN}/RO.TXT', '::/'], check=True)
+    subprocess.run(['mattrib', '+r', '-i', at, '::/RO.TXT'], check=True)
+    free = int(re.sub(r'\D', '', subprocess.run(['mdir', '-i', at, '::/'], check=True, capture_output=True, text=True).stdout.strip().split('\n')[-1]))
+    with open(f'{RUN}/FILL.DAT', 'wb') as f: f.truncate(free - FTP_FREE)
+    subprocess.run(['mcopy', '-i', at, f'{RUN}/FILL.DAT', '::/'], check=True)
+    os.unlink(f'{RUN}/FILL.DAT')
+
+def fat_check():
+    """After the end of the machine: is the FAT drive as it should be?"""
+    image, part = f'{RUN}/disk.img', f'{RUN}/fat.img'
+    if not os.path.exists(image): return
+    with open(image, 'rb') as f, open(part, 'wb') as g:
+        f.seek(446 + 8); start, n = struct.unpack('<II', f.read(8))
+        f.seek(start * 512); shutil.copyfileobj(io.BytesIO(f.read(n * 512)), g)
+    p = subprocess.run(['/sbin/fsck.fat', '-n', part], capture_output=True, text=True)
+    check(p.returncode == 0, 'fsck.fat finds nothing wrong with the FAT drive', p.stdout[-800:])
+    names = subprocess.run(['mdir', '-/', '-b', '-i', part, '::/'], capture_output=True, text=True).stdout
+    check('$FTP$' not in names, 'and no temporary file is left on it', str(re.findall(r'.*\$FTP\$.*', names)))
+    os.unlink(part)
+
+class Ftp(ftplib.FTP):
+    """ftplib with PASV or EPSV. ftplib itself uses EPSV only for IPv6."""
+    def __init__(self, user='TEST', password='Secret1', epsv=False, timeout=60):
+        super().__init__(timeout=timeout)
+        self.epsv = epsv
+        self.connect('127.0.0.1', A.ether + 8)
+        if user: self.login(user, password)
+    def makepasv(self):
+        if self.epsv: return ftplib.parse229(self.sendcmd('EPSV'), self.sock.getpeername())
+        return ftplib.parse227(self.sendcmd('PASV'))
+    def put(self, path, data): return self.storbinary(f'STOR {path}', io.BytesIO(data))
+    def get(self, path):
+        out = []; self.retrbinary(f'RETR {path}', out.append); return b''.join(out)
+    def ls(self, path=''):
+        out = []; self.retrlines(f'LIST {path}'.strip(), out.append); return out
+    def names(self, path=''): return [x.split()[-1] for x in self.ls(path)]
+    def says(self, command):
+        """The answer, also when it is an error"""
+        try: return self.sendcmd(command)
+        except ftplib.Error as e: return str(e)
+    def data(self, command):
+        """Start a transfer; the data socket"""
+        return self.transfercmd(command)
+    def drop(self):                                         # end with a reset
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)); self.close()
+
+def refused(fn, *codes):
+    """'' if fn fails with one of these answers"""
+    try: r = fn()
+    except ftplib.Error as e: return '' if str(e)[:3] in codes else str(e)
+    except OSError as e: return repr(e)
+    return f'no error: {r!r}'
+
+def differs(got, want):
+    return '' if got == want else f'{len(got)} bytes, not {len(want)}' if len(got) != len(want) else \
+        f'different from byte {next(i for i in range(len(want)) if got[i] != want[i])}'
+
+def on_host(path, drive=NET):
+    """The bytes of a file on a tdfsd drive, whatever the case of its name"""
+    d = host(drive)
+    for part in path.split('/'): d += '/' + next(x for x in os.listdir(d) if x.upper() == part.upper())
+    return open(d, 'rb').read()
+
+LISTED = re.compile(r'([d-])r([w-])[x-]r-[x-]r-[x-] +1 turbodos turbodos +(\d+) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +(\d+) +(\d{4}) ([^ ]+)\Z')
+
+def ftp_logins(cons, a, start):
+    say('--- ftp: logins')
+    WRONG = '530 Wrong user id or password'
+    f = Ftp(None)
+    check(f.welcome.startswith('220 '), 'it greets', f.welcome)
+    for c in ('PWD', 'CWD /A', 'LIST', 'NLST', 'PASV', 'EPSV', 'RETR /A/RO.TXT', 'STOR /A/X', 'DELE /A/X', 'MKD /A/X', 'RMD /A/X', 'RNFR /A/X', 'RNTO /A/X', 'SIZE /A/RO.TXT', 'MDTM /A/RO.TXT', 'TYPE I'):
+        o = f.says(c); check(o.startswith('530 '), f'not logged in: {c} is refused', o)
+    check(all(f.says(c)[:3] == w for c, w in (('SYST', '215'), ('FEAT', '211'), ('NOOP', '200'), ('PASS x', '503'), ('USER', '501'))), 'SYST, FEAT and NOOP work')
+    t0 = time.time(); o = f.says('USER NOBODY'), f.says('PASS x'); t = time.time() - t0
+    check(o[0].startswith('331') and o[1] == WRONG and 1.5 < t < 4, f'an unknown user gets no other answer than a wrong password, after {t:.1f} s', str(o))
+    f.says('USER TEST'); o = f.says('PASS SECRET'); check(o == WRONG, 'wrong password', o)
+    f.says('USER TEST'); o = f.says('PASS SECRET12'); check(o == WRONG, 'a password that is too long', o)
+    try: o = f.getresp()
+    except (ftplib.Error, EOFError) as e: o = str(e)
+    check('421' in o, 'after three it closes', o)
+    for user, pw in (('anonymous', 'me@here'), ('ANONYMOU', 'x'), ('ftp', ''), ('TEST', ''), ('LOCKED', 'PW'), ('', '')):
+        x = Ftp(None)
+        try: o = x.login(user, pw)
+        except (ftplib.Error, EOFError) as e: o = str(e)
+        check(not o.startswith('230'), f'no login for {user!r} {pw!r}', o); x.close(); time.sleep(0.2)
+    for user, pw in (('test', 'SECRET1'), ('JO', 'pw'), ('OPEN', 'anything')):
+        x = Ftp(user, pw); check(x.pwd() == '/', f'{user} gets in'); check(x.says('USER JO')[:3] == '503', 'a second USER is refused'); check(x.quit().startswith('221'), 'QUIT')
+    x, y = Ftp(), Ftp()
+    e = refused(lambda: Ftp(), '421'); check(not e, 'a third user is told that all connections are in use', e)
+    x.quit(); time.sleep(0.5); z = Ftp('JO', 'PW'); check(z.pwd() == '/', 'and gets in when one has left'); z.quit(); y.quit()
+    os.rename(f'{host(NET)}/USERS.TXT', f'{host(NET)}/USERS.OLD')
+    e = refused(lambda: Ftp(), '530'); check(not e, 'no file of users any more: nobody gets in', e)
+    os.rename(f'{host(NET)}/USERS.OLD', f'{host(NET)}/USERS.TXT'); time.sleep(0.3)
+    f = Ftp(None); t0 = time.time(); e = ''
+    try: f.sock.settimeout(75); e = f.getresp()
+    except (ftplib.Error, EOFError, OSError) as x: e = str(x)
+    check('421' in e and 55 < time.time() - t0 < 66, f'no login: closed after {time.time() - t0:.0f} s', e)
+
+def ftp_commands(mac):
+    say('--- ftp: commands')
+    f = Ftp()
+    for c, want in (('SYST', '215 UNIX'), ('TYPE A', '200'), ('TYPE I', '200'), ('type a n', '200'), ('TYPE L 8', '200'), ('TYPE E', '504'), ('TYPE', '501'),
+                    ('MODE S', '200'), ('MODE B', '504'), ('STRU F', '200'), ('STRU R', '504'), ('PORT 127,0,0,1,4,1', '502'), ('EPRT |1|127.0.0.1|1025|', '502'),
+                    ('EPSV 1', '229'), ('EPSV 2', '522'), ('EPSV ALL', '200'), ('PASV', '227'), ('ABOR', '226'), ('REST 5', '502'), ('APPE X', '502'), ('SITE HELP', '502'),
+                    ('AUTH TLS', '502'), ('NOSUCH', '502'), ('', '502'), ('NOOP', '200'), ('CDUP', '250'), ('LIST', '425'), ('RETR /A/RO.TXT', '425'), ('STOR /A/NEW.TXT', '425'), ('RNTO /A/X', '503')):
+        o = f.says(c); check(o.startswith(want), f'{c!r}: {want}', o)
+    check('\n EPSV\n' in f.sendcmd('FEAT') and '\n SIZE\n' in f.sendcmd('FEAT'), 'FEAT lists SIZE and EPSV')
+    f.sendcmd('RNFR /A/RO.TXT'); f.sendcmd('NOOP'); check(f.says('RNTO /A/RX.TXT')[:3] == '503', 'RNTO must come right after RNFR')
+    say('--- ftp: paths')
+    for c, want in (('CWD /A', '/A'), ('CWD ..', '/'), ('CWD ..', '/'), ('CWD a', '/A'), ('CWD /a:/', '/A'), ('CWD .', '/A'), ('CWD ../E/./', '/E'), ('CDUP', '/'), ('CWD //K//', '/K'), ('CWD /', '/')):
+        o = f.says(c); check(o[:3] == '250' and f.pwd() == want, f'{c}: {want}', f'{o} {f.pwd()}')
+    for c in ('CWD /Q', 'CWD /D', 'CWD /A/NODIR', 'CWD /A/RO.TXT', 'CWD /K/X', 'CWD /AB', 'CWD 1', 'CWD /A/NODIR/..x', 'RETR', 'RETR /', 'RETR /A', 'STOR /A', 'STOR /', 'DELE /A', 'DELE /', 'RMD /A', 'RMD /', 'MKD /A', 'MKD /Q', 'RNFR /', 'RNFR /A',
+              'SIZE /A', 'SIZE /A/NOFILE.X', 'DELE /A/NOFILE.X', 'RETR /A/NOFILE.X', 'MDTM /A/NOFILE.X'):
+        if c[:4] in ('RETR', 'STOR'): f.sendcmd('PASV')
+        o = f.says(c); check(o[:3] in ('550', '501'), f'{c} is refused', o)
+    for drive in (LOCAL, NET, CPM):
+        for name in ('A*.TXT', 'A?.TXT', '$.DIR', '$.DSK', 'NINECHARS.X', 'X.FOUR', 'A.B.C', '.X', 'A B', 'A:X', 'A\\X', 'X.', '[X]', 'A;1', 'A=B', '...', 'X' * 200, 'Y/' * 80):
+            f.sendcmd('EPSV'); o = f.says(f'STOR /{drive}/{name}'); check(o[:3] in ('550', '500'), f'no such name on {drive}: {name[:20]}', o)
+            for c in ('DELE', 'SIZE') if name[0] in 'A$' else ():
+                o = f.says(f'{c} /{drive}/{name}'); check(o[:3] == '550', f'{c} {name}', o)
+    root = f.ls('/'); names = [x.split()[-1] for x in root]
+    check(names[0] == 'A' and set('AEFGHIJK') <= set(names) and 'D' not in names and all(x.startswith('drwx') for x in root), f'/ shows the drives: {" ".join(names)}', str(root[:3]))
+    say('--- ftp: by hand')
+    def raw(data, seconds=3):
+        s = socket.create_connection(('127.0.0.1', A.ether + 8), timeout=10); out = b''
+        s.sendall(b'USER TEST\r\nPASS SECRET1\r\n' + data); s.settimeout(seconds)
+        try:
+            while d := s.recv(4096): out += d
+        except OSError: pass
+        s.close(); return out.decode('latin1')
+    o = raw(b'PWD\r\nCWD /A\r\nPWD\r\nNOOP\r\nQUIT\r\n'); check(o.count('\r\n') == 8 and '"/A"' in o and '221' in o, 'many commands at once are answered in turn', repr(o))
+    o = raw(b'PWD\nnoop\n'); check('257' in o and '200 OK' in o, 'LF alone ends a line', repr(o))
+    o = raw(b'X' * 5000 + b'\r\nPWD\r\nQUIT\r\n'); check(o.count('\n500 ') == 1 and '257' in o, 'a line of 5000 characters: one error, then it goes on', repr(o))
+    o = raw(b'CWD /A\x00B\r\nCWD /\xc4\r\n\x01\x02\r\nPWD\r\nQUIT\r\n'); check(o.count('\n500 ') == 3 and '"/"' in o, 'binary characters in a command', repr(o))
+    o = raw(b'\xff\xf4\xff\xf2ABOR\r\n\xff\xfb\x06PWD\r\nQUIT\r\n'); check('226' in o and '257' in o, 'Telnet commands before ABOR are ignored', repr(o))
+    o = raw(os.urandom(20000) + b'\r\nPWD\r\nQUIT\r\n', 20); check('257' in o, '20 KB of random bytes do no harm', repr(o[-200:]))
+    check(f.says('NOOP')[:3] == '200', 'the other user has noticed nothing'); f.quit()
+    time.sleep(1)
+    say('--- ftp: the data connection')
+    f = Ftp(); port = f.makepasv()[1]
+    check(port in (A.ether + 9, A.ether + 10) and '(127,0,0,1,' in f.sendcmd('PASV'), 'PASV gives the address and the ports of TCPIP.CFG', str(port))
+    x = netpeer.TCP(peer, mac, TELNET_IP, port=port); x.connect(); x.recv(1)
+    check(x.closed == 'reset', 'a data connection from another address is reset', x.closed or 'still open')
+    check(f.get('/A/RO.TXT') == b'do not touch\r\n', 'the right one works after that')
+    f.sendcmd('PASV'); s = socket.create_connection(('127.0.0.1', port)); time.sleep(0.5); s2 = socket.create_connection(('127.0.0.1', port)); s2.settimeout(3)
+    try: o = s2.recv(10)
+    except ConnectionResetError: o = b''
+    except OSError as e: o = e
+    check(o == b'', 'a second data connection is closed', repr(o)); f.voidcmd('NOOP')
+    s.close(); s2.close(); f.sendcmd('ABOR')
+    s = socket.create_connection(('127.0.0.1', port)); s.settimeout(3)
+    try: o = s.recv(10)
+    except ConnectionResetError: o = b''
+    except OSError as e: o = e
+    check(o == b'', 'none is taken without PASV', repr(o)); s.close()
+    f.sendcmd('EPSV'); t0 = time.time(); o = f.sendcmd('RETR /A/RO.TXT'); e = ''
+    try: f.sock.settimeout(45); e = f.getresp()
+    except ftplib.Error as x: e = str(x)
+    check(o[:3] == '150' and e[:3] == '425' and 27 < time.time() - t0 < 35, f'no data connection comes: 425 after {time.time() - t0:.0f} s', f'{o} {e}'); f.quit()
+
+FTP_SIZES = (0, 1, 127, 128, 129, 1000, 1460, 4096, 16384, 65535, 65536, 100001, 1048577)
+
+def ftp_files(cons, drive, sizes=FTP_SIZES):
+    """Files, lists and directories on one drive"""
+    f, dirs, bad = Ftp(epsv=drive == NET), drive != CPM, []
+    say(f'--- ftp: files on {drive}:')
+    top = f'/{drive}'
+    if dirs:
+        check(f.mkd(f'{top}/ftpdir') == f'{top}/FTPDIR', 'MKD'); check(f.says(f'MKD {top}/FTPDIR')[:3] == '550', 'MKD of what exists')
+        f.cwd(f'{top}/FTPDIR'); f.mkd('sub'); f.cwd('SUB'); check(f.pwd() == f'{top}/FTPDIR/SUB', 'CWD into a new directory'); f.cwd('..')
+    else:
+        check(f.says(f'MKD {top}/X')[:3] == '550', 'no directories on a CP/M drive'); f.cwd(top)
+    for i, size in enumerate(sizes):
+        data, name = os.urandom(size), f'f{i}.dat'
+        try:
+            r = f.put(name, data); n = f.size(name); e = differs(f.get(name), data)
+            if e or n != size or r[:3] != '226': bad.append(f'{size}: {r}, SIZE {n}, {e}')
+            if drive == NET and (e := differs(on_host(f'FTPDIR/{name}'), data)): bad.append(f'{size} on the host: {e}')
+        except (ftplib.Error, OSError) as e: bad.append(f'{size}: {e!r}'); break
+    check(not bad, f'{len(sizes)} files of 0 to {max(sizes)} bytes go there and back, same bytes and SIZE', '; '.join(bad))
+    lines = f.ls(); found = {m[7]: m for m in map(LISTED.match, lines) if m}
+    check(len(found) == len(lines) and all(int(found[f'F{i}.DAT'][3]) == n for i, n in enumerate(sizes)), 'LIST has a line that clients understand for each, with its length', str(lines[:4]))
+    if dirs:
+        check(found['SUB'][1] == 'd', 'and the directory')
+        years = {m[6] for n, m in found.items() if n != 'SUB'}; say(f'     dates: {years}, MDTM {f.says("MDTM F1.DAT")}')
+    check(sorted(f.nlst('F1*.DAT')) == sorted(f'F{i}.DAT' for i in range(len(sizes)) if str(i)[0] == '1') and f.nlst('*.XYZ') == [], 'NLST with a pattern', str(f.nlst('F1*.DAT')))
+    n = f.nlst(f'{f.pwd()}/F?.dat'); check(len(n) == min(10, len(sizes)) and f.size(n[0]) == sizes[0], 'and with a path: names that RETR takes', str(n))
+    check(f.names('-la f1.dat') == ['F1.DAT'] and f.ls('-a') == f.ls(), 'LIST of one file, and options are ignored')
+    a, b = os.urandom(50000), os.urandom(777)
+    f.put('SAME.X', a); f.put('SAME.X', b); check(f.get('SAME.X') == b, 'STOR replaces a file')
+    f.voidcmd('TYPE A'); t = b'one\r\ntwo\nthree\x1a\x00\xff'; f.put('TEXT.TXT', t); f.voidcmd('TYPE A'); check(f.get('TEXT.TXT') == t, 'TYPE A changes nothing')
+    e = refused(lambda: f.rename('SAME.X', 'F1.DAT'), '550'); check(not e and f.get('SAME.X') == b, 'RNTO never replaces a file', e)
+    f.rename('SAME.X', 'other.y'); check(f.get('OTHER.Y') == b and f.says('SIZE SAME.X')[:3] == '550', 'RNFR and RNTO')
+    if dirs:
+        f.rename('OTHER.Y', 'SUB/MOVED.Y'); check(f.get(f'{top}/FTPDIR/SUB/MOVED.Y') == b, 'into another directory')
+        f.rename(f'{top}/FTPDIR/SUB/MOVED.Y', f'{top}/FTPDIR/OTHER.Y'); check(f.get('OTHER.Y') == b, 'and back with whole paths')
+        f.rename('SUB', 'SUB2'); check('SUB2' in f.names() and 'SUB' not in f.names(), 'a directory gets another name'); f.rename('SUB2', 'SUB')
+        check(f.says('RNFR SUB')[:3] == '350' and f.says('RNTO SUB/IN')[:3] == '550', 'not into itself')
+        check(f.says('DELE SUB')[:3] == '550' and f.says('RMD OTHER.Y')[:3] == '550' and f.says('STOR SUB')[:3] in ('425', '550'), 'DELE is for files and RMD for directories')
+    other = NET if drive != NET else LOCAL
+    check(f.says('RNFR OTHER.Y')[:3] == '350' and f.says(f'RNTO /{other}/OTHER.Y')[:3] == '550', 'not to another drive')
+    f.delete('OTHER.Y'); f.delete('TEXT.TXT'); check(f.says('DELE OTHER.Y')[:3] == '550', 'DELE')
+    con = cons[2]; data = os.urandom(12345)
+    f.put(f'{top}/ONDISK.DAT', data); o = con.cmd(f'COPY {drive}:ONDISK.DAT {OUT}:ONDISK{drive}.DAT ;N')
+    got = on_host(f'ONDISK{drive}.DAT', OUT)
+    check(got[:12345] == data and len(got) <= 12416, 'another AP reads the same file', f'{len(got)} {o[-100:]!r}'); f.delete(f'{top}/ONDISK.DAT')
+    if dirs:
+        check(f.says(f'RMD {top}/FTPDIR')[:3] == '550', 'RMD of a directory that is not empty'); f.rmd('SUB')
+        for n in f.names(): f.delete(n)
+        f.cwd('/'); f.rmd(f'{top}/FTPDIR'); check(f.says(f'CWD {top}/FTPDIR')[:3] == '550', 'RMD')
+    else:
+        for i in range(len(sizes)): f.delete(f'F{i}.DAT')
+    check(not [n for n in f.names(top) if n.startswith('$FTP$')], 'no temporary files'); f.quit()
+
+def ftp_special():
+    say('--- ftp: read-only files, user areas and other clients')
+    f = Ftp()
+    d = host(NET); open(f'{d}/RONET.TXT', 'wb').write(b'also not\r\n'); os.chmod(f'{d}/RONET.TXT', 0o444); os.makedirs(f'{d}/5', exist_ok=True); open(f'{d}/5/HIDDEN.TXT', 'w').write('x')
+    for p, text in ((f'/{LOCAL}/RO.TXT', b'do not touch\r\n'), (f'/{NET}/RONET.TXT', b'also not\r\n')):
+        o = f.says(f'DELE {p}'), f.says(f'RNFR {p}'), f.says(f'RNTO {p}2'[:-4] + 'X'), refused(lambda: f.put(p, b'new'), '550')
+        check(o[0][:3] == '550' and o[2][:3] == '550' and not o[3] and f.get(p) == text, f'{p} is read-only and stays so', str(o))
+        check(next(x for x in f.ls(p[:2]) if x.endswith(p[3:])).startswith('-r--'), 'and LIST shows it')
+    n = f.names(f'/{NET}'); check('5' not in n and 'RONET.TXT' in n and f.says(f'CWD /{NET}/5')[:3] == '550' and f.says(f'SIZE /{NET}/5/HIDDEN.TXT')[:3] == '550', 'the files of other users on tdfsd are not there', str(n)); f.quit(); time.sleep(0.5)
+    url, data, tmp = f'ftp://127.0.0.1:{A.ether + 8}', os.urandom(300001), f'{RUN}/client.tmp'
+    def run(*w): return subprocess.run(w, capture_output=True, timeout=120)
+    open(tmp, 'wb').write(data)
+    for extra in ([], ['--disable-epsv']):
+        p = run('curl', '-sS', *extra, '-u', 'TEST:Secret1', '-T', tmp, f'{url}/{LOCAL}/CURL.DAT'); time.sleep(0.3)
+        q = run('curl', '-sS', *extra, '-u', 'TEST:Secret1', f'{url}/{LOCAL}/CURL.DAT'); time.sleep(0.3)
+        check(p.returncode == q.returncode == 0 and q.stdout == data, f'curl {" ".join(extra) or "with EPSV"} there and back', f'{p.stderr} {q.stderr}')
+    p = run('curl', '-sS', '-u', 'TEST:Secret1', f'{url}/{LOCAL}/'); time.sleep(0.3); check(b'CURL.DAT' in p.stdout and p.returncode == 0, 'curl lists a directory', str(p))
+    p = run('curl', '-sS', '--ftp-create-dirs', '-u', 'TEST:Secret1', '-T', tmp, f'{url}/{NET}/CU/RL/CURL.DAT'); time.sleep(0.3); check(p.returncode == 0, 'curl makes directories', str(p.stderr))
+    p = run('curl', '-sS', '-u', 'TEST:Wrong', f'{url}/'); check(p.returncode == 67, 'curl: wrong password', str(p)); time.sleep(0.3)
+    p = run('wget', '-q', '-O', tmp, '--user=TEST', '--password=Secret1', f'{url}/{LOCAL}/CURL.DAT'); time.sleep(0.3); check(p.returncode == 0 and open(tmp, 'rb').read() == data, 'wget', str(p.stderr))
+    p = run('wget', '-q', '-r', '-nH', '-P', f'{RUN}/tree', '--user=TEST', '--password=Secret1', f'{url}/{NET}/CU/'); time.sleep(0.3)
+    got = [x for r, _, n in os.walk(f'{RUN}/tree') for x in n if x == 'CURL.DAT' and open(f'{r}/{x}', 'rb').read() == data]
+    check(got == ['CURL.DAT'], 'wget -r takes a whole directory', f'{p.returncode} {p.stderr[-300:]}')
+    f = Ftp(); f.delete(f'/{LOCAL}/CURL.DAT'); f.delete(f'/{NET}/CU/RL/CURL.DAT'); f.rmd(f'/{NET}/CU/RL'); f.rmd(f'/{NET}/CU'); f.quit()
+
+def ftp_together(cons, mac):
+    say('--- ftp: two users, Telnet and ping at once')
+    t = telnet('ftp', 3); f, g = Ftp(), Ftp('JO', 'PW', epsv=True); bad, rate = [], {}
+    f.mkd(f'/{LOCAL}/ONE'); g.mkd(f'/{NET}/TWO'); f.cwd(f'/{LOCAL}/ONE'); g.cwd(f'/{NET}/TWO')
+    for x, where in ((f, LOCAL), (g, NET)):                                 # one alone
+        data = os.urandom(1 << 20); t0 = time.time(); x.put('SPEED.DAT', data); t1 = time.time(); ok = x.get('SPEED.DAT') == data; t2 = time.time()
+        check(ok, f'1 MB on {where}: alone: in {1024 / (t1 - t0):.0f} KB/s, out {1024 / (t2 - t1):.0f} KB/s')
+        t0 = time.time(); ms, x1 = peer.ping(mac, TELNET_IP, 100, 56, os.urandom); rate[where] = ms[-1] if ms else 0
+    end = time.time() + 40
+    def user(x, name):
+        n = 0
+        while time.time() < end:
+            data = os.urandom(random.randrange(400000))
+            try:
+                x.put('SAME.DAT', data)
+                if (e := differs(x.get('SAME.DAT'), data)): bad.append(f'{name}: {e}')
+                if x.size('SAME.DAT') != len(data) or sorted(x.names()) != ['SAME.DAT', 'SPEED.DAT']: bad.append(f'{name}: {x.ls()}')
+            except (ftplib.Error, OSError) as e: bad.append(f'{name}: {e!r}'); return
+            n += 1
+        rate[name] = n
+    ts = [threading.Thread(target=user, args=j) for j in ((f, 'one'), (g, 'two'))]
+    for x in ts: x.start()
+    ms, lost, slow, logins = [], [], 0, 0
+    while any(x.is_alive() for x in ts):
+        m, x = peer.ping(mac, TELNET_IP, 20, 56, os.urandom); ms += m; lost += x
+        t0 = time.time(); o = t.cmd(f'DIR {PROG}CONTAKE.386', 60); slow = max(slow, time.time() - t0)
+        if '1 FILE' not in o: bad.append(f'DIR: {o[-100:]}')
+        try: x, m = telnet('users'); x.close(); logins += 1                 # reads the file of users by its name
+        except (Hang, OSError) as e: bad.append(f'login: {e}')
+    for x in ts: x.join()
+    check(not bad, f'{rate.get("one")} and {rate.get("two")} files of up to 400 KB, same name in two directories: all the same; {logins} Telnet logins meanwhile', '; '.join(bad[:5]))
+    ms.sort(); check(not lost and ms, f'{len(ms)} pings, all answered', '; '.join(lost[:5]))
+    if ms: say(f'     ping ms: median {ms[len(ms) // 2]:.1f} 99 % {ms[len(ms) * 99 // 100]:.1f} max {ms[-1]:.1f}; DIR over Telnet {slow:.1f} s at most')
+    for x in (f, g):
+        for n in x.names(): x.delete(n)
+        d = x.pwd(); x.cwd('/'); x.rmd(d); x.quit()
+    t.close(); check(wait_state(3, 'detached', 10), 'AP 3 is detached'); t, m = telnet('ftp'); t.send('R 3\r'); check('Given back' in t.menu(), 'and given back'); t.close()
+    gets_back(cons[3], 'given back in Telnet')
+
+def by_hand(mac, command):
+    """A transfer from this script's own host: control and data connection, and
+    a function that sends something and waits for an answer"""
+    c = netpeer.TCP(peer, mac, TELNET_IP, port=21); c.connect()
+    def ask(line, want, seconds=5):
+        c.send(line); o, end = b'', time.time() + seconds
+        while want not in o and time.time() < end and not c.closed: o += c.recv(0.2)
+        if want not in o: raise Hang(f'{line!r}: {o!r}, {c.closed}')
+        return o
+    ask(b'USER JO\r\n', b'331'); ask(b'PASS PW\r\n', b'230'); o = ask(b'EPSV\r\n', b'|)')
+    s = netpeer.TCP(peer, mac, TELNET_IP, port=int(re.search(rb'\|(\d+)\|', o)[1])); s.connect()
+    ask(command.encode() + b'\r\n', b'150')
+    return c, s, ask
+
+def ftp_broken(cons, mac):
+    say('--- ftp: aborted and lost transfers')
+    old, big = os.urandom(3000), os.urandom(3 << 20)
+    def clean(p, what):
+        """The old file is there and nothing else is new"""
+        time.sleep(1); f = Ftp()
+        e = differs(f.get(p), old); n = [x for x in f.names(p[:2]) if x.startswith('$FTP$')]
+        check(not e and not n, f'{what}: the old file on {p[1]}: is unchanged, no other is left', f'{e} {n}'); f.quit()
+    def lost(x, s, how):
+        if how == 'ABOR':
+            x.sock.sendall(b'\xff\xf4\xff\xf2ABOR\r\n'); o = ''
+            try: x.getresp()
+            except ftplib.Error as e: o = str(e)
+            check(o[:3] == '426' and x.getresp()[:3] == '226', 'ABOR: 426, then 226', o); s.close()
+            check(x.says('NOOP')[:3] == '200', 'and the connection goes on'); x.quit()
+        elif how == 'control reset': x.drop(); s.close()
+        else: s.close(); x.close()                              # as when the client is killed
+    for drive in (LOCAL, NET, CPM):
+        p = f'/{drive}/KEEP.DAT'; f = Ftp(); f.put(p, old); f.put(f'/{drive}/BIG.DAT', big[:1 << 20]); f.quit()
+        for how in ('ABOR', 'control reset', 'killed'):
+            x = Ftp(); s = x.data(f'STOR {p}'); s.sendall(big[:200000]); time.sleep(0.3); lost(x, s, how); clean(p, f'STOR, {how}')
+            x = Ftp(); s = x.data(f'RETR /{drive}/BIG.DAT'); s.recv(10000); lost(x, s, how)
+        for how in ('data reset', 'gone without a word')[:1 + (drive == NET)]:       # QEMU's user network makes a normal end of a reset
+            c, s, ask = by_hand(mac, f'STOR {p}')
+            for i in range(20): s.send(big[i * 1000:i * 1000 + 1000]); s.recv(0.02)
+            if how == 'data reset': s.reset(); o = ask(b'', b'426'); check(b'426' in o, 'a data connection that is reset: 426', repr(o)); ask(b'QUIT\r\n', b'221')
+            else: s.vanish(); c.vanish(); time.sleep(130); x, y = Ftp(), Ftp(); x.quit(); y.quit(); check(True, 'a client that vanished: both places are free after 130 s')
+            clean(p, f'STOR, {how}')
+        f = Ftp(); check(f.get(f'/{drive}/BIG.DAT') == big[:1 << 20], 'the file that was read is still good')
+        f.delete(f'/{drive}/BIG.DAT'); f.quit()
+    say('--- ftp: clients that stop')
+    g = Ftp(); g.put(f'/{LOCAL}/BIG.DAT', big[:1 << 20]); c, s, ask = by_hand(mac, f'RETR /{LOCAL}/BIG.DAT')
+    got = s.recv(1); s.window = 0; s.segment(netpeer.ACK); t0 = time.time()      # alive, but it takes no more
+    data = big[:500000]; g.put(f'/{LOCAL}/SECOND.DAT', data); ok = g.get(f'/{LOCAL}/SECOND.DAT') == data
+    check(ok and 0 < len(got) < 1 << 20, f'one stops reading after {len(got)} bytes: the other sends and gets 500 KB in {time.time() - t0:.1f} s')
+    m, x = peer.ping(mac, TELNET_IP, 50, 56, os.urandom); check(not x, 'and pings are answered', str(x[:3]))
+    o = b''
+    while b'426' not in o and time.time() < t0 + 90: s.recv(0.2); o += c.recv(0.2)
+    check(b'426' in o and 55 < time.time() - t0 < 75, f'after {time.time() - t0:.0f} s it is given up', repr(o)); ask(b'QUIT\r\n', b'221'); c.vanish(); s.vanish()
+    time.sleep(0.5); f = Ftp('JO', 'PW')
+    s = f.data(f'STOR /{LOCAL}/KEEP.DAT'); s.sendall(b'x' * 5000); t0 = time.time(); o = ''
+    try: f.getresp()
+    except (ftplib.Error, OSError) as e: o = str(e)
+    check(o[:3] == '426', f'one that sends no more too, after {time.time() - t0:.0f} s', o); s.close()
+    check(g.get(f'/{LOCAL}/KEEP.DAT') == old, 'the old file is unchanged'); g.delete(f'/{LOCAL}/SECOND.DAT'); g.delete(f'/{LOCAL}/BIG.DAT'); f.quit(); g.quit()
+
+def ftp_full(cons):
+    say('--- ftp: full disks')
+    big = os.urandom(12 << 20)
+    for drive in (LOCAL, CPM):
+        f = Ftp(); p = f'/{drive}/KEEP.DAT'; old = f.get(p); t0 = time.time(); o = ''
+        try: f.put(p, big)
+        except ftplib.Error as e: o = str(e)
+        except OSError:
+            try: f.getresp()
+            except ftplib.Error as e: o = str(e)
+        check(o[:3] == '452', f'{drive}: 452 when it is full, after {time.time() - t0:.0f} s', o); time.sleep(0.5)
+        check(f.get(p) == old and not [n for n in f.names(f'/{drive}') if n.startswith('$FTP$')], 'the old file is there, the new one is not')
+        f.put(p, big[:100000]); check(f.get(p) == big[:100000], 'and there is room again'); f.put(p, old); f.quit()
+
+def ftp_in_use(cons):
+    say('--- ftp: files that another AP has open')
+    for drive in (NET, CPM, LOCAL):
+        hold(cons[2], drive, 'H', 1); f = Ftp(); p = f'/{drive}/HR1_0.DAT'
+        if drive == LOCAL:                                          # FAT drives have no locks
+            check(f.size(p) == 1024 and len(f.get(p)) == 1024, 'a FAT drive has no locks: RETR gets the file')
+        else:
+            o = refused(lambda: f.put(p, b'new'), '550'), f.says(f'DELE {p}'), f.says(f'RNFR {p}'), f.says(f'RNTO /{drive}/HR1_X.DAT')
+            check(not o[0] and o[1][:3] == o[3][:3] == '550', f'{drive}: STOR, DELE and RNTO are refused', str(o))
+            check(f.size(p) == 1024 and len(f.get(p)) == 1024, 'RETR gets it: who holds it lets others read')
+        cons[2].send(' '); cons[2].until(PROMPT.search, 60, 'end of HOLD386')
+        check(f.size(p) == 1024 and len(f.get(p)) == 1024, 'then it can be read')
+        s = f.data(f'RETR {p}'); s.close(); f.sock.settimeout(60)
+        try: f.getresp()
+        except ftplib.Error: pass
+        f.delete(p); check(f.says(f'SIZE {p}')[:3] == '550', 'and deleted')
+        cons[2].cmd(f'{drive}:'); cons[2].cmd(f'{PROG}HOLD386 D 1'); cons[2].cmd('A:'); f.quit()
+
+def ftp_many(mac):
+    say('--- ftp: many connections')
+    f, bad = Ftp(), []; t0 = time.time(); data = os.urandom(500)
+    for i in range(150):
+        f.epsv = bool(i & 1)
+        try:
+            f.put(f'/{NET}/MANY.DAT', data)
+            if f.get(f'/{NET}/MANY.DAT') != data: bad.append(str(i))
+        except (ftplib.Error, OSError) as e: bad.append(f'{i}: {e!r}'); break
+    check(not bad, f'300 small transfers in one login, {300 / (time.time() - t0):.0f} a second', '; '.join(bad[:3])); f.delete(f'/{NET}/MANY.DAT')
+    for i in range(3):                      # the server closed first and still remembers the ports: may they be used again?
+        x = netpeer.TCP(peer, mac, TELNET_IP, port=21); x.vanish(); x.me = 19999; peer.tcp[x.me] = x
+        e = [x.connect(1.5) for _ in range(1 + (i > 0))][-1]
+        if e == '': x.send(b'QUIT\r\n'); x.recv(3); x.segment(netpeer.FIN | netpeer.ACK); time.sleep(0.3)
+        check(e == '' and x.closed == 'closed', f'connection {i + 1} from the same port of the client', e or x.closed); x.vanish()
+    n = {}; xs = []
+    for i in range(40):
+        try: x = Ftp(None, timeout=3); xs.append(x); k = x.welcome[:3]
+        except (ftplib.Error, OSError, EOFError) as e: k = str(e)[:3]
+        n[k] = n.get(k, 0) + 1
+    check(n.get('220') == 1 and n.get('421', 0) > 0, f'40 connections besides one login: {n}')
+    check(f.says('NOOP')[:3] == '200' and f.names('/')[0] == 'A', 'the login goes on')
+    t, m = telnet('ftpmany'); t.close(); check(True, 'and Telnet lets one in')
+    for x in xs: x.close()
+    for i in range(300): netpeer.TCP(peer, mac, TELNET_IP, port=21).segment(netpeer.SYN); time.sleep(0.002)
+    check(f.says('NOOP')[:3] == '200' and f.get(f'/{LOCAL}/RO.TXT') == b'do not touch\r\n', '300 connections that are never completed: the login goes on'); f.quit()
+    t0 = time.time(); x = None
+    while x is None and time.time() < t0 + 90:
+        try: x = Ftp(timeout=5)
+        except (ftplib.Error, OSError, EOFError): time.sleep(1)
+    check(x, f'and after {time.time() - t0:.0f} s a new one gets in'); x and x.quit()
+    x = netpeer.TCP(peer, mac, TELNET_IP, port=21); x.connect(); x.recv(1); x.vanish()
+
+def ftp_away():
+    say('--- ftp: tdfsd stops in the middle of a file')
+    f = Ftp(); data = os.urandom(1 << 20); f.put(f'/{NET}/AWAY.DAT', data); s = f.data(f'RETR /{NET}/AWAY.DAT'); got = s.recv(1000)
+    procs[0].send_signal(signal.SIGSTOP); time.sleep(4); procs[0].send_signal(signal.SIGCONT); s.settimeout(60)
+    try:
+        while d := s.recv(65536): got += d
+        s.close(); r = f.getresp()
+    except (ftplib.Error, OSError) as e: r = str(e)
+    check((got == data and r[:3] == '226') or (len(got) < len(data) and r[:3] in ('451', '426')), f'4 s without tdfsd: {len(got)} bytes, {r}')
+    time.sleep(1); check(f.get(f'/{NET}/AWAY.DAT') == data, 'after that the file can be read'); f.delete(f'/{NET}/AWAY.DAT'); f.quit()
+
+def test_ftp(cons):
+    a, port = cons[1], A.ether + 9
+    say('--- ftp: TCPIP.386 on AP1')
+    head = f'ADDRESS {TELNET_IP}\r\nMASK 255.255.255.0\r\n'
+    def cfg(name, more): open(f'{host(NET)}/{name}', 'w', newline='').write(head + more)
+    for n, bad in enumerate(('FTP 80', 'FTP 65535', 'FTP X', 'FTP 50021 1.2.3', 'FTP 50021 1.2.3.4 5', 'FTP 1.2.3.4')):
+        cfg(f'FTPB{n}.CFG', bad + '\r\n'); o = a.cmd(f'{PROG}TCPIP {NET}:FTPB{n}.CFG'); check('line 3: expected FTP, or like' in o, f'"{bad}" is refused', o[-200:])
+    peer.arp_for = '192.168.0.10'
+    o = a.start(f'{PROG}TCPIP', 'ready'); check('FTP' not in o, 'with the TCPIP.CFG as shipped FTP is off', o[-300:]); mac = peer.who_has(TELNET_IP)[0]
+    check([netpeer.TCP(peer, mac, TELNET_IP, port=p).connect() for p in (21, 50021)] == ['refused'] * 2, 'its ports are closed')
+    a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386')
+    if os.path.exists(f'{host(NET)}/USERS.TXT'): os.unlink(f'{host(NET)}/USERS.TXT')             # from the test telnet
+    cfg('FTP.CFG', f'TELNET 2 3\r\nFTP {port} 127.0.0.1\r\nUSERS {NET}:USERS.TXT\r\n'); start = f'{PROG}TCPIP {NET}:FTP.CFG'
+    o = a.start(start, 'ready'); check('FTP is OFF' in o and netpeer.TCP(peer, mac, TELNET_IP, port=21).connect() == 'refused', 'without a file of users FTP is off', o[-300:])
+    a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386')
+    users(('Test,Secret1,0P,A:,DIR', 'JO,PW,5', 'OPEN,,0', 'LOCKED,PW,99'))
+    cfg('FTPONLY.CFG', f'ftp\r\nUSERS {NET}:USERS.TXT\r\n'); o = a.start(f'{PROG}TCPIP {NET}:FTPONLY.CFG', 'ready')
+    check('data on ports 50021 and 50022' in o and [netpeer.TCP(peer, mac, TELNET_IP, port=p).connect() for p in (21, 23)] == ['', 'refused'], 'FTP works without Telnet, with ports of its own', o[-300:])
+    time.sleep(1); c = netpeer.TCP(peer, mac, TELNET_IP, port=21); c.connect(); c.send(b'USER JO\r\nPASS PW\r\nPASV\r\n'); o = c.recv(2)
+    check(b'(192,168,0,36,195,101)' in o or b'(192,168,0,36,195,102)' in o, 'PASV gives its own address if the FTP line has none', repr(o)); c.reset()
+    a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386')
+    o = a.start(start, 'ready'); check(f'FTP on port 21 for the users in {NET}:USERS.TXT, data on ports {port} and {port + 1}\n' in o, 'FTP is on', o[-300:])
+
+    ftp_logins(cons, a, start); ftp_commands(mac)
+    for drive in (LOCAL, NET, CPM): ftp_files(cons, drive)
+    ftp_special(); ftp_together(cons, mac); ftp_broken(cons, mac); ftp_in_use(cons); ftp_many(mac); ftp_full(cons); ftp_away()
+
+    say('--- ftp: the other APs work too, 5 minutes without a command')
+    f = Ftp(); t0 = time.time(); g = Ftp('JO', 'PW'); bad, n = [], 0
+    ts = parallel([(c, lambda c: (stres(c, LOCAL), stres(c, NET), copies(c, 'FT'))) for c in cons[2:]])
+    while time.time() < t0 + 240 or any(t.is_alive() for t in ts):
+        data = os.urandom(200000); p = f'/{(LOCAL, NET, CPM)[n % 3]}/LOAD.DAT'; n += 1
+        try:
+            g.put(p, data)
+            if (e := differs(g.get(p), data)): bad.append(f'{p}: {e}')
+            g.delete(p)
+        except (ftplib.Error, OSError) as e: bad.append(f'{p}: {e!r}'); break
+    join(ts); check(not bad, f'{n} files there and back meanwhile', '; '.join(bad[:4])); g.quit()
+    try: f.sock.settimeout(max(5, t0 + 315 - time.time())); o = f.getresp()
+    except (ftplib.Error, OSError, EOFError) as e: o = str(e)
+    check(o[:3] == '421', 'a login without commands is closed', o)
+
+    say('--- ftp: the end')
+    out = ''
+    while d := a.read(0.5): out += d
+    check(re.search(r'FTP: TEST logged on from 192\.168\.0\.\d+\n', out) and re.search(r'FTP: no login from 192\.168\.0\.\d+, 3 wrong\n', out), 'the console shows logins and failed ones', out[-500:])
+    check(not re.search(r'[^\n -~]', out) and not re.search('(?i:secret|nobody|anonym)', out), 'and nothing that was typed', out[-500:])
+    a.send('S'); o = a.until(lambda x: 'failed transfers' in x, 30, 'counts'); say('     ' + ' / '.join(l[7:] for l in o.split('\n') if l.startswith('TCPIP:')))
+    f = Ftp(); s = f.data(f'STOR /{LOCAL}/KEEP.DAT'); s.sendall(b'x' * 50000); time.sleep(0.5); a.send('Q'); o = ''
+    try:
+        f.sock.settimeout(20)
+        while True: o += f.getline()
+    except (ftplib.Error, OSError, EOFError): pass
+    a.until(PROMPT.search, 60, 'end of TCPIP.386'); check('421' in o, 'Q in the middle of a STOR: the client is told', o); s.close()
+    a.start(start, 'ready'); f = Ftp(); check(len(f.get(f'/{LOCAL}/KEEP.DAT')) == 3000 and '$FTP$0.NEW' not in f.names(f'/{LOCAL}'), 'the old file is unchanged, no other is left')
+    s = f.data(f'STOR /{LOCAL}/KEEP.DAT'); s.sendall(b'x' * 50000); time.sleep(0.5); a.send('\x13\x03'); a.until(PROMPT.search, 120, 'the prompt after ^S ^C'); s.close(); f.close()
+    a.start(start, 'ready'); f = Ftp(); check(len(f.get(f'/{LOCAL}/KEEP.DAT')) == 3000, 'after ^S ^C in the middle of a STOR too'); say(f'     left: {[n for n in f.names(f"/{LOCAL}") if n[0] == "$"]}')
+    f.put(f'/{LOCAL}/KEEP.DAT', b'new'); check(f.get(f'/{LOCAL}/KEEP.DAT') == b'new' and '$FTP$0.NEW' not in f.names(f'/{LOCAL}'), 'the next STOR takes away what was left')
+    for d in (LOCAL, NET, CPM): f.delete(f'/{d}/KEEP.DAT')
+    f.quit(); time.sleep(1); a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386')
+
 def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch'):
+        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:
@@ -1501,6 +1993,7 @@ def main():
     except (Hang, OSError) as e: check(False, 'every console answers', str(e))
     except BaseException: check(False, 'test script', traceback.format_exc())
     finally: stop()
+    if 'ftp' in TESTS: fat_check()
     ok = nfail == 0 and npass > 0
     say(f'RESULT {"PASS" if ok else "FAIL"} boot={A.boot} cpus={A.cpus} tests={A.tests} '
         f'passed={npass} failed={nfail} seconds={time.time() - t0:.0f}')

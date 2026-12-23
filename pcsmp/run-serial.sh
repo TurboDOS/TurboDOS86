@@ -19,6 +19,10 @@
 #   TELNET_IP, 192.168.0.36, on the VM's network; nothing else gets out or in),
 #   TELNET_PEER (with TELNET: UDP port of the peer that passes the frames
 #   between the forwarding and the network; QEMU's own port is TELNET_PEER - 1),
+#   FTP (with TELNET: TCP port on BIND that is forwarded to port 21),
+#   FTP_DATA (with FTP, 50021: this port and the next are forwarded to the same
+#   ones, the FTP line of TCPIP.CFG must have them),
+#   SNAPSHOT (on: what the machine writes to IMG is lost when QEMU ends),
 #   QMP (path of a socket for QEMU's machine protocol), RAMFILE (path of a file
 #   that holds the memory of the machine, to look at it from outside)
 set -euo pipefail
@@ -42,7 +46,7 @@ if [ "$APS" -ge 1 ]; then
 fi
 [ -z "${RAMFILE:-}" ] || ARGS+=(-object "memory-backend-file,id=ram0,size=${MEM}M,mem-path=$RAMFILE,share=on" -machine memory-backend=ram0)
 [ -z "${QMP:-}" ] || ARGS+=(-qmp "unix:$QMP,server=on,wait=off")
-[ -z "$DISK" ] || ARGS+=(-drive "file=$DISK,format=raw,if=ide,snapshot=on")
+[ -z "$DISK" ] || ARGS+=(-drive "file=$DISK,format=raw,if=ide,snapshot=${SNAPSHOT:-on}")
 
 case $MODE in
     fat)
@@ -62,8 +66,11 @@ case $MODE in
         [ -z "${TELNET_PEER:-}" ] || { HUB=1
             ARGS+=(-netdev "dgram,id=q0,local.type=inet,local.host=127.0.0.1,local.port=$((TELNET_PEER - 1)),remote.type=inet,remote.host=127.0.0.1,remote.port=$TELNET_PEER"
                    -netdev hubport,id=hpq,hubid=1,netdev=q0); }
+        MORE= IP=${TELNET_IP:-192.168.0.36} DATA=${FTP_DATA:-50021}
+        [ -z "${FTP:-}" ] ||
+            MORE=",hostfwd=tcp:$BIND:$FTP-$IP:21,hostfwd=tcp:$BIND:$DATA-$IP:$DATA,hostfwd=tcp:$BIND:$((DATA + 1))-$IP:$((DATA + 1))"
         [ -z "${TELNET:-}" ] ||
-            ARGS+=(-netdev "user,id=t0,restrict=on,ipv6=off,net=192.168.0.0/24,host=192.168.0.2,dns=192.168.0.3,dhcpstart=192.168.0.200,hostfwd=tcp:$BIND:$TELNET-${TELNET_IP:-192.168.0.36}:23"
+            ARGS+=(-netdev "user,id=t0,restrict=on,ipv6=off,net=192.168.0.0/24,host=192.168.0.2,dns=192.168.0.3,dhcpstart=192.168.0.200,hostfwd=tcp:$BIND:$TELNET-$IP:23$MORE"
                    -netdev hubport,id=hpt,hubid=$HUB,netdev=t0)
         ARGS+=(-device "virtio-net-pci,netdev=$NIC,disable-modern=on,mac=${MAC:-52:54:00:12:34:5a}") ;;
     pxe)

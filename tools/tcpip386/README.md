@@ -1,6 +1,6 @@
 # TCPIP.386: TCP/IP for TurboDOS 86 PC SMP
 
-`TCPIP.386` gives the whole machine one fixed IPv4 address on its virtio-net card, next to the `tdfsd` traffic on the same card. It uses [lwIP](https://github.com/lwip-tcpip/lwip) 2.2.1 without an operating system. It answers ARP and ping, and it can be a **Telnet server** for the consoles of other APs. There is no UDP, DHCP or routing yet.
+`TCPIP.386` gives the whole machine one fixed IPv4 address on its virtio-net card, next to the `tdfsd` traffic on the same card. It uses [lwIP](https://github.com/lwip-tcpip/lwip) 2.2.1 without an operating system. It answers ARP and ping, and it can be a **Telnet server** for the consoles of other APs and an **FTP server** for the files of all drives. There is no UDP, DHCP or routing yet.
 
 It needs a FAT boot with a virtio-net card: `INT 0x30` functions 242-244 ([Programmer's Guide](../../pcsmp/PROGRAMMERS_GUIDE_386.md)) give it the frames, and 245-247 the consoles.
 
@@ -15,6 +15,7 @@ MASK    255.255.255.0
 ;GATEWAY 192.168.0.1
 ;TELNET 2 3
 ;USERS A:USERID.SYS
+;FTP
 ```
 
 `GATEWAY` is optional: without it the machine answers only its own network. Then start it on a spare AP. It keeps that AP until it ends:
@@ -99,6 +100,44 @@ A}RENAME AUTOLOAD.AUT WARMST01.AUT
 - **Bridged virtio-net card** (such as on Proxmox): clients connect to the address in `TCPIP.CFG`. It must be free on that network. This has not been tested yet.
 - **QEMU without a bridge:** `TELNET=2323 pcsmp/run-serial.sh fat IMAGE` forwards port 2323 of `BIND` (127.0.0.1) to port 23 of `192.168.0.36` inside the VM's private network. It needs no privileges.
 
+## FTP
+
+> **Nothing is encrypted here either**, and the same file has the users. Everyone who logs on can read, replace and delete the files on all drives, also `USERID.SYS` and the system files. Turn FTP on only in a network that you trust.
+
+FTP is off until `TCPIP.CFG` has the line `FTP`. Like Telnet it also needs the file of users (["Users"](#users)), with the same limits on wrong tries and time. It works with or without Telnet. There is no anonymous login.
+
+```text
+FTP                          ; data on ports 50021 and 50022
+FTP 40000                    ; data on ports 40000 and 40001
+FTP 50021 192.0.2.7          ; and clients are told this address for data
+```
+
+- **Two users at once.** Set a client that opens more connections (such as FileZilla) to one or two.
+- **Passive mode only** (`PASV` and `EPSV`). Each user has a port of their own for data, and it takes only one connection, from the address that the user is logged on from. `PORT` and `EPRT` are refused.
+- **The address** in the line matters only behind port forwarding, and only for clients that believe what `PASV` says. Forward port 21, and both data ports to the same numbers.
+
+### Drives, directories and names
+
+- `/` lists the drives: `/A`, `/B` and so on. Below that there are directories on FAT drives and on those of `tdfsd`. CP/M drives have none.
+- Names have 8 and 3 characters, and capitals do not matter. `*` and `?` work only in `LIST` and `NLST`, for `mget` of simple clients. `$.DIR` and `$.DSK` are not files here.
+- All files are those of user 0. The directories of users 1 to 31 on a `tdfsd` drive are not shown.
+- `LIST` looks like that of Unix. TurboDOS writes no dates on FAT and CP/M drives: such files show 1 January 1980, and `MDTM` says that there is none.
+
+### What happens to files
+
+- **No byte is changed**, with `TYPE A` or `TYPE I`. Text files of TurboDOS have CR LF, as FTP wants. A Unix file stays with LF alone. Lengths are exact, except where the drive only knows the number of 128-byte records.
+- **An upload has a temporary name** (`$FTP$0.NEW`) until all of it is there. Then it takes the place of the old file. If the client aborts or its connection is lost, or the disk is full (`452`), the new file is deleted and the old one stays as it was.
+- FTP has no other sign for "that was all" than the end of the data connection. So if a client closes only that one too early, the server cannot know. If the client's machine crashes or its network fails, the upload is given up after a minute.
+- If `TCPIP` itself is aborted or the machine stops in the middle, `$FTP$0.NEW` stays and the next upload into that directory deletes it. If there is a `$FTP$0.OLD` next to it, that is the old file: rename it.
+- Read-only files are not replaced, deleted or renamed. `RNTO` never replaces a file.
+- A file that another AP or machine has open can be read if they allow it, but not replaced, deleted or renamed. **FAT drives have no such locks:** there a program that is still reading the old file gets an error.
+
+### Limits
+
+- About 150 to 200 KB/s in and 160 to 325 KB/s out for one user in QEMU without KVM. The speed is mostly that of the drive: each 128 bytes are one call.
+- A transfer in which nothing moves for a minute is given up, and a login without a command is closed after five minutes.
+- There is no `REST` (to go on with a broken transfer), `APPE`, `MLSD` or TLS.
+
 ## Building it
 
 ```bash
@@ -113,9 +152,13 @@ make
 
 - `tcpip.c`: the card, `TCPIP.CFG` and the main loop
 - `telnet.c`, `telnet.h`: the Telnet server
+- `ftp.c`, `ftp.h`: the FTP server: commands and connections
+- `files.c`, `files.h`: files and directories of all drives, without anything of FTP or TCP
 - `users.c`, `users.h`: the file of users
+- `notes.c`, `notes.h`: a limit on the lines on the console
+- `hooks.h`: a function of `tcpip.c` that lwIP calls
 - `lwipopts.h`, `arch/cc.h`: lwIP options and compiler settings
 - `fetch-lwip.sh`, `lwip-source.sha256`: fetch and check the pinned lwIP sources, which are not kept in this repository
 - `lwip-source/COPYING` (after `make fetch`): lwIP's licence. Ship it with the binary.
 
-`pcsmp/tests/smptest.py --tests ping,telnet` tests it in QEMU.
+`pcsmp/tests/smptest.py --tests ping,telnet,ftp` tests it in QEMU.

@@ -1,4 +1,4 @@
-/* users.c - who may log in to the Telnet server of TCPIP.386.
+/* users.c - who may log in to the Telnet and FTP servers of TCPIP.386.
  *
  * The file has the format of USERID.SYS, the file of the LOGON command:
  *
@@ -18,6 +18,7 @@
 
 #include "tdos386.h"
 #include "users.h"
+#include "lwip/sys.h"
 
 #define F_CLOSE     16
 #define F_DMAOFF    26
@@ -163,3 +164,25 @@ int users_check(char user[USER_MAX + 1], const char *password, bool *privileged)
     memset(&e, 0, sizeof(e));
     return result;
 }
+
+static u32_t slowest;
+
+/* Everything stops while the file is read, so that takes at most a tenth of the
+ * time, also when someone tries passwords on all connections. If its drive is
+ * away a read takes seconds; then there is one in half a minute. */
+int users_login(char user[USER_MAX + 1], const char *password, bool *privileged)
+{
+    static u32_t last, pause;
+    u32_t now = sys_now(), took;
+    int r;
+
+    if (now - last < pause) return USERS_LATER;
+    r = users_check(user, password, privileged);
+    last = sys_now();
+    took = last - now;
+    pause = took < 10 ? 100 : took > 3000 ? 30000 : took * 10;
+    if (took > slowest) slowest = took;
+    return r;
+}
+
+unsigned users_slowest(void) { return (unsigned)slowest; }
