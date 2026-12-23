@@ -1626,7 +1626,10 @@ __NX:	INC	CX
 	JMPS	__L
 __NN1:	JMP	__NONE
 __FND:	MOV	BX,WPCB
-	MOV	0x7C[BX],CX
+	CMP	CX,0x7C[BX]		; still the file we were in?
+	JZ	__SAM
+	MOV	WORD 0x7E[BX],=0	; no, it went: start this one at its top
+__SAM:	MOV	0x7C[BX],CX
 	; Format 32-byte CP/M dir entry at DMA (0x6A/0x6C[WPCB])
 	MOV	DI,0x6A[BX]
 	MOV	ES,0x6C[BX]
