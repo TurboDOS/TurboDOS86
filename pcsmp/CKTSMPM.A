@@ -27,9 +27,22 @@
 ;       conversation in step 2, steps 2 and 3 are done once more.
 ;    4. RESTRT clears the rings, copies OSSLAVES again and starts the AP.
 ;  An AP that takes nothing from its full ring for STLTIM ticks hangs. It has
-;  lost a message then, so it must not go on: it gets steps 1 to 3 without a
-;  request (HUNG), a line on the master's console, and stays stopped (APST = 4)
-;  until PCSRESET asks for step 4. Replies to it are dropped.
+;  lost a message then, so it must not go on: it gets steps 1 to 4 without a
+;  request (HUNG), and a line on the master's console.
+;  Watchdog (WATCH): the same happens to an AP without a sign of life for
+;  WDTIM seconds, and at once to one with a fatal error in MON32. Signs of life
+;  are in the slot of the AP:
+;    ticks (SLTICK)    MON32 counts the 50 Hz timer. They stop with interrupts
+;                      off, but not when TurboDOS on the AP is stuck
+;    heartbeat (BEAT)  CKTSMP counts the calls of its poll routine. It stops
+;                      with TurboDOS, but also while a .386 program computes.
+;                      MON32 says so (SLR3)
+;  So an AP is alive if its ticks go on and it has a heartbeat or runs a .386
+;  program. The time counts in checks of the master, one per second, so that a
+;  pause of the master or of the whole machine does not count.
+;  An AP that was stopped WDMAX times without WDGOOD good seconds in between
+;  stays stopped (APST = 4, HUNG in PCSLIST) until PCSRESET asks for step 4.
+;  Replies to it are dropped.
 ;  SEND never returns AL=-1 for a stopped AP: NETMGR makes a crash notice of
 ;  each -1, and one that is served late would close the files of the new
 ;  session.
@@ -52,6 +65,10 @@ SESNO	==	0x4C			; session number of AP k, 1..65535, WORD:
 RSTREQ	==	0x48			; reset request of AP k: IPCSEG:RSTREQ+k*64
 					;  0 none, 1 wanted (PCSRESET), 2 under
 					;  way, 3 the AP did not start
+SLTICK	==	0x2C			; + k*64: MON32 ticks, the low WORD
+SLR3	==	0x4E			; + k*64: 1 = a .386 program runs, BYTE
+SLFATL	==	0x4F			; + k*64: 0x80 + vector: MON32 has stopped the AP
+BEAT	==	0x50			; + k*64: heartbeat of CKTSMP, WORD
 CUSE	==	0xFE50			; + k: bit 1 = MON32 must keep off the console
 					;  rings of AP k (functions 245-247)
 OSSIZE	==	0x6000			; OSSLAVES copy at 0x1E8000 (SMPMAIN)
@@ -71,6 +88,11 @@ DRNTIM::WORD	55			; ticks (18.2 Hz) to wait for busy servers, 3 s
 STLTIM::WORD	27			; an AP that takes nothing from a full ring for
 					;  so many ticks (1.5 s) hangs. tdfsd gives
 					;  up on a message after 3 s
+WDTIM::	BYTE	10			; an AP without a sign of life for so many
+					;  seconds is dead. 0 = no watchdog
+WDMAX::	BYTE	3			; it is started again so many times
+WDGOOD::WORD	300			; good seconds after which that count is 0
+WDLAST:	WORD	0			; tick of the last check
 RSTMX:	WORD	1			; one restart at a time (reset_slot)
 	WORD	RSTMX+2
 	WORD	RSTMX+2
@@ -78,7 +100,11 @@ RSTMX:	WORD	1			; one restart at a time (reset_slot)
 APST:	RES	MAXAP+1			; 0 runs, 1 stopped, servers finish,
 					;  2 reported to TurboDOS, 3 restarting,
 					;  4 hung, waits for PCSRESET
-HUNG:	RES	MAXAP+1			; it took no messages, not yet reported
+HUNG:	RES	MAXAP+1			; to be stopped, not yet reported:
+					;  1 it took no messages, 2 no sign of
+					;  life, 3 fatal error
+WDBAD:	RES	MAXAP+1			; seconds without a sign of life
+WDRST:	RES	MAXAP+1			; times it was started by the watchdog
 SESNUM:	WORD	1,1,1,1,1,1,1,1,1,1,1,1	; session number, also at SESNO
 SESS:	BYTE	0x20,0x20,0x20,0x20,0x20,0x20	; its 3 bits, 0x20..0xC0
 	BYTE	0x20,0x20,0x20,0x20,0x20,0x20
@@ -89,11 +115,18 @@ AGAIN:	RES	MAXAP+1			; report the AP once more
 STLTAI:	WORD	0xFFFF,0xFFFF,0xFFFF,0xFFFF	; tail of its full ring,
 	WORD	0xFFFF,0xFFFF,0xFFFF,0xFFFF	;  0xFFFF = not full
 	WORD	0xFFFF,0xFFFF,0xFFFF,0xFFFF
+WDTCK:	RES	2*MAXAP+2		; SLTICK at the last check
+WDBEAT:	RES	2*MAXAP+2		; BEAT at the last check
+WDOK:	RES	2*MAXAP+2		; good seconds
 STLSIN:	RES	2*MAXAP+2		; full with that tail since this tick
 MINTIM:	RES	2*MAXAP+2		; not reported before this tick
 MAXTIM:	RES	2*MAXAP+2		; reported at this tick, busy or not
-HNGMSG:	BYTE	13,10,"AP ",1," stopped: it took no messages. "
-	BYTE	"PCSRESET ",1," starts it again.",13,10,0
+HNGMSG:	BYTE	13,10,"AP ",1," stopped: ",0
+HNG1:	BYTE	"it took no messages. ",0
+HNG2:	BYTE	"no sign of life. ",0
+HNG3:	BYTE	"fatal error. ",0
+HNGAUT:	BYTE	"Starting it again.",13,10,0
+HNGMAN:	BYTE	"PCSRESET ",1," starts it again.",13,10,0
 	ALIGN
 COPOFF:	WORD	0			; RESTRT: offset in OSSLAVES
 	ALIGN
@@ -717,6 +750,7 @@ RSTGO:	CMP	BYTE APST[BX],=1	; 0 or 4: stop it
 	ES CMP	BYTE RSTREQ[DI],=1
 	JNZ	__H
 	ES MOV	BYTE RSTREQ[DI],=2
+	MOV	BYTE WDRST[BX],=0	; PCSRESET: the watchdog starts anew
 	MOV	AX,=2			; status table: being reset
 __H:	MOV	DI,BX
 	BYTE	0xC1,0xE7,0x04		; SHL DI, 4
@@ -783,8 +817,22 @@ RECOVD:	MOV	BL,5[BX]		; MSGDID low byte = k
 	JNZ	__A
 	CMP	BYTE HUNG[BX],=0
 	JZ	__G
+	XOR	CX,CX			; start it again?
+	CMP	BYTE WDTIM,=0
+	JZ	__S
+	MOV	AL,WDRST[BX]
+	CMP	AL,WDMAX
+	JAE	__S
+	INC	BYTE WDRST[BX]
+	INC	CX
+__S:	MOV	AL,HUNG[BX]
 	MOV	BYTE HUNG[BX],=0
+	PUSH	CX
 	CALL	SAYHNG
+	POP	CX
+	TEST	CX,CX
+	JZ	__G
+	JMP	RESTRT
 __G:	MOV	AX,=IPCSEG
 	MOV	ES,AX
 	MOV	DI,BX
@@ -802,14 +850,39 @@ __A:	MOV	BYTE AGAIN[BX],=0
 __X:	RET
 
 ;------------------------------------------------------------------------------
-;  SAYHNG - HNGMSG for AP BX on the master's console. SI = process area. BX, SI
-;  kept.
+;  SAYHNG - tell about AP BX on the master's console: AL = why it was stopped
+;  (HUNG), CX<>0 = it is started again now. SI = process area. BX, SI kept.
 ;------------------------------------------------------------------------------
-SAYHNG:	PUSH	BX
+SAYHNG:	PUSH	CX
+	PUSH	AX
+	PUSH	BX
 	MOV	BX,&RSTMX		; one line at a time
 	CALL	WAIT#
 	POP	BX
 	MOV	DI,&HNGMSG
+	CALL	SAYSTR
+	POP	AX
+	MOV	DI,&HNG1
+	CMP	AL,=2
+	JB	__1
+	MOV	DI,&HNG2
+	JZ	__1
+	MOV	DI,&HNG3
+__1:	CALL	SAYSTR
+	POP	CX
+	MOV	DI,&HNGAUT
+	TEST	CX,CX
+	JNZ	__2
+	MOV	DI,&HNGMAN
+__2:	CALL	SAYSTR
+	PUSH	BX
+	MOV	BX,&RSTMX
+	CALL	SIGNAL#
+	POP	BX
+	RET
+
+;	SAYSTR: text DI, up to a 0. 1 = the number of AP BX
+SAYSTR:
 __L:	MOV	CL,[DI]
 	INC	DI
 	CMP	CL,=1
@@ -825,11 +898,7 @@ __L:	MOV	CL,[DI]
 __1:	ADD	CL,='0'
 __C:	CALL	__P
 	JMPS	__L
-__X:	PUSH	BX
-	MOV	BX,&RSTMX
-	CALL	SIGNAL#
-	POP	BX
-	RET
+__X:	RET
 __P:	PUSH	BX
 	PUSH	SI
 	PUSH	DI
@@ -904,6 +973,10 @@ __S:	MOV	AX,SESNUM[DI]
 	MOV	DI,BX
 	BYTE	0xC1,0xE7,0x06		; SHL DI, 6
 	ES MOV	SESNO[DI],AX
+	XOR	DX,DX
+	ES MOV	SLR3[DI],DX		; SLFATL too
+	ES MOV	BEAT[DI],DX
+	MOV	WDBAD[BX],DL
 	DEC	AX
 	XOR	DX,DX
 	MOV	CX,=6
@@ -991,6 +1064,86 @@ SLICE:	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
 	RET
 
 ;------------------------------------------------------------------------------
+;  WATCH - the watchdog: once per second, look for signs of life of each AP
+;  that should run. HUNG is set for a dead one; POLL then wakes RECV. ES =
+;  IPCSEG. Called from POLL: no WAIT#. AX, BX, CX destroyed.
+;------------------------------------------------------------------------------
+WATCH:	CMP	BYTE WDTIM,=0
+	JZ	__R
+	MOV	AX,TICCNT#
+	SUB	AX,WDLAST
+	CMP	AX,=18
+	JAE	__GO
+__R:	RET
+__GO:	MOV	AX,TICCNT#
+	MOV	WDLAST,AX
+	PUSH	DI
+	PUSH	DX
+	BYTE	0x26,0x8B,0x0E,0x06,0x00	; CX = ap_count
+	CMP	CX,=MAXAP
+	JBE	__1
+	MOV	CX,=MAXAP
+__1:	MOV	BX,CX
+	TEST	BX,BX
+	JNZ	__L
+	JMP	__X
+__L:	CALL	WATCH1
+	DEC	BX
+	JNZ	__L
+__X:	POP	DX
+	POP	DI
+	RET
+
+;	WATCH1: AP BX. AX, DX, DI destroyed
+WATCH1:	MOV	DI,BX
+	BYTE	0xC1,0xE7,0x06		; SHL DI, 6
+	MOV	AL,APST[BX]
+	OR	AL,HUNG[BX]
+	ES OR	AL,RSTREQ[DI]
+	JZ	__W
+	MOV	BYTE WDBAD[BX],=0	; stopped, or about to be
+	RET
+__W:	ES CMP	BYTE SLFATL[DI],=0
+	JZ	__T
+	MOV	BYTE HUNG[BX],=3
+	RET
+__T:	ES MOV	AX,SLTICK[DI]
+	ES MOV	DX,BEAT[DI]
+	ES CMP	BYTE SLR3[DI],=0
+	MOV	DI,BX			; flags kept
+	JZ	__N
+	NOT	DX			; .386 program: as good as a heartbeat
+	SHL	BX,=1
+	MOV	WDBEAT[BX],DX
+	NOT	DX
+	JMPS	__K
+__N:	SHL	BX,=1
+__K:	XCHG	AX,WDTCK[BX]
+	CMP	AX,WDTCK[BX]
+	JZ	__B			; no ticks
+	TEST	DX,DX
+	JZ	__A			; it has not begun to beat
+	CMP	DX,WDBEAT[BX]
+	JZ	__B
+__A:	MOV	WDBEAT[BX],DX
+	INC	WORD WDOK[BX]
+	MOV	AX,WDOK[BX]
+	CMP	AX,WDGOOD
+	MOV	BX,DI
+	MOV	BYTE WDBAD[BX],=0
+	JB	__Q
+	MOV	BYTE WDRST[BX],=0
+__Q:	RET
+__B:	MOV	WORD WDOK[BX],=0
+	MOV	BX,DI
+	INC	BYTE WDBAD[BX]
+	MOV	AL,WDBAD[BX]
+	CMP	AL,WDTIM
+	JB	__Q
+	MOV	BYTE HUNG[BX],=2
+	RET
+
+;------------------------------------------------------------------------------
 ;  POLL - signal RXSPH if an AP's TX ring is non-empty or an AP is to be
 ;  stopped or reported (RSTCHK)
 ;------------------------------------------------------------------------------
@@ -998,6 +1151,7 @@ POLL:
 	PUSH	ES
 	MOV	AX,=IPCSEG
 	MOV	ES,AX
+	CALL	WATCH
 	BYTE	0x26,0x8B,0x0E,0x06,0x00	; CX = ap_count
 	TEST	CX,CX
 	JZ	__PN

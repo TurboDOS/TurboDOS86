@@ -20,6 +20,7 @@ IPCSEG	==	0xF000
 SLTOFF	==	0x04F0			; private 0000:04F0 holds AP slot k
 NRINGS	==	8			; 8 slots per ring
 SLOTSZ	==	192			; bytes per slot (aligned >= 188)
+BEAT	==	0x50			; IPCSEG:BEAT+k*64: heartbeat, a WORD
 
 	LOC	Data#
 
@@ -238,6 +239,9 @@ POLL:
 	PUSH	ES
 	MOV	AX,=IPCSEG
 	MOV	ES,AX
+	MOV	BX,APSLOT
+	BYTE	0xC1,0xE3,0x06		; SHL BX, 6
+	ES INC	WORD BEAT[BX]		; sign of life for CKTSMPM
 	MOV	BX,RXBASE
 	BYTE	0x26,0x8B,0x07		; head
 	BYTE	0x26,0x3B,0x47,0x02	; CMP AX, tail

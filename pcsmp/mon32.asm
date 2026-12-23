@@ -144,6 +144,7 @@ mon_entry:
         mov     [edi + 0x04], eax               ; slice_base
         mov     dword [edi + 0x08], 0x00100000  ; slice_len = 1 MB
         mov     word [edi + 0x1C], 0xF000       ; ipc_seg
+        mov     word [edi + 0x2E], 0            ; no Ring-3 program, no fatal stop
 
         push    ecx                             ; [esp+12] = k
         push    esi                             ; [esp+8]  = struct_base
@@ -403,6 +404,15 @@ exc_table:
         dd exc_8, exc_9, exc_10, exc_11, exc_12, gp_isr, exc_14, exc_15
         dd exc_16, exc_17, exc_18, exc_19
 
+; slot + 0x2E: 1 while a Ring-3 program runs (TurboDOS stands still then), for
+; the watchdog in CKTSMPM. EBP = struct_base. EDI destroyed.
+%macro  R3FLAG 1
+        mov     edi, ebp
+        sub     edi, 0x00110000
+        shr     edi, 8                          ; k * 0x4000 -> k * 64
+        mov     byte [edi + IPC_V86 + 0x4E], %1
+%endmacro
+
 ; Common exception handler (stack: [esp+0]=vec, [4]=err, [8]=eip, [12]=cs, [16]=eflags, [20]=uesp, [24]=uss)
 exc_common:
         pushad
@@ -448,9 +458,17 @@ exc_common:
         popad
         add     esp, 8                          ; discard vector and error code
         iretd
-.hang:  cli
-        hlt
-        jmp     .hang
+.hang:  mov     al, [esp + 32]                  ; the vector
+; fatal stop, reason in AL: slot + 0x2F = 0x80 + reason, for CKTSMPM
+fatal:  cli
+        mov     edi, esp
+        sub     edi, 0x00110000
+        shr     edi, 14
+        shl     edi, 6
+        or      al, 0x80
+        mov     [edi + IPC_V86 + 0x4F], al
+.stop:  hlt
+        jmp     .stop
 
 ; =============================================================================
 ;  GPISR - #GP handler (vector 13):
@@ -524,8 +542,8 @@ gp_isr:
         pop     eax
         pop     ds
         iretd
-.gphlt: hlt
-        jmp     .gphlt
+.gphlt: mov     al, 13                          ; #GP that nobody handles
+        jmp     fatal
 
 ; Helper: reflect ECX (CS:IP) onto V86 stack.
 ; Called with 4-byte return addr on top of the 5-push GP/TMR frame (+4 offset!).
@@ -781,6 +799,7 @@ int30_isr:
         lea     edi, [ebp + OFF_V86SAVE]
         mov     ecx, 17
         rep     movsd
+        R3FLAG  1
         mov     eax, [ebx + 0]                  ; entry_eip
         mov     edx, [ebx + 4]                  ; init_esp
         lea     esp, [ebp + OFF_ESP0]
@@ -811,6 +830,7 @@ int30_isr:
         lea     edi, [ebp + OFF_V86SAVE]
         mov     ecx, 17
         rep     movsd
+        R3FLAG  1
         mov     eax, [ebx + 8]                  ; bdos_ret
         mov     [ebp + OFF_R3SAVE + 0x1C], eax  ; saved Ring-3 EAX
         lea     esp, [ebp + OFF_ESP0 - 52]
@@ -828,6 +848,7 @@ int30_isr:
 
 ; Unwind Ring-0 stack and return to saved V86 context
 return_to_v86:
+        R3FLAG  0
         lea     esp, [ebp + OFF_ESP0 - 68]
         lea     esi, [ebp + OFF_V86SAVE]
         mov     edi, esp
