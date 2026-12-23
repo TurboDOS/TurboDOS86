@@ -24,6 +24,11 @@ after a failure (or with --keep) the directory with all logs stays.
   watch   the watchdog of CKTSMPM restarts a dead AP (DEADAP, four ways to hang
           one), at most three times in a row, and leaves alone busy ones and
           a machine that was paused
+  load    every AP loads OSSLAVES.SYS from A: through the master (CKTSMPM and
+          DLCSMP): a new file after PCSRESET, no file, a wrong version, a short
+          file, tdfsd stopped or started again in the middle, and a boot
+          without the file. The master says why, in few lines, the AP waits,
+          and starts when the file is there
   frames  INT 0x30 functions 242-244 (FAT boot only): NETECHO on AP 1 returns
           Ethernet frames to a host in this script (netpeer.py), alone and
           while the other APs run STRES386 and copies over the same card. Then
@@ -75,8 +80,8 @@ ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
 NETTEST = bool({'frames', 'share', 'ping', 'telnet'} & set(TESTS))
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'frames', 'share', 'ping', 'telnet'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, frames, share, ping, telnet')
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet')
 if NETTEST and A.boot != 'fat': ap.error('frames, share, ping and telnet need --boot fat (virtio-net)')
 if 'telnet' in TESTS and A.cpus < 4: ap.error('telnet needs at least 4 CPUs')
 APS = list(range(1, A.cpus))
@@ -112,8 +117,8 @@ class Hang(Exception): pass
 
 UNKNOWN = 'Command not found'
 
-# a line of CKTSMPM about a stopped AP may come right after the prompt
-PROMPT = re.compile(r'\n\d{1,2}[A-P]\}\s*(?:AP \d+ stopped: [^\n]*\s*)*\Z')
+# a line of CKTSMPM about an AP may come right after the prompt
+PROMPT = re.compile(r'\n\d{1,2}[A-P]\}\s*(?:AP \d+ stopped: [^\n]*\s*|AP(?: \d+)+ (?:cannot load|loaded) [^\n]*\s*)*\Z')
 
 class Console:
     """One telnet console; 0 is the master, k is AP k."""
@@ -216,6 +221,11 @@ def add_cpm(image):
         f.seek(start * 512); f.write(b'\xE5' * (16384 * 512))
         f.seek(446 + 16); f.write(struct.pack('<8BII', 0, 0xFE, 0xFF, 0xFF, 0x2E, 0xFE, 0xFF, 0xFF, start, 16384))
 
+def start_tdfsd():
+    p = subprocess.Popen([A.tdfsd, '-c', f'{RUN}/tdfsd.conf', '-v'], stdin=subprocess.DEVNULL,
+                         stdout=open(f'{RUN}/tdfsd.log', 'a'), stderr=subprocess.STDOUT)
+    procs[:1] = [p]
+
 def boot():
     for p in [A.ether + 2] + [A.ether + 5] * ('telnet' in TESTS) + [A.base + 1 + k for k in range(A.cpus)]:
         if not port_free(socket.SOCK_STREAM, p): raise SystemExit(f'TCP port {p} is in use')
@@ -224,7 +234,7 @@ def boot():
     drives = {d: f'{RUN}/drives/{d}' for d in 'ABCDEFGHIJ'}
     for d in list(drives.values()) + [f'{RUN}/drives/spool']: os.makedirs(d)
     for f in ('COPY', 'DIR', 'DELETE', 'TYPE') + ('AUTOLOAD', 'RENAME') * ('telnet' in TESTS): shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
-    for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS', 'TPC3.CMD'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
+    for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS', 'OSSLAVES.SYS', 'TPC3.CMD'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
     big = os.urandom(300 * 128)
     open(f'{RUN}/BIGFILE.DAT', 'wb').write(big)
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
@@ -239,15 +249,14 @@ def boot():
         f.write(f'node = 0x0101\nlisten = 127.0.0.1:{A.ether + 2}\nether = udp:127.0.0.1:{A.ether}\n'
                 f'sysdir = {drives["A"]}\nsysdrive = A\nspooldir = {RUN}/drives/spool\nnodefile = {RUN}/nodes\n')
         for d, p in drives.items(): f.write(f'drive {d} = {p}\n')
-    procs.append(subprocess.Popen([A.tdfsd, '-c', f'{RUN}/tdfsd.conf', '-v'], stdin=subprocess.DEVNULL,
-                                  stdout=open(f'{RUN}/tdfsd.log', 'w'), stderr=subprocess.STDOUT))
+    start_tdfsd()
     time.sleep(0.5)
     if procs[0].poll() is not None: raise SystemExit(f'tdfsd did not start, see {RUN}/tdfsd.log')
     env = dict(os.environ, CPUS=str(A.cpus), BIND='127.0.0.1', BASE=str(A.base), TDFSD_ETHER=str(A.ether),
                NET_PORT=str(A.ether + 1), NBP=f'{A.build}/bootsmc.0', TFTP=f'{RUN}/tftp',
                MAC=f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:{0x5a if FAT else 0x5b:02x}')
     env['TMPDIR'] = RUN                         # QEMU keeps what the VM writes to its disk there, not in /var/tmp
-    if {'pause', 'watch'} & set(TESTS): env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
+    if {'pause', 'watch', 'load'} & set(TESTS): env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
     if NETTEST:
         global peer
         peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
@@ -283,6 +292,7 @@ def boot():
 def stop():
     for p in reversed(procs):
         if p.poll() is None:
+            p.send_signal(signal.SIGCONT)
             p.terminate()
             try: p.wait(10)
             except subprocess.TimeoutExpired: p.kill(); p.wait()
@@ -614,6 +624,139 @@ def test_watch(cons):
         say(f'--- watchdog: {name}'); pause(); time.sleep(15); cons[0].flush()
         state = [ram[0x70340 + (k - 1) * 16] for k in APS]              # 1 = up
         check(state == [1] * len(APS) and stops() == was, f'no AP is stopped when {name}', f'{state} {stops() - was}')
+
+# ---- load ----------------------------------------------------------------------
+def test_load(cons):
+    qmp = Qmp(); master = cons[0]
+    ram = mmap.mmap(os.open(f'{RUN}/ram', os.O_RDWR), 0)
+    word = lambda at: struct.unpack_from('<H', ram, at)[0]
+    loading = lambda k: ram[0x70052 + k * 64]                   # LDST
+    records = lambda k: word(0x1004E8 + k * 0x100000)           # VREC of DLCSMP
+    log = lambda: open(f'{RUN}/console-00.log', errors='replace').read()
+    stops = lambda: len(re.findall(r'AP \d+ stopped: ', log()))
+    good = open(f'{A.build}/OSSLAVES.SYS', 'rb').read()
+    sign = b'SMP/V86 slave, 958KB private RAM'
+    check(good.count(sign) == 1, 'the sign-on is in OSSLAVES.SYS')
+    was = stops()
+    def put(data):
+        """Replace OSSLAVES.SYS on A: of the master, or only delete it."""
+        if not FAT:
+            if data is None: os.unlink(f'{host("A")}/OSSLAVES.SYS')
+            else: open(f'{RUN}/new', 'wb').write(data); os.replace(f'{RUN}/new', f'{host("A")}/OSSLAVES.SYS')
+            return
+        if master.listed('A', 'OSSLAVES.SYS'):
+            bad = master.delete('A', 'OSSLAVES.SYS')
+            if bad: raise Hang(bad)
+        if data is not None:
+            open(f'{host(SRC)}/OSSLAVES.SYS', 'wb').write(data)
+            o = master.cmd(f'COPY {SRC}:OSSLAVES.SYS A:')
+            if 'copied' not in o: raise Hang(f'COPY OSSLAVES.SYS: {o[-200:]!r}')
+    def lines(ks, why, since):
+        """Lines on the console of the master about the APs ks"""
+        return len(re.findall(rf'AP {" ".join(map(str, ks))} cannot load OSSLAVES\.SYS: {re.escape(why)}[^\n]* Trying again\.', log()[since:]))
+    def ask(k): ram[0x70048 + k * 64] = 1                       # as PCSRESET does
+    def wait(what, seconds):
+        end = time.time() + seconds
+        while not what() and time.time() < end: master.read(0.2)
+        return what()
+    def back(ks, seconds, what, text=None):
+        for k in ks:
+            try: o = cons[k].until(lambda b: PROMPT.search(b), seconds, 'prompt'); ok = text is None or text in o
+            except Hang as e: o, ok = str(e), False
+            check(ok and not loading(k), f'AP{k}: {what}', o[-300:])
+    def fails(ks, data, why, quiet=0):
+        """APs ks can not load; the message comes, once, and nothing else happens"""
+        put(data); since = len(log())
+        for k in ks: cons[k].flush()
+        o = master.cmd(f'PCSRESET {ks[0]}')
+        for k in ks[1:]: ask(k)
+        check('has not loaded OSSLAVES.SYS' in o, f'{why}: PCSRESET says that AP{ks[0]} has not loaded its system', o)
+        check(wait(lambda: lines(ks, why, since), 40), f'{why}: the console of the master names the APs {ks}', log()[since:][-400:])
+        o = master.cmd('PCSLIST'); check(all(re.search(rf'\n\s*{k}\s+LOAD', o) for k in ks), 'PCSLIST shows LOAD', o)
+        others = [k for k in APS if k not in ks]
+        end = time.time() + quiet
+        while time.time() < end: master.read(1)
+        n = len(re.findall('cannot load', log()[since:]))
+        check(n <= (1 if len(ks) == 1 else 3) and stops() == was, f'{n} line(s) about it, and the watchdog leaves the waiting APs alone', log()[since:])
+        for k in others: o = cons[k].cmd(f'DIR {NET}:NOSUCH.FIL', 60); check('NOSUCH' in o or 'FILE' in o, f'AP{k} goes on working', o)
+        put(good)
+        back(ks, 60, 'it starts when the right file is there')
+        check(wait(lambda: re.search(rf'AP {" ".join(map(str, ks))} loaded OSSLAVES\.SYS\.', log()[since:]), 30), 'the master tells that too', log()[since:])
+
+    say('--- load: a new OSSLAVES.SYS is used after PCSRESET')
+    new = good.replace(sign, b'SMP/V86 slave, NEW VERSION OF IT')
+    for data, text in ((new, 'NEW VERSION OF IT'), (good, '958KB private RAM')):
+        put(data); cons[1].flush(); o = master.cmd('PCSRESET 1'); check('AP restarted' in o, 'PCSRESET 1', o)
+        back([1], 30, f'its sign-on says {text!r}', text)
+    say('--- load: no OSSLAVES.SYS'); fails([1], None, 'not found on A:', 40)
+    say('--- load: no OSSLAVES.SYS, all APs'); fails(APS, None, 'not found on A:')
+    say('--- load: a file of another version'); fails([1], good[:12] + b'\x63\0' + good[14:], 'the file is not for this version')
+    say('--- load: a file without a header'); fails([1], good[:4] + bytes(8) + good[12:], 'the file is not for this version')
+    for n in (1, 100, len(good) // 128 - 1):
+        say(f'--- load: only {n} records'); fails([1], good[:n * 128], 'the length of the file is wrong')
+    say('--- load: one record too many'); fails([1], good + bytes(128), 'the length of the file is wrong')
+
+    def tdfsd_away(how, seconds, at):
+        """tdfsd is away while AP 1 loads, from record at on"""
+        since = len(log()); cons[1].flush()
+        if at is None: away = True
+        else:
+            ask(1); away = wait_fast(lambda: loading(1) and records(1) >= at and records(1) < len(good) // 128 - 20)
+        if how == 'stopped': procs[0].send_signal(signal.SIGSTOP)
+        else: procs[0].kill(); procs[0].wait()
+        if at is None: ask(1)
+        end = time.time() + seconds
+        while time.time() < end: master.read(1)
+        got = records(1)
+        if FAT: back([1], 60, f'tdfsd is {how}: it loads from the local disk')
+        else:
+            check(away and loading(1), f'tdfsd is {how} for {seconds} s: AP1 waits ({got} records)', log()[since:])
+            if seconds > 20: check('AP 1 cannot load' in log()[since:], 'the console of the master tells it', log()[since:])
+        if how == 'stopped': procs[0].send_signal(signal.SIGCONT)
+        else: start_tdfsd()
+        if not FAT: back([1], 120, f'tdfsd was {how} for {seconds} s: it starts when tdfsd is back')
+        say('     ' + ' | '.join(l.strip() for l in log()[since:].split('\n') if l.strip()))
+        check(stops() == was and len(re.findall('cannot load', log()[since:])) <= 3, 'few lines, and no AP was stopped by the watchdog', log()[since:])
+        for c in cons:
+            c.flush(); c.send('\r')
+            try: c.until(PROMPT.search, 60, 'prompt'); o = c.cmd(f'DIR {NET}:PCSLIST.CMD', 120)
+            except Hang as e: o = str(e)
+            check('1 FILE' in o, f'{c.name} works with tdfsd again', o)
+    def wait_fast(what):
+        end = time.time() + 30
+        while not what() and time.time() < end: time.sleep(0.0005)
+        return what()
+    for how in ('stopped', 'started again'):
+        for seconds, at in ((30, None),) if FAT else ((5, 40), (30, 60), (30, None)):
+            say(f'--- load: tdfsd is {how}, {seconds} s, from {"before the reset" if at is None else f"record {at}"} on')
+            tdfsd_away(how, seconds, at)
+
+    say('--- load: an answer of the master gets lost')
+    def lose():
+        for i in range(400):
+            if i % 20 == 0 or not loading(1): ask(1); wait_fast(lambda: loading(1) and records(1) in range(1, 5))
+            qmp('stop')
+            for ring in (0x70400, 0x70C00):                     # the answer, or the request
+                if loading(1) and word(ring) != word(ring + 2):
+                    ram[ring + 2:ring + 4] = ram[ring:ring + 2]; qmp('cont'); time.sleep(1); n = records(1); time.sleep(2)
+                    if loading(1) and records(1) == n: return True
+                    break                                       # its reader had it already
+            else: qmp('cont'); time.sleep(0.003)
+    since = len(log()); check(lose(), 'one message of the download is taken away')
+    check(wait(lambda: lines([1], 'no answer from the file server', since), 30), 'the console of the master tells that AP1 gets no answer', log()[since:])
+    time.sleep(20); check(loading(1) and stops() == was, 'AP1 waits, and the watchdog leaves it alone')
+    cons[1].flush(); o = master.cmd('PCSRESET 1'); check('AP restarted' in o, 'PCSRESET 1 starts it again', o); back([1], 30, 'it is back')
+
+    say('--- load: the machine boots without OSSLAVES.SYS')
+    put(None); since = len(log()); qmp('system_reset')
+    check(wait(lambda: lines(APS, 'not found on A:', since), 120), f'the console of the master names the APs {APS}', log()[since:])
+    master.send('\r'); master.until(PROMPT.search, 60, 'prompt'); time.sleep(20)
+    o = master.cmd('PCSLIST'); check(all(re.search(rf'\n\s*{k}\s+LOAD', o) for k in APS), 'PCSLIST shows LOAD', o)
+    n = len(re.findall('cannot load', log()[since:])); check(n <= 3, f'{n} line(s) about it')
+    for c in cons[1:]: c.flush()
+    t = time.time(); put(good); back(APS, 120, 'it starts when the file is there')
+    say(f'     all APs were up after {time.time() - t:.0f} s')
+    for c in cons[1:]: c.send('\r'); c.until(PROMPT.search, 60, 'prompt'); check(copies(c, 'LD', (1, 65536)), f'{c.name} works')
 
 # ---- frames ------------------------------------------------------------------
 FSIZES = (60, 212, 213, 1000, 1514)
@@ -1191,7 +1334,7 @@ def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'watch'):
+        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:

@@ -103,6 +103,7 @@ def run(tmp, cmddir, tdfsd, drive):
     for f in FILES + (["BATCH.CMD"] if drive == "A" else []):
         shutil.copy(os.path.join(cmddir, f), a)
     shutil.copy(os.path.join(BUILD, "OSSLAVEC.SYS"), a)
+    shutil.copy(os.path.join(BUILD, "OSSLAVES.SYS"), a)
     shutil.copy(os.path.join(BUILD, "PCSRESET.CMD"), a)
     with open(os.path.join(a, "LNKTEST.ASM"), "w", newline="\r\n") as f:
         f.write(SOURCE)
