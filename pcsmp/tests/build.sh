@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build TPC3TEST.COM + TPC3CHLD.EXE, stage TPC3TEST.BAT, build FPUV86.COM
 # and RINGFUL.CMD and, with gcc and tlink86, STRES386.386, FPU386.386,
-# HOLDFAT.386, BIGFAT.386, HOLDDEL.386, HOLD386.386, NETECHO.386 and
-# CONTAKE.386
+# HOLDFAT.386, BIGFAT.386, FARFAT.386, HOLDDEL.386, HOLD386.386,
+# NETECHO.386 and CONTAKE.386
 set -euo pipefail
 DIR=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 REPO=$(cd "$DIR/../.." && pwd)
@@ -40,6 +40,11 @@ if [ -x "$REPO/tools/tlink86/tlink86" ] && command -v gcc >/dev/null 2>&1; then
         -I"$REPO/tools/tlink86" -c "$DIR/bigfat.c" -o "$OUT/bigfat.o"
     "$REPO/tools/tlink86/tlink86" -m 64 -o "$OUT/BIGFAT.386" "$OUT/bigfat.o"
     rm -f "$OUT/bigfat.o"
+    gcc -Os -m32 -march=i386 -ffreestanding -fno-builtin -fno-pic -fno-pie \
+        -fno-stack-protector -nostdlib -Wall -Wextra \
+        -I"$REPO/tools/tlink86" -c "$DIR/farfat.c" -o "$OUT/farfat.o"
+    "$REPO/tools/tlink86/tlink86" -m 64 -o "$OUT/FARFAT.386" "$OUT/farfat.o"
+    rm -f "$OUT/farfat.o"
     gcc -Os -m32 -march=i386 -ffreestanding -fno-builtin -fno-pic -fno-pie \
         -fno-stack-protector -nostdlib -Wall -Wextra \
         -I"$REPO/tools/tlink86" -c "$DIR/holddel.c" -o "$OUT/holddel.o"

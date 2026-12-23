@@ -20,7 +20,7 @@
 MAXOF	==	24			; open file table slots
 MAXND	==	16			; per-(node, drive) CWD slots
 
-; Drive table entry (24 bytes per drive 0..15):
+; Drive table entry (26 bytes per drive 0..15):
 ;   +0  state (0=unprobed, 1=FAT, 2=not FAT)
 ;   +1  isfat16 (0=FAT12, 1=FAT16)
 ;   +2  spc (sectors per cluster)
@@ -36,7 +36,8 @@ MAXND	==	16			; per-(node, drive) CWD slots
 ;   +18 datst (word: data start LBA)
 ;   +20 maxcl (word: highest valid cluster number, 2..maxcl)
 ;   +22 rooten (word: root dir entry count)
-DRVSZ	==	24
+;   +24 lofree (word: no cluster below this one is free)
+DRVSZ	==	26
 
 ; Open file table entry (20 bytes per slot):
 ;   +0  used (0/1)
@@ -115,6 +116,9 @@ WZRO:	BYTE	0			; read: no cluster yet, give zeros
 SFCLS:	WORD	0			; SETFAT private: target cluster
 SFVAL:	WORD	0			; SETFAT private: value to write
 SFNFC:	BYTE	0			; SETFAT private: nfats count
+SFONE:	BYTE	0			; SETFAT: write the first FAT only (BEGBAT)
+SFLO:	WORD	0			; first and last FAT sector written so
+SFHI:	WORD	0
 WPATH:	RES	64			; buffer for GETCWD path building
 
 	LOC	Code#
@@ -261,6 +265,7 @@ FATSFF::
 	MOV	AX,0x55[BX]
 	MOV	0x7A[BX],AX
 	MOV	WORD 0x7C[BX],=0
+	MOV	WORD 0x7E[BX],=0
 	CALL	DOSRCH
 	JMPS	__OK
 __NF:	POP	SI
@@ -794,6 +799,7 @@ __TS:	SUB	AX,18[BX]		; data_sec = tot_sec - datst
 	JAE	__NOT
 	INC	AX			; maxcl = clusters + 1
 	MOV	20[BX],AX
+	MOV	WORD 24[BX],=2		; lofree
 	MOV	BYTE 1[BX],=0		; FAT12
 	CMP	AX,=4086
 	JB	__F12
@@ -1000,6 +1006,16 @@ SETFAT:	PUSH	AX
 	CALL	DRVPTR
 	MOV	AL,3[BX]
 	MOV	SFNFC,AL		; nfats
+	CMP	SFONE,=0
+	JZ	__T0
+	MOV	SFNFC,=1
+__T0:	CMP	SFVAL,=0		; freeing: keep lofree true
+	JNZ	__T3
+	MOV	AX,SFCLS
+	CMP	AX,24[BX]
+	JAE	__T3
+	MOV	24[BX],AX
+__T3:
 	MOV	DI,=0			; fat copy index 0..nfats-1
 __FL:	MOV	AL,WDRV
 	CALL	DRVPTR
@@ -1023,7 +1039,13 @@ __FL:	MOV	AL,WDRV
 	TEST	DX,DX
 	JZ	__S1
 	OR	AX,=0x0080
-__S1:	ADD	AX,SI
+__S1:	CMP	AX,SFLO
+	JAE	__T1
+	MOV	SFLO,AX
+__T1:	CMP	AX,SFHI
+	JBE	__T2
+	MOV	SFHI,AX
+__T2:	ADD	AX,SI
 	XOR	DX,DX
 	CALL	GETSEC
 	JC	__E1
@@ -1068,12 +1090,10 @@ __F12:	; FAT12
 	CALL	GETSEC
 	POP	AX
 	JC	__ERR
-	AND	BYTE SECBUF,=0xF0
-	OR	SECBUF,AL
+	MOV	SECBUF,AL		; odd entry: the whole high byte is its own
 	MOV	CDIRTY,=1
 	JMPS	__NX
-__EVH:	AND	BYTE SECBUF+1[BX],=0xF0
-	OR	SECBUF+1[BX],AH
+__EVH:	MOV	SECBUF+1[BX],AH
 	MOV	CDIRTY,=1
 	JMPS	__NX
 __EV:	MOV	SECBUF[BX],AL
@@ -1122,7 +1142,7 @@ ALLOCL:	PUSH	BX
 	MOV	AL,WDRV
 	CALL	DRVPTR
 	MOV	CX,20[BX]		; maxcl
-	MOV	AX,=2
+	MOV	AX,24[BX]		; lofree
 __LP:	CMP	AX,CX
 	JA	__FULL
 	PUSH	AX
@@ -1135,6 +1155,8 @@ __LP:	CMP	AX,CX
 __GOT:	MOV	DX,=0xFFFF
 	CALL	SETFAT
 	JC	__FULL
+	MOV	24[BX],AX
+	INC	WORD 24[BX]
 	POP	DX
 	POP	CX
 	POP	BX
@@ -1145,11 +1167,147 @@ __FULL:	XOR	AX,AX
 	POP	BX
 	RET
 
+;  CNTFRE - CF=1 if the drive has fewer than CX free clusters (preserves all)
+CNTFRE:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	JCXZ	__NO
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	AX,24[BX]		; lofree
+__L:	CMP	AX,20[BX]		; maxcl
+	JA	__NO
+	PUSH	AX
+	CALL	GETFAT
+	TEST	AX,AX
+	POP	AX
+	JNZ	__N
+	DEC	CX
+	JZ	__YES
+__N:	INC	AX
+	JMPS	__L
+__YES:	POP	CX
+	POP	BX
+	POP	AX
+	CLC
+	RET
+__NO:	POP	CX
+	POP	BX
+	POP	AX
+	STC
+	RET
+
+;  EXTCH - add CX clusters after AX, the last of its chain -> AX = new last.
+;  CF=1 on error; if the drive has not enough room, nothing is allocated.
+EXTCH:	CALL	CNTFRE
+	JNC	__GO
+	RET
+__GO:	CALL	BEGBAT
+	PUSH	CX
+	PUSH	DX
+__L:	PUSH	AX
+	CALL	ALLOCL
+	POP	DX			; previous cluster
+	TEST	AX,AX
+	JZ	__E
+	PUSH	AX
+	XCHG	AX,DX
+	CALL	SETFAT
+	POP	AX
+	JC	__E
+	LOOP	__L
+	POP	DX
+	POP	CX
+	JMP	ENDBAT
+__E:	POP	DX
+	POP	CX
+	CALL	ENDBAT
+	STC
+	RET
+
+;  BEGBAT / ENDBAT - bracket many SETFATs. On FAT16 they write the first FAT
+;  only, and ENDBAT then copies the changed sectors to the other FATs. With
+;  one cached sector, changing FAT after FAT costs disk I/O for each cluster.
+BEGBAT:	PUSH	AX
+	PUSH	BX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	AL,1[BX]		; isfat16
+	MOV	SFONE,AL
+	MOV	SFLO,=0xFFFF
+	MOV	SFHI,=0
+	POP	BX
+	POP	AX
+	RET
+
+ENDBAT:	CMP	SFONE,=0
+	JNZ	__GO
+	CLC
+	RET
+__GO:	MOV	SFONE,=0
+	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DI
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	DI,12[BX]		; DI = from the first FAT to this one
+	XOR	CH,CH
+	MOV	CL,3[BX]
+	DEC	CX			; CX = other FATs
+	JCXZ	__OK
+__C:	PUSH	CX
+	MOV	SI,SFLO
+__S:	CMP	SI,SFHI
+	JA	__SD
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	AX,10[BX]		; fatst
+	ADD	AX,SI
+	XOR	DX,DX
+	PUSH	SI
+	PUSH	DI
+	CALL	GETSEC
+	JC	__E
+	CALL	CFLUSH
+	JC	__E
+	POP	DI
+	POP	SI
+	ADD	CLBALO,DI		; the cached sector is now the copy
+	MOV	CDIRTY,=1
+	INC	SI
+	JMPS	__S
+__SD:	MOV	AL,WDRV
+	CALL	DRVPTR
+	ADD	DI,12[BX]
+	POP	CX
+	LOOP	__C
+__OK:	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	CLC
+	RET
+__E:	ADD	SP,=6
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	STC
+	RET
+
 ;  FREECH - free cluster chain starting at AX
 FREECH:	TEST	AX,AX
 	JZ	__X
 	CMP	AX,=0xFFF8
 	JAE	__X
+	CALL	BEGBAT
 __L:	PUSH	AX
 	CALL	GETFAT
 	MOV	BX,AX
@@ -1159,9 +1317,10 @@ __L:	PUSH	AX
 	CALL	SETFAT
 	POP	AX
 	TEST	AX,AX
-	JZ	__X
+	JZ	__D
 	CMP	AX,=0xFFF8
 	JB	__L
+__D:	CALL	ENDBAT
 __X:	RET
 
 ;  ZEROCL - zero all sectors of cluster AX
@@ -1429,6 +1588,10 @@ __NO:	STC
 
 ;------------------------------------------------------------------------------
 ;  DOSRCH - SFFFCN / SNFFCN implementation
+;    A FAT file has one entry. If the FCB asks for every extent (EX or the
+;    drive byte = '?', as DIR does), it is returned as several CP/M entries,
+;    so that their disk maps add up to its size; else as its last one only.
+;    0x7C[PCB] = FAT directory index, 0x7E[PCB] = next entry of that file.
 ;------------------------------------------------------------------------------
 DOSRCH:	MOV	BX,WPCB
 	MOV	ES,WFCBS
@@ -1460,9 +1623,11 @@ __L:	PUSH	CX
 __NX:	INC	CX
 	JMPS	__L
 __NN1:	JMP	__NONE
-__FND:	INC	CX
-	MOV	BX,WPCB
-	MOV	0x7C[BX],CX
+__FND:	MOV	BX,WPCB
+	CMP	CX,0x7C[BX]		; still the file we were in?
+	JZ	__SAM
+	MOV	WORD 0x7E[BX],=0	; no, it went: start this one at its top
+__SAM:	MOV	0x7C[BX],CX
 	; Format 32-byte CP/M dir entry at DMA (0x6A/0x6C[WPCB])
 	MOV	DI,0x6A[BX]
 	MOV	ES,0x6C[BX]
@@ -1489,9 +1654,101 @@ __A3:	TEST	AL,=0x20
 	JZ	__SZ
 	ES OR	BYTE 2[DI],=0x80
 __SZ:	ADD	DI,=3			; DI -> byte 12 (EX)
+	PUSH	DI
 	MOV	AX,SECBUF+28[SI]	; file_size
 	MOV	DX,SECBUF+30[SI]
-	CALL	SZ2EXT			; CL=EX, CH=S2, BL=RC
+	CALL	BYT2RC
+	MOV	WRECL,AX
+	MOV	WRECH,DX
+	; Block size and count as DORAV gives them: CL = log2(records/block)
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	DX,20[BX]		; maxcl
+	DEC	DX			; clusters
+	MOV	AL,2[BX]		; spc
+	MOV	CL,=3			; 1K
+	CMP	AL,=1
+	JNZ	__K1
+	SHR	DX,=1			; 512B -> 1K
+	JMPS	__K3
+__K1:	SHR	AL,=1
+__K2:	CMP	AL,=1
+	JBE	__K3
+	CMP	CL,=7
+	JAE	__K4
+	SHR	AL,=1
+	INC	CL
+	JMPS	__K2
+__K4:	SHL	DX,=1			; 32K -> 16K
+	JNC	__K3
+	MOV	DX,=0xFFFF
+__K3:	MOV	CH,=3			; 8 words in a map
+	CMP	DX,=256
+	JAE	__K5
+	MOV	CH,=4			; or 16 bytes
+__K5:	MOV	WCNT,CX
+	; All extents wanted?
+	MOV	ES,WFCBS
+	MOV	BX,WFCBO
+	ES CMP	BYTE 12[BX],='?'
+	JZ	__ALL
+	ES MOV	AL,[BX]
+	AND	AL,=0x7F
+	CMP	AL,='?'
+	JZ	__ALL
+	MOV	AX,WRECL
+	MOV	DX,WRECH
+	MOV	BX,=2048		; the most a map can hold
+	TEST	DX,DX
+	JNZ	__LST
+	CMP	AX,BX
+	JAE	__LST
+	MOV	BX,AX
+	JMPS	__LST
+__PST:	POP	DI			; the file has become shorter
+	MOV	BX,WPCB
+	INC	WORD 0x7C[BX]
+	MOV	WORD 0x7E[BX],=0
+	JMP	DOSRCH
+__ALL:	ADD	CL,CH			; CL = log2(records/entry)
+	XOR	CH,CH
+	MOV	DI,=1
+	SHL	DI,CL			; DI = records per entry
+	MOV	BX,WPCB
+	MOV	AX,0x7E[BX]
+	XOR	DX,DX
+__SH:	SHL	AX,=1
+	RCL	DX,=1
+	LOOP	__SH			; DX:AX = records in the entries before
+	MOV	BX,WRECL
+	MOV	CX,WRECH
+	SUB	BX,AX
+	SBB	CX,DX			; CX:BX = records left
+	JC	__PST
+	JNZ	__MOR
+	CMP	BX,DI
+	JA	__MOR
+	TEST	BX,BX
+	JNZ	__END
+	MOV	CX,AX
+	OR	CX,DX
+	JNZ	__PST
+__END:	ADD	AX,BX
+	ADC	DX,=0
+__LST:	MOV	WSAV,BX			; records in this entry
+	MOV	BX,WPCB
+	INC	WORD 0x7C[BX]
+	MOV	WORD 0x7E[BX],=0
+	JMPS	__OUT
+__MOR:	MOV	WSAV,DI
+	ADD	AX,DI
+	ADC	DX,=0
+	MOV	BX,WPCB
+	INC	WORD 0x7E[BX]
+__OUT:	POP	DI
+	MOV	BX,WPCB
+	MOV	ES,0x6C[BX]
+	CALL	REC2EX			; CL=EX, CH=S2, BL=RC
 	ES MOV	[DI],CL
 	ES MOV	BYTE 1[DI],=0
 	ES MOV	2[DI],CH
@@ -1504,49 +1761,18 @@ __ZR:	ES MOV	[DI],AL
 	INC	DI
 	LOOP	__ZR
 	POP	DI
-	; Populate dummy DM entries so DIR.CMD shows file KB
-	MOV	AX,SECBUF+28[SI]
-	MOV	DX,SECBUF+30[SI]
-	MOV	CX,AX
-	OR	CX,DX
-	JZ	__DMOK			; 0-byte file or subdir -> 0K
-	CALL	BYT2RC			; DX:AX = 128B records
-	TEST	DX,DX
-	JNZ	__BIG
-	CMP	AX,=4096
-	JB	__NBG
-__BIG:	MOV	AX,=4096		; fills the map with any block size
-__NBG:	PUSH	AX
-	MOV	AL,WDRV
-	CALL	DRVPTR
-	MOV	CL,2[BX]		; spc
-	MOV	DX,20[BX]		; maxcl
-	DEC	DX			; total_blocks (approx)
-	POP	AX
-	MOV	CH,=3			; shift=3 (1K = 8 recs)
-	CMP	CL,=2
-	JBE	__SH
-	MOV	CH,=4			; 2K
-	CMP	CL,=4
-	JZ	__SH
-	MOV	CH,=5			; 4K
-	CMP	CL,=8
-	JZ	__SH
-	MOV	CH,=6			; 8K
-	CMP	CL,=16
-	JZ	__SH
-	MOV	CH,=7			; 16K
-__SH:	MOV	BX,=1
-	MOV	CL,CH
-	SHL	BX,CL			; BX = recs per block
+	; Dummy map entries: DIR.CMD counts them
+	MOV	CX,WCNT
+	MOV	DL,CH
+	MOV	BX,=1
+	SHL	BX,CL
 	DEC	BX
+	MOV	AX,WSAV
 	ADD	AX,BX
-	SHR	AX,CL			; AX = blocks
-	TEST	AX,AX
-	JNZ	__BNZ
-	INC	AX
-__BNZ:	CMP	DX,=256
-	JB	__DM8
+	SHR	AX,CL			; AX = blocks in this entry
+	JZ	__DMOK			; 0-byte file or subdir -> 0K
+	CMP	DL,=3
+	JNZ	__DM8
 	CMP	AX,=8
 	JBE	__D16
 	MOV	AX,=8
@@ -1567,9 +1793,8 @@ __DMOK:	XOR	AL,AL
 __NONE:	MOV	AL,=0xFF
 	RET
 
-;  SZ2EXT - DX:AX byte size -> CL=EX(0..31), CH=S2, BL=RC(0..128)
-SZ2EXT:	CALL	BYT2RC			; DX:AX = 128B records
-	MOV	BX,AX
+;  REC2EX - DX:AX record count -> CL=EX(0..31), CH=S2, BL=RC(0..128)
+REC2EX:	MOV	BX,AX
 	OR	BX,DX
 	JNZ	__NZ
 	XOR	CX,CX
@@ -2401,6 +2626,10 @@ __DIV:	DIV	CX			; AX = target clus_idx, DX = rec_in_clus
 	JNZ	__HAS
 	TEST	BYTE WCNT,=1
 	JZ	__ERR
+	MOV	CX,BX
+	INC	CX			; clusters this write needs
+	CALL	CNTFRE
+	JC	__ERR
 	CALL	ALLOCL
 	TEST	AX,AX
 	JZ	__ERR
@@ -2429,18 +2658,8 @@ __WL:	JCXZ	__DONE
 __NEED:	POP	AX
 	TEST	BYTE WCNT,=1
 	JZ	__ERR
-	PUSH	AX
-	CALL	ALLOCL
-	TEST	AX,AX
-	POP	DX			; prev clus
-	JZ	__ERR
-	PUSH	AX
-	XCHG	AX,DX			; AX=prev, DX=new
-	CALL	SETFAT
-	POP	AX
+	CALL	EXTCH			; add all that are missing, or none
 	JC	__ERR
-	DEC	CX
-	JMPS	__WL
 __DONE:	MOV	WCL,AX
 	MOV	14[DI],AX
 	MOV	16[DI],BX
