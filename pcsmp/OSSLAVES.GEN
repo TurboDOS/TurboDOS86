@@ -1,4 +1,5 @@
 ; OSSLAVES.GEN - PC SMP AP slave (1 MB private RAM, circuit 02)
+SLVHDR		; header that DLCSMP checks: must be the first module
 STDSLAVE	; standard slave package (with DSPCHRID)
 CPMSUP		; CP/M support functions
 MPMSUP		; MP/M & CDOS compatibility C-functions (134-142, 153, 159-161)

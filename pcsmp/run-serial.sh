@@ -7,7 +7,8 @@
 #   pcsmp/run-serial.sh fat IMG   FAT16 disk from CONSOLE=serial mkfatimg.sh
 #                                 (OSSLAVFC.SYS: A:-D: local, E:-J: tdfsd)
 #   pcsmp/run-serial.sh pxe [HD]  PXE with bootsmc.0 (OSSLAVEC.SYS, which must
-#                                 be in tdfsd's sysdir: A:-J: tdfsd); HD is an
+#                                 be in tdfsd's sysdir, and OSSLAVES.SYS on
+#                                 its drive A:; A:-J: tdfsd); HD is an
 #                                 optional disk with CP/M or FAT partitions
 # Environment: CPUS (4), MEM (64), BIND (127.0.0.1), BASE (2350, the console
 #   port base), TDFSD_ETHER (7011), NET_PORT (TDFSD_ETHER + 110), MAC (the card,
@@ -74,7 +75,7 @@ case $MODE in
         ARGS+=(-boot n -netdev "user,id=u0,tftp=$TFTP,bootfile=boot.ipxe" -netdev "dgram,id=m0,$LINK"
                -netdev hubport,id=hpu,hubid=0,netdev=u0 -netdev hubport,id=hpm,hubid=0,netdev=m0
                -netdev hubport,id=hpn,hubid=0 -device e1000e,netdev=hpn,mac=${MAC:-52:54:00:12:34:5b}) ;;
-    *)  sed -n '2,23p' "$0" >&2; exit 1 ;;
+    *)  sed -n '2,24p' "$0" >&2; exit 1 ;;
 esac
 
 echo "Consoles: master telnet $BIND $((BASE + 1)), AP 1..$APS telnet $BIND $((BASE + 2))..$((BASE + 1 + APS))"

@@ -8,7 +8,7 @@ Runs TurboDOS 86 1.43 across all cores of a real x86 PC booted over PXE (`bootsm
   - **Local disk (`DSKDRA`)**: `DSKBIO` — BIOS `INT 13h` EDD driver for CP/M partitions (`0x2E`, `0xD8`, `0x52`, `0xDB`), exposing 8 MB slices as `K:`–`N:`, plus FAT12/FAT16 partitions (`0x01`, `0x04`, `0x06`, `0x0E`) as `O:`–`P:` via `FATMGR`.
   - **Consoles (`CONDRA`)**: `CONVC` on the PC screen, or `CONBSM` + `VSERSMP` on serial ports (see [Console Choice](#console-choice)). `CONVC` — VGA text mode + ANSI emulation with 12 consoles switched by `Alt-F1`..`Alt-F11` (AP `1..11`) and `Alt-F12` (BSP master), plus a row-25 status bar (`*` marks consoles with new output).
   - **Server processes**: `NMBSVC = 11` (one per AP slave).
-- **APs (CPU `1..N`, capped at 11)** run `OSSLAVEP.SYS` → `OSSLAVES.SYS` in **Virtual 8086 mode (`VM=1`, `IOPL=3`, `CR4.VME=1`)** with per-CPU paging (`CR3`), blocked TSS IOPB (`0xFF`), `CONSMP` IPC console rings, and **`~958 KB` private RAM** each.
+- **APs (CPU `1..N`, capped at 11)** run `OSSLAVES.SYS`, loaded from `A:` through the master (see [How an AP gets its system](#how-an-ap-gets-its-system)), in **Virtual 8086 mode (`VM=1`, `IOPL=3`, `CR4.VME=1`)** with per-CPU paging (`CR3`), blocked TSS IOPB (`0xFF`), `CONSMP` IPC console rings, and **`~958 KB` private RAM** each.
 
 Everything TurboDOS-side builds purely with TurboDOS 86's `TASM.CMD`, `PACKAGE.CMD`, and `TLINK.CMD` under `emu2`. NASM is used only for the PXE loader (`bootsmp.0`) and to emit `BYTE` tables from `blobs.asm` for `SMPMAIN.A`.
 
@@ -20,12 +20,12 @@ Everything TurboDOS-side builds purely with TurboDOS 86's `TASM.CMD`, `PACKAGE.C
 
 Outputs:
 - `drives/A/OSSLAVEP.SYS` — concatenated boot image fetched by `bootsmp.0` from `tdfsd`:
-  - `+0x0000`: `SMPMAIN.SYS` (≤ 8 KB, relocates itself to `6000:0000`)
-  - `+0x2000`: `OSSLAVES.SYS` (≤ 24 KB, copied to `0x001E8000` and each AP slice `+0x0500`)
-  - `+0x8000`: `OSMASTRS.SYS` (≤ 60 KB, moved to `0050:0000` for the BSP)
+  - `SMPMAIN.SYS`, whole 128-byte records (relocates itself to `6000:0000`; ≤ 56 KB, because the start code of the APs is at `0x6F000`)
+  - after it `OSMASTRS.SYS` (≤ 60 KB, moved to `0050:0000` for the BSP)
+- `drives/A/OSSLAVES.SYS` — the system of the APs. **It must be on `A:` of the master**: every AP loads it from there, at boot and after each reset. It is not part of the boot image
 - `work/pcsmpbuild/OSSLAVEC.SYS`, `OSSLAVFC.SYS`, `bootsmc.0` — the same boot images and PXE NBP with serial consoles
 - `images/bootsmp.0` — PXE NBP (`tdfsd/boot/bootser.asm -DUNDI -DSUFX="'P'"`)
-- `work/OSSLAVEF.SYS` & `work/TDOSBOOT.BIN` — standalone FAT16 SMP image (`OSMASTFT.SYS` + `OSSLAVES.SYS` + `SMPMAIN.SYS`) and SYSLINUX real-mode bzImage loader
+- `work/OSSLAVEF.SYS` & `work/TDOSBOOT.BIN` — standalone FAT16 SMP image (`OSMASTFT.SYS` + `SMPMAIN.SYS`) and SYSLINUX real-mode bzImage loader
 - `drives/A/PCSLIST.CMD`, `PCSRESET.CMD`, `TDFDISK.CMD`, `CD.CMD`, `TPC3.CMD`
 
 On a real PC (needs ≥ 16 MB RAM for 11 APs), press **F8** at `pxe01`'s PXE prompt and choose **"TurboDOS 86 SMP: master + one slave per CPU (Alt-F1..F11, Alt-F12)"**.
@@ -74,10 +74,12 @@ Host requirements: `syslinux`, `syslinux-common`, `mtools`, `dosfstools`, `sfdis
    - **2. FreeDOS 1.4**: chainloads `KERNEL.SYS` directly via `chain.c32 freedos=/KERNEL.SYS`.
    - **3. TurboDOS 86 SMP (Serial consoles)**: `TDOSBOOT.BIN` with `INITRD OSSLAVFC.SYS`. It is the default when the image is made with `CONSOLE=serial`.
 2. **`TDOSBOOT.BIN`** (`pcsmp/tdosboot.asm`) relocates itself from `1000:0000` (SYSLINUX 6 setup load address) to `5000:0000`, enables Fast A20 and unreal mode, copies `OSSLAVEF.SYS` from `ramdisk_image` (`[0x0218]`, `ramdisk_size` `[0x021C]`) down to `0050:0000`, and jumps to `0050:0000`.
-3. **`SMPMAIN.SYS`** brings up all AP cores (`1..N`) with `OSSLAVES.SYS` and starts **`OSMASTFT.SYS`** (`OSMASTFT.GEN` / `OSMASTFT.PAR`) on the BSP:
+3. **`SMPMAIN.SYS`** counts the AP cores (`1..N`) and starts **`OSMASTFT.SYS`** (`OSMASTFT.GEN` / `OSMASTFT.PAR`) on the BSP:
    - `NMBCKT = 2`, `CKTAST = (0x0100),(CKTDRA)` (`CKTVIO` virtio-net -> `tdfsd`) and `(0x0200),(CKTDRB)` (`CKTSMPM` -> AP slaves), `DEFDID = (0x0200)` (no boot stall when standalone without virtio-net or `tdfsd`).
    - **Local drives first**: `A:`–`D:` map to BIOS disk FAT12/FAT16 partitions `0..3` (`0x10..0x13,(DSKDRA)`), so the shared FAT16 boot partition is `A:` on both the BSP and every AP slave. `E:`–`J:` map to `tdfsd` drives `A:`–`F:` (`0x80..0x85,(0x0101)`), `K:`–`N:` map to optional local RomWBW hd1k CP/M slices `0..3`, and `O:`–`P:` map to `tdfsd` drives `G:`–`H:`.
    - Under FreeDOS (Entry 2), `C:` is the local FAT16 partition; running `TDFSD` loads `NE2000Q` + `TPCRDR` to mount `tdfsd` drives when an NE2000 NIC is attached.
+
+4. The master starts the APs, and they load `OSSLAVES.SYS` from `A:`, the FAT16 partition. `mkfatimg.sh` puts it there.
 
 ### Testing in QEMU
 
@@ -89,8 +91,30 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 
 1. `SMPMAIN.A` (`blobs.asm`) scans the **ACPI MADT** (falling back to the Intel MP table) for enabled Local APICs other than the BSP (`0xFEE00020`), up to **11 APs**.
 2. It calibrates the Local APIC timer against the BIOS 18.2 Hz tick (`0040:006C`) and stores the 50 Hz initial count at `0x7000C` (read by APs via the `0xF000C` IPC alias after paging is enabled).
-3. It copies the 16-bit trampoline to `0x6F000` (SIPI vector `0x6F`) and the 32-bit V86 monitor (`MON32`) to `0x100000`, sends directed `INIT`–`SIPI`–`SIPI` to each discovered AP, waits for `ap_count`, and starts `OSMASTRS.SYS` on the BSP.
+3. It copies the 16-bit trampoline to `0x6F000` (SIPI vector `0x6F`) and the 32-bit V86 monitor (`MON32`) to `0x100000`, sends directed `INIT`–`SIPI`–`SIPI` to each discovered AP, waits for `ap_count`, and starts `OSMASTRS.SYS` on the BSP. An AP only takes its slot in the IPC block then and halts.
 4. `NITSMU.A` keeps the BIOS 18.2 Hz IRQ0 running (chaining to `OLD8`) because the PXE UNDI stack times its own operations via `0040:006C`.
+
+## How an AP gets its system
+
+At boot and after every reset an AP loads `OSSLAVES.SYS` from `A:` of the master, record by record over the rings. This is the standard TurboDOS slave download (8086 Implementor's Guide 5-11, 5-12), as `MCNCPS` and `DLC86` do it. `NETSVC` on the master serves the file without any change.
+
+1. `CKTSMPM` reports the AP to TurboDOS as crashed, and `NETMGR` answers when its files are closed. At boot this happens at the first poll.
+2. `CKTSMPM` clears the rings, copies the loader `DLCSMP` to `0010:0000` in the AP's memory, gives the AP its next session number and starts it.
+3. `DLCSMP` asks for the file. `CKTSMPM` lets only two APs load at the same time.
+4. `DLCSMP` checks the header (`SLVHDR.A`): the name, the version of the ring layout, which must be the one of the boot image (IPC `+4`), and the length. Only then it jumps to `0050:0000`.
+
+To try a new `OSSLAVES.SYS`, copy it to `A:` and run `PCSRESET n`. No new boot image and no reboot is needed.
+
+If the file cannot be loaded, the AP keeps trying every 5 seconds and starts by itself as soon as it can. There is no other copy of the file and no fallback. `PCSLIST` shows `LOAD` meanwhile, `PCSRESET` says that the system has not been loaded, and the master's console tells the reason in one line for all APs that wait, for example `AP 1 2 3 cannot load OSSLAVES.SYS: not found on A:, or A: is not ready. Trying again.` The line comes again when an AP or the reason changes, otherwise every 5 minutes, and `AP 1 2 3 loaded OSSLAVES.SYS.` ends it. The reasons are:
+
+- `not found on A:, or A: is not ready`: the first record could not be read. With PXE this is also what an absent file server looks like.
+- `the length of the file is wrong`: it is not the length in the header, for example because the file was still being copied or the file server went away.
+- `the file is not for this version of the system`: another ring layout, a file from before this check, or some other file. Install the `OSSLAVES.SYS` of the same build as the boot image.
+- `no answer from the file server`: a request has had no answer for 10 seconds. The AP does not ask twice, because the server still has the first request. If it stays like this, `PCSRESET` starts it again.
+
+The watchdog leaves an AP alone that loads or waits: `DLCSMP` counts the heartbeat. If the loader itself dies, the AP is started again as after any other hang. A program that sends a request to an AP that is loading waits until its system runs.
+
+Patch points in the master's `.PAR` file: `LODMAX` (2) APs load at the same time, 1 to 11; `LDAGN` (300) seconds until an unchanged line is repeated; `SSTCSB`, 11 bytes, one per AP, the last letter of the file name (`'S'` = `OSSLAVES.SYS`), so that an AP can run another system.
 
 ## Memory Map
 
@@ -105,7 +129,6 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 | `0x110000 + k*0x4000` | Per-AP page directory/tables, IDT, TSS |
 | `0x140000` – `0x16FFFF` | Received Ethernet frames for a `.386` program: 128 slots of 1,536 bytes (length word `+0`, frame `+4`), written by `CKTANY`, read by `MON32` |
 | `0x1E0000` – `0x1E1BFF` | `VSERSMP` buffers (serial consoles only) |
-| `0x1E8000` | Pristine `OSSLAVES.SYS` copy (used by `PCSRESET`) |
 | `0x200000 + (k-1)*1MB` | AP `k` private 1 MB RAM (`k = 1..11`) |
 | `0xD00000` – `0xDCFFFF` | `VSERSMP` virtqueues `0..25` (32 KB each, serial consoles only) |
 | `0x1000000 + (k-1)*2MB` | AP `k` 32-bit Ring-3 TPA |
@@ -114,7 +137,7 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 
 - `0x0000`–`0x001F`: header (`"TDOS"`, version `3`, `ap_count` `+6`, `ap_max` `+8`, LAPIC 50 Hz count `+0x0C`, spinlock `+0x10`, `reset_slot` `+0x1C`)
 - `0x0020`: slot 0, the BSP: its APIC ID, then the wake-up vector at `+1` (0 until `CKTSMPM` is ready)
-- `0x0020 + k*64`: `MON32` per-AP slot (APIC ID `+0`, wake-up pending `+2`, ticks `+0x0C`, HLTs `+0x10`, wake-ups received `+0x20` and sent `+0x24`, reset request `+0x28`, 16-bit session number `+0x2C`: 1 after boot, one more before each restart, never 0, `+0x2E` 1 while a `.386` program runs, `+0x2F` `0x80` + vector after a fatal error) and the heartbeat of `CKTSMP` (`+0x30`)
+- `0x0020 + k*64`: `MON32` per-AP slot (APIC ID `+0`, wake-up pending `+2`, ticks `+0x0C`, HLTs `+0x10`, wake-ups received `+0x20` and sent `+0x24`, reset request `+0x28`, 16-bit session number `+0x2C`: 1 at the first start, one more before each restart, 0 only before the first one, `+0x2E` 1 while a `.386` program runs, `+0x2F` `0x80` + vector after a fatal error) and the heartbeat of `CKTSMP` and `DLCSMP` (`+0x30`), `+0x32` 1 while `DLCSMP` loads the system, `+0x33` why it does not get it (1 to 4, 0 = no error)
 - `0x0340 + (k-1)*16`: `CKTSMP`/`CKTSMPM` status table (`state`, `node`, `com`, `ticks`, `ap_rx`, `ap_tx`, `bsp_tx`, `bsp_rx`)
 - `0x0400 + (k-1)*0x1000`: SPSC packet rings (`RX` at `+0x000`, `TX` at `+0x800`)
 - `0xC000 + (k-1)*0x0400`: `CONSMP` console rings, served by `CONVC` or `VSERSMP` (256-byte `IN` at `+0x000`, 256-byte `OUT` at `+0x200`)
@@ -154,8 +177,8 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 
 ## Utilities
 
-- **`PCSLIST.CMD`** (runs on BSP or any AP): displays the live AP status table (`STATE`, `NODE`, `TICKS`, `AP_RX`, `AP_TX`, `BSP_TX`, `BSP_RX`).
-- **`PCSRESET.CMD <1..11>`** (runs on BSP or any AP): restarts one AP, also one that hangs. The circuit driver `CKTSMPM` does the work: it stops the AP with `INIT`, reports it to TurboDOS as crashed, so that its files and locks are closed, then clears its rings, copies `OSSLAVES.SYS` again and starts it.
+- **`PCSLIST.CMD`** (runs on BSP or any AP): displays the live AP status table (`STATE`: `UP`, `LOAD` while it loads its system, `RESET`, `HUNG`, `DOWN`; `NODE`, `TICKS`, `AP_RX`, `AP_TX`, `BSP_TX`, `BSP_RX`).
+- **`PCSRESET.CMD <1..11>`** (runs on BSP or any AP): restarts one AP, also one that hangs. The circuit driver `CKTSMPM` does the work: it stops the AP with `INIT`, reports it to TurboDOS as crashed, so that its files and locks are closed, then clears its rings and starts it with the loader, which gets `OSSLAVES.SYS` from `A:` again. `PCSRESET` waits for that too.
 - **An AP that hangs** is stopped by `CKTSMPM` on its own and started again. TurboDOS closes its files, and the other APs keep working. The master's console shows one line with the reason, for example `AP 3 stopped: no sign of life. Starting it again.` The reasons are:
   - `it took no messages`: its receive ring was full for 1.5 seconds and it took nothing from it.
   - `no sign of life`: for 10 seconds its 50 Hz clock stood still (interrupts off), or TurboDOS on it no longer ran. A `.386` program that computes for a long time without a system call stops TurboDOS too. `MON32` marks such a program, and then only the clock counts.
@@ -227,10 +250,11 @@ CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img 64
 pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 ```
 
-- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `reset`, `many`, `pause`, `watch`, `frames`, `share`, `ping` and `telnet`.
+- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `reset`, `many`, `pause`, `watch`, `load`, `frames`, `share`, `ping` and `telnet`.
 - `--tests reset` restarts APs while they hold files, in the middle of file I/O and while they hang with a full receive ring, with the other APs at work: files and locks must be free afterwards, and the others must get answers all the time. `--tests many` does 60 resets in random states.
 - `--tests pause` takes the CPU time away from one AP, from the master, from all CPUs and pauses the whole machine, each while messages wait for the AP. Only an AP without CPU time for 5 seconds may be restarted, and none may go on with a message missing. Without KVM, QEMU sometimes stops all CPUs with the one that is held. The test notices that and does the case again. It stops threads of its own QEMU with `ptrace`.
 - `--tests watch` checks the watchdog: programs of all three kinds that compute for 50 seconds must not get their AP restarted. `DEADAP.CMD` ends AP 2 in four ways (interrupts off, halted, TurboDOS stuck with interrupts on, fatal error): it must be back each time, stay stopped the fourth time, and AP 1 must get its answers meanwhile. At the end a pause of the machine for 30 seconds and of the master for 15 seconds must not restart an AP.
+- `--tests load` checks how the APs get `OSSLAVES.SYS`: a new file after `PCSRESET`, no file, another version, no header, a wrong length, `tdfsd` stopped or killed and started again before and during the download, a lost answer, and a boot without the file. The AP must never start a wrong file, the watchdog must leave it alone, the master must say why in few lines, and the AP must start by itself when the file is there.
 - `--tests frames` (FAT boot only) checks functions 242-244 with `NETECHO.386` on AP 1 and a second host on the VM's network, which the script plays itself (`netpeer.py`): round trips of 60 to 1514 bytes, bursts, the same while the other APs run the load, bad arguments, and that the interface is free after every way a program can end.
 - `--tests share` (FAT boot only) checks functions 245-247 with `CONTAKE.386`: AP 1 uses the console of AP 2 for commands and a long `TYPE`, takes it and gives it back while AP 2 prints (no character may be lost), and AP 2 gets its console back after every way the program can end and after a reset of either AP.
 - `--tests ping` (FAT boot only) runs [`TCPIP.386`](../tools/tcpip386/README.md) on AP 1 with the address in its `TCPIP.CFG`, 192.168.0.36, on the VM's private network: ARP, 1000 pings of 56 bytes and 100 of 1400, wrong addresses and checksums, pings during the load on a `tdfsd` drive, and the load with `TCPIP.386` idle. Every ping must be answered.

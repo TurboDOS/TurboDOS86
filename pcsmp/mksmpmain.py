@@ -76,9 +76,8 @@ HEAD = r""";====================================================================
 ;
 ;  The PXE loader (bootsmp.0) downloads the boot image OSSLAVEP.SYS from
 ;  tdfsd to 0050:0000 and jumps there:
-;    +0x0000  SMPMAIN.SYS (this, <= 8 KB)  -> moves itself to 6000:0000
-;    +0x2000  OSSLAVES.SYS (<= 24 KB)      -> each AP's 1 MB slice
-;    +0x8000  OSMASTRS.SYS (<= 60 KB)      -> 0050:0000 for the BSP, last
+;    SMPMAIN.SYS (this), whole records -> moves itself to 6000:0000
+;    OSMASTRS.SYS (<= 60 KB), after it -> 0050:0000 for the BSP, last
 ;  SMPMAIN then
 ;    - checks INT 12h (the UNDI stack sits above 512 KB),
 ;    - clears the shared IPC block at 0x70000 (64 KB, APs see F000:0000),
@@ -86,14 +85,15 @@ HEAD = r""";====================================================================
 ;    - calibrates the Local APIC timer against the BIOS tick (CALIB),
 ;    - lists the enabled APs from the ACPI MADT, else the MP table (FINDAP),
 ;      at most 11 (consoles Alt-F1..Alt-F11; Alt-F12 is the BSP),
-;    - loads OSSLAVES into each AP's slice and starts each AP with a
-;      directed INIT-SIPI-SIPI (STARTAP), waits for them to check in,
+;    - starts each AP once with a directed INIT-SIPI-SIPI (STARTAP) and waits
+;      until they are counted. They stop then: CKTSMPM on the master gives
+;      them their system, OSSLAVES.SYS from A:,
 ;    - moves OSMASTRS to 0050:0000 and jumps to it.
 ;  Messages go to the screen through the BIOS.
 ;
 ;  Memory: 0x00500-0x6EFFF BSP TurboDOS, 0x6F000 trampoline, 0x70000-0x7FFFF
 ;  IPC, 0x80000 up to INT 12h free (UNDI above), 0x100000 monitor,
-;  0x110000 + k*0x4000 per-AP tables, 0x1E8000 pristine OSSLAVES,
+;  0x110000 + k*0x4000 per-AP tables,
 ;  0x200000 + (k-1)*0x100000 AP k's 1 MB.
 ;==============================================================================
 	MODULE	"SMPMAIN"
@@ -102,8 +102,6 @@ HEAD = r""";====================================================================
 TRPSEG	==	0x6F00			; 0x0006F000 (SIPI vector 0x6F)
 IPCSEG	==	0x7000			; 0x00070000 shared IPC block (64 KB)
 RUNSEG	==	0x6000			; where SMPMAIN runs
-SLVSEG	==	0x0250			; OSSLAVES.SYS in the boot image
-MSTSEG	==	0x0850			; OSMASTRS.SYS in the boot image
 MAXAPS	==	11			; Alt-F1..Alt-F11
 
 	LOC	Code#
@@ -116,9 +114,9 @@ START::
 	MOV	AX,=RUNSEG
 	MOV	ES,AX
 	XOR	DI,DI
-	MOV	CX,=0x1000		; 8 KB
+	MOV	CX,&MONEND		; all of it
 	CLD
-	REP MOVS WORD
+	REP MOVS BYTE
 	BYTE	0xEA			; JMP FAR RUNSEG:RUN
 	WORD	&RUN
 	WORD	RUNSEG
@@ -155,13 +153,7 @@ __M:
 	REP	STOS	WORD
 	BYTE	0x26,0xC7,0x06,0x00,0x00,0x54,0x44	; "TD"
 	BYTE	0x26,0xC7,0x06,0x02,0x00,0x4F,0x53	; "OS"
-	BYTE	0x26,0xC7,0x06,0x04,0x00,0x03,0x00	; version 3 (PC SMP)
-	; Each AP starts with session number 1, slot + 0x2C (see CKTSMPM)
-	MOV	DI,=0x8C
-	MOV	CX,=11
-__SN:	ES MOV	WORD [DI],=1
-	ADD	DI,=64
-	LOOP	__SN
+	BYTE	0x26,0xC7,0x06,0x04,0x00,0x03,0x00	; version of the ring layout (PC SMP), see SLVHDR
 	POP	ES
 
 	; Copy the AP trampoline to TRPSEG:0000
@@ -230,52 +222,7 @@ __S3:	CALL	PRSTR
 	JNZ	__CP
 	JMP	BSPGO			; no APs: the BSP runs alone
 
-__CP:	; Pristine OSSLAVES.SYS (24 KB) at 0x001E8000 for SMPRESET.CMD
-	PUSH	DS
-	BYTE	0x66,0xBF,0x00,0x80,0x1E,0x00
-	MOV	AX,=SLVSEG
-	MOV	DS,AX
-	XOR	SI,SI
-	MOV	CX,=0x6000
-	CLD
-__PR:	LODS	BYTE
-	BYTE	0x67,0x26,0x88,0x07
-	BYTE	0x66,0x47
-	LOOP	__PR
-	POP	DS
-
-	; OSSLAVES.SYS into each AP k's slice (+0x00500), AP_SLOT = k at +0x04F0
-	MOV	BX,=1
-__APCP:	CMP	BX,NAPS
-	JA	__APCD
-	BYTE	0x66,0x31,0xC0		; EAX = (k + 1) * 0x00100000
-	MOV	AX,BX
-	INC	AX
-	BYTE	0x66,0xC1,0xE0,0x14	; SHL EAX, 20
-	BYTE	0x66,0x89,0xC7		; MOV EDI, EAX
-	BYTE	0x66,0x81,0xC7,0xF0,0x04,0x00,0x00
-	MOV	AL,BL
-	BYTE	0x67,0x26,0x88,0x07
-	BYTE	0x66,0x47
-	MOV	AL,BH
-	BYTE	0x67,0x26,0x88,0x07
-	BYTE	0x66,0x89,0xC7		; MOV EDI, EAX
-	BYTE	0x66,0x81,0xC7,0x00,0x05,0x00,0x00
-	PUSH	DS
-	MOV	AX,=SLVSEG
-	MOV	DS,AX
-	XOR	SI,SI
-	MOV	CX,=0x6000		; 24 KB
-	CLD
-__CO:	LODS	BYTE
-	BYTE	0x67,0x26,0x88,0x07
-	BYTE	0x66,0x47
-	LOOP	__CO
-	POP	DS
-	INC	BX
-	JMPS	__APCP
-__APCD:
-	; Start each AP: directed INIT-SIPI-SIPI, vector 0x6F
+__CP:	; Start each AP: directed INIT-SIPI-SIPI, vector 0x6F
 	MOV	SI,&SSIPI
 	CALL	PRSTR
 	MOV	SI,&APIDS
@@ -307,7 +254,11 @@ BSPGO:	; Move OSMASTRS.SYS (up to 60 KB) to 0050:0000 and start it
 	MOV	SI,&SDON
 	CALL	PRSTR
 	CLI
-	MOV	AX,=MSTSEG
+	MOV	AX,&MONEND		; it follows in the next whole record
+	ADD	AX,=127
+	BYTE	0xC1,0xE8,0x07		; SHR AX, 7
+	BYTE	0xC1,0xE0,0x03		; SHL AX, 3: paragraphs
+	ADD	AX,=0x0050
 	MOV	DS,AX
 	XOR	SI,SI
 	MOV	AX,=0x0050

@@ -10,6 +10,9 @@
 ;  files and locks. The program waits for that and says how it ended. An AP
 ;  that resets itself does not get that far: it starts again.
 ;
+;  The AP then loads OSSLAVES.SYS from A: (DLCSMP). The program waits for that
+;  too, and says so if it does not work.
+;
 ;  Assembles with TurboDOS TASM.CMD / TLINK.CMD.
 ;==============================================================================
 	MODULE	"SMPRESET"
@@ -17,6 +20,8 @@
 RSTREQ	==	0x48			; IPC offset of the request, + k*64:
 					;  0 none, 1 wanted, 2 under way,
 					;  3 the AP did not start
+LDST	==	0x0A			; from there: not 0 = it has not loaded its system
+					;  yet, high byte = why not (DLCSMP)
 WAITT	==	100			; wait 100 * 10 ticks (20 s)
 
 	LOC	Data#
@@ -27,6 +32,8 @@ BADAP:	BYTE	"Invalid AP number (must be 1..ap_count).",13,10,"$"
 BUSY:	BYTE	"A reset of this AP is already under way.",13,10,"$"
 SENT:	BYTE	"AP reset sent.",13,10,"$"
 DONE:	BYTE	"AP restarted.",13,10,"$"
+NOLOAD:	BYTE	"The AP is started, but it has not loaded OSSLAVES.SYS from A: yet.",13,10
+	BYTE	"It keeps trying. See the console of the master for the reason.",13,10,"$"
 FAIL:	BYTE	"The AP did not start.",13,10,"$"
 LATE:	BYTE	"The AP is stopped, but TurboDOS has not finished closing its files.",13,10
 	BYTE	"It starts when a server process of the master is free.",13,10,"$"
@@ -113,10 +120,18 @@ __WL:	PUSH	CX
 	MOV	ES,IPCSEG
 	MOV	BX,REQPTR
 	ES MOV	AL,[BX]
-	MOV	DX,&DONE
 	CMP	AL,=0
+	JNZ	__NS
+	ES MOV	AX,LDST[BX]
+	MOV	DX,&DONE
+	TEST	AX,AX
 	JZ	__PX
-	MOV	DX,&FAIL
+	MOV	DX,&NOLOAD
+	TEST	AH,AH
+	JNZ	__PX
+	LOOP	__WL
+	JMPS	__PX
+__NS:	MOV	DX,&FAIL
 	CMP	AL,=3
 	JZ	__PX
 	LOOP	__WL
