@@ -197,6 +197,27 @@ If your keyboard doesn't have a BACKSPACE or DEL key, you can accomplish the sam
 
 If you want to delete the entire line you've typed, you could keep typing BACKSPACE until it's all gone. An easier way is to type CTRL-X or CTRL-U (hold down CTRL while typing X or U), which accomplishes the same thing.
 
+> **Update (TurboDOS86):** TurboDOS86 systems for PCs have a better line editor. You can call back your last command, move the cursor within the line and change any part of it. The cursor keys work on the PC's own screen and on ANSI terminals, also over Telnet.
+>
+> | Key | What it does |
+> |---|---|
+> | CTRL-R or up | Calls back your last command line. The line must still be empty. |
+> | CTRL-B or left | Moves the cursor back one character. |
+> | CTRL-F or right | Moves the cursor forward one character. |
+> | CTRL-A or HOME | Moves the cursor to the beginning of the line. |
+> | CTRL-E or END | Moves the cursor to the end of the line. |
+> | CTRL-H, BACKSPACE | Deletes the character before the cursor. |
+> | CTRL-D or DEL | Deletes the character at the cursor. (A terminal whose DEL key sends the DEL character deletes the one before it.) |
+> | CTRL-K | Deletes from the cursor to the end of the line. |
+> | CTRL-X | Deletes from the beginning of the line to the cursor. |
+> | CTRL-U | Deletes the entire line. |
+> | CTRL-Y | Inserts what CTRL-K, CTRL-X or CTRL-U deleted last. |
+> | CTRL-Q | Inserts the next key you type as it is, even one of these. |
+>
+> What you type is inserted at the cursor. You can press RETURN wherever the cursor is, and the whole line is used. For example, to correct the last command, press the up key, change it and press RETURN.
+>
+> The same keys work in every program that asks for a line of input in the usual way (C-function 10). Your answers to programs do not replace the last command line.
+
 If you accidentally misspell the name of a command, and hit RETURN before realizing your mistake, TurboDOS will tell you that it can't find a command with that name:
 
 ```

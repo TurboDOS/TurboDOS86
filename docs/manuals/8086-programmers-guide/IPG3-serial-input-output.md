@@ -57,6 +57,8 @@ The Print Block function is similar to Print String, except that the string leng
 
 The Read Console Buffer function reads an entire line of edited input from the console. Characters are accepted from the console and stored in successive memory locations until a carriage-return terminates the line. Input characters are echoed to console output (but, unlike CP/M, tabs are not expanded). Rudimentary editing is supported: backspace or delete characters erase the last typed character, while CTRL-U or CTRL-X erase the entire line.
 
+> **Update (TurboDOS86):** TurboDOS86 systems for PCs have the line editor FANLED, with cursor movement, insertion and recall of the last command line. See "Correcting Errors" in Chapter 1 of the User's Guide.
+
 ### Console Identification
 
 Certain multi-user application programs need to identify uniquely the console to which they are attached. TurboDOS supports this requirement with two C-functions:
