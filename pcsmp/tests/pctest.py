@@ -7,7 +7,7 @@ Keys go in through QEMU's monitor, the text comes out of the video memory.
 Defaults: work/pcsmp-pc.img (pcsmp/mkfatimg.sh work/pcsmp-pc.img) and
 work/tpc3test/CONTAKE.386 (tests/build.sh). Uses no network port.
 """
-import os, shutil, socket, subprocess, sys, tempfile, time
+import os, re, shutil, socket, subprocess, sys, tempfile, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else f'{REPO}/work/pcsmp-pc.img'
@@ -43,7 +43,7 @@ def wait(done, what, seconds=30):
             failed += 1; print('FAIL', what, '\n     ' + '\n     '.join(x for x in s if x), flush=True); return False
         time.sleep(0.3)
 
-def prompt(s): return s and s[-1].strip().endswith('0A}')
+def prompt(s): return s and re.search(r'(^|\s)0?A(\\\S*)?}$', s[-1])
 def says(text): return lambda s: any(text in x for x in s)
 
 disk = f'{RUN}/disk.img'; shutil.copyfile(IMAGE, disk)

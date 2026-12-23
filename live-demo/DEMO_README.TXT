@@ -21,8 +21,8 @@ QUICK THINGS TO TRY:
   PCSLIST                  Show live SMP AP status table
   TPA                      Show CPU node and free TPA memory
   DIR                      List files in current directory
-  CD / MKDIR / RMDIR       Navigate & manage directories (use '/' for paths)
-                           Example: CD DEMO   or   MKDIR TEST
+  CD / MKDIR / RMDIR       Navigate & manage directories, with '/' or '\' in paths
+                           Example: CD DEMO   or   MKDIR TEST   or   CD \
   TLINK86                  Linker for .386, .CMD and .SYS files
   TDFDISK                  Inspect/partition local disks (BSP Alt-F12 only)
 
@@ -69,7 +69,7 @@ FULL SELF-HOSTING SOURCE & OBJECT KIT:
 
 MS-DOS 3.30 EMULATOR & DIRECT .EXE LAUNCH (TPC3):
   CD DEMO
-  TPC3CHLD                 Launch a DOS .EXE directly from 0A} (via TPC3)
+  TPC3CHLD                 Launch a DOS .EXE directly from A} (via TPC3)
   TPC3                     Start interactive COMMAND.COM-like DOS shell
   CD \DEMO                 Run TPC3TEST.BAT or FreeDOS tools in A:\FDOS\
   EXIT                     Return to TurboDOS prompt
