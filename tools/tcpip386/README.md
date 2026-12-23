@@ -20,7 +20,7 @@ MASK    255.255.255.0
 `GATEWAY` is optional: without it the machine answers only its own network. Then start it on a spare AP. It keeps that AP until it ends:
 
 ```text
-0A}TCPIP
+A}TCPIP
 TCPIP: address 192.168.0.36 mask 255.255.255.0 gateway none
 TCPIP: ready, Q ends it, S shows counts
 ```
@@ -88,8 +88,8 @@ While the file is read, everything else in `TCPIP` waits: normally some millisec
 Each AP runs the command in its own `WARMSTnn.AUT` on `A:`. For AP 1:
 
 ```text
-0A}AUTOLOAD TCPIP
-0A}RENAME AUTOLOAD.AUT WARMST01.AUT
+A}AUTOLOAD TCPIP
+A}RENAME AUTOLOAD.AUT WARMST01.AUT
 ```
 
 `TCPIP` then starts when the machine boots, after `PCSRESET 1`, and again after `Q` or an abort. To stop that, delete `WARMST01.AUT` first (`DELETE WARMST01.AUT ;N`), from any AP.
