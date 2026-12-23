@@ -886,32 +886,7 @@ RESTRT:	MOV	BYTE APST[BX],=3
 	BYTE	0x67,0x26,0x89,0x07		; MOV ES:[EDI], AX
 	POP	SI
 	POPF
-	; OSSLAVES again, 1 KB at a time with interrupts off
-	MOV	WORD COPOFF,=0
-__C:	PUSHF
-	PUSH	SI
-	PUSH	BX
-	CALL	FLAT
-	CALL	SLICE
-	BYTE	0x66,0x05,0x00,0x05,0x00,0x00	; ADD EAX, 500h
-	BYTE	0x66,0x31,0xDB			; XOR EBX, EBX
-	MOV	BX,COPOFF
-	BYTE	0x66,0x01,0xD8			; ADD EAX, EBX
-	BYTE	0x66,0x89,0xC7			; MOV EDI, EAX
-	BYTE	0x66,0xBE,0x00,0x80,0x1E,0x00	; MOV ESI, 1E8000h
-	BYTE	0x66,0x01,0xDE			; ADD ESI, EBX
-	MOV	CX,=256
-__D:	BYTE	0x67,0x26,0x66,0x8B,0x06	; MOV EAX, ES:[ESI]
-	BYTE	0x67,0x26,0x66,0x89,0x07	; MOV ES:[EDI], EAX
-	BYTE	0x66,0x83,0xC6,0x04		; ADD ESI, 4
-	BYTE	0x66,0x83,0xC7,0x04		; ADD EDI, 4
-	LOOP	__D
-	POP	BX
-	POP	SI
-	POPF
-	ADD	WORD COPOFF,=1024
-	CMP	WORD COPOFF,=OSSIZE
-	JB	__C
+	CALL	LOADOS
 	; a new session; MON32 takes the number of the AP from reset_slot
 	MOV	AX,=IPCSEG
 	MOV	ES,AX
@@ -961,6 +936,37 @@ __E:	BYTE	0xC1,0xE3,0x06		; SHL BX, 6
 	ES MOV	RSTREQ[BX],AL
 	MOV	BX,&RSTMX
 	JMP	SIGNAL#
+
+;------------------------------------------------------------------------------
+;  LOADOS - put OSSLAVES into the memory of AP BX, which is stopped: from the
+;  copy at 1E8000h, 1 KB at a time with interrupts off. BX, SI kept.
+;------------------------------------------------------------------------------
+LOADOS:	MOV	WORD COPOFF,=0
+__C:	PUSHF
+	PUSH	SI
+	PUSH	BX
+	CALL	FLAT
+	CALL	SLICE
+	BYTE	0x66,0x05,0x00,0x05,0x00,0x00	; ADD EAX, 500h
+	BYTE	0x66,0x31,0xDB			; XOR EBX, EBX
+	MOV	BX,COPOFF
+	BYTE	0x66,0x01,0xD8			; ADD EAX, EBX
+	BYTE	0x66,0x89,0xC7			; MOV EDI, EAX
+	BYTE	0x66,0xBE,0x00,0x80,0x1E,0x00	; MOV ESI, 1E8000h
+	BYTE	0x66,0x01,0xDE			; ADD ESI, EBX
+	MOV	CX,=256
+__D:	BYTE	0x67,0x26,0x66,0x8B,0x06	; MOV EAX, ES:[ESI]
+	BYTE	0x67,0x26,0x66,0x89,0x07	; MOV ES:[EDI], EAX
+	BYTE	0x66,0x83,0xC6,0x04		; ADD ESI, 4
+	BYTE	0x66,0x83,0xC7,0x04		; ADD EDI, 4
+	LOOP	__D
+	POP	BX
+	POP	SI
+	POPF
+	ADD	WORD COPOFF,=1024
+	CMP	WORD COPOFF,=OSSIZE
+	JB	__C
+	RET
 
 ;	SLICE: EAX = memory of AP BX, (k+1) MB
 SLICE:	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX

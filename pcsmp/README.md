@@ -160,8 +160,8 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - An AP that hangs while nothing is sent to it is not noticed.
   - A healthy AP is stopped too if the host gives its virtual CPU no time for about 1.5 seconds while its ring is full, for example on a Proxmox host with too few free cores while the AP loads a file. The AP had to be stopped then: a message for it was dropped, and it would go on with wrong data. A pause of the whole VM or of the master does not cause this.
   - A program that sends a request to a stopped AP waits until that AP runs again.
-- **Known limit, long pauses**: when the whole VM stands still for more than about 3 seconds while an AP waits for `tdfsd`, `tdfsd` gives up on its message, and TurboDOS waits for that answer for ever. `PCSLIST` shows such an AP as `UP`; use `PCSRESET`. This is not new and needs a change in `tdfsd`.
   - Patch points in the master's `.PAR` file, in ticks of 1/18.2 s: `STLTIM` (27) is this limit and must stay below the 3 seconds after which `tdfsd` drops a message. `DRNTIM` (55) is how long a reset waits for requests of the AP that are still being served.
+- **Known limit, long pauses**: when the whole VM or `tdfsd` stands still for more than about 3 seconds while an AP waits for `tdfsd` (a paused VM, a host with a busy disk), the other side gives up on its message, and the AP can wait for the answer for ever. `PCSLIST` shows such an AP as `UP`; use `PCSRESET`. This is not new and needs a change in `tdfsd`.
 - **Message buffers of the master**: TurboDOS never gives them back to its free memory, so `MAXMBS` (40) limits them to 7.6 KB of the 24 KB (`OSMLEN`).
 - **`TDFDISK.CMD`** (runs on BSP `Alt-F12` only): interactive MBR partitioning utility for BIOS drives `0x80`–`0x83`.
   - Directly manages CP/M partitions (`0x2E` RomWBW hd1k, `0xD8` CP/M-86, `0x52` CP/M-80, `0xDB` CP/M / CCP/M-86) in 2048-sector-aligned whole 8 MB slices (up to 16 slices per partition).
