@@ -1,0 +1,74 @@
+# TurboDOS 1.4 Documentation
+
+**Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC.**
+
+Converted from the original Software 2000 WordStar manuals and updated with the TurboDOS 1.43 release bulletin. This is not the original publication.
+
+## Manuals
+
+- [TurboDOS 1.4 User's Guide](users-guide/README.md)
+  - [Chapter 1: Some Basics](users-guide/UG1-some-basics.md)
+  - [Chapter 2: Files and Disks](users-guide/UG2-files-and-disks.md)
+  - [Chapter 3: Printing](users-guide/UG3-printing.md)
+  - [Chapter 4: Processing](users-guide/UG4-processing.md)
+  - [Chapter 5: Commands](users-guide/UG5-commands.md)
+  - [Appendix A: Glossary](users-guide/UGA-glossary.md)
+  - [Index](users-guide/UGB-index.md)
+- [TurboDOS 1.4 Z80 Programmer's Guide](z80-programmers-guide/README.md)
+  - [Chapter 1: Fundamentals](z80-programmers-guide/ZPG1-fundamentals.md)
+  - [Chapter 2: File System](z80-programmers-guide/ZPG2-file-system.md)
+  - [Chapter 3: Serial Input/Output](z80-programmers-guide/ZPG3-serial-input-output.md)
+  - [Chapter 4: C-Functions](z80-programmers-guide/ZPG4-c-functions.md)
+  - [Chapter 5: T-Functions](z80-programmers-guide/ZPG5-t-functions.md)
+  - [Appendix A: MONITOR Command](z80-programmers-guide/ZPGA-monitor-command.md)
+  - [Appendix B: C-Function Summary](z80-programmers-guide/ZPGB-c-function-summary.md)
+  - [Appendix C: T-Function Summary](z80-programmers-guide/ZPGC-t-function-summary.md)
+  - [Appendix D: Application Notes](z80-programmers-guide/ZPGD-application-notes.md)
+  - [Index](z80-programmers-guide/ZPGE-index.md)
+- [TurboDOS 1.4 Z80 Implementor's Guide](z80-implementors-guide/README.md)
+  - [Chapter 1: Architecture](z80-implementors-guide/ZIG1-architecture.md)
+  - [Chapter 2: System Generation](z80-implementors-guide/ZIG2-system-generation.md)
+  - [Chapter 3: Distribution](z80-implementors-guide/ZIG3-distribution.md)
+  - [Chapter 4: Coding Conventions](z80-implementors-guide/ZIG4-coding-conventions.md)
+  - [Chapter 5: Driver Interface](z80-implementors-guide/ZIG5-driver-interface.md)
+  - [Appendix A: Sample Driver Source Listings](z80-implementors-guide/ZIGA-sample-driver-source-listings.md)
+- [TurboDOS 1.4 8086 Programmer's Guide](8086-programmers-guide/README.md)
+  - [Chapter 1: Fundamentals](8086-programmers-guide/IPG1-fundamentals.md)
+  - [Chapter 2: File System](8086-programmers-guide/IPG2-file-system.md)
+  - [Chapter 3: Serial Input/Output](8086-programmers-guide/IPG3-serial-input-output.md)
+  - [Chapter 4: C-Functions](8086-programmers-guide/IPG4-c-functions.md)
+  - [Chapter 5: T-Functions](8086-programmers-guide/IPG5-t-functions.md)
+  - [Appendix A: TASM Assembler](8086-programmers-guide/IPGA-tasm-assembler.md)
+  - [Appendix B: TLINK Linker](8086-programmers-guide/IPGB-tlink-linker.md)
+  - [Appendix C: TBUG Debugger](8086-programmers-guide/IPGC-tbug-debugger.md)
+  - [Appendix D: TPC Emulator](8086-programmers-guide/IPGD-tpc-emulator.md)
+  - [Appendix E: C-Function Summary](8086-programmers-guide/IPGE-c-function-summary.md)
+  - [Appendix F: T-Function Summary](8086-programmers-guide/IPGF-t-function-summary.md)
+  - [Appendix G: Application Notes](8086-programmers-guide/IPGG-application-notes.md)
+  - [Index](8086-programmers-guide/IPGH-index.md)
+- [TurboDOS 1.4 8086 Implementor's Guide](8086-implementors-guide/README.md)
+  - [Chapter 1: Architecture](8086-implementors-guide/IIG1-architecture.md)
+  - [Chapter 2: System Generation](8086-implementors-guide/IIG2-system-generation.md)
+  - [Chapter 3: Distribution](8086-implementors-guide/IIG3-distribution.md)
+  - [Chapter 4: Coding Conventions](8086-implementors-guide/IIG4-coding-conventions.md)
+  - [Chapter 5: Driver Interface](8086-implementors-guide/IIG5-driver-interface.md)
+  - [Appendix A: OTOASM Command](8086-implementors-guide/IIGA-otoasm-command.md)
+  - [Appendix B: Sample Driver](8086-implementors-guide/IIGB-sample-driver.md)
+- [TurboDOS/PC 1.0 Guide](turbodos-pc-guide/README.md)
+  - [Chapter 1: User's Guide](turbodos-pc-guide/PCG1-users-guide.md)
+  - [Chapter 2: Command Reference](turbodos-pc-guide/PCG2-command-reference.md)
+  - [Chapter 3: Programmer's Guide](turbodos-pc-guide/PCG3-programmers-guide.md)
+  - [Chapter 4: Implementor's Guide](turbodos-pc-guide/PCG4-implementors-guide.md)
+
+## Other documents
+
+- [Synopsis of Changes in the 1.40 Release](synopsis-of-changes.md)
+- [Release Bulletin: TurboDOS 1.43 and TurboDOS/PC 1.08 (May 1986)](release-1.43-bulletin.md)
+- [TurboDOS Utilities: ATTACH, CAPTURE, RESET (1986)](turbodos-utilities-1986.md)
+
+
+---
+
+_TurboDOS manuals copyright 1984–1985 Software 2000, Inc. All rights reserved._
+
+_Second Edition © 2026 Lodden Services, LLC. Not an original Software 2000 publication._

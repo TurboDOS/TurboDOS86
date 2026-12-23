@@ -78,18 +78,23 @@ driver's job, and the CompuPro master circuit driver MCNCPS (TurboDOS86
 Say in your plan, and in the pull request, which chapters you read. If
 the manuals and existing code disagree, tell John before you pick one.
 
-Where to find them (Markdown, converted from the original manuals, with
-the 1.43 release updates):
+Where to find them: the Markdown manuals (converted from the original
+manuals, with the 1.43 release updates) are in the TurboDOS86 repository,
+[`docs/manuals/`](https://github.com/TurboDOS/TurboDOS86/tree/main/docs/manuals),
+which every agent can read; start at its README.md. In a TurboDOS86
+checkout they are at `docs/manuals/`. The roadmap and its plans are in
+TurboDOS86 [`docs/plans/`](https://github.com/TurboDOS/TurboDOS86/tree/main/docs/plans),
+starting at `ROADMAP.md`: read those too before planning bigger work.
 
-| Where you run | Path |
-|---|---|
-| nexus2 (John's machine, the lab) | `/home/jrl/turbodos_docs/markdown/` (the current copy; `pdf/` and `docx/` next to it) |
-| A cloud session in John's TurboDOS project | `/mnt/project-files/turbodos_markdown/` (a copy from 2026-12-18; nexus2 may be newer) |
-| Anywhere else | not in any repository yet: ask John for a copy before you plan, rather than plan without it |
+Other copies: `/home/jrl/turbodos_docs/markdown/` on nexus2 (the
+working copy, with `pdf/` and `docx/` next to it) and
+`/mnt/project-files/turbodos_markdown/` in cloud sessions of John's
+TurboDOS project. A correction to a manual goes into TurboDOS86
+`docs/manuals/` through a pull request, like any other change.
 
 What to read:
 
-| Manual (folder) | Read it for |
+| Manual (folder in `docs/manuals/`) | Read it for |
 |---|---|
 | 8086 Implementor's Guide (`8086-implementors-guide/`) | architecture, system generation (TLINK, .GEN/.PAR), coding conventions, the driver interface (console, disk, circuit, download), the sample drivers |
 | Z80 Implementor's Guide (`z80-implementors-guide/`) | the same for Z80 (GEN, M80 drivers): RomWBW work |
@@ -107,6 +112,8 @@ shipped system does what the manuals describe.
 |---|---|
 | `*.A` | module sources. Lines changed by the verification fixes are tagged `[fixed]` |
 | `CPS16X_*.A`, `CPS186_*.A`, `CPZ186*_*.A`, `CTVI925_*`, ... | board and device drivers, named `BOARD_MODULE.A`. Included as found, **not verified** |
+| `docs/manuals/` | the TurboDOS 1.4 manuals in Markdown (User's, Programmer's and Implementor's Guides for 8086 and Z80, TurboDOS/PC Guide, 1.43 release bulletin); start at its README.md |
+| `docs/plans/` | the roadmap (`ROADMAP.md`) and its plans |
 | `pkg/STD*.PKG` | PACKAGE lists for the six standard packages, in shipped order. Slave packages use `DSKTBLS` and `LSTTBLS` |
 | `build/build-stdmastr.sh` | rebuild the 38 STDMASTR modules in three stages and compare |
 | `build/build-modules.sh OUTDIR "MODS"` | the same for any list of modules |
