@@ -20,7 +20,7 @@
 MAXOF	==	24			; open file table slots
 MAXND	==	16			; per-(node, drive) CWD slots
 
-; Drive table entry (24 bytes per drive 0..15):
+; Drive table entry (26 bytes per drive 0..15):
 ;   +0  state (0=unprobed, 1=FAT, 2=not FAT)
 ;   +1  isfat16 (0=FAT12, 1=FAT16)
 ;   +2  spc (sectors per cluster)
@@ -36,7 +36,8 @@ MAXND	==	16			; per-(node, drive) CWD slots
 ;   +18 datst (word: data start LBA)
 ;   +20 maxcl (word: highest valid cluster number, 2..maxcl)
 ;   +22 rooten (word: root dir entry count)
-DRVSZ	==	24
+;   +24 lofree (word: no cluster below this one is free)
+DRVSZ	==	26
 
 ; Open file table entry (20 bytes per slot):
 ;   +0  used (0/1)
@@ -115,6 +116,9 @@ WZRO:	BYTE	0			; read: no cluster yet, give zeros
 SFCLS:	WORD	0			; SETFAT private: target cluster
 SFVAL:	WORD	0			; SETFAT private: value to write
 SFNFC:	BYTE	0			; SETFAT private: nfats count
+SFONE:	BYTE	0			; SETFAT: write the first FAT only (BEGBAT)
+SFLO:	WORD	0			; first and last FAT sector written so
+SFHI:	WORD	0
 WPATH:	RES	64			; buffer for GETCWD path building
 
 	LOC	Code#
@@ -794,6 +798,7 @@ __TS:	SUB	AX,18[BX]		; data_sec = tot_sec - datst
 	JAE	__NOT
 	INC	AX			; maxcl = clusters + 1
 	MOV	20[BX],AX
+	MOV	WORD 24[BX],=2		; lofree
 	MOV	BYTE 1[BX],=0		; FAT12
 	CMP	AX,=4086
 	JB	__F12
@@ -1000,6 +1005,16 @@ SETFAT:	PUSH	AX
 	CALL	DRVPTR
 	MOV	AL,3[BX]
 	MOV	SFNFC,AL		; nfats
+	CMP	SFONE,=0
+	JZ	__T0
+	MOV	SFNFC,=1
+__T0:	CMP	SFVAL,=0		; freeing: keep lofree true
+	JNZ	__T3
+	MOV	AX,SFCLS
+	CMP	AX,24[BX]
+	JAE	__T3
+	MOV	24[BX],AX
+__T3:
 	MOV	DI,=0			; fat copy index 0..nfats-1
 __FL:	MOV	AL,WDRV
 	CALL	DRVPTR
@@ -1023,7 +1038,13 @@ __FL:	MOV	AL,WDRV
 	TEST	DX,DX
 	JZ	__S1
 	OR	AX,=0x0080
-__S1:	ADD	AX,SI
+__S1:	CMP	AX,SFLO
+	JAE	__T1
+	MOV	SFLO,AX
+__T1:	CMP	AX,SFHI
+	JBE	__T2
+	MOV	SFHI,AX
+__T2:	ADD	AX,SI
 	XOR	DX,DX
 	CALL	GETSEC
 	JC	__E1
@@ -1122,7 +1143,7 @@ ALLOCL:	PUSH	BX
 	MOV	AL,WDRV
 	CALL	DRVPTR
 	MOV	CX,20[BX]		; maxcl
-	MOV	AX,=2
+	MOV	AX,24[BX]		; lofree
 __LP:	CMP	AX,CX
 	JA	__FULL
 	PUSH	AX
@@ -1135,6 +1156,8 @@ __LP:	CMP	AX,CX
 __GOT:	MOV	DX,=0xFFFF
 	CALL	SETFAT
 	JC	__FULL
+	MOV	24[BX],AX
+	INC	WORD 24[BX]
 	POP	DX
 	POP	CX
 	POP	BX
@@ -1145,11 +1168,147 @@ __FULL:	XOR	AX,AX
 	POP	BX
 	RET
 
+;  CNTFRE - CF=1 if the drive has fewer than CX free clusters (preserves all)
+CNTFRE:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	JCXZ	__NO
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	AX,24[BX]		; lofree
+__L:	CMP	AX,20[BX]		; maxcl
+	JA	__NO
+	PUSH	AX
+	CALL	GETFAT
+	TEST	AX,AX
+	POP	AX
+	JNZ	__N
+	DEC	CX
+	JZ	__YES
+__N:	INC	AX
+	JMPS	__L
+__YES:	POP	CX
+	POP	BX
+	POP	AX
+	CLC
+	RET
+__NO:	POP	CX
+	POP	BX
+	POP	AX
+	STC
+	RET
+
+;  EXTCH - add CX clusters after AX, the last of its chain -> AX = new last.
+;  CF=1 on error; if the drive has not enough room, nothing is allocated.
+EXTCH:	CALL	CNTFRE
+	JNC	__GO
+	RET
+__GO:	CALL	BEGBAT
+	PUSH	CX
+	PUSH	DX
+__L:	PUSH	AX
+	CALL	ALLOCL
+	POP	DX			; previous cluster
+	TEST	AX,AX
+	JZ	__E
+	PUSH	AX
+	XCHG	AX,DX
+	CALL	SETFAT
+	POP	AX
+	JC	__E
+	LOOP	__L
+	POP	DX
+	POP	CX
+	JMP	ENDBAT
+__E:	POP	DX
+	POP	CX
+	CALL	ENDBAT
+	STC
+	RET
+
+;  BEGBAT / ENDBAT - bracket many SETFATs. On FAT16 they write the first FAT
+;  only, and ENDBAT then copies the changed sectors to the other FATs. With
+;  one cached sector, changing FAT after FAT costs disk I/O for each cluster.
+BEGBAT:	PUSH	AX
+	PUSH	BX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	AL,1[BX]		; isfat16
+	MOV	SFONE,AL
+	MOV	SFLO,=0xFFFF
+	MOV	SFHI,=0
+	POP	BX
+	POP	AX
+	RET
+
+ENDBAT:	CMP	SFONE,=0
+	JNZ	__GO
+	CLC
+	RET
+__GO:	MOV	SFONE,=0
+	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DI
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	DI,12[BX]		; DI = from the first FAT to this one
+	XOR	CH,CH
+	MOV	CL,3[BX]
+	DEC	CX			; CX = other FATs
+	JCXZ	__OK
+__C:	PUSH	CX
+	MOV	SI,SFLO
+__S:	CMP	SI,SFHI
+	JA	__SD
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	MOV	AX,10[BX]		; fatst
+	ADD	AX,SI
+	XOR	DX,DX
+	PUSH	SI
+	PUSH	DI
+	CALL	GETSEC
+	JC	__E
+	CALL	CFLUSH
+	JC	__E
+	POP	DI
+	POP	SI
+	ADD	CLBALO,DI		; the cached sector is now the copy
+	MOV	CDIRTY,=1
+	INC	SI
+	JMPS	__S
+__SD:	MOV	AL,WDRV
+	CALL	DRVPTR
+	ADD	DI,12[BX]
+	POP	CX
+	LOOP	__C
+__OK:	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	CLC
+	RET
+__E:	ADD	SP,=6
+	POP	DI
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	STC
+	RET
+
 ;  FREECH - free cluster chain starting at AX
 FREECH:	TEST	AX,AX
 	JZ	__X
 	CMP	AX,=0xFFF8
 	JAE	__X
+	CALL	BEGBAT
 __L:	PUSH	AX
 	CALL	GETFAT
 	MOV	BX,AX
@@ -1159,9 +1318,10 @@ __L:	PUSH	AX
 	CALL	SETFAT
 	POP	AX
 	TEST	AX,AX
-	JZ	__X
+	JZ	__D
 	CMP	AX,=0xFFF8
 	JB	__L
+__D:	CALL	ENDBAT
 __X:	RET
 
 ;  ZEROCL - zero all sectors of cluster AX
@@ -2401,6 +2561,10 @@ __DIV:	DIV	CX			; AX = target clus_idx, DX = rec_in_clus
 	JNZ	__HAS
 	TEST	BYTE WCNT,=1
 	JZ	__ERR
+	MOV	CX,BX
+	INC	CX			; clusters this write needs
+	CALL	CNTFRE
+	JC	__ERR
 	CALL	ALLOCL
 	TEST	AX,AX
 	JZ	__ERR
@@ -2429,18 +2593,8 @@ __WL:	JCXZ	__DONE
 __NEED:	POP	AX
 	TEST	BYTE WCNT,=1
 	JZ	__ERR
-	PUSH	AX
-	CALL	ALLOCL
-	TEST	AX,AX
-	POP	DX			; prev clus
-	JZ	__ERR
-	PUSH	AX
-	XCHG	AX,DX			; AX=prev, DX=new
-	CALL	SETFAT
-	POP	AX
+	CALL	EXTCH			; add all that are missing, or none
 	JC	__ERR
-	DEC	CX
-	JMPS	__WL
 __DONE:	MOV	WCL,AX
 	MOV	14[DI],AX
 	MOV	16[DI],BX
