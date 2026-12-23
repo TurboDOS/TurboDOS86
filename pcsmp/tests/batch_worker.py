@@ -7,7 +7,8 @@ against its own tdfsd, with an empty hd1k slice as K:, and checks that
   - jobs sent by two other APs all run, once and in order,
   - FASM and TLINK86 (.386) can compile and link a program as queued jobs,
   - a job that fails does not stop the queue,
-  - PCSRESET of the waiting worker starts it again, and the queue still works.
+  - PCSRESET of the waiting worker starts it again, and the queue still works,
+    also after 15 resets, and no job is lost.
 
 usage: batch_worker.py CMDDIR TDFSD [K|A]
   CMDDIR  directory with AUTOLOAD, DO, FIFO, RENAME, SEND .CMD and FASM.386,
@@ -168,6 +169,24 @@ def run(tmp, cmddir, tdfsd, drive):
         worker.pump()
         check("after PCSRESET the worker is back and 3 jobs ran once each",
               worker.log[start:].count("LINKED-BY-WORKER") == 3, worker.log[start:])
+
+        # A waiting request of the old session must end at each reset: it would
+        # take the next job, and keep one of the few server processes until then.
+        for _ in range(15):
+            start = len(worker.log)
+            master.cmd("PCSRESET 3", r"AP restarted\.\s+0A\} ?$")
+            worker.wait(waiting, start)
+        for con in (ap1, ap2, master):
+            con.cmd("RENAME NOFILE.X NOFILE.Y", timeout=10)
+        check("after 15 resets of the waiting worker the others still work", True)
+        start = len(worker.log)
+        for n in range(6):
+            send((ap1, ap2)[n % 2], queue, f"DO NOFILE{n}")
+        worker.wait(r"NOFILE5[\s\S]*0A\} ?$", start)
+        time.sleep(2)
+        worker.pump()
+        order = [int(x) for x in re.findall(r"DO NOFILE(\d)\r", worker.log[start:])]
+        check("and 6 new jobs ran once, in order", order == list(range(6)), worker.log[start:])
 
         if drive == "A":
             start = len(worker.log)

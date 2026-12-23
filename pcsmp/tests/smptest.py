@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,frames,share,ping,telnet]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -10,6 +10,17 @@ after a failure (or with --keep) the directory with all logs stays.
 
   stress  STRES386 on all APs at once: local FAT disk, then a tdfsd drive
   copy    every AP copies files between the drives; the host compares them
+  reset   PCSRESET of an AP that holds files open and locked, that is in the
+          middle of file I/O, and that hangs with a full receive ring. Another
+          AP then checks that the files and locks are free, and that files the
+          restarted AP opens stay open. The other APs copy files meanwhile.
+          Drives: a CP/M slice (the master keeps its open files and locks),
+          tdfsd (tdfsd keeps them) and FAT, which has neither: there the test
+          only checks that the files and the drive stay usable.
+  many    --many resets of random APs that hold files, are in the middle of
+          file I/O or hang with a full receive ring, asked for on the master
+          and on other APs in turn. After each one the files must be free and
+          the AP must still be able to open them.
   frames  INT 0x30 functions 242-244 (FAT boot only): NETECHO on AP 1 returns
           Ethernet frames to a host in this script (netpeer.py), alone and
           while the other APs run STRES386 and copies over the same card. Then
@@ -27,7 +38,7 @@ after a failure (or with --keep) the directory with all logs stays.
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
 """
-import argparse, os, random, re, select, shutil, signal, socket, subprocess
+import argparse, ctypes, json, mmap, os, random, re, select, shutil, signal, socket, struct, subprocess
 import sys, tempfile, threading, time, traceback
 import netpeer
 from netpeer import ARP, BCAST, IPV4
@@ -39,7 +50,7 @@ HOME = os.path.expanduser('~')
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument('--boot', choices=('fat', 'pxe'), default='fat')
 ap.add_argument('--cpus', type=int, default=4, help='3 to 12 (default 4)')
-ap.add_argument('--tests', default='stress,copy')
+ap.add_argument('--tests', default='stress,copy,reset')
 ap.add_argument('--base', type=int, default=4350, help='console port base: master base+1, AP k base+1+k')
 ap.add_argument('--ether', type=int, default=7811, help='tdfsd UDP port; +1 (QEMU), +2 (tdfsd TCP) and for the network tests +3 to +7 (+5 TCP) are used too')
 ap.add_argument('--image', default=f'{REPO}/work/pcsmp-serial.img')
@@ -49,13 +60,20 @@ ap.add_argument('--tcpip', default=f'{REPO}/tools/tcpip386', help='directory wit
 ap.add_argument('--tdfsd', default=os.environ.get('TDFSD', f'{REPO}/../tdfsd/tdfsd'))
 ap.add_argument('--dist86', default=os.environ.get('DIST86', f'{HOME}/src/turbodos86'), help='TurboDOS 86 .CMD files')
 ap.add_argument('--rounds', type=int, default=2, help='copy rounds for each AP')
+ap.add_argument('--busy', type=int, default=3, help='resets in the middle of file I/O, for each drive and AP')
+ap.add_argument('--many', type=int, default=60, help='resets in the test many')
+ap.add_argument('--from-master', action='store_true', help='test many: PCSRESET on the master only')
+ap.add_argument('--seed', type=int, default=1, help='test many: which AP, drive and state')
+ap.add_argument('--states', default='HWWR', help='test many: what the APs do: H holds files, W file I/O, R full ring')
+ap.add_argument('--ring-drive', default='', help='test many: where the state R loads its file (default: the local disk, FAT boot; '
+                'tdfsd, PXE boot)')
 ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory is made')
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
 NETTEST = bool({'frames', 'share', 'ping', 'telnet'} & set(TESTS))
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'frames', 'share', 'ping', 'telnet'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, frames, share, ping, telnet')
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, frames, share, ping, telnet')
 if NETTEST and A.boot != 'fat': ap.error('frames, share, ping and telnet need --boot fat (virtio-net)')
 if 'telnet' in TESTS and A.cpus < 4: ap.error('telnet needs at least 4 CPUs')
 APS = list(range(1, A.cpus))
@@ -63,6 +81,7 @@ IDS = '0123456789AB'
 FAT = A.boot == 'fat'
 # drives as the consoles see them, and the host directory behind the tdfsd ones
 LOCAL = 'A' if FAT else 'O'             # FAT partition of the disk image
+CPM = 'K'                               # CP/M (hd1k) slice of the disk image
 NET = 'E' if FAT else 'A'               # tdfsd drive A
 SRC, OUT = ('F', 'G') if FAT else ('B', 'C')
 PROG = 'A:'                             # both boots have the programs on A:
@@ -144,6 +163,11 @@ class Console:
         if UNKNOWN in out: raise Hang(f'{self.name}: [{text}]: TurboDOS says {UNKNOWN!r}')
         return out
 
+    def start(self, text, word, timeout=120):
+        """Run a program that does not end; wait until it prints word."""
+        self.flush(); self.send(text + '\r')
+        return self.known(text, self.until(lambda b: word in b.split('\n', 1)[-1] or PROMPT.search(b), timeout, f'[{text}]'))
+
     def listed(self, drive, name):
         """Does DIR count this file? (Its header repeats the name in any case.)"""
         o = self.cmd(f'DIR {drive}:{name}')
@@ -181,6 +205,13 @@ def port_free(kind, port):
     except OSError: return False
     finally: s.close()
 
+def add_cpm(image):
+    """Add an empty 8 MB CP/M partition (type 2Eh) after the FAT one."""
+    with open(image, 'r+b') as f:
+        start = (f.seek(0, 2) // 512 + 2047) // 2048 * 2048
+        f.seek(start * 512); f.write(b'\xE5' * (16384 * 512))
+        f.seek(446 + 16); f.write(struct.pack('<8BII', 0, 0xFE, 0xFF, 0xFF, 0x2E, 0xFE, 0xFF, 0xFF, start, 16384))
+
 def boot():
     for p in [A.ether + 2] + [A.ether + 5] * ('telnet' in TESTS) + [A.base + 1 + k for k in range(A.cpus)]:
         if not port_free(socket.SOCK_STREAM, p): raise SystemExit(f'TCP port {p} is in use')
@@ -190,10 +221,13 @@ def boot():
     for d in list(drives.values()) + [f'{RUN}/drives/spool']: os.makedirs(d)
     for f in ('COPY', 'DIR', 'DELETE', 'TYPE') + ('AUTOLOAD', 'RENAME') * ('telnet' in TESTS): shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
     for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
-    progs = [f'{A.programs}/STRES386.386'] + [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
+    big = os.urandom(300 * 128)
+    open(f'{RUN}/BIGFILE.DAT', 'wb').write(big)
+    progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD')] + [f'{RUN}/BIGFILE.DAT']
+    progs += [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
     if {'ping', 'telnet'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
     image = f'{RUN}/disk.img'
-    shutil.copyfile(A.image, image)
+    shutil.copyfile(A.image, image); add_cpm(image)
     for f in progs:
         shutil.copyfile(f, f'{drives["A"]}/{os.path.basename(f)}')
         subprocess.run(['mcopy', '-o', '-i', f'{image}@@1048576', f, '::/'], check=True)
@@ -208,6 +242,7 @@ def boot():
     env = dict(os.environ, CPUS=str(A.cpus), BIND='127.0.0.1', BASE=str(A.base), TDFSD_ETHER=str(A.ether),
                NET_PORT=str(A.ether + 1), NBP=f'{A.build}/bootsmc.0', TFTP=f'{RUN}/tftp',
                MAC=f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:{0x5a if FAT else 0x5b:02x}')
+    if 'pause' in TESTS: env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
     if NETTEST:
         global peer
         peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
@@ -270,10 +305,10 @@ SIZES = (1, 128, 129, 16384, 65536, 307200)
 
 def host(drive): return f'{RUN}/drives/{chr(ord(drive) - (4 if FAT else 0))}'
 
-def copies(con, tag):
+def copies(con, tag, sizes=SIZES):
     """tdfsd -> local FAT disk -> tdfsd, then compare on the host."""
     k, bad = IDS[con.k], []
-    for i, size in enumerate(SIZES):
+    for i, size in enumerate(sizes):
         data = os.urandom(size)
         src, tmp, out = f'S{k}{tag}{i}.DAT', f'L{k}{tag}{i}.DAT', f'D{k}{tag}{i}.DAT'
         open(f'{host(SRC)}/{src}', 'wb').write(data)
@@ -288,13 +323,245 @@ def copies(con, tag):
         else: os.unlink(f'{host(OUT)}/{out}')
         left = con.delete(LOCAL, tmp)
         if left: bad.append(left)
-    return check(not bad, f'{con.name} copy and compare {tag} ({len(SIZES)} files)', '; '.join(bad))
+    return check(not bad, f'{con.name} copy and compare {tag} ({len(sizes)} files)', '; '.join(bad))
 
 def test_copy(cons):
     say(f'--- copy and compare on all {len(APS)} APs at once')
     def job(con):
         for r in range(A.rounds): copies(con, f'C{r}')
     join(parallel([(c, job) for c in cons[1:]]))
+
+# ---- reset -------------------------------------------------------------------
+HELD = 'missing=0 busy=4 free=1 lock=held'
+FREE = 'missing=0 busy=0 free=5 lock=free'
+NOLOCKS = 'missing=0 busy=0 free=5 lock=none'       # always so on FAT
+
+def hold(con, drive, mode, i):
+    con.cmd(f'{drive}:')
+    o = con.start(f'{PROG}HOLD386 {mode} {i}', 'HOLDING')
+    return check('HOLDING' in o, f'{con.name} opens and locks files on {drive}: (HOLD386 {mode})', o[-200:])
+
+def probe(con, drive, i, want, what):
+    if drive == LOCAL: want, what = NOLOCKS, f'FAT files can be used: {what}'
+    con.cmd(f'{drive}:')
+    o = con.cmd(f'{PROG}HOLD386 P {i}'); con.cmd('A:')
+    m = re.search(r'PROBE (.*)', o)
+    return check(m and m[1].strip() == want, what, f'{con.name} sees {m[1].strip() if m else o[-200:]!r}, not {want!r}')
+
+def reset(cons, k, by=0):
+    o = cons[by].cmd(f'{PROG if by else ""}PCSRESET {k}', 120)
+    check('reset sent' in o and ('restarted' in o or A.from_master), f'PCSRESET {k} on {cons[by].name}', o[-200:])
+    con = cons[k]
+    # only the banner of the restarted AP ends in a prompt without a command
+    con.until(PROMPT.search, 120, 'prompt after the reset')
+    check(True, f'AP{k} is back at its prompt')
+
+def hung_lines(k):
+    return len(re.findall(rf'AP {k} stopped: it took no messages', open(f'{RUN}/console-00.log', errors='replace').read()))
+
+def hung_checks(cons, k, watch, lines):
+    """CKTSMPM has stopped AP k, says so, and still serves the others."""
+    for c in (cons[watch], cons[0]):
+        for d in ('A', NET):
+            t = time.time()
+            try: o = c.cmd(f'{PROG if c.k else "A:"}DIR {d}:NOSUCH.FIL', 20)
+            except Hang as e: check(False, f'{c.name} answers while AP{k} hangs', str(e)); return
+        check(time.time() - t < 10, f'{c.name} answers while AP{k} hangs')
+    o = cons[0].cmd('PCSLIST')
+    check(re.search(rf'\n\s*{k}\s+HUNG', o), f'PCSLIST shows AP{k} as HUNG', o)
+    con = cons[0]; con.cmd('PCSLIST')           # the console log is complete now
+    check(hung_lines(k) == lines, f'one line about AP{k} on the console of the master', f'{hung_lines(k)}, not {lines}')
+
+def reset_one(cons, k, watch):
+    con, other = cons[k], cons[watch]
+    for drive in (CPM, NET, LOCAL):
+        w = f'{drive}: (AP{k})'
+        say(f'--- reset AP{k} while it holds files on {drive}:')
+        hold(con, drive, 'H', 1)
+        probe(other, drive, 1, HELD, f'before the reset AP{watch} finds them in use on {w}')
+        reset(cons, k)
+        # AP k must stay idle here. The end of any command it runs closes the
+        # files of the old session too, as that had the same process id.
+        time.sleep(5)
+        probe(other, drive, 1, FREE, f'files and locks are free while the restarted AP is idle on {w}')
+        say(f'--- reset AP{k} while it holds files on {drive}:, then open others at once')
+        hold(con, drive, 'H', 1)
+        reset(cons, k)
+        hold(con, drive, 'H', 2)
+        time.sleep(3)
+        probe(other, drive, 1, FREE, f'files and locks of the old session are free on {w}')
+        probe(other, drive, 2, HELD, f'files and locks of the new session are kept on {w}')
+        con.send(' '); con.until(PROMPT.search, 60, 'end of HOLD386')
+        probe(other, drive, 2, FREE, f'the new session closes its files on {w}')
+        for n in range(A.busy):
+            say(f'--- reset AP{k} in the middle of file I/O on {drive}:, {n + 1} of {A.busy}')
+            hold(con, drive, 'W', 3)
+            time.sleep(1 + random.random())
+            reset(cons, k)
+            time.sleep(5)
+            probe(other, drive, 3, FREE, f'files and locks are free after a reset during I/O on {w}')
+        say(f'--- reset AP{k} while it hangs with a full receive ring, file on {drive}:')
+        con.cmd('A:')
+        lines = hung_lines(k)
+        con.start(f'{PROG}RINGFUL {drive}', 'HUNG'); time.sleep(3)
+        hung_checks(cons, k, watch, lines + 1)
+        reset(cons, k)
+        join(parallel([(other, lambda c: copies(c, 'RF', SIZES[:4])), (con, lambda c: copies(c, 'RF', SIZES[:4]))]))
+        for i in (1, 2, 3): con.cmd(f'{drive}:'); con.cmd(f'{PROG}HOLD386 D {i}')
+        con.cmd('A:')
+        if drive != CPM: stres(con, drive)
+
+def test_reset(cons):
+    targets = [1] if len(APS) < 3 else [1, APS[-1]]
+    o = cons[0].cmd(f'A:COPY A:BIGFILE.DAT {CPM}:BIGFILE.DAT ;N', 120)   # for RINGFUL; the drive is empty
+    check('copied' in o, f'BIGFILE.DAT is on {CPM}:', o)
+    for k in targets:
+        watch = 2
+        done = threading.Event()
+        def load(con):
+            n = 0
+            while not done.is_set(): copies(con, f'X{n % 10}', SIZES[2:5]); n += 1
+        # no more than three, so that a host with other work keeps up
+        ts = parallel([(cons[j], load) for j in APS if j not in (k, watch)][:3])
+        try: reset_one(cons, k, watch)
+        except Hang as e: check(False, f'reset of AP{k}: every console answers', str(e))
+        finally: done.set(); join(ts)
+    o = cons[0].cmd('PCSLIST'); logf.write(o + '\n')
+    check(len(re.findall(r'\n\s*\d+\s+UP', o)) == len(APS), f'PCSLIST shows {len(APS)} APs up', o)
+
+def test_many(cons):
+    """Files stay under the same names, so one that is still open shows at once."""
+    rnd, n = random.Random(A.seed), 0
+    for n in range(1, A.many + 1):
+        k = rnd.choice(APS); con = cons[k]
+        other = cons[rnd.choice([j for j in APS if j != k])]
+        by = 0 if A.from_master or n % 2 else other.k
+        mode = rnd.choice(A.states)
+        drive = rnd.choice((CPM, NET)) if mode != 'R' else A.ring_drive or 'A'
+        say(f'--- reset {n} of {A.many}: AP{k}, HOLD386 {mode} on {drive}:, by {cons[by].name}' if mode != 'R' else
+            f'--- reset {n} of {A.many}: AP{k}, hung with a full ring, {drive}:, by {cons[by].name}')
+        if mode == 'R':
+            con.cmd('A:'); con.start(f'{PROG}RINGFUL {drive}', 'HUNG')
+        elif not hold(con, drive, mode, k): return
+        time.sleep(rnd.random())
+        reset(cons, k, by)
+        if mode != 'R' and not probe(other, drive, k, FREE, f'files and locks are free after reset {n}'): return
+    for con in cons[1:]:
+        for d in (CPM, NET):
+            hold(con, d, 'H', con.k); con.send(' '); con.until(PROMPT.search, 60, 'end of HOLD386')
+            con.cmd(f'{PROG}HOLD386 D {con.k}')
+        con.cmd('A:')
+    check(True, f'{n} resets, and every AP still opens files on both drives')
+
+# ---- pause -------------------------------------------------------------------
+class Qmp:
+    def __init__(self):
+        self.s = socket.socket(socket.AF_UNIX); self.s.connect(f'{RUN}/qmp')
+        self.f = self.s.makefile('rw'); self.f.readline(); self('qmp_capabilities')
+    def __call__(self, what, **args):
+        self.f.write(json.dumps({'execute': what, 'arguments': args}) + '\n'); self.f.flush()
+        while True:
+            r = json.loads(self.f.readline())
+            if 'return' in r: return r['return']
+            if 'error' in r: raise OSError(str(r['error']))
+
+def hold_threads(tids, seconds, wanted=lambda: True):
+    """Stop threads of QEMU from outside: the host gives a virtual CPU no time.
+    If wanted() is not true soon after, let them go on and try again."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.ptrace.argtypes, libc.ptrace.restype = [ctypes.c_long] * 4, ctypes.c_long
+    libc.waitpid.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    def ptrace(req, tid):
+        if libc.ptrace(req, tid, 0, 0) < 0: raise OSError(ctypes.get_errno(), f'ptrace {req:#x}')
+    end = time.time() + 20
+    while time.time() < end:
+        for t in tids: ptrace(0x4206, t); ptrace(0x4207, t)     # SEIZE, INTERRUPT
+        for t in tids: libc.waitpid(t, None, 0x40000000)        # __WALL
+        soon = time.time() + 1
+        while not (ok := wanted()) and time.time() < soon: time.sleep(0.005)
+        if ok: time.sleep(seconds)
+        for t in tids: ptrace(17, t)                            # DETACH
+        if ok: return
+        time.sleep(0.02)
+    check(False, 'the receive ring of AP2 fills up')
+
+def selfsum():
+    """A 48 KB CP/M-86 program that adds up its own bytes: LOADED OK or DAMAGED."""
+    pad = os.urandom(0xBC00); at = 0x200
+    total = sum(struct.unpack(f'<{len(pad) // 2}H', pad)) & 0xFFFF
+    code = bytes.fromhex('8cc88ed8be') + struct.pack('<H', at)          # DS = CS, SI = pad
+    code += b'\xb9' + struct.pack('<H', len(pad) // 2) + bytes.fromhex('31dbfcad01c3e2fb')
+    code += b'\xba' + struct.pack('<H', 0x180) + b'\x81\xfb' + struct.pack('<H', total)
+    code += b'\x74\x03\xba' + struct.pack('<H', 0x190) + bytes.fromhex('b109cde0b100b200cde0')
+    image = bytes(0x100) + code.ljust(0x80, b'\0') + b'LOADED OK\r\n$'.ljust(16, b'\0') + b'DAMAGED\r\n$'
+    image = image.ljust(at, b'\0') + pad
+    return struct.pack('<BHHHH', 1, len(image) // 16, 0, len(image) // 16, 0xFFF).ljust(128, b'\0') + image
+
+def test_pause(cons):
+    """An AP that gets no CPU time for longer than STLTIM while its receive
+    ring is full is stopped and shown as HUNG. Nothing shorter, and no pause of
+    the master or of the whole machine, may stop one. Never may an AP go on
+    with a message missing. (Pauses above some seconds are left out: tdfsd
+    drops a message then, and the AP waits for it for ever.)
+
+    Without KVM, QEMU sometimes stops all CPUs until the one that is held goes
+    on. Then it was a pause of the machine, which may stop no AP or only AP 2;
+    the case is done again until the others kept running."""
+    open(f'{RUN}/drives/A/PAUSE.DAT', 'wb').write(os.urandom(300 * 128))
+    open(f'{RUN}/drives/A/SELFSUM.CMD', 'wb').write(selfsum())
+    ram = mmap.mmap(os.open(f'{RUN}/ram', os.O_RDONLY), 0, prot=mmap.PROT_READ)
+    word = lambda at: struct.unpack_from('<H', ram, at)[0]
+    session = lambda k: word(0x7004C + k * 64)
+    ticks = lambda k: word(0x7002C + k * 64)                    # 50 Hz
+    full = lambda: (word(0x71400) - word(0x71402)) & 7 == 7     # receive ring of AP 2
+    check(all(session(k) > 0 for k in APS), 'every AP has a session number', f'{[session(k) for k in APS]}')
+    qmp = Qmp(); cpu = {c['cpu-index']: c['thread-id'] for c in qmp('query-cpus-fast')}
+    master, ap2 = cpu[0], cpu[ram[0x70020 + 2 * 64]]            # the slot has the APIC ID
+    ran = [0]
+    def alone(seconds):
+        def at_full():
+            if full(): ran[0] = ticks(1); return True
+        hold_threads([ap2], seconds, at_full); ran[0] = (ticks(1) - ran[0]) / 50
+    def machine(seconds): qmp('stop'); time.sleep(seconds); qmp('cont')
+    def case(name, pause, hung):
+        """-> False if the others stood still too"""
+        res, lines, over = {}, hung_lines(2), threading.Event()
+        def work(con):
+            try:
+                # AP 2 loads a program until the pause is over: more messages
+                # follow than the ring holds
+                for _ in iter(over.is_set, True) if con.k == 2 else range(3):
+                    o = con.cmd(f'{NET}:SELFSUM' if con.k == 2 else
+                                f'{PROG}COPY {NET}:PAUSE.DAT {CPM}:P{con.k}.DAT ;N', 60)
+                    if ('LOADED OK' if con.k == 2 else 'copied') not in o: res[con.k] = o[-200:]; return
+                res[con.k] = 'ok'
+            except Hang as e: res[con.k] = str(e)[-200:]
+        ts = parallel([(cons[k], work) for k in APS[:3]])
+        if pause != alone: hold_threads([ap2], 0, full)
+        pause(5 if hung or pause != alone else 1); over.set(); join(ts)
+        o = cons[0].cmd('PCSLIST'); up = [k for k in APS if re.search(rf'\n\s*{k}\s+UP', o)]
+        bad = {k: v for k, v in res.items() if v != 'ok'}; info = f'{up} {bad}\n{o}'
+        stopped = hung_lines(2) - lines
+        if hung and ran[0] < 3 and not stopped:
+            check(up == APS and not bad, f'{name}, the others ran for {ran[0]:.1f} s only: all go on', info)
+            return False
+        if hung:
+            check(stopped == 1 and up == [k for k in APS if k != 2] and list(bad) == [2],
+                  f'{name}: only AP2 is stopped, with one line on the console of the master', info)
+            old = session(2); reset(cons, 2)
+            check(session(2) == old + 1, 'the reset AP has the next session number', f'{old} -> {session(2)}')
+        else: check(up == APS and not bad and not stopped, f'{name}: all go on', info)
+        return True
+    for name, pause, hung in (('AP2 gets no CPU time for 1 s', alone, False),
+                              ('AP2 gets no CPU time for 5 s', alone, True),
+                              ('the master gets no CPU time for 5 s', lambda s: hold_threads([master], s), False),
+                              ('no CPU gets time for 5 s', lambda s: hold_threads(list(cpu.values()), s), False),
+                              ('the machine is paused for 5 s', machine, False)):
+        good = tries = 0
+        while good < 2 and tries < 12:
+            tries += 1; say(f'--- {name}, {good + 1} of 2'); good += case(name, pause, hung)
+        check(good == 2, f'{name}: 2 good rounds in {tries}')
+    for k in (1, 3): cons[k].cmd(f'{PROG}DELETE {CPM}:P{k}.DAT ;N')
 
 # ---- frames ------------------------------------------------------------------
 FSIZES = (60, 212, 213, 1000, 1514)
@@ -872,7 +1139,7 @@ def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'frames', 'share', 'ping', 'telnet'):
+        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:
@@ -885,7 +1152,7 @@ def main():
         f'passed={npass} failed={nfail} seconds={time.time() - t0:.0f}')
     if ok and not A.keep: shutil.rmtree(RUN)
     else:
-        for f in ('disk.img', 'tftp'):          # large, and can be made again
+        for f in ('disk.img', 'tftp', 'ram'):          # large, and can be made again
             p = f'{RUN}/{f}'
             if os.path.isdir(p): shutil.rmtree(p)
             elif os.path.exists(p) and not A.keep: os.unlink(p)

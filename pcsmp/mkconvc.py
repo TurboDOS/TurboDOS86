@@ -74,7 +74,8 @@ IPCSEG	==	0x7000			; shared IPC block
 CONOFF	==	0xC000			; AP console rings
 COWN	==	0xFE40			; + k: AP that has claimed AP k's console,
 					; 0 = none (MON32, functions 245-247)
-CUSE	==	0xFE50			; + k: 1 = this driver uses its rings
+CUSE	==	0xFE50			; + k: bit 0 = this driver uses its rings
+					; (bit 1: CKTSMPM, the AP is being reset)
 STROW	==	NROW*NCOL*2		; offset of the status line
 ;
 	LOC	Data#
@@ -828,13 +829,13 @@ __O:	CMP	HELD[BX],=0
 	CMP	RLOCK,=0
 	JNZ	__S
 	MOV	HELD[BX],=0xFF
-	ES MOV	BYTE CUSE[BX],=0
+	ES AND	BYTE CUSE[BX],=0xFE
 	MOV	SI,&MSGTEL
 	JMPS	__M
 __B:	CMP	RLOCK,=0
 	JNZ	__S
 	MOV	HELD[BX],=0
-	ES MOV	BYTE CUSE[BX],=1
+	ES OR	BYTE CUSE[BX],=1
 	MOV	SI,&MSGREL
 __M:	MOV	RLOCK,=0xFF
 	POP	ES

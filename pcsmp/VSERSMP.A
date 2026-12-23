@@ -48,7 +48,8 @@ IPCSEG	==	0x7000
 CONOFF	==	0xC000
 COWN	==	0xFE40			; + k: AP that has claimed AP k's console,
 					; 0 = none (MON32, functions 245-247)
-CUSE	==	0xFE50			; + k: 1 = this driver uses its rings
+CUSE	==	0xFE50			; + k: bit 0 = this driver uses its rings
+					; (bit 1: CKTSMPM, the AP is being reset)
 RINGMK	==	255
 MAXP	==	11
 
@@ -623,13 +624,13 @@ OWNCK:	PUSH	AX
 	CMP	BYTE HELD[BX],=0
 	JNZ	__X
 	MOV	BYTE HELD[BX],=0xFF			; let go
-	ES MOV	BYTE CUSE[BX],=0
+	ES AND	BYTE CUSE[BX],=0xFE
 	MOV	AX,&MSGTEL
 	JMPS	__M
 __FR:	CMP	BYTE HELD[BX],=0
 	JZ	__X
 	MOV	BYTE HELD[BX],=0			; ours again
-	ES MOV	BYTE CUSE[BX],=1
+	ES OR	BYTE CUSE[BX],=1
 	MOV	AX,&MSGREL
 __M:	MOV	MSGP[DI],AX
 __X:	XOR	AX,AX

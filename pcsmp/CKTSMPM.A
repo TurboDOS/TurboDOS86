@@ -11,6 +11,33 @@
 ;
 ;  Message counters at 0x8000:0018 (tx_cnt word) and 0x8000:001A (rx_cnt word)
 ;  for easy verification in QEMU monitor / diagnostics.
+;
+;  Reset of AP k: PCSRESET stores 1 in the AP's IPC slot (RSTREQ) and the
+;  driver does the rest, with the crash protocol of the 8086 Implementor's
+;  Guide (5-10, 5-11):
+;    1. RECV stops the AP with INIT. From then on (APST <> 0) its rings are
+;       ignored and messages to it are dropped.
+;    2. When the server processes have finished the requests of the old
+;       session (REQOUT = 0), or after DRNTIM ticks, RECV returns AL=-1 and
+;       DX=0x0200+k. A server that still works on a request holds the
+;       session context, and FNRESET (NETSVC) would not find it. One that
+;       waits on a FIFO would never finish: FFOWAK (FFOMGR) wakes it.
+;    3. TurboDOS closes the files and locks of the AP and sends it a message
+;       with MSGLEN 0. If a server was busy or in the middle of a
+;       conversation in step 2, steps 2 and 3 are done once more.
+;    4. RESTRT clears the rings, copies OSSLAVES again and starts the AP.
+;  An AP that takes nothing from its full ring for STLTIM ticks hangs. It has
+;  lost a message then, so it must not go on: it gets steps 1 to 3 without a
+;  request (HUNG), a line on the master's console, and stays stopped (APST = 4)
+;  until PCSRESET asks for step 4. Replies to it are dropped.
+;  SEND never returns AL=-1 for a stopped AP: NETMGR makes a crash notice of
+;  each -1, and one that is served late would close the files of the new
+;  session.
+;  MSGPID of each request carries the session of the AP in bits 5-7 (SESS),
+;  and a reply has the MSGPID of its request. So the reply of a server that
+;  was blocked for a long time never reaches a later session. The bits come
+;  from the 16-bit session number (SESNUM), which SMPMAIN sets to 1 and which
+;  only RESTRT changes. It is in the slot of the AP (SESNO) before it starts.
 ;==============================================================================
 	MODULE	"CKTSMPM"
 
@@ -19,6 +46,15 @@ NRINGS	==	8
 SLOTSZ	==	192
 WAKVEC	==	0xF6			; interrupt the APs send to the BSP
 APWVEC	==	0x41			; interrupt the BSP sends to an AP (MON32)
+MAXAP	==	11
+SESNO	==	0x4C			; session number of AP k, 1..65535, WORD:
+					;  IPCSEG:SESNO+k*64
+RSTREQ	==	0x48			; reset request of AP k: IPCSEG:RSTREQ+k*64
+					;  0 none, 1 wanted (PCSRESET), 2 under
+					;  way, 3 the AP did not start
+CUSE	==	0xFE50			; + k: bit 1 = MON32 must keep off the console
+					;  rings of AP k (functions 245-247)
+OSSIZE	==	0x6000			; OSSLAVES copy at 0x1E8000 (SMPMAIN)
 
 	LOC	Data#
 
@@ -31,6 +67,35 @@ TXMX:	WORD	1			; one sender at a time
 POLND:	WORD	0,0,&POLL		; dispatcher poll node (1.43 format)
 RRIDX:	WORD	1			; round-robin AP index (1..ap_count)
 WAKFLG::BYTE	0			; an AP sent a wake-up since the last idle
+DRNTIM::WORD	55			; ticks (18.2 Hz) to wait for busy servers, 3 s
+STLTIM::WORD	27			; an AP that takes nothing from a full ring for
+					;  so many ticks (1.5 s) hangs. tdfsd gives
+					;  up on a message after 3 s
+RSTMX:	WORD	1			; one restart at a time (reset_slot)
+	WORD	RSTMX+2
+	WORD	RSTMX+2
+; per AP, index k (0 is not used)
+APST:	RES	MAXAP+1			; 0 runs, 1 stopped, servers finish,
+					;  2 reported to TurboDOS, 3 restarting,
+					;  4 hung, waits for PCSRESET
+HUNG:	RES	MAXAP+1			; it took no messages, not yet reported
+SESNUM:	WORD	1,1,1,1,1,1,1,1,1,1,1,1	; session number, also at SESNO
+SESS:	BYTE	0x20,0x20,0x20,0x20,0x20,0x20	; its 3 bits, 0x20..0xC0
+	BYTE	0x20,0x20,0x20,0x20,0x20,0x20
+REQOUT:	RES	MAXAP+1			; requests of this session without reply
+PARTRQ:	RES	MAXAP+1			; more of the last request was to come
+AGAIN:	RES	MAXAP+1			; report the AP once more
+	ALIGN
+STLTAI:	WORD	0xFFFF,0xFFFF,0xFFFF,0xFFFF	; tail of its full ring,
+	WORD	0xFFFF,0xFFFF,0xFFFF,0xFFFF	;  0xFFFF = not full
+	WORD	0xFFFF,0xFFFF,0xFFFF,0xFFFF
+STLSIN:	RES	2*MAXAP+2		; full with that tail since this tick
+MINTIM:	RES	2*MAXAP+2		; not reported before this tick
+MAXTIM:	RES	2*MAXAP+2		; reported at this tick, busy or not
+HNGMSG:	BYTE	13,10,"AP ",1," stopped: it took no messages. "
+	BYTE	"PCSRESET ",1," starts it again.",13,10,0
+	ALIGN
+COPOFF:	WORD	0			; RESTRT: offset in OSSLAVES
 	ALIGN
 FGDT:	WORD	0,0,0,0			; flat GDT for FLAT
 	WORD	0xFFFF,0x0000,0x9200,0x00CF
@@ -96,9 +161,16 @@ WAKISR:	PUSH	DS
 
 ;------------------------------------------------------------------------------
 ;  WAKAP - send the wake-up interrupt to AP k (CX = k). AX, BX destroyed.
+;  IPI - the same with the ICR low word in DX (fixed, physical, assert).
 ;  Interrupts stay off between the two ICR writes.
 ;------------------------------------------------------------------------------
-WAKAP::	PUSHF
+WAKAP::	PUSH	DX
+	MOV	DX,=0x4000+APWVEC
+	CALL	IPI
+	POP	DX
+	RET
+
+IPI:	PUSHF
 	PUSH	ES
 	BYTE	0x66,0x57			; PUSH EDI
 	MOV	AX,=IPCSEG
@@ -120,7 +192,7 @@ __S:	POP	CX
 	BYTE	0x66,0xC1,0xE0,0x10		; SHL EAX, 16: APIC ID << 24
 	BYTE	0x67,0x26,0x66,0x89,0x47,0x10	; MOV ES:[EDI+10h], EAX (ICR high)
 	BYTE	0x66,0x31,0xC0
-	MOV	AX,=0x4000+APWVEC		; fixed, physical, assert
+	MOV	AX,DX
 	BYTE	0x67,0x26,0x66,0x89,0x07	; MOV ES:[EDI], EAX (sends it)
 	BYTE	0x66,0x5F			; POP EDI
 	POP	ES
@@ -178,7 +250,18 @@ __RW:	PUSH	DX
 
 	MOV	AX,=IPCSEG
 	MOV	ES,AX
-	BYTE	0x26,0x8B,0x0E,0x06,0x00	; CX = ap_count
+	CALL	RSTCHK			; an AP to stop or to report?
+	JNC	__RN
+	CALL	RSTGO
+	JNC	__RW
+	MOV	DX,BX			; crashed: AL = -1, DX = its address
+	OR	DX,=0x0200
+	POP	ES
+	POP	DI
+	POP	SI
+	MOV	AL,=0xFF
+	RET
+__RN:	BYTE	0x26,0x8B,0x0E,0x06,0x00	; CX = ap_count
 	TEST	CX,CX
 	JZ	__RW
 	MOV	BX,RRIDX
@@ -195,8 +278,10 @@ __R1:	; AP k = BX -> TX ring base = 0x0C00 + (k-1)*0x1000
 	MOV	DI,AX				; DI = ring base
 	BYTE	0x26,0x8B,0x05			; AX = head (ES:[DI])
 	BYTE	0x26,0x3B,0x45,0x02		; CMP AX, tail (ES:[DI+2])
-	JNZ	__RHIT
-	INC	BX
+	JZ	__RSKP
+	CMP	BYTE APST[BX],=0		; stopped: ignore its messages
+	JZ	__RHIT
+__RSKP:	INC	BX
 	POP	AX				; attempts remaining
 	DEC	AX
 	JZ	__RW				; none ready: wait again (SI preserved)
@@ -257,8 +342,12 @@ __CP:	BYTE	0x26,0x8A,0x04			; MOV AL, ES:[SI]
 	; Derive k from ring base BX (0x0C00 + (k-1)*0x1000)
 	SUB	BX,=0x0C00
 	BYTE	0xC1,0xEB,0x08		; SHR BX, 8 -> (k-1)*16
+	MOV	DI,BX
 	ADD	BX,=0x0340
 	BYTE	0x26,0xFF,0x47,0x0E	; INC WORD ES:[BX+14]
+	BYTE	0xC1,0xEF,0x04		; SHR DI, 4
+	INC	DI			; DI = k
+	CALL	TAGREQ
 
 	POP	ES
 	POP	DI
@@ -273,7 +362,16 @@ SEND:
 	PUSH	SI
 	PUSH	DI
 	PUSH	ES
-	PUSH	DX
+	MOV	BX,DX
+	CMP	BYTE 4[BX],=0		; MSGLEN 0: recovery complete
+	JNZ	__SGO
+	CALL	RECOVD
+	POP	ES
+	POP	DI
+	POP	SI
+	XOR	AL,AL
+	RET
+__SGO:	PUSH	DX
 	MOV	BX,&TXMX
 	CALL	WAIT#
 	POP	DX
@@ -291,7 +389,22 @@ __S1:	MOV	CX,AX			; CX = k
 	BYTE	0x26,0x3B,0x0E,0x06,0x00	; k <= ap_count?
 	JBE	__S2
 	JMP	__SBAD
-__S2:
+__S2:	MOV	BX,DX
+	TEST	BYTE 0x0E[BX],=0x80	; MSGFCD bit 7: reply?
+	JNZ	__S3
+	MOV	BX,CX			; a request to an AP that is stopped
+	MOV	AL,APST[BX]		;  waits until it runs again
+	OR	AL,HUNG[BX]
+	JZ	__S4
+	PUSH	DX
+	MOV	BX,&TXMX
+	CALL	SIGNAL#
+	MOV	BX,=5
+	CALL	DELAY#
+	POP	DX
+	JMPS	__SGO
+__S3:
+__S4:
 
 	; AP k RX ring base = 0x0400 + (k-1)*0x1000
 	MOV	AX,CX
@@ -300,21 +413,31 @@ __S2:
 	ADD	AX,=0x0400
 	MOV	BX,AX			; BX = ring base
 
-__SW:	BYTE	0x26,0x8B,0x07		; AX = head
+__SW:	CALL	LIVE			; AP stopped, or a reply to an old session?
+	JNC	__SW1
+	JMP	__SDRP
+__SW1:	BYTE	0x26,0x8B,0x07		; AX = head
 	MOV	CX,AX
 	INC	AX
 	AND	AX,=NRINGS-1		; next_head
 	BYTE	0x26,0x3B,0x47,0x02	; CMP next_head, tail
 	JNZ	__SF
-	PUSH	BX
+	; Full. Wait without TXMX: every message to every other AP needs it.
+	CALL	STALL			; AX = ticks to wait
 	PUSH	DX
-	XOR	BX,BX
+	PUSH	AX
+	MOV	BX,&TXMX
+	CALL	SIGNAL#
+	POP	BX
 	CALL	DELAY#
 	POP	DX
-	POP	BX
-	JMPS	__SW
+	JMP	__SGO
 
-__SF:	PUSH	AX			; save next_head
+__SF:	CALL	SENT
+	CALL	KOFBX
+	SHL	DI,=1
+	MOV	WORD STLTAI[DI],=0xFFFF	; the next full ring starts a new time
+	PUSH	AX			; save next_head
 	MOV	AX,CX			; head
 	PUSH	DX
 	MOV	CX,=SLOTSZ
@@ -336,6 +459,7 @@ __SP:	LODS	BYTE
 	BYTE	0x26,0x88,0x05		; MOV ES:[DI], AL
 	INC	DI
 	LOOP	__SP
+	CALL	UNTAG			; the AP's own MSGPID
 
 	; Publish new head + tx_cnt++ at 0x8000:0018
 	POP	AX
@@ -361,8 +485,20 @@ __SP:	LODS	BYTE
 	XOR	AL,AL
 	RET
 
-__SBAD:	MOV	BX,&TXMX
+__SDRP:	CALL	SENT
+	MOV	BX,&TXMX		; dropped: AL = 0, see the top
 	CALL	SIGNAL#
+	POP	ES
+	POP	DI
+	POP	SI
+	XOR	AL,AL
+	RET
+
+__SBAD:	PUSH	DX
+	MOV	BX,&TXMX
+	CALL	SIGNAL#
+	POP	BX
+	MOV	DX,5[BX]		; no such AP: DX = its address (MSGDID)
 	POP	ES
 	POP	DI
 	POP	SI
@@ -370,7 +506,493 @@ __SBAD:	MOV	BX,&TXMX
 	RET
 
 ;------------------------------------------------------------------------------
-;  POLL - signal RXSPH if any AP's TX ring is non-empty
+;  TAGREQ - message DX came from AP DI: put the session into MSGPID of a
+;  request and count it. AX, BX destroyed.
+;  Process ids of an AP are small (its processes are made at startup); one
+;  from 0x20 up goes through as it is and is not counted.
+;------------------------------------------------------------------------------
+TAGREQ:	MOV	BX,DX
+	TEST	BYTE 0x0E[BX],=0x80
+	JNZ	__X			; a reply
+	MOV	AL,7[BX]
+	CMP	AL,=0x20
+	JAE	__X
+	OR	AL,SESS[DI]
+	MOV	7[BX],AL
+	MOV	AL,0x0E[BX]
+	AND	AL,=4			; continuation follows?
+	MOV	PARTRQ[DI],AL
+	JNZ	__X
+	INC	BYTE REQOUT[DI]
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  KOFBX - DI = k of the AP with RX ring BX
+;------------------------------------------------------------------------------
+KOFBX:	MOV	DI,BX
+	SUB	DI,=0x0400
+	BYTE	0xC1,0xEF,0x0C		; SHR DI, 12
+	INC	DI
+	RET
+
+;------------------------------------------------------------------------------
+;  STALL - the RX ring BX is full: AX = ticks to wait before the next try. If the
+;  AP has taken nothing from it for STLTIM ticks, it hangs: HUNG is set, and
+;  the next try drops the message (LIVE). Otherwise the server would keep
+;  waiting, and for a file from another node the rest of it would fill the
+;  message buffers. ES = IPCSEG. DI destroyed.
+;------------------------------------------------------------------------------
+STALL:	CALL	KOFBX
+	PUSH	DI
+	SHL	DI,=1
+	BYTE	0x26,0x8B,0x47,0x02	; tail
+	CMP	AX,STLTAI[DI]
+	JZ	__1
+	MOV	STLTAI[DI],AX
+	MOV	AX,TICCNT#
+	MOV	STLSIN[DI],AX
+__1:	MOV	AX,TICCNT#
+	SUB	AX,STLSIN[DI]
+	POP	DI
+	CMP	AX,STLTIM
+	JB	__2
+	MOV	BYTE HUNG[DI],=1	; POLL sees it and wakes RECV
+__2:	OR	AX,AX
+	JZ	__X			; at first only let others run
+	MOV	AX,=1
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  SENT - message DX goes into RX ring BX, or is dropped. DI destroyed.
+;------------------------------------------------------------------------------
+SENT:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	CALL	KOFBX
+	MOV	CX,DI
+	MOV	BX,DX
+	TEST	BYTE 0x0E[BX],=0x80
+	JZ	__X
+	CALL	CNTREP			; a reply: one request less
+__X:	POP	CX
+	POP	BX
+	POP	AX
+	RET
+
+;------------------------------------------------------------------------------
+;  CNTREP - reply DX goes to AP CX: count it, if it is the last message of
+;  the reply to a request of this session. MSGLEN 0x14 is an error report of
+;  the server (SVERR), which still works on the request. AX, BX destroyed.
+;------------------------------------------------------------------------------
+CNTREP:	PUSH	DI
+	MOV	BX,DX
+	MOV	DI,CX
+	MOV	AL,7[BX]
+	AND	AL,=0xE0
+	CMP	AL,SESS[DI]
+	JNZ	__X
+	TEST	BYTE 0x0E[BX],=4
+	JNZ	__X
+	CMP	BYTE 4[BX],=0x14
+	JZ	__X
+	CMP	BYTE REQOUT[DI],=0
+	JZ	__X
+	DEC	BYTE REQOUT[DI]
+__X:	POP	DI
+	RET
+
+;------------------------------------------------------------------------------
+;  LIVE - may message DX still go to the AP with RX ring BX? CF=1: no, the AP
+;  is stopped or the reply belongs to an older session. AX destroyed.
+;------------------------------------------------------------------------------
+LIVE:	PUSH	BX
+	PUSH	DI
+	MOV	DI,BX
+	SUB	DI,=0x0400
+	BYTE	0xC1,0xEF,0x0C		; SHR DI, 12
+	INC	DI			; k
+	MOV	AL,APST[DI]
+	OR	AL,HUNG[DI]
+	JNZ	__N
+	MOV	BX,DX
+	TEST	BYTE 0x0E[BX],=0x80
+	JZ	__Y			; a request has no session
+	MOV	AL,7[BX]
+	AND	AL,=0xE0
+	JZ	__Y			; no session in MSGPID
+	CMP	AL,SESS[DI]
+	JZ	__Y
+__N:	STC
+	JMPS	__Z
+__Y:	CLC
+__Z:	POP	DI
+	POP	BX
+	RET
+
+;------------------------------------------------------------------------------
+;  UNTAG - take the session out of MSGPID of the reply just copied into ring
+;  BX. (Not in the buffer: NETSVC sends it again for the next record.) The
+;  next_head and return addresses are on the stack; CX, AX destroyed.
+;------------------------------------------------------------------------------
+UNTAG:	PUSH	DI
+	PUSH	DX
+	BYTE	0x26,0x8B,0x07		; AX = head, still the old one
+	MOV	CX,=SLOTSZ
+	MUL	CX
+	MOV	DI,AX
+	ADD	DI,BX
+	ES TEST	BYTE 0x0E[DI],=0x80	; MSGFCD: reply?
+	JZ	__X
+	ES AND	BYTE 7[DI],=0x1F
+__X:	POP	DX
+	POP	DI
+	RET
+
+;------------------------------------------------------------------------------
+;  RSTCHK - is there an AP to stop or to report? CF=1: BX = k. ES = IPCSEG.
+;  AX, CX destroyed. Called from POLL too: no WAIT#.
+;------------------------------------------------------------------------------
+RSTCHK:	PUSH	DI
+	BYTE	0x26,0x8B,0x0E,0x06,0x00	; CX = ap_count
+	MOV	BX,=0
+	MOV	DI,=RSTREQ
+__L:	INC	BX
+	ADD	DI,=64
+	CMP	BX,CX
+	JA	__N
+	CMP	BX,=MAXAP
+	JA	__N
+	MOV	AL,APST[BX]
+	CMP	AL,=1
+	JZ	__1
+	JB	__0
+	CMP	AL,=4
+	JNZ	__L
+	JMPS	__3
+__0:	CMP	BYTE HUNG[BX],=0
+	JNZ	__Y
+__3:	ES CMP	BYTE [DI],=1		; reset wanted?
+	JNZ	__L
+	JMPS	__Y
+__1:
+	SHL	BX,=1
+	MOV	AX,TICCNT#
+	SUB	AX,MAXTIM[BX]
+	JNS	__2			; waited long enough
+	MOV	AX,TICCNT#
+	SUB	AX,MINTIM[BX]
+	SHR	BX,=1
+	OR	AX,AX
+	JS	__L
+	CMP	BYTE REQOUT[BX],=0	; a server still busy?
+	JNZ	__L
+	JMPS	__Y
+__2:	SHR	BX,=1
+__Y:	POP	DI
+	STC
+	RET
+__N:	POP	DI
+	CLC
+	RET
+
+;------------------------------------------------------------------------------
+;  RSTGO - next step for AP BX (from RSTCHK). CF=1: report it to TurboDOS,
+;  BX = k. Otherwise it has been stopped now. AX, CX, DI destroyed.
+;------------------------------------------------------------------------------
+RSTGO:	CMP	BYTE APST[BX],=1	; 0 or 4: stop it
+	JZ	__R
+	MOV	BYTE APST[BX],=1
+	MOV	BYTE AGAIN[BX],=1
+	ES OR	BYTE CUSE[BX],=2	; until RESTRT has cleared the rings
+	PUSH	DX
+	PUSH	BX
+	MOV	CX,BX
+	MOV	DX,=0x4500		; INIT: the AP stops
+	CALL	IPI
+	POP	BX
+	POP	DX
+	MOV	DI,BX
+	BYTE	0xC1,0xE7,0x06		; SHL DI, 6
+	MOV	AX,=3			; status table: hung
+	ES CMP	BYTE RSTREQ[DI],=1
+	JNZ	__H
+	ES MOV	BYTE RSTREQ[DI],=2
+	MOV	AX,=2			; status table: being reset
+__H:	MOV	DI,BX
+	BYTE	0xC1,0xE7,0x04		; SHL DI, 4
+	ES MOV	0x0330[DI],AX
+	MOV	AX,=0
+	CALL	RSTTIM
+	PUSH	BX
+	PUSH	DX
+	CALL	FFOWAK#			; its requests that wait on a FIFO end now
+	POP	DX
+	POP	BX
+	CLC
+	RET
+__R:	MOV	BYTE APST[BX],=2
+	MOV	AL,REQOUT[BX]
+	OR	AL,PARTRQ[BX]
+	JNZ	__B
+	MOV	BYTE AGAIN[BX],=0	; nothing was going on: once is enough
+__B:	STC
+	RET
+
+;------------------------------------------------------------------------------
+;  SESOLD - does the server process SI work for an AP that is stopped? AL<>0:
+;  yes. No new request of that AP is taken before its restart, so this one
+;  belongs to the old session. For FFOMGR. BX destroyed.
+;------------------------------------------------------------------------------
+SESOLD::MOV	BX,0x95[SI]		; session context (NETSVC), 0 = none
+	XOR	AL,AL
+	TEST	BX,BX
+	JZ	__X
+	MOV	BX,4[BX]		; address of the requesting processor
+	CMP	BH,=2
+	JNZ	__X
+	XOR	BH,BH
+	CMP	BX,=MAXAP
+	JA	__X
+	MOV	AL,APST[BX]
+	OR	AL,HUNG[BX]
+__X:	RET
+
+;	RSTTIM: report AP BX in AX ticks, or DRNTIM ticks if servers are busy
+RSTTIM:	PUSH	BX
+	SHL	BX,=1
+	ADD	AX,TICCNT#
+	MOV	MINTIM[BX],AX
+	MOV	AX,TICCNT#
+	ADD	AX,DRNTIM
+	MOV	MAXTIM[BX],AX
+	POP	BX
+	RET
+
+;------------------------------------------------------------------------------
+;  RECOVD - TurboDOS has finished the recovery of an AP: message BX with
+;  MSGLEN 0. Restart the AP, or report it once more. One that hung and that
+;  nobody has asked to reset stays stopped. ES destroyed.
+;------------------------------------------------------------------------------
+RECOVD:	MOV	BL,5[BX]		; MSGDID low byte = k
+	XOR	BH,BH
+	CMP	BX,=MAXAP
+	JA	__X
+	CMP	BYTE APST[BX],=2
+	JNZ	__X
+	CMP	BYTE AGAIN[BX],=0
+	JNZ	__A
+	CMP	BYTE HUNG[BX],=0
+	JZ	__G
+	MOV	BYTE HUNG[BX],=0
+	CALL	SAYHNG
+__G:	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	DI,BX
+	BYTE	0xC1,0xE7,0x06		; SHL DI, 6
+	ES CMP	BYTE RSTREQ[DI],=0
+	JZ	__K
+	JMP	RESTRT
+__K:	MOV	BYTE APST[BX],=4
+	RET
+__A:	MOV	BYTE AGAIN[BX],=0
+	MOV	BYTE PARTRQ[BX],=0
+	MOV	AX,=5			; time for the aborted servers
+	CALL	RSTTIM
+	MOV	BYTE APST[BX],=1
+__X:	RET
+
+;------------------------------------------------------------------------------
+;  SAYHNG - HNGMSG for AP BX on the master's console. SI = process area. BX, SI
+;  kept.
+;------------------------------------------------------------------------------
+SAYHNG:	PUSH	BX
+	MOV	BX,&RSTMX		; one line at a time
+	CALL	WAIT#
+	POP	BX
+	MOV	DI,&HNGMSG
+__L:	MOV	CL,[DI]
+	INC	DI
+	CMP	CL,=1
+	JA	__C
+	JB	__X
+	MOV	CL,BL			; the number of the AP, 1..11
+	CMP	CL,=10
+	JB	__1
+	MOV	CL,='1'
+	CALL	__P
+	MOV	CL,BL
+	SUB	CL,=10
+__1:	ADD	CL,='0'
+__C:	CALL	__P
+	JMPS	__L
+__X:	PUSH	BX
+	MOV	BX,&RSTMX
+	CALL	SIGNAL#
+	POP	BX
+	RET
+__P:	PUSH	BX
+	PUSH	SI
+	PUSH	DI
+	MOV	CH,=0
+	MOV	DL,=2
+	CALL	CONDRA#
+	POP	DI
+	POP	SI
+	POP	BX
+	RET
+
+;------------------------------------------------------------------------------
+;  RESTRT - start AP BX again. Runs in the server process that sent the
+;  MSGLEN 0. SI (process area) is kept for WAIT# and DELAY#.
+;------------------------------------------------------------------------------
+RESTRT:	MOV	BYTE APST[BX],=3
+	PUSH	BX
+	MOV	BX,&RSTMX
+	CALL	WAIT#
+	MOV	BX,=2			; at least one whole tick after INIT
+	CALL	DELAY#
+	POP	BX
+	PUSHF
+	CLI
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	CLD
+	; status entry: 0x0340 + (k-1)*16
+	MOV	DI,BX
+	BYTE	0xC1,0xE7,0x04		; SHL DI, 4
+	ADD	DI,=0x0330
+	MOV	CX,=8
+	XOR	AX,AX
+	REP	STOS	WORD
+	; packet rings: 0x0400 + (k-1)*0x1000
+	MOV	DI,BX
+	DEC	DI
+	BYTE	0xC1,0xE7,0x0C		; SHL DI, 12
+	ADD	DI,=0x0400
+	MOV	CX,=0x0800
+	REP	STOS	WORD
+	; console rings: 0xC000 + (k-1)*0x400
+	MOV	DI,BX
+	DEC	DI
+	BYTE	0xC1,0xE7,0x0A		; SHL DI, 10
+	ADD	DI,=0xC000
+	MOV	CX,=0x0200
+	REP	STOS	WORD
+	ES AND	BYTE CUSE[BX],=0xFD
+	POPF
+	; AP_SLOT = k at 04F0h of its memory, (k+1) MB
+	PUSHF
+	PUSH	SI
+	CALL	FLAT
+	CALL	SLICE
+	BYTE	0x66,0x05,0xF0,0x04,0x00,0x00	; ADD EAX, 4F0h
+	BYTE	0x66,0x89,0xC7			; MOV EDI, EAX
+	MOV	AX,BX
+	BYTE	0x67,0x26,0x89,0x07		; MOV ES:[EDI], AX
+	POP	SI
+	POPF
+	CALL	LOADOS
+	; a new session; MON32 takes the number of the AP from reset_slot
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	MOV	DI,BX
+	SHL	DI,=1
+	INC	WORD SESNUM[DI]
+	JNZ	__S
+	INC	WORD SESNUM[DI]		; 0 is no session
+__S:	MOV	AX,SESNUM[DI]
+	MOV	DI,BX
+	BYTE	0xC1,0xE7,0x06		; SHL DI, 6
+	ES MOV	SESNO[DI],AX
+	DEC	AX
+	XOR	DX,DX
+	MOV	CX,=6
+	DIV	CX
+	INC	DX
+	BYTE	0xC1,0xE2,0x05		; SHL DX, 5
+	MOV	SESS[BX],DL
+	MOV	BYTE REQOUT[BX],=0
+	MOV	BYTE PARTRQ[BX],=0
+	ES MOV	0x1C,BX
+	MOV	DI,BX
+	SHL	DI,=1
+	MOV	WORD STLTAI[DI],=0xFFFF
+	MOV	BYTE HUNG[BX],=0
+	MOV	BYTE APST[BX],=0
+	MOV	CX,=100			; wait up to 5 s for it to start
+__W:	PUSH	CX
+	PUSH	BX
+	CMP	CX,=99			; two SIPIs, a tick apart
+	JB	__V
+	MOV	CX,BX
+	MOV	DX,=0x466F		; start at 6F000h
+	CALL	IPI
+__V:	MOV	BX,=1
+	CALL	DELAY#
+	POP	BX
+	POP	CX
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	ES CMP	WORD 0x1C,=0
+	JZ	__O
+	LOOP	__W
+	; It did not start. Stop it, or it would take the number of another one.
+	PUSH	BX
+	MOV	CX,BX
+	MOV	DX,=0x4500
+	CALL	IPI
+	POP	BX
+	ES MOV	WORD 0x1C,=0
+	ES MOV	BYTE 0x10,=0		; the lock around it
+	MOV	AL,=3
+	JMPS	__E
+__O:	MOV	AL,=0
+__E:	BYTE	0xC1,0xE3,0x06		; SHL BX, 6
+	ES MOV	RSTREQ[BX],AL
+	MOV	BX,&RSTMX
+	JMP	SIGNAL#
+
+;------------------------------------------------------------------------------
+;  LOADOS - put OSSLAVES into the memory of AP BX, which is stopped: from the
+;  copy at 1E8000h, 1 KB at a time with interrupts off. BX, SI kept.
+;------------------------------------------------------------------------------
+LOADOS:	MOV	WORD COPOFF,=0
+__C:	PUSHF
+	PUSH	SI
+	PUSH	BX
+	CALL	FLAT
+	CALL	SLICE
+	BYTE	0x66,0x05,0x00,0x05,0x00,0x00	; ADD EAX, 500h
+	BYTE	0x66,0x31,0xDB			; XOR EBX, EBX
+	MOV	BX,COPOFF
+	BYTE	0x66,0x01,0xD8			; ADD EAX, EBX
+	BYTE	0x66,0x89,0xC7			; MOV EDI, EAX
+	BYTE	0x66,0xBE,0x00,0x80,0x1E,0x00	; MOV ESI, 1E8000h
+	BYTE	0x66,0x01,0xDE			; ADD ESI, EBX
+	MOV	CX,=256
+__D:	BYTE	0x67,0x26,0x66,0x8B,0x06	; MOV EAX, ES:[ESI]
+	BYTE	0x67,0x26,0x66,0x89,0x07	; MOV ES:[EDI], EAX
+	BYTE	0x66,0x83,0xC6,0x04		; ADD ESI, 4
+	BYTE	0x66,0x83,0xC7,0x04		; ADD EDI, 4
+	LOOP	__D
+	POP	BX
+	POP	SI
+	POPF
+	ADD	WORD COPOFF,=1024
+	CMP	WORD COPOFF,=OSSIZE
+	JB	__C
+	RET
+
+;	SLICE: EAX = memory of AP BX, (k+1) MB
+SLICE:	BYTE	0x66,0x31,0xC0			; XOR EAX, EAX
+	MOV	AX,BX
+	INC	AX
+	BYTE	0x66,0xC1,0xE0,0x14		; SHL EAX, 20
+	RET
+
+;------------------------------------------------------------------------------
+;  POLL - signal RXSPH if an AP's TX ring is non-empty or an AP is to be
+;  stopped or reported (RSTCHK)
 ;------------------------------------------------------------------------------
 POLL:
 	PUSH	ES
@@ -379,14 +1001,23 @@ POLL:
 	BYTE	0x26,0x8B,0x0E,0x06,0x00	; CX = ap_count
 	TEST	CX,CX
 	JZ	__PN
+	PUSH	DI
 	MOV	BX,=0x0C00			; AP 1 TX ring base
+	MOV	DI,=1
 __PL:	BYTE	0x26,0x8B,0x07			; head
 	BYTE	0x26,0x3B,0x47,0x02		; CMP AX, tail
-	JNZ	__PSIG
+	JZ	__PK
+	CMP	BYTE APST[DI],=0		; not of an AP that is stopped
+	JZ	__PH
+__PK:	INC	DI
 	ADD	BX,=0x1000
 	LOOP	__PL
+	POP	DI
+	CALL	RSTCHK
+	JC	__PSIG
 __PN:	POP	ES
 	RET
+__PH:	POP	DI
 __PSIG:	POP	ES
 	MOV	AL,BYTE RXSPH		; avoid wrapping 8-bit semaphore!
 	TEST	AL,AL

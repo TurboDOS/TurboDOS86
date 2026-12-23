@@ -33,7 +33,7 @@ reach port 23 gets a privileged session, including the tdfsd drives.
 
 | Step | What | Status / Where |
 |---|---|---|
-| 1a | Master AP reset cleanup in `CKTSMPM`; repeatable multi-AP test | Test harness **landed** (`smptest.py`, PR `#18`); reset cleanup in work (branch `ap-reset-cleanup`, PR to `main`) |
+| 1a | Master AP reset cleanup in `CKTSMPM`; repeatable multi-AP test | Test harness **landed** (`smptest.py`, PR `#18`); reset cleanup **built** (PR `#34`) |
 | 1b | AP watchdog | Open, own PR after 1a |
 | 1c | Slave OS download (`MCNCPS`/`DLC86`/`NETSVC:SVDNLD` model), without a copy in memory | Open, own PR after 1a |
 | 2 | IP frames through the network drivers and `MON32` | **Landed for virtio-net** (`CKTANY`, `0x140000` 128-slot RX ring, `INT 0x30` `242..244`, PR `#20`/`#22`); UNDI/`CKTUND` still open |
@@ -50,29 +50,45 @@ Steps 1 to 4 must change nothing for a machine that does not run `TCPIP.386`.
 Three PRs. The reset work comes first and the download after it (John,
 2026-12-23). The watchdog needs 1a, not 1c.
 
-### 1a. Reset cleanup (branch `ap-reset-cleanup`)
+### 1a. Reset cleanup
 
-On `main`, `PCSRESET` (`SMPRESET.A`) restarts an AP with hardware `INIT` and the
-clean copy of `OSSLAVES.SYS` at `0x1E8000`, without telling the master that the
-AP died. The files of the old session are closed when the AP starts again, but
-answers to requests of the old session can reach the new one, and a request that
-waits on a FIFO keeps its server process.
+**Built** (PR `#34`). The header of `pcsmp/CKTSMPM.A` describes the steps.
 
-The branch moves the work into the circuit driver `CKTSMPM`, with the crash
-protocol of the 8086 Implementor's Guide (5-10, 5-11):
+Before, `PCSRESET` (`SMPRESET.A`) restarted an AP with hardware `INIT` without
+telling the master that the AP died. Answers to requests of the old session could
+reach the new one, and a request that waited on a FIFO kept its server process.
 
-1. `PCSRESET` only sets a request in the AP's IPC slot.
+Now the circuit driver `CKTSMPM` does the work, with the crash protocol of the 8086
+Implementor's Guide (5-10, 5-11):
+
+1. `PCSRESET`, on the master or on any AP, only sets a request in the AP's IPC slot.
 2. `CKTSMPM` stops the AP with `INIT` and ignores its rings from then on.
-3. When the server processes have finished with the old session, or after a time
-   limit, `RECV` returns **`AL=-1`, `DX = 0x0200 + k`**.
+3. When the server processes have finished with the old session, or after 3 seconds
+   (`DRNTIM`), `RECV` returns **`AL=-1`, `DX = 0x0200 + k`**.
 4. `NETMGR` runs `CRASH` and `NETSVC` runs `FNRESET`, which closes files and
-   locks. Then `NETMGR` sends **`MSGLEN = 0`**.
-5. On that message, `CKTSMPM` clears the rings, copies `OSSLAVES.SYS` from
-   `0x1E8000` and starts the AP. A session number in `MSGPID` keeps late answers
-   away from the new session.
+   locks. Then `NETMGR` sends **`MSGLEN = 0`**. If a server was busy in step 3,
+   steps 3 and 4 are done once more.
+5. On that message, `RESTRT` clears the rings, `LOADOS` copies `OSSLAVES.SYS` from
+   `0x1E8000`, and the AP starts with the next session number. The number is also in
+   `MSGPID` (bits 5-7) and keeps late answers away from the new session.
 
 The `MSGLEN = 0` message alone does **not** rule out every race: steps 3 and 5
 need the wait for busy server processes and the session number.
+
+What the first plan did not have:
+
+- **Hung AP:** one that takes nothing from its full receive ring for 1.5 seconds
+  (`STLTIM`) has lost a message, so it is stopped (steps 2 to 4) and stays stopped.
+  The master's console says so, and `PCSLIST` shows `HUNG` until `PCSRESET`. The
+  other APs keep working. An AP that hangs while nothing is sent to it is not
+  noticed: that is 1b.
+- **`SEND` to a stopped AP** drops a reply without an error, and a request waits
+  until the AP runs again. `NETMGR` makes a crash notice of each `AL=-1`, and a
+  late one would close the files of the new session.
+- **`pcsmp/FFOMGR.A`:** a copy of the stock module in which a request that waits on
+  a FIFO ends when its AP is stopped.
+- **Memory of the master:** `MAXMBS` = 40 and 24 KB (`OSMLEN`), because TurboDOS
+  never gives message buffers back.
 
 **`INIT` stays.** 8086 code on an AP runs with `IOPL=3` and can switch interrupts
 off, so a hung AP may never take a wake IPI.
@@ -189,9 +205,10 @@ restarted AP skips what is old. `MON32` tells a program that its partner was res
 1. Keep one routine that stops and clears everything of one AP, and one place that
    changes its session number. It already clears the whole 4 KB ring area.
 2. Publish the session number in the AP's `MON32` slot as a 16-bit number, before the
-   AP starts: proposed at slot `+0x2C`, after the reset request at `+0x28`. Slot `k`
-   starts at IPC `+0x20 + k*64`, so this is IPC `+0x4C + k*64`. The reset PR confirms it. Today it is only in the master's own data. The 3 bits in `MSGPID` come
-   from it and stay as they are.
+   AP starts: at slot `+0x2C`, after the reset request at `+0x28`. Slot `k`
+   starts at IPC `+0x20 + k*64`, so this is IPC `+0x4C + k*64`. **Confirmed and built
+   in 1a**: 1 after boot, one more before each restart, never 0. The 3 bits in
+   `MSGPID` come from it.
 3. Keep loading the system (`LOADOS`) separate from clearing, so that 1c replaces
    only the loading.
 4. Leave free: the 508 bytes behind each ring, IPC `+0xB400`-`+0xBFFF`,

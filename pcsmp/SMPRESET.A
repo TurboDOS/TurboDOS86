@@ -1,54 +1,52 @@
 ;==============================================================================
-;  SMPRESET.A - Hot-reset a single hung AP slave (1..ap_count) without
-;  rebooting the BSP or any other AP.
+;  SMPRESET.A - restart one AP (1..ap_count) without rebooting the master or
+;  any other AP. Installed as PCSRESET.CMD.
 ;
-;  Usage on BSP master:  SMPRESET <1..7>
+;  Usage, on the master or on any AP:  PCSRESET <1..11>
 ;
-;  Steps performed for AP k:
-;    1. Clear AP k's status entry (0x8000:0240 + (k-1)*16)
-;    2. Zero AP k's RX/TX SPSC rings (0x8000:0400 + (k-1)*0x1000)
-;    3. Zero AP k's CONSMP IN/OUT rings (0x8000:7400 + (k-1)*0x100)
-;    4. Restore pristine OSSLAVES.SYS from 0x001E8000 -> slice + 0x00500
-;       and re-stamp AP_SLOT = k at slice + 0x04F0 (flat unreal-mode ES=0)
-;    5. Store reset_slot = k at 0x8000:001C so MON32 reuses slot k
-;    6. Send directed INIT-SIPI-SIPI via Local APIC ICR (0xFEE00310/300)
-;       using the AP's recorded APIC ID (from MON32 slot table 0x8000:0020+k*64)
+;  It only asks for the reset: it stores 1 in the IPC slot of the AP (RSTREQ)
+;  and wakes the master. The circuit driver CKTSMPM stops the AP, reports it
+;  to TurboDOS as crashed, and starts it again when TurboDOS has closed its
+;  files and locks. The program waits for that and says how it ended. An AP
+;  that resets itself does not get that far: it starts again.
 ;
-;  Assembles purely with TurboDOS TASM.CMD / TLINK.CMD.
+;  Assembles with TurboDOS TASM.CMD / TLINK.CMD.
 ;==============================================================================
 	MODULE	"SMPRESET"
 
-IPCSEG	==	0x7000			; PC SMP: IPC at phys 0x70000
-CUSE	==	0xFE50			; + k: not 0 = keep off the console rings of AP k
+RSTREQ	==	0x48			; IPC offset of the request, + k*64:
+					;  0 none, 1 wanted, 2 under way,
+					;  3 the AP did not start
+WAITT	==	100			; wait 100 * 10 ticks (20 s)
 
 	LOC	Data#
 
-USAGE:	BYTE	"Usage: SMPRESET <1..11>",13,10,"$"
-NOIPC:	BYTE	"Must run on BSP master (IPC at 0x7000).",13,10,"$"
+USAGE:	BYTE	"Usage: PCSRESET <1..11>",13,10,"$"
+NOIPC:	BYTE	"SMP IPC block (TDOS) not found.",13,10,"$"
 BADAP:	BYTE	"Invalid AP number (must be 1..ap_count).",13,10,"$"
-OKMSG:	BYTE	"AP reset sent (INIT-SIPI-SIPI).",13,10,"$"
-APNUM:	WORD	0
-APICID:	BYTE	0
+BUSY:	BYTE	"A reset of this AP is already under way.",13,10,"$"
+SENT:	BYTE	"AP reset sent.",13,10,"$"
+DONE:	BYTE	"AP restarted.",13,10,"$"
+FAIL:	BYTE	"The AP did not start.",13,10,"$"
+LATE:	BYTE	"The AP is stopped, but TurboDOS has not finished closing its files.",13,10
+	BYTE	"It starts when a server process of the master is free.",13,10,"$"
+IPCSEG:	WORD	0
+REQPTR:	WORD	0
 
 	LOC	Code#
 
 START::
-	; Check "TDOS" signature at BSP IPC 0x8000:0000
-	PUSH	ES
-	MOV	AX,=IPCSEG
-	MOV	ES,AX
-	BYTE	0x26,0x81,0x3E,0x00,0x00,0x54,0x44
-	JNZ	__NB
-	BYTE	0x26,0x81,0x3E,0x02,0x00,0x4F,0x53
+	MOV	AX,=0x7000		; master
+	CALL	CHKTD
 	JZ	__IOK
-__NB:	POP	ES
+	MOV	AX,=0xF000		; AP
+	CALL	CHKTD
+	JZ	__IOK
 	MOV	DX,&NOIPC
-	CALL	PRSTR
-	JMP	__EXIT
+	JMP	__PX
 
-__IOK:	; Parse first digit '1'..'7' from CP/M-86 command tail (DS:0080)
-	POP	ES
-	MOV	SI,=0x0080
+__IOK:	MOV	IPCSEG,AX
+	MOV	SI,=0x0080		; command tail
 	MOV	CL,[SI]
 	XOR	CH,CH
 	TEST	CX,CX
@@ -59,7 +57,8 @@ __SK:	MOV	AL,[SI]
 	JNZ	__DG
 	INC	SI
 	LOOP	__SK
-	JMPS	__USG
+__USG:	MOV	DX,&USAGE
+	JMP	__PX
 __DG:	XOR	DX,DX			; decimal AP number
 __DN:	MOV	AL,[SI]
 	SUB	AL,='0'
@@ -76,156 +75,66 @@ __DE:	CMP	DX,=1
 	JB	__USG
 	CMP	DX,=11
 	JA	__USG
-	MOV	APNUM,DX
 
-	; Verify k <= ap_count
-	PUSH	ES
-	MOV	AX,=IPCSEG
-	MOV	ES,AX
-	BYTE	0x26,0x8B,0x0E,0x06,0x00	; CX = ap_count
-	CMP	APNUM,CX
+	MOV	ES,IPCSEG
+	ES CMP	DX,6			; ap_count
 	JBE	__KOK
-	POP	ES
 	MOV	DX,&BADAP
+	JMP	__PX
+
+__KOK:	MOV	BX,DX
+	BYTE	0xC1,0xE3,0x06		; SHL BX, 6
+	ADD	BX,=RSTREQ
+	MOV	REQPTR,BX
+	ES MOV	AL,[BX]
+	CMP	AL,=1
+	JZ	__BSY
+	CMP	AL,=2
+	JNZ	__ASK
+__BSY:	MOV	DX,&BUSY
 	CALL	PRSTR
-	JMP	__EXIT
-
-__USG:	MOV	DX,&USAGE
+	JMPS	__WT
+__ASK:	MOV	DX,&SENT		; first: this AP may be the one
 	CALL	PRSTR
-	JMP	__EXIT
+	MOV	ES,IPCSEG
+	MOV	BX,REQPTR
+	ES MOV	BYTE [BX],=1
+	CMP	IPCSEG,=0xF000
+	JNZ	__WT
+	MOV	AX,=0xC306		; MON32: wake the master
+	INT	0x30
 
-__KOK:	; Read APIC ID from MON32 slot table: 0x8000:0020 + k*64
-	MOV	BX,APNUM
-	BYTE	0xC1,0xE3,0x06			; k * 64
-	ADD	BX,=0x0020
-	BYTE	0x26,0x8A,0x07			; APIC ID byte
-	MOV	APICID,AL
-
-	; 0. Send directed INIT FIRST so AP k halts cleanly before we touch its RAM!
-	; Use CLI so BSP IRQ0/VPOLL cannot race with ICR_HI/ICR_LO writes.
-	CLI
-	; A program on another AP may be using this console (MON32 functions
-	; 245-247): keep it off the rings until they are zeroed below. A call
-	; under way ends long before the 20 ms are over.
-	MOV	BX,APNUM
-	ES OR	BYTE CUSE[BX],=2
-	XOR	AX,AX
-	MOV	ES,AX
-	BYTE	0x66,0xBF,0x10,0x03,0xE0,0xFE	; ICR hi = APICID << 24
-	BYTE	0x66,0x31,0xC0
-	MOV	AH,APICID
-	BYTE	0x66,0xC1,0xE0,0x10
-	BYTE	0x66,0x67,0x26,0x89,0x07
-	BYTE	0x66,0xBF,0x00,0x03,0xE0,0xFE	; ICR lo = 0x00004500 (INIT)
-	BYTE	0x66,0xB8,0x00,0x45,0x00,0x00
-	BYTE	0x66,0x67,0x26,0x89,0x07
-	MOV	CX,=20
-	CALL	DLYMS
-
-	; Switch ES back to IPCSEG (0x8000)
-	MOV	AX,=IPCSEG
-	MOV	ES,AX
-
-	; 1. Clear AP k status entry (0x8000:0240 + (k-1)*16)
-	MOV	DI,APNUM
-	DEC	DI
-	BYTE	0xC1,0xE7,0x04
-	ADD	DI,=0x0340
-	MOV	CX,=8
-	XOR	AX,AX
-	CLD
-	REP	STOS	WORD
-
-	; 2. Zero AP k RX/TX SPSC rings (0x8000:0400 + (k-1)*0x1000, 4 KB)
-	MOV	DI,APNUM
-	DEC	DI
-	BYTE	0xC1,0xE7,0x0C
-	ADD	DI,=0x0400
-	MOV	CX,=0x0800
-	XOR	AX,AX
-	REP	STOS	WORD
-
-	; 3. Zero AP k CONSMP IN/OUT rings (0x7000:C000 + (k-1)*0x400, 1 KB)
-	MOV	DI,APNUM
-	DEC	DI
-	BYTE	0xC1,0xE7,0x0A
-	ADD	DI,=0xC000
-	MOV	CX,=512
-	XOR	AX,AX
-	REP	STOS	WORD
-	MOV	BX,APNUM
-	ES AND	BYTE CUSE[BX],=0xFD
-
-	; 4. Store reset_slot = k at 0x8000:001C
-	MOV	AX,APNUM
-	BYTE	0x26,0xA3,0x1C,0x00
-
-	; 5. Flat unreal-mode ES=0: restore OSSLAVES.SYS from 0x001E8000 -> slice+0x500
-	XOR	AX,AX
-	MOV	ES,AX
-	BYTE	0x66,0x31,0xC0
-	MOV	AX,APNUM
-	INC	AX
-	BYTE	0x66,0xC1,0xE0,0x14		; EAX = (k+1) * 1 MB
-
-	; Stamp AP_SLOT = k at slice + 0x04F0
-	BYTE	0x66,0x89,0xC7
-	BYTE	0x66,0x81,0xC7,0xF0,0x04,0x00,0x00
-	MOV	BX,APNUM
-	MOV	AL,BL
-	BYTE	0x67,0x26,0x88,0x07
-	BYTE	0x66,0x47
-	MOV	AL,BH
-	BYTE	0x67,0x26,0x88,0x07
-
-	; Copy 24 KB from 0x001E8000 -> slice + 0x00500
-	BYTE	0x66,0x89,0xC7
-	BYTE	0x66,0x81,0xC7,0x00,0x05,0x00,0x00
-	BYTE	0x66,0xBE,0x00,0x80,0x1E,0x00	; ESI = 0x001E8000
-	MOV	CX,=0x6000
-__CP:	BYTE	0x67,0x26,0x8A,0x06
-	BYTE	0x67,0x26,0x88,0x07
-	BYTE	0x66,0x46
-	BYTE	0x66,0x47
-	LOOP	__CP
-
-	; 6. Directed SIPI-SIPI via Local APIC ICR (vector 0x9F = 0x0009F000)
-	BYTE	0x66,0xBF,0x10,0x03,0xE0,0xFE	; ICR hi = APICID << 24
-	BYTE	0x66,0x31,0xC0
-	MOV	AH,APICID
-	BYTE	0x66,0xC1,0xE0,0x10
-	BYTE	0x66,0x67,0x26,0x89,0x07
-
-	BYTE	0x66,0xBF,0x00,0x03,0xE0,0xFE
-	BYTE	0x66,0xB8,0x6F,0x46,0x00,0x00	; ICR lo = 0x0000466F (SIPI vec 0x6F)
-	BYTE	0x66,0x67,0x26,0x89,0x07
-	MOV	CX,=2
-	CALL	DLYMS
-	BYTE	0x66,0x67,0x26,0x89,0x07
-
-	POP	ES
-	STI
-	MOV	DX,&OKMSG
-	CALL	PRSTR
-
-__EXIT:	XOR	CL,CL
+__WT:	MOV	CX,=WAITT
+__WL:	PUSH	CX
+	MOV	CL,=2			; T2 delay
+	MOV	DX,=10
+	INT	0xDF
+	POP	CX
+	MOV	ES,IPCSEG
+	MOV	BX,REQPTR
+	ES MOV	AL,[BX]
+	MOV	DX,&DONE
+	CMP	AL,=0
+	JZ	__PX
+	MOV	DX,&FAIL
+	CMP	AL,=3
+	JZ	__PX
+	LOOP	__WL
+	MOV	DX,&LATE
+__PX:	CALL	PRSTR
+	XOR	CL,CL
 	XOR	DL,DL
 	INT	0xE0
 
-PRSTR:	PUSH	AX
-	PUSH	CX
-	MOV	CL,=9
-	INT	0xE0
-	POP	CX
-	POP	AX
-	RET
+; CHKTD: ZF=1 if segment AX holds the IPC block; AX kept
+CHKTD:	MOV	ES,AX
+	ES CMP	WORD 0,=0x4454
+	JNZ	__X
+	ES CMP	WORD 2,=0x534F
+__X:	RET
 
-DLYMS:	PUSH	AX
-__D1:	MOV	AX,=0x4000
-__D2:	DEC	AX
-	JNZ	__D2
-	LOOP	__D1
-	POP	AX
+PRSTR:	MOV	CL,=9
+	INT	0xE0
 	RET
 
 	END

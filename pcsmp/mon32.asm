@@ -52,8 +52,8 @@ NET_MAXF    equ 1514            ; longest Ethernet frame, without its CRC
 ; byte per AP k in each table. CON_OWN: AP whose program has claimed console k,
 ; 0 = none; written here. CON_USE: 1 = the console driver on the BSP (CONVC or
 ; VSERSMP) uses the rings of AP k; written by that driver. It clears the byte
-; when it sees an owner and sets it when the owner is gone. SMPRESET sets bit 1
-; while it resets AP k and clears the rings. The rings are used
+; when it sees an owner and sets it when the owner is gone. CKTSMPM sets bit 1
+; from the stop of AP k until it has cleared the rings. The rings are used
 ; here only with our AP in CON_OWN and CON_USE = 0.
 CON_OFF     equ 0xFE40
 CON_OWN     equ IPC_V86 + CON_OFF

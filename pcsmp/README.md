@@ -114,7 +114,7 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 
 - `0x0000`–`0x001F`: header (`"TDOS"`, version `3`, `ap_count` `+6`, `ap_max` `+8`, LAPIC 50 Hz count `+0x0C`, spinlock `+0x10`, `reset_slot` `+0x1C`)
 - `0x0020`: slot 0, the BSP: its APIC ID, then the wake-up vector at `+1` (0 until `CKTSMPM` is ready)
-- `0x0020 + k*64`: `MON32` per-AP slot (APIC ID `+0`, wake-up pending `+2`, ticks `+0x0C`, HLTs `+0x10`, wake-ups received `+0x20` and sent `+0x24`)
+- `0x0020 + k*64`: `MON32` per-AP slot (APIC ID `+0`, wake-up pending `+2`, ticks `+0x0C`, HLTs `+0x10`, wake-ups received `+0x20` and sent `+0x24`, reset request `+0x28`, 16-bit session number `+0x2C`: 1 after boot, one more before each restart, never 0)
 - `0x0340 + (k-1)*16`: `CKTSMP`/`CKTSMPM` status table (`state`, `node`, `com`, `ticks`, `ap_rx`, `ap_tx`, `bsp_tx`, `bsp_rx`)
 - `0x0400 + (k-1)*0x1000`: SPSC packet rings (`RX` at `+0x000`, `TX` at `+0x800`)
 - `0xC000 + (k-1)*0x0400`: `CONSMP` console rings, served by `CONVC` or `VSERSMP` (256-byte `IN` at `+0x000`, 256-byte `OUT` at `+0x200`)
@@ -123,7 +123,7 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
   - `0xEC40`–`0xF83F`: free
   - `0xF840`: 10-byte virtio header and the frame to send. The card reads it from here.
 - `0xFE40 + k`: the AP whose `.386` program has claimed the console of AP `k`, 0 = none. Only `MON32` writes it (`INT 0x30` functions 245-247).
-- `0xFE50 + k`: not 0 = `MON32` must keep off the console rings of AP `k`. Bit 0: `CONVC` or `VSERSMP` uses them. Bit 1: `SMPRESET` is clearing them.
+- `0xFE50 + k`: not 0 = `MON32` must keep off the console rings of AP `k`. Bit 0: `CONVC` or `VSERSMP` uses them. Bit 1: `CKTSMPM` is resetting the AP and has not cleared them yet.
 
 ### Implementation notes
 
@@ -155,7 +155,14 @@ qemu-system-i386 -m 64 -smp 4 -drive file=work/pcsmp-fat.img,format=raw,if=ide -
 ## Utilities
 
 - **`PCSLIST.CMD`** (runs on BSP or any AP): displays the live AP status table (`STATE`, `NODE`, `TICKS`, `AP_RX`, `AP_TX`, `BSP_TX`, `BSP_RX`).
-- **`PCSRESET.CMD <1..11>`** (runs on BSP): hot-resets a single hung AP (`INIT`–`SIPI`–`SIPI`, clears its IPC/console rings, restores pristine `OSSLAVES.SYS`).
+- **`PCSRESET.CMD <1..11>`** (runs on BSP or any AP): restarts one AP, also one that hangs. The circuit driver `CKTSMPM` does the work: it stops the AP with `INIT`, reports it to TurboDOS as crashed, so that its files and locks are closed, then clears its rings, copies `OSSLAVES.SYS` again and starts it.
+- **An AP that hangs** and takes nothing from its full receive ring for 1.5 seconds is stopped by `CKTSMPM` on its own. TurboDOS closes its files, the master's console shows `AP 3 stopped: it took no messages. PCSRESET 3 starts it again.`, and `PCSLIST` shows `HUNG` until then. The other APs keep working. Things to know:
+  - An AP that hangs while nothing is sent to it is not noticed.
+  - A healthy AP is stopped too if the host gives its virtual CPU no time for about 1.5 seconds while its ring is full, for example on a Proxmox host with too few free cores while the AP loads a file. The AP had to be stopped then: a message for it was dropped, and it would go on with wrong data. A pause of the whole VM or of the master does not cause this.
+  - A program that sends a request to a stopped AP waits until that AP runs again.
+  - Patch points in the master's `.PAR` file, in ticks of 1/18.2 s: `STLTIM` (27) is this limit and must stay below the 3 seconds after which `tdfsd` drops a message. `DRNTIM` (55) is how long a reset waits for requests of the AP that are still being served.
+- **Known limit, long pauses**: when the whole VM or `tdfsd` stands still for more than about 3 seconds while an AP waits for `tdfsd` (a paused VM, a host with a busy disk), one side gives up on a message. A program can then report `File not found`, wait for ever, or get the answer to a request of another AP, so it can read the wrong data. `PCSLIST` shows these APs as `UP`. Restart the VM after such a pause: a server process of the master can stay one answer behind. This is not new and needs a change in `tdfsd`.
+- **Message buffers of the master**: TurboDOS never gives them back to its free memory, so `MAXMBS` (40) limits them to 7.6 KB of the 24 KB (`OSMLEN`).
 - **`TDFDISK.CMD`** (runs on BSP `Alt-F12` only): interactive MBR partitioning utility for BIOS drives `0x80`–`0x83`.
   - Directly manages CP/M partitions (`0x2E` RomWBW hd1k, `0xD8` CP/M-86, `0x52` CP/M-80, `0xDB` CP/M / CCP/M-86) in 2048-sector-aligned whole 8 MB slices (up to 16 slices per partition).
   - Also allows creating (`5) Hex`), retyping (`T`), and deleting (`D`) non-CP/M partitions with explicit warnings; `C)lear` (directory wipe with `0xE5`) is restricted to CP/M partitions. Refuses GPT (`0xEE`) disks.
@@ -195,7 +202,7 @@ Restart AP 3 with `PCSRESET 3` on the BSP, or reboot. Then queue jobs from any A
   ```
 - Several APs can work on one queue: give each its own `WARMSTnn.AUT`. Each job goes to whichever worker is free.
 - Each AP looks for its own warm-start autoload file, `WARMSTnn.AUT`, in place of `WARMSTRT.AUT` (`NITSMP.A`). To stop using an AP as a worker, delete the file and reset the AP.
-- Each `PCSRESET` of an AP that waits for a job leaves a server process on the BSP waiting. After about 10 such resets the BSP has none left and the APs get no answers: reboot before that.
+- `FFOMGR.A` differs from the stock module in one place, marked `[pcsmp]`: a request that waits on a FIFO ends when its AP is stopped. With the stock module the request of the old session took the next job, which was lost, and each `PCSRESET` of a waiting worker kept a server process of the BSP until none was left after about 10.
 - If a command fails or aborts the do-file, the autoload starts `DO` again and the worker goes on with the next job. If the queue file is missing, the worker repeats `Unable to activate DO file` until the file exists.
 - Jobs run one at a time. A job sent with `SEND` runs on the worker's current drive and user, at first user 0 on `A:`. With `SEND`, name the drive in the job and send one command at a time: `SEND` does not convert `|`, although the User's Guide says so.
 - A job that reads the keyboard takes its input from the queue, so it swallows the next jobs. Output appears only on the worker's console.
@@ -214,7 +221,9 @@ CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img 64
 pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 ```
 
-- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `frames`, `share`, `ping` and `telnet`.
+- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `reset`, `many`, `pause`, `frames`, `share`, `ping` and `telnet`.
+- `--tests reset` restarts APs while they hold files, in the middle of file I/O and while they hang with a full receive ring, with the other APs at work: files and locks must be free afterwards, and the others must get answers all the time. `--tests many` does 60 resets in random states.
+- `--tests pause` takes the CPU time away from one AP, from the master, from all CPUs and pauses the whole machine, each while messages wait for the AP. Only an AP without CPU time for 5 seconds may be stopped, and none may go on with a message missing. Without KVM, QEMU sometimes stops all CPUs with the one that is held. The test notices that and does the case again. It stops threads of its own QEMU with `ptrace`.
 - `--tests frames` (FAT boot only) checks functions 242-244 with `NETECHO.386` on AP 1 and a second host on the VM's network, which the script plays itself (`netpeer.py`): round trips of 60 to 1514 bytes, bursts, the same while the other APs run the load, bad arguments, and that the interface is free after every way a program can end.
 - `--tests share` (FAT boot only) checks functions 245-247 with `CONTAKE.386`: AP 1 uses the console of AP 2 for commands and a long `TYPE`, takes it and gives it back while AP 2 prints (no character may be lost), and AP 2 gets its console back after every way the program can end and after a reset of either AP.
 - `--tests ping` (FAT boot only) runs [`TCPIP.386`](../tools/tcpip386/README.md) on AP 1 with the address in its `TCPIP.CFG`, 192.168.0.36, on the VM's private network: ARP, 1000 pings of 56 bytes and 100 of 1400, wrong addresses and checksums, pings during the load on a `tdfsd` drive, and the load with `TCPIP.386` idle. Every ping must be answered.

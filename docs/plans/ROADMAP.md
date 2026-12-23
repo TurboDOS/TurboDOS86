@@ -9,7 +9,7 @@
 
 | Plan Document | Scope & Repositories | Read When Working On… |
 |---|---|---|
-| **[`PLAN_MULTITASKING_TCPIP.md`](PLAN_MULTITASKING_TCPIP.md)** | `TurboDOS86` (`pcsmp/`, `tools/tcpip386/`) | **Active Now:** AP reset cleanup, then the AP watchdog and the slave OS download; UNDI IP frames; Step 5 `LOGON`/DHCP/sockets; Step 6 `vslave` CPU sharing. The IP bridge, ping, Telnet and the multi-AP test have landed |
+| **[`PLAN_MULTITASKING_TCPIP.md`](PLAN_MULTITASKING_TCPIP.md)** | `TurboDOS86` (`pcsmp/`, `tools/tcpip386/`) | **Active Now:** AP reset cleanup (built, PR `#34`), then the AP watchdog and the slave OS download; UNDI IP frames; Step 5 `LOGON`/DHCP/sockets; Step 6 `vslave` CPU sharing. The IP bridge, ping, Telnet and the multi-AP test have landed |
 | **[`PLAN_TPCRDR_DOS_FILESERVER.md`](PLAN_TPCRDR_DOS_FILESERVER.md)** | `tpcnet` (`src/tpcrdr.asm`, `src/link.inc`), `tdfsd` (`src/*.c`), `turbodos-lab` | DOS redirector correctness (byte locks, `mtime`, `COMMIT`, `DIR` cache), `LPT` printing + `TPCNET.COM`, **Unified Big Message v2 (`FT_MSG2`)**, multi-user auth/ACLs/`mangle83`, modular `TPCLFN.COM` LFN |
 | **[`PLAN_TURBODOS_1_5.md`](PLAN_TURBODOS_1_5.md)** | `TurboDOS86` (`pcsmp/`, `tools/tlink86/`, `tools/libc64/`, `tools/zig64/`, `tools/fasm64/`) | **TurboDOS 1.5** 64-bit `.X64` mode (`MON64`, `ELF64`, Zig, `LUA.X64`/`TCC.X64`/`WASM3.X64`) and **TurboDOS 2.0** slow-roll 64-bit Zig kernel (`KER64`, `EMU86.X64`, `BOOTX64.EFI`) |
 
@@ -25,7 +25,7 @@
                         TCPIP.386 fixed-IP ARP/ping (#21), AP console share INT 0x30 245..247 (#24),
                         Native Telnet port 23 menu/detach/reconnect (#25), batch worker AP (#16, tdfsd #19)
                 • REMAINING, in this order, each its own PR:
-                    1. AP reset cleanup in CKTSMPM (branch ap-reset-cleanup; keeps INIT and the copy at 0x1E8000)
+                    1. AP reset cleanup in CKTSMPM (built, PR #34; keeps INIT and the copy at 0x1E8000)
                     2. AP watchdog
                     3. Slave OS download (DLCSMP/SVDNLD): OSSLAVES.SYS only from A:, copy at 0x1E8000 removed
                 • ALSO OPEN: UNDI/CKTUND IP frames (real PCs), AP-initiated reset for Telnet
@@ -121,7 +121,7 @@ The 64-bit rows are a proposal that has never been built. Check them again when 
 - **Per-vslave wake-ups:** BSP sets `wake_pending[v]` in IPC before sending the wake IPI; **both** `MON32` (`wake_isr`) and `MON64` (`wake_isr64`) handle it and EOI LAPIC.
 - **Watchdog:** needs both the `CKTSMP` heartbeat and the `MON32` tick counter (`PLAN_MULTITASKING_TCPIP.md` 1b). The counter alone keeps running when an AP loops with interrupts on.
 - **Room for large messages:** the reset and download PRs follow `PLAN_MULTITASKING_TCPIP.md` 1d (one stop-and-clear routine, session number published in the IPC slot, areas left free).
-- **AP reset (one slave per CPU):** `CKTSMPM` stops the AP with `INIT`, lets the server processes finish the old session, reports `AL=-1, DX=0x0200+k`, and starts the AP again only after `NETMGR` has cleaned up (`CRASH`/`FNRESET`) and sent `MSGLEN=0`. Replies to the old session are recognised and dropped. **Keep `INIT`:** 8086 code runs with `IOPL=3` and can switch interrupts off, so a hung AP may never take a wake IPI.
+- **AP reset (one slave per CPU):** `CKTSMPM` stops the AP with `INIT`, lets the server processes finish the old session, reports `AL=-1, DX=0x0200+k`, and starts the AP again only after `NETMGR` has cleaned up (`CRASH`/`FNRESET`) and sent `MSGLEN=0`. Replies to the old session are recognised and dropped. An AP that takes nothing from its full ring for 1.5 s is stopped too, and `PCSLIST` shows it as `HUNG` until `PCSRESET`. Built in PR `#34`. **Keep `INIT`:** 8086 code runs with `IOPL=3` and can switch interrupts off, so a hung AP may never take a wake IPI.
 - **Reset with several slaves on one CPU (`vslave`):** `INIT` would stop them all, so `reset_req[v]` plus a wake IPI resets one. A slave that hangs with interrupts off would block its whole CPU, scheduler tick included. So first, as its own PR, run V86 at `IOPL=0` (`CR4.VME` is already on): `CLI`/`STI` then change only a virtual flag. `MON32` needs several changes for it, listed in `PLAN_MULTITASKING_TCPIP.md` 6a. `INIT` stays as the last resort, for when `MON32` itself hangs.
 - **Slave OS download (`DLCSMP` + `NETSVC:SVDNLD`, after the reset PR):** the download code belongs in the circuit driver, as in `MCNCPS` with its loader `DLC86`: `CKTSMPM` holds the restart logic and the suffix table, and `DLCSMP` is linked with it. At the point where the AP would be restarted, `CKTSMPM` copies the ~200-byte `DLCSMP` to `0010:0000` in the slave's memory, and that loads `OSSLAVE<x>.SYS` from `A:` (suffix table `SSTCS_`: `'S'` → `OSSLAVES.SYS`, `'6'` → `OSSLAVE6.SYS`). There is no copy in memory and no fallback (John, 2026-12-23). If the download fails, a message goes to the master's console and the AP keeps retrying. The file must match `MON32` in the boot image, so its version is checked before it starts.
 - **Global clock:** Single monotonic 64-bit `global_ticks` (50 Hz) in IPC so descheduled V86 vslaves catch up ticks and `.X64` never drifts.
