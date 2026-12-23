@@ -39,7 +39,7 @@ privileged session, including the tdfsd drives.
 | 2 | IP frames through the network drivers and `MON32` | **Landed for virtio-net** (`CKTANY`, `0x140000` 128-slot RX ring, `INT 0x30` `242..244`, PR `#20`/`#22`); UNDI/`CKTUND` still open |
 | 3 | `TCPIP.386` with a fixed address answers a ping | **Landed** (`tools/tcpip386`, lwIP 2.2.1, PR `#21`) |
 | 4 | Telnet: menu, sessions, detach and reconnect | **Landed** (`INT 0x30` `245..247`, `0xFE40`/`0xFE50`, `TELNET <aps>` in `TCPIP.CFG`, PR `#24`/`#25`); AP-initiated reset & idle timeout still open |
-| 5 | Login for Telnet: **built** (branch `telnet-login`); then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools; then perhaps SSH | PRs to `main` |
+| 5 | Login for Telnet: **landed** (PR `#40`); FTP server for the files of all drives: **built** (branch `ftp-server`, section 6b); then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools; then perhaps SSH | PRs to `main` |
 | 6a | Virtual interrupt flag for 8086 code in `MON32` (`IOPL=0`), see section 7 | Open, own PR to `main`, before 6 |
 | 6 | Several slaves sharing one CPU (`vslave`) | long-term branch proposed |
 
@@ -313,6 +313,20 @@ line. Not built yet: the session timeout, and resetting the AP when a session en
   ends the session or a timeout expires. Use TCP keepalive to notice dead
   clients.
 - A detached session belongs to the user who started it; privileged users can take it over.
+
+## 6b. Step 5: FTP
+
+**Built** (branch `ftp-server`). Off unless `TCPIP.CFG` has an `FTP` line, and
+for the users of Telnet. `tools/tcpip386/README.md` says how it behaves.
+
+- `ftp.c` has the commands and connections, `files.c` the files. `files.c` knows
+  nothing of either, so that SFTP can use it later.
+- Lists, attributes and renames go through the T-function 41 module `FATDIR`,
+  which FAT drives and `tdfsd` have; CP/M drives use the FCB calls.
+- The current directory belongs to the whole AP. So each operation sets it, does
+  its work and puts it back. An open file does not depend on it.
+- The speed is that of `INT 0x30`: one call for each 128 bytes. A call for
+  several records would help all `.386` programs. Not needed for this step.
 
 ## 7. Step 6: several slaves on one CPU
 
