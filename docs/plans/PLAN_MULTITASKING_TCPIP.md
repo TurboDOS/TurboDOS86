@@ -68,8 +68,8 @@ Implementor's Guide (5-10, 5-11):
 4. `NETMGR` runs `CRASH` and `NETSVC` runs `FNRESET`, which closes files and
    locks. Then `NETMGR` sends **`MSGLEN = 0`**. If a server was busy in step 3,
    steps 3 and 4 are done once more.
-5. On that message, `RESTRT` clears the rings, `LOADOS` copies `OSSLAVES.SYS` from
-   `0x1E8000`, and the AP starts with the next session number. The number is also in
+5. On that message, `RESTRT` clears the rings, and the AP starts with the next session
+   number and loads its system (1c). The number is also in
    `MSGPID` (bits 5-7) and keeps late answers away from the new session.
 
 The `MSGLEN = 0` message alone does **not** rule out every race: steps 3 and 5
@@ -143,51 +143,46 @@ Load the slave system the way TurboDOS masters load their slave boards
 (`MCDCPS_MCNCPS.A`, `MCDCPS_DLC86.A`). The server side, `NETSVC.A:SVDNLD`, is
 already in `STDMASTR`.
 
-- **Where the code goes:** in the circuit driver, as is normal in TurboDOS (John;
+**Built** (branch `ap-download`). How it works is in `pcsmp/README.md`, "How an AP gets
+its system". What was decided:
+
+- **Where the code is:** in the circuit driver, as is normal in TurboDOS (John;
   8086 Implementor's Guide 5-11, 5-12). `MCNCPS` holds the reload logic and the
-  suffix table, and carries the slave's loader `DLC86` as a second module in the
-  same `MCDCPS.O`. Do the same here: the restart logic and `SSTCS_` go into
-  `CKTSMPM.A`, and the loader `DLCSMP` is linked with it. No download
-  code goes into `SMPMAIN`, `MON32` or `PCSRESET`; `SMPMAIN` only stops copying
-  `OSSLAVES.SYS`. `NETSVC` needs no change.
-- **Why:** a new `OSSLAVES.SYS` can be tried by copying it to `A:` and resetting
-  one AP, without a new boot image or a reboot. Different APs can run different
-  systems (`OSSLAVES.SYS`, a future `OSSLAVE6.SYS`). The fixed 8 KB `SMPMAIN`
-  and 24 KB `OSSLAVES` places in the boot image go. It is not needed for the
-  reset cleanup.
-- **No copy in memory and no fallback** (John): this PR removes `OSSLAVES.SYS`
-  from the boot image and the copy at `0x1E8000`. If the file server is down,
-  the system is not in a workable state anyway.
-- **Start:** `CKTSMPM` starts every AP, at boot and after a reset, by the same path.
-  As in `MCNCPS`, an AP that has not been loaded yet is reported as crashed at the
-  first poll (`AL=-1`), and `NETMGR` answers with `MSGLEN = 0`. On that message,
-  where 1a copies `OSSLAVES.SYS`, `CKTSMPM` now copies the ~200-byte **`DLCSMP`**
-  loader to `0010:0000` in the AP's memory (flat unreal mode, as in `CKTANY` and
-  `VSERSMP`), with slave number, circuit and suffix, and starts the AP. At boot
-  the APs wait until the master runs, because the master serves the file.
-- **Suffix:** one patchable byte per slave (`SSTCS_`), default `'S'` →
-  `OSSLAVES.SYS`.
-- **Transfer (`DLCSMP` ↔ `SVDNLD`):** 12-byte requests (`MSGLEN = 0x0C`,
-  `DID = 0x0200`, `SID = 0x0200 + k`, `MSGPID`, `MSGOID` and
-  `MSGFCD` zero, body byte = suffix) over the TX ring. `SVDNLD`
-  opens `OSSLAVE<suffix>.SYS` on `SYSDSK` (`A:`) and answers with 128-byte records
-  (`MSGLEN = 0x8B`), then with a final `MSGLEN = 0x0C`. `A:` may be local FAT16
-  (`FATMGR`) or on `tdfsd` (`NETREQ`). `DLCSMP` steps the load **segment** by 8
-  paragraphs per record and ends with `JMPF 0050:0000` (`AL = SYSDSK`).
-- **Failure:** no answer, or a final reply before the first record (file not
-  found): show a clear message on the master's console and keep retrying, so the
-  AP comes back when the file server does. (`MCNCPS` gives up after 16 reloads,
-  `RESCS_`; don't copy that.) Never jump to an incomplete system.
-- **Version check:** the file on `A:` must match `MON32` and the ring layout in
-  the boot image. Today they ship together; from here on they can differ. Give
-  `OSSLAVES.SYS` a version that `DLCSMP` compares with the IPC header.
-- **Cost:** about 173 requests per AP at today's 22,144 bytes, so start only one
-  or two APs at a time, above all with PXE.
-- **Size check:** the 24 KB limit on `OSSLAVES.SYS` goes. `SMPMAIN.SYS` runs at
-  `0x60000`, below the AP start code at `0x6F000`, so `build.sh` keeps checking it
-  against the new boot image layout.
-- **Install** `OSSLAVES.SYS` on `A:` in `tdfsd`, `pcsmp/mkfatimg.sh` and
-  `live-demo/mkdemo.sh`.
+  suffix table, and carries the slave's loader `DLC86` as a second module. Here the
+  restart logic and the table `SSTCSB` are in `CKTSMPM.A`, and the loader
+  `DLCSMP.A` is linked with it. `SMPMAIN` only stops copying `OSSLAVES.SYS`, `MON32`
+  enters the loader instead of the system, and `PCSRESET` waits until the system is
+  loaded. `NETSVC` is unchanged.
+- **No copy in memory and no fallback** (John): `OSSLAVES.SYS` is not in the boot image
+  any more, and the copy at `0x1E8000` is gone.
+- **One path:** at boot `SMPMAIN` starts each AP once, `MON32` gives it its slot, and
+  it halts. The master reports it as crashed at the first poll, as `MCNCPS` does, and
+  `RESTRT` starts it on `MSGLEN = 0`, as after a reset. The first session has
+  number 1.
+- **Transfer:** as `DLC86` does it, 128-byte records from `SVDNLD`, 173 requests for
+  today's 22,144 bytes. `DLCSMP` is about 440 bytes.
+- **Two at a time** (`LODMAX`): `RECV` leaves the requests of the other loading APs in
+  their rings. No server process waits for its turn, so the loading ones always find
+  one.
+- **Failure:** `DLCSMP` starts from the first record again, after 1 second and then every
+  5 seconds, for ever. The first failure is not reported, because a server that was busy
+  with this AP before its reset can leave the file open in the middle.
+- **Messages:** a process in `CKTSMPM` (`LODPRC`) looks at the slots once per second and
+  writes one line for all waiting APs. It writes again when an AP or the reason changes,
+  at most every 10 seconds, or after 5 minutes (`LDAGN`).
+- **Watchdog:** an AP that loads or waits for the file server is alive. `DLCSMP` counts
+  the heartbeat, and the 50 Hz ticks go on. A loader that dies is restarted like any
+  hung AP, and only that counts for `WDMAX`.
+- **Requests to a loading AP** wait, as for one that is stopped.
+- **Version check:** `SLVHDR.A`, the first module of `OSSLAVES.SYS`, holds a name, the
+  version of the ring layout and the lengths of code and data from `TLINK`. The version
+  must be the one at IPC `+4`, from the boot image. The length finds a file that was
+  cut off.
+- **Sizes:** the fixed places in the boot image are gone. The master follows `SMPMAIN.SYS`
+  in the next record. `build.sh` checks `SMPMAIN.SYS` against 57,344 bytes (it runs at
+  `0x60000`, below the AP start code at `0x6F000`) and `OSSLAVES.SYS` against 128 KB.
+- **Install:** `OSSLAVES.SYS` must be on `A:` of the master: `mkfatimg.sh` and `mkdemo.sh`
+  put it there, and for PXE it goes into `tdfsd`'s drive `A:`.
 
 ### 1d. Design rule for 1a-1c: leave room for large messages
 
@@ -212,7 +207,7 @@ the same circuit driver**, next to the classic rings and not through `NETMGR`.
 | Locks | none between CPUs: each ring has one writer and one reader, and the sender owns its buffers. `INIT` can stop an AP while it holds a lock |
 | Ring or buffers full | the sender gets "busy". It must not hold a server process, `TXMX` or the classic messages |
 | Driver calls | new public entries for send and receive. `NETMGR` keeps calling `CKTDR_` with `CL` 0 and 1 only |
-| Copying | straight between the 4 KB buffer and the destination, never through the master's 16 KB of message buffers. The master copies in short pieces in unreal mode, as `LOADOS` does |
+| Copying | straight between the 4 KB buffer and the destination, never through the master's 16 KB of message buffers. The master copies in short pieces in unreal mode, as `LOADER` does |
 | 16-bit programs | they cannot reach the buffers, so `INT 0x30` gets new `AH=C3` subfunctions (`AL=8` and up) that copy for them |
 
 **Reset.** Every descriptor carries the sender's and the receiver's session number.
@@ -230,11 +225,10 @@ restarted AP skips what is old. `MON32` tells a program that its partner was res
    starts at IPC `+0x20 + k*64`, so this is IPC `+0x4C + k*64`. **Confirmed and built
    in 1a**: 1 after boot, one more before each restart, never 0. The 3 bits in
    `MSGPID` come from it.
-3. Keep loading the system (`LOADOS`) separate from clearing, so that 1c replaces
-   only the loading.
+3. Loading the system is separate from clearing: 1c replaced only the loading.
 4. Leave free: the 508 bytes behind each ring, IPC `+0xB400`-`+0xBFFF`,
    `0x170000`-`0x1DFFFF`, and `INT 0x30` `AH=C3` from `AL=8`.
-5. In 1c, the version check compares the ring layout only. Optional abilities go into
+5. The version check of 1c compares the ring layout only. Optional abilities go into
    the feature bits, so that a new one does not make older files unusable.
 
 The download itself keeps the classic 128-byte records. `SVDNLD` already serves them.
@@ -283,8 +277,8 @@ when a frame arrives, and the AP wakes the BSP after a transmit. Give 243 a
 blocking form that halts until a frame or a clock tick, so `TCPIP.386` does not
 spin.
 
-**Limits.** `SMPMAIN.SYS` 8,192 bytes (it contains `MON32`), `OSSLAVES.SYS`
-24,576, each master 61,440. `build.sh` checks them. 16-bit driver code should
+**Limits.** `SMPMAIN.SYS` 57,344 bytes (it contains `MON32`), `OSSLAVES.SYS`
+131,072, each master 61,440 (the largest, `OSMASTFT.SYS`, has 60,416 now). `build.sh` checks them. 16-bit driver code should
 grow by less than 1 KB.
 
 **Gate.** These drivers serve every SMP machine: run the step 1 test on
@@ -377,10 +371,9 @@ The first plan's scheduler design is the starting point, but it must also cover:
   buffer (falling back to `FNSAVE` if no `CPUID.FXSR`) in `0x00E20000 + v*0x8000`
   (or an `E820`-allocated array of 32 KB blocks for `v > 11`; layout in `ROADMAP.md` 3.2), leaving room for
   future 64-bit page tables without moving `vslave` structures. Note also that
-  once Step 1c removes `OSSLAVES.SYS` from the boot bundle via `SVDNLD`,
-  `SMPMAIN.SYS` is no longer constrained by the old 8,192-byte splice slot. It
-  still needs a limit: it runs at `0x60000`, below the AP start code at `0x6F000`.
-  `build.sh` must check the new one.
+  with Step 1c `SMPMAIN.SYS` is no longer constrained by the old 8,192-byte splice
+  slot. The new limit is 57,344 bytes: it runs at `0x60000`, below the AP start code
+  at `0x6F000`. `build.sh` checks it.
 
 If it gets a long-term branch: small PRs into it, merge `main` in after every
 `main` PR, never rebase it, and one final PR to `main`. `AGENTS.md` sends every
