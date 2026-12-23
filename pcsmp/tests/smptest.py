@@ -477,12 +477,13 @@ def hold_threads(tids, seconds, wanted=lambda: True):
     while time.time() < end:
         for t in tids: ptrace(0x4206, t); ptrace(0x4207, t)     # SEIZE, INTERRUPT
         for t in tids: libc.waitpid(t, None, 0x40000000)        # __WALL
-        time.sleep(0.05); ok = wanted()
+        soon = time.time() + 1
+        while not (ok := wanted()) and time.time() < soon: time.sleep(0.005)
         if ok: time.sleep(seconds)
         for t in tids: ptrace(17, t)                            # DETACH
         if ok: return
         time.sleep(0.02)
-    check(False, 'the ring of the AP that gets no CPU time fills up')
+    check(False, 'the receive ring of AP2 fills up')
 
 def selfsum():
     """A 48 KB CP/M-86 program that adds up its own bytes: LOADED OK or DAMAGED."""
@@ -501,47 +502,65 @@ def test_pause(cons):
     ring is full is stopped and shown as HUNG. Nothing shorter, and no pause of
     the master or of the whole machine, may stop one. Never may an AP go on
     with a message missing. (Pauses above some seconds are left out: tdfsd
-    drops a message then, and the AP waits for it for ever.)"""
+    drops a message then, and the AP waits for it for ever.)
+
+    Without KVM, QEMU sometimes stops all CPUs until the one that is held goes
+    on. Then it was a pause of the machine, which may stop no AP or only AP 2;
+    the case is done again until the others kept running."""
     open(f'{RUN}/drives/A/PAUSE.DAT', 'wb').write(os.urandom(300 * 128))
     open(f'{RUN}/drives/A/SELFSUM.CMD', 'wb').write(selfsum())
-    qmp = Qmp(); cpu = [c['thread-id'] for c in qmp('query-cpus-fast')]
     ram = mmap.mmap(os.open(f'{RUN}/ram', os.O_RDONLY), 0, prot=mmap.PROT_READ)
-    def waiting():                              # messages in the receive ring of AP 2
-        head, tail = struct.unpack('<HH', ram[0x71400:0x71404])
-        return (head - tail) & 7
-    full7 = lambda: waiting() == 7
-    def session(k): return struct.unpack_from('<H', ram, 0x7004C + k * 64)[0]
+    word = lambda at: struct.unpack_from('<H', ram, at)[0]
+    session = lambda k: word(0x7004C + k * 64)
+    ticks = lambda k: word(0x7002C + k * 64)                    # 50 Hz
+    full = lambda: (word(0x71400) - word(0x71402)) & 7 == 7     # receive ring of AP 2
     check(all(session(k) > 0 for k in APS), 'every AP has a session number', f'{[session(k) for k in APS]}')
+    qmp = Qmp(); cpu = {c['cpu-index']: c['thread-id'] for c in qmp('query-cpus-fast')}
+    master, ap2 = cpu[0], cpu[ram[0x70020 + 2 * 64]]            # the slot has the APIC ID
+    ran = [0]
+    def alone(seconds):
+        def at_full():
+            if full(): ran[0] = ticks(1); return True
+        hold_threads([ap2], seconds, at_full); ran[0] = (ticks(1) - ran[0]) / 50
     def machine(seconds): qmp('stop'); time.sleep(seconds); qmp('cont')
-    for name, pause, hung in (('AP2 gets no CPU time for 1 s', lambda: hold_threads(cpu[2:3], 1, full7), False),
-                              ('AP2 gets no CPU time for 5 s', lambda: hold_threads(cpu[2:3], 5, full7), True),
-                              ('the master gets no CPU time for 5 s', lambda: hold_threads(cpu[:1], 5), False),
-                              ('no CPU gets time for 5 s', lambda: hold_threads(cpu, 5), False),
-                              ('the machine is paused for 5 s', lambda: machine(5), False)):
-        for n in (1, 2):
-            say(f'--- {name}, {n} of 2'); res, lines = {}, hung_lines(2)
-            def work(con):
-                try:
-                    # AP 2 only loads programs: more messages follow than the ring holds
-                    for _ in range(12 if con.k == 2 else 3):
-                        o = con.cmd(f'{NET}:SELFSUM' if con.k == 2 else
-                                    f'{PROG}COPY {NET}:PAUSE.DAT {CPM}:P{con.k}.DAT ;N', 60)
-                        if ('LOADED OK' if con.k == 2 else 'copied') not in o: res[con.k] = o[-200:]; return
-                    res[con.k] = 'ok'
-                except Hang as e: res[con.k] = str(e)[-200:]
-            ts = parallel([(cons[k], work) for k in APS[:3]])
-            end = time.time() + 20
-            while (full := waiting()) < 3 and time.time() < end: pass
-            check(full >= 3, 'messages wait for AP2', f'{full}')
-            pause(); join(ts)
-            o = cons[0].cmd('PCSLIST'); up = [k for k in APS if re.search(rf'\n\s*{k}\s+UP', o)]
-            bad = {k: v for k, v in res.items() if v != 'ok'}
-            if hung:
-                check(up == [k for k in APS if k != 2] and list(bad) == [2], f'{name}: only AP2 is stopped', f'{up} {bad}\n{o}')
-                check(hung_lines(2) == lines + 1, 'one line about AP2 on the console of the master')
-                old = session(2); reset(cons, 2)
-                check(session(2) == old + 1, 'the reset AP has the next session number', f'{old} -> {session(2)}')
-            else: check(up == APS and not bad, f'{name}: all go on', f'{up} {bad}\n{o}')
+    def case(name, pause, hung):
+        """-> False if the others stood still too"""
+        res, lines, over = {}, hung_lines(2), threading.Event()
+        def work(con):
+            try:
+                # AP 2 loads a program until the pause is over: more messages
+                # follow than the ring holds
+                for _ in iter(over.is_set, True) if con.k == 2 else range(3):
+                    o = con.cmd(f'{NET}:SELFSUM' if con.k == 2 else
+                                f'{PROG}COPY {NET}:PAUSE.DAT {CPM}:P{con.k}.DAT ;N', 60)
+                    if ('LOADED OK' if con.k == 2 else 'copied') not in o: res[con.k] = o[-200:]; return
+                res[con.k] = 'ok'
+            except Hang as e: res[con.k] = str(e)[-200:]
+        ts = parallel([(cons[k], work) for k in APS[:3]])
+        if pause != alone: hold_threads([ap2], 0, full)
+        pause(5 if hung or pause != alone else 1); over.set(); join(ts)
+        o = cons[0].cmd('PCSLIST'); up = [k for k in APS if re.search(rf'\n\s*{k}\s+UP', o)]
+        bad = {k: v for k, v in res.items() if v != 'ok'}; info = f'{up} {bad}\n{o}'
+        stopped = hung_lines(2) - lines
+        if hung and ran[0] < 3 and not stopped:
+            check(up == APS and not bad, f'{name}, the others ran for {ran[0]:.1f} s only: all go on', info)
+            return False
+        if hung:
+            check(stopped == 1 and up == [k for k in APS if k != 2] and list(bad) == [2],
+                  f'{name}: only AP2 is stopped, with one line on the console of the master', info)
+            old = session(2); reset(cons, 2)
+            check(session(2) == old + 1, 'the reset AP has the next session number', f'{old} -> {session(2)}')
+        else: check(up == APS and not bad and not stopped, f'{name}: all go on', info)
+        return True
+    for name, pause, hung in (('AP2 gets no CPU time for 1 s', alone, False),
+                              ('AP2 gets no CPU time for 5 s', alone, True),
+                              ('the master gets no CPU time for 5 s', lambda s: hold_threads([master], s), False),
+                              ('no CPU gets time for 5 s', lambda s: hold_threads(list(cpu.values()), s), False),
+                              ('the machine is paused for 5 s', machine, False)):
+        good = tries = 0
+        while good < 2 and tries < 12:
+            tries += 1; say(f'--- {name}, {good + 1} of 2'); good += case(name, pause, hung)
+        check(good == 2, f'{name}: 2 good rounds in {tries}')
     for k in (1, 3): cons[k].cmd(f'{PROG}DELETE {CPM}:P{k}.DAT ;N')
 
 # ---- frames ------------------------------------------------------------------
