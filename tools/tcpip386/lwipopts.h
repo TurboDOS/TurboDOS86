@@ -15,17 +15,17 @@
 #define LWIP_UDP                0
 #define LWIP_TCP                1
 
-/* TCP is for the Telnet server (telnet.c) */
+/* TCP is for the Telnet and FTP servers (telnet.c, ftp.c) */
 #define TCP_MSS                 1460
-#define TCP_WND                 (2 * TCP_MSS)   /* telnet.c has a buffer of this size for each connection */
+#define TCP_WND                 (2 * TCP_MSS)   /* both have a buffer of this size for each connection */
 #define TCP_SND_BUF             (4 * TCP_MSS)
 #define TCP_SND_QUEUELEN        16
 #define TCP_QUEUE_OOSEQ         0       /* so that no client can hold receive buffers */
 #define TCP_LISTEN_BACKLOG      1
 #define LWIP_TCP_KEEPALIVE      1
-#define MEMP_NUM_TCP_PCB        24      /* 12 sessions, and those that are opening or closing */
-#define MEMP_NUM_TCP_PCB_LISTEN 1
-#define MEMP_NUM_TCP_SEG        (24 * TCP_SND_QUEUELEN)
+#define MEMP_NUM_TCP_PCB        32      /* 12 of Telnet, 4 of FTP, and those that are opening or closing */
+#define MEMP_NUM_TCP_PCB_LISTEN 4       /* Telnet, FTP, and data of the two FTP users */
+#define MEMP_NUM_TCP_SEG        (MEMP_NUM_TCP_PCB * TCP_SND_QUEUELEN)
 
 #define MEM_ALIGNMENT           4
 #define MEM_SIZE                (256 * 1024)    /* unacknowledged output is here */
@@ -37,6 +37,8 @@
 #define IP_REASSEMBLY           1
 #define IP_FRAG                 1
 #define IP_REASS_MAX_PBUFS      12
+
+#define LWIP_HOOK_FILENAME      "hooks.h"       /* a client port may come again soon */
 
 #define LWIP_STATS              1
 #define LWIP_NETIF_STATUS_CALLBACK 0

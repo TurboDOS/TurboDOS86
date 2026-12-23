@@ -4,8 +4,9 @@
  *
  * It claims the virtio-net card (INT 0x30 functions 242-244 of MON32) and takes
  * over its AP: it halts the CPU while there is nothing to do. It answers ARP and
- * ping, and with a TELNET line in the config file it is a Telnet server for the
- * consoles of other APs (telnet.c), for the users in A:USERID.SYS (users.c).
+ * ping. With a TELNET line in the config file it is a Telnet server for the
+ * consoles of other APs (telnet.c), with an FTP line an FTP server for the files
+ * of all drives (ftp.c, files.c), both for the users in A:USERID.SYS (users.c).
  * Q ends it.
  */
 #include <stdbool.h>
@@ -13,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ftp.h"
+#include "hooks.h"
 #include "tdos386.h"
 #include "telnet.h"
 #include "users.h"
@@ -108,10 +111,27 @@ static bool card_input(bool wait)
     return true;
 }
 
+/* ---- TCP ----------------------------------------------------------------- */
+
+/* lwIP remembers a connection for two minutes after its end (TIME_WAIT) and lets
+ * no new one with the same ports come about meanwhile. The data ports of FTP are
+ * fixed, so the client's port alone must differ, and with thousands of transfers
+ * it does not. So a new connection ends that wait, as RFC 1122 (4.2.2.13) allows.
+ * This SYN is dropped, and the client sends it again after a second. */
+err_t on_tcp_segment(struct tcp_pcb *pcb, const struct tcp_hdr *header)
+{
+    if (pcb == NULL || pcb->state != TIME_WAIT || (TCPH_FLAGS(header) & (TCP_SYN | TCP_RST | TCP_ACK)) != TCP_SYN) return ERR_OK;
+    tcp_abort(pcb);
+    return ERR_ABRT;
+}
+
 /* ---- TCPIP.CFG ----------------------------------------------------------- */
 
 static ip4_addr_t address, mask, gateway;
 static uint32_t telnet_aps;     /* TELNET: bit k = AP k */
+static bool ftp;                /* FTP */
+static u16_t ftp_port = FTP_DATA_PORT;
+static ip4_addr_t ftp_address;
 static char users[16] = "A:USERID.SYS";         /* USERS */
 
 static void bad_config(const char *file, int line, const char *why)
@@ -151,6 +171,14 @@ static int ap_number(const char *s)
     return *s == '\0' && n <= TDOS_CON_MAX ? n : 0;
 }
 
+/* A port from 1024 to 65534 (the next one is used too), or 0 */
+static u16_t port_number(const char *s)
+{
+    u32_t n = 0;
+    while (*s >= '0' && *s <= '9' && n < 65535) n = n * 10 + (u32_t)(*s++ - '0');
+    return *s == '\0' && n >= 1024 && n < 65535 ? (u16_t)n : 0;
+}
+
 static void read_config(const char *file)
 {
     char buf[128];
@@ -181,6 +209,12 @@ static void read_config(const char *file)
             if (n < 2) bad_config(file, line, "expected AP numbers like TELNET 2 3");
             continue;
         }
+        if (!strcasecmp(word[0], "FTP")) {
+            ftp = true;
+            if ((n > 1 && (ftp_port = port_number(word[1])) == 0) || (n > 2 && !dotted(word[2], &ftp_address)) || n > 3)
+                bad_config(file, line, "expected FTP, or like FTP 50021 192.168.0.36");
+            continue;
+        }
         if (!strcasecmp(word[0], "USERS")) {
             if (n != 2 || !users_file(word[1])) bad_config(file, line, "expected one file like A:USERID.SYS");
             strcpy(users, word[1]);
@@ -189,7 +223,7 @@ static void read_config(const char *file)
         ip4_addr_t *to = !strcasecmp(word[0], "ADDRESS") ? &address
                        : !strcasecmp(word[0], "MASK") ? &mask
                        : !strcasecmp(word[0], "GATEWAY") ? &gateway : NULL;
-        if (to == NULL) bad_config(file, line, "expected ADDRESS, MASK, GATEWAY, TELNET or USERS");
+        if (to == NULL) bad_config(file, line, "expected ADDRESS, MASK, GATEWAY, TELNET, FTP or USERS");
         if (n != 2 || !dotted(word[1], to)) bad_config(file, line, "expected one address like 192.168.0.36");
     }
     fclose(f);
@@ -216,14 +250,28 @@ static void counts(void)
            (unsigned)(lwip_stats.icmp.chkerr + lwip_stats.ip.chkerr),
            (unsigned)lwip_stats.memp[MEMP_PBUF_POOL]->err);
     telnet_counts();
+    ftp_counts();
+}
+
+/* Is there a file of users? Without one a server stays off. */
+static bool have_users(const char *server)
+{
+    char nobody[USER_MAX + 1] = "";
+    bool privileged;
+    int r;
+
+    users_file(users);
+    r = users_check(nobody, "", &privileged);
+    if (r != USERS_NOFILE && r != USERS_NONE) return true;
+    printf("TCPIP: %s is OFF: %s %s\n", server, users,
+           r == USERS_NOFILE ? "cannot be read or is over 16 KB"
+                             : "has no right line (userid,password,0)");
+    return false;
 }
 
 static void start_telnet(void)
 {
     tdos_con_t con = {0};
-    char nobody[USER_MAX + 1] = "";
-    bool privileged;
-    int r;
 
     if (telnet_aps == 0) return;
     con.ap = 1;                                 /* status: only to learn our own AP */
@@ -232,15 +280,7 @@ static void start_telnet(void)
         printf("TCPIP: Telnet cannot use AP %u, TCPIP runs on it\n", con.self);
         telnet_aps &= ~(1u << con.self);
     }
-    if (telnet_aps == 0) return;
-    users_file(users);
-    r = users_check(nobody, "", &privileged);
-    if (r == USERS_NOFILE || r == USERS_NONE) {
-        printf("TCPIP: Telnet is OFF: %s %s\n", users,
-               r == USERS_NOFILE ? "cannot be read or is over 16 KB"
-                                 : "has no right line (userid,password,0)");
-        return;
-    }
+    if (telnet_aps == 0 || !have_users("Telnet")) return;
     if (!telnet_start(telnet_aps)) {
         printf("TCPIP: cannot start Telnet\n");
         return;
@@ -250,11 +290,18 @@ static void start_telnet(void)
     printf("\n");
 }
 
+static void start_ftp(void)
+{
+    if (!ftp || !have_users("FTP")) return;
+    if (!ftp_start(ftp_port, &ftp_address)) printf("TCPIP: cannot start FTP\n");
+    else printf("TCPIP: FTP on port 21 for the users in %s, data on ports %u and %u\n", users, ftp_port, ftp_port + 1u);
+}
+
 int main(int argc, char **argv)
 {
     char text[3][IP4ADDR_STRLEN_MAX];
     u32_t looked;
-    bool busy = false;                          /* Telnet has more to do: do not halt */
+    bool busy = false;                          /* a server has more to do: do not halt */
     int r;
 
     read_config(argc > 1 ? argv[1] : "A:TCPIP.CFG");
@@ -275,6 +322,7 @@ int main(int argc, char **argv)
     printf("TCPIP: address %s mask %s gateway %s\n", text[0], text[1],
            ip4_addr_isany_val(gateway) ? "none" : text[2]);
     start_telnet();
+    start_ftp();
     printf("TCPIP: ready, Q ends it, S shows counts\n");
 
     looked = sys_now();
@@ -283,6 +331,7 @@ int main(int argc, char **argv)
         u32_t now = sys_now();
         sys_check_timeouts();
         busy = telnet_poll();
+        if (ftp_poll()) busy = true;
         if ((got || busy) && now - looked < KEY_MS) continue;
         looked = now;
         if ((tdos_bdos(C_STAT, 0) & 0xFFu) == 0) continue;
@@ -293,6 +342,7 @@ int main(int argc, char **argv)
     }
     counts();
     telnet_stop();
+    ftp_stop();
     for (looked = sys_now(); sys_now() - looked < 500; sys_check_timeouts()) card_input(true);
     control(2);
     return 0;
