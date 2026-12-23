@@ -5,15 +5,23 @@
 # Contents on A: (shared FAT16 partition with FreeDOS C:):
 #   A:\           SYSLINUX boot menu, TDOSBOOT.BIN, OSSLAVEF.SYS (CKTANY +
 #                 CMDINT38 + LOD386 + MPMSUP), all stock TurboDOS 86 .CMD
-#                 utilities + PCSMP tools + TLINK86 (.386 & .CMD) + FreeDOS
+#                 utilities + PCSMP tools + TLINK86 (.386 & .CMD) + FASM.386 +
+#                 TCPIP.386 (TCPIP.CFG: no Telnet, TELNET.CFG: Telnet) + FreeDOS
+#   A:\INC\, A:\LIB\  C headers, CRT0_386.O and LIBC386.A, with TLINK86
 #   A:\BUILD\     Full self-hosting PC SMP build kit (.O, .PKG, .A/.GEN/.PAR)
 #   A:\SRC\       All 114 core TurboDOS 86 OS .A sources (+ board subdirs & SMP)
 #   A:\DEMO\      On-disk README.TXT, HELLO.A, TPC3 tests, STRES386 (.386/.C),
-#                 TDOS386.H, and GUIDE386.TXT (32-bit Programmer's Guide)
+#                 TDOS386.H, HELLO386.ASM, C library and Zig programs, and the
+#                 guides (GUIDE386, FASM386, LIBC386, TCPIP, TPC3 .TXT)
 #   A:\FDOS\      FreeDOS 1.4 tools + NE2000Q.COM, TPCRDR.COM, TDFSD.BAT
 #
 # Usage:
 #   ./live-demo/mkdemo.sh [output.img] [size_mb]
+#   CONSOLE=serial ./live-demo/mkdemo.sh ...   make the serial-console entry the
+#                                              default (for pcsmp/tests/smptest.py)
+#
+# FASM.386, TCPIP.386 and the Zig demo are built beforehand (see README.md);
+# a program that is not there is left out, with a note.
 set -euo pipefail
 
 DEMO=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -25,8 +33,13 @@ SIZE_MB="${2:-64}"
 LAB="${LAB:-$HOME/src/turbodos-lab}"
 DIST86="${DIST86:-$HOME/src/turbodos86}"
 FD14="${FD14:-$LAB/images/fd14.img}"
-RESERIAL="${RESERIAL:-$REPO/build/tools/reserial16.py}"
-[ -f "$RESERIAL" ] || RESERIAL="$LAB/tools/bin/reserial16.py"
+TOOLS="$REPO/tools"
+
+case "${CONSOLE:-pc}" in
+    pc)     PCDEF="  MENU DEFAULT"; SERDEF="" ;;
+    serial) PCDEF=""; SERDEF="  MENU DEFAULT" ;;
+    *) echo "CONSOLE must be pc or serial" >&2; exit 1 ;;
+esac
 
 SYSLINUX_MBR="${SYSLINUX_MBR:-/usr/lib/syslinux/mbr/mbr.bin}"
 SYSLINUX_MOD="${SYSLINUX_MOD:-/usr/lib/syslinux/modules/bios}"
@@ -37,7 +50,7 @@ for bin in syslinux mcopy mmd mattrib; do
 done
 MKFS_VFAT=$(command -v mkfs.vfat 2>/dev/null || echo /sbin/mkfs.vfat)
 [ -x "$MKFS_VFAT" ] || { echo "Missing mkfs.vfat (apt install dosfstools)" >&2; exit 1; }
-[ -f "$WORK/OSSLAVEF.SYS" ] && [ -f "$WORK/TDOSBOOT.BIN" ] || { echo "Run pcsmp/build.sh first" >&2; exit 1; }
+[ -f "$WORK/OSSLAVEF.SYS" ] && [ -f "$WORK/OSSLAVFC.SYS" ] && [ -f "$WORK/TDOSBOOT.BIN" ] || { echo "Run pcsmp/build.sh first" >&2; exit 1; }
 [ -f "$SYSLINUX_MBR" ] || { echo "Missing $SYSLINUX_MBR" >&2; exit 1; }
 
 PART_START=2048
@@ -50,6 +63,19 @@ TMP_OUT=$(mktemp "$(dirname "$OUT")/.tmp.XXXXXX")
 TMP_PART=$(mktemp /tmp/tdos_demo_fat16.XXXXXX.img)
 TMP_STAGE=$(mktemp -d /tmp/tdos_demo_stage.XXXXXX)
 trap 'rm -rf "$TMP_OUT" "$TMP_PART" "$TMP_STAGE"' EXIT
+
+# put FILE NAME: copy FILE to ::/NAME, or say that it is left out
+put() {
+    if [ -f "$1" ]; then mcopy -o -i "$TMP_PART" "$1" "::/$2"
+    else echo "Note: $1 not found, $2 is left out" >&2; fi
+}
+# puttext FILE NAME: the same for a text: plain ASCII, CR LF
+puttext() {
+    if [ -f "$1" ]; then
+        iconv -f UTF-8 -t ASCII//TRANSLIT "$1" | sed 's/\r*$/\r/' > "$TMP_STAGE/text"
+        put "$TMP_STAGE/text" "$2"
+    else put "$1" "$2"; fi
+}
 
 # 1. Create disk image with SYSLINUX MBR + single active FAT16 LBA (0x0E) partition
 truncate -s $((TOTAL_SECS * 512)) "$TMP_OUT"
@@ -80,7 +106,7 @@ if [ -f "$IPXE_LKRN" ]; then
     HAVE_IPXE=1
 fi
 
-cat > "$TMP_STAGE/SYSLINUX.CFG" <<'EOF'
+cat > "$TMP_STAGE/SYSLINUX.CFG" <<EOF
 DEFAULT menu.c32
 PROMPT 0
 TIMEOUT 50
@@ -89,7 +115,7 @@ MENU TITLE TurboDOS 86 1.43 SMP Live Demo
 
 LABEL turbodos
   MENU LABEL ^1. TurboDOS 86 SMP (FAT16 + Auto Network)
-  MENU DEFAULT
+$PCDEF
   LINUX /TDOSBOOT.BIN
   INITRD /OSSLAVEF.SYS
 
@@ -97,12 +123,18 @@ LABEL freedos
   MENU LABEL ^2. FreeDOS 1.4 (Shared FAT16 Partition)
   COM32 chain.c32
   APPEND freedos=/KERNEL.SYS
+
+LABEL serial
+  MENU LABEL ^3. TurboDOS 86 SMP (Serial consoles)
+$SERDEF
+  LINUX /TDOSBOOT.BIN
+  INITRD /OSSLAVFC.SYS
 EOF
 if [ "$HAVE_IPXE" = 1 ]; then
 cat >> "$TMP_STAGE/SYSLINUX.CFG" <<'EOF'
 
 LABEL ipxe
-  MENU LABEL ^3. iPXE Network Boot (PXE UNDI -> LAN/tdfsd)
+  MENU LABEL ^4. iPXE Network Boot (PXE UNDI -> LAN/tdfsd)
   LINUX /IPXE.KRN
 EOF
 fi
@@ -111,6 +143,7 @@ mcopy -i "$TMP_PART" "$TMP_STAGE/SYSLINUX.CFG" "::/SYSLINUX.CFG"
 # 4. Copy TurboDOS 86 SMP boot files + ALL stock TurboDOS 86 .CMD utilities + PCSMP tools
 mcopy -i "$TMP_PART" "$WORK/TDOSBOOT.BIN" "::/TDOSBOOT.BIN"
 mcopy -i "$TMP_PART" "$WORK/OSSLAVEF.SYS" "::/OSSLAVEF.SYS"
+mcopy -i "$TMP_PART" "$WORK/OSSLAVFC.SYS" "::/OSSLAVFC.SYS"
 
 if [ -d "$DIST86" ]; then
     for f in "$DIST86"/*.CMD; do
@@ -127,13 +160,31 @@ for u in PCSLIST.CMD PCSRESET.CMD TDFDISK.CMD CD.CMD MKDIR.CMD RMDIR.CMD CPM386.
 done
 # Native TLINK86 linker: TLINK86.386 (picked automatically on 386 APs by CMDINT38)
 # and TLINK86.CMD (16-bit fallback for BSP / 16-bit nodes, with 386+ CPU guard).
-TLINK_DIR="$REPO/tools/tlink86"
+TLINK_DIR="$TOOLS/tlink86"
 if [ -f "$TLINK_DIR/Makefile" ] && { [ ! -f "$TLINK_DIR/TLINK86.386" ] || [ ! -f "$TLINK_DIR/TLINK86.CMD" ]; }; then
     command -v gcc >/dev/null 2>&1 && make -C "$TLINK_DIR" >/dev/null
 fi
 for u in TLINK86.386 TLINK86.CMD; do
     [ -f "$TLINK_DIR/$u" ] && mcopy -o -i "$TMP_PART" "$TLINK_DIR/$u" "::/$u"
 done
+# Flat assembler, TCP/IP, and the C library: headers in A:\INC, objects in A:\LIB
+put "$TOOLS/fasm386/FASM.386" FASM.386
+put "$TOOLS/tcpip386/TCPIP.386" TCPIP.386
+puttext "$TOOLS/tcpip386/TCPIP.CFG" TCPIP.CFG
+sed 's/^; A:\\TCPIP.CFG.*/; A:\\TELNET.CFG - TCPIP.CFG with Telnet on. Start it with: TCPIP TELNET.CFG/; s/^;TELNET/TELNET/' \
+    "$TOOLS/tcpip386/TCPIP.CFG" > "$TMP_STAGE/TELNET.CFG"
+puttext "$TMP_STAGE/TELNET.CFG" TELNET.CFG
+make -C "$TOOLS/libc386" >/dev/null
+mmd -i "$TMP_PART" ::/INC ::/LIB
+for f in "$TOOLS"/libc386/include/*.h; do
+    puttext "$f" "INC/$(basename "$f" | tr a-z A-Z)"
+done
+put "$TOOLS/libc386/crt0_386.o" LIB/CRT0_386.O
+put "$TOOLS/libc386/libc386.a" LIB/LIBC386.A
+# A program to link there. TLINK86 takes files from the current directory only,
+# and a .386 in the root is not found from a subdirectory of a FAT drive.
+put "$TOOLS/libc386/test_libc.o" LIB/TSTLIBC.O
+put "$TLINK_DIR/TLINK86.386" LIB/TLINK86.386
 
 # 5. Populate A:\DEMO\ (README, HELLO.A, TPC3 tests, 32-bit STRES386 + docs)
 mmd -i "$TMP_PART" "::/DEMO"
@@ -157,28 +208,30 @@ for f in TPC3TEST.COM TPC3CHLD.EXE TPC3TEST.BAT STRES386.386; do
         mcopy -o -i "$TMP_PART" "$PC/tests/$f" "::/DEMO/$f"
     fi
 done
-if [ -f "$PC/tests/stress386.c" ]; then
-    sed 's/$/\r/' "$PC/tests/stress386.c" > "$TMP_STAGE/STRES386.C"
-    mcopy -o -i "$TMP_PART" "$TMP_STAGE/STRES386.C" "::/DEMO/STRES386.C"
-fi
-if [ -f "$TLINK_DIR/tdos386.h" ]; then
-    sed 's/$/\r/' "$TLINK_DIR/tdos386.h" > "$TMP_STAGE/TDOS386.H"
-    mcopy -o -i "$TMP_PART" "$TMP_STAGE/TDOS386.H" "::/DEMO/TDOS386.H"
-fi
-if [ -f "$PC/PROGRAMMERS_GUIDE_386.md" ]; then
-    sed 's/$/\r/' "$PC/PROGRAMMERS_GUIDE_386.md" > "$TMP_STAGE/GUIDE386.TXT"
-    mcopy -o -i "$TMP_PART" "$TMP_STAGE/GUIDE386.TXT" "::/DEMO/GUIDE386.TXT"
-fi
+puttext "$PC/tests/stress386.c" DEMO/STRES386.C
+puttext "$TLINK_DIR/tdos386.h" DEMO/TDOS386.H
+puttext "$TOOLS/fasm386/hello386.asm" DEMO/HELLO386.ASM
+"$TLINK_DIR/tlink86" -m 512 -o "$TMP_STAGE/TSTLIBC.386" "$TOOLS/libc386/crt0_386.o" \
+    "$TOOLS/libc386/test_libc.o" "$TOOLS/libc386/libc386.a" >/dev/null
+put "$TMP_STAGE/TSTLIBC.386" DEMO/TSTLIBC.386
+puttext "$TOOLS/libc386/test_libc.c" DEMO/TSTLIBC.C
+put "$TOOLS/zig386/HELLO.386" DEMO/ZIGHELLO.386
+puttext "$TOOLS/zig386/hello.zig" DEMO/ZIGHELLO.ZIG
+puttext "$PC/PROGRAMMERS_GUIDE_386.md" DEMO/GUIDE386.TXT
+puttext "$TOOLS/libc386/PROGRAMMERS_GUIDE.md" DEMO/LIBC386.TXT
+puttext "$TOOLS/fasm386/PROGRAMMERS_GUIDE.md" DEMO/FASM386.TXT
+puttext "$TOOLS/tcpip386/README.md" DEMO/TCPIP.TXT
+puttext "$PC/TPC3.md" DEMO/TPC3.TXT
+# The licences go with the binaries
+puttext "$TOOLS/fasm386/LICENSE.TXT" DEMO/FASMLIC.TXT
+puttext "$TOOLS/tcpip386/lwip-source/COPYING" DEMO/LWIPLIC.TXT
 
 # 6. Populate A:\BUILD\ (full self-hosting TurboDOS 86 SMP build kit!)
 mmd -i "$TMP_PART" "::/BUILD"
 mkdir -p "$TMP_STAGE/build"
-if [ -d "$DIST86" ]; then
-    cp "$DIST86"/*.O "$TMP_STAGE/build/"
-    cp "$DIST86"/DSKTBLS.O "$TMP_STAGE/build/DSKTBL.O"
-    cp "$DIST86"/LSTTBLS.O "$TMP_STAGE/build/LSTTBL.O"
-    python3 "$RESERIAL" 18 "$TMP_STAGE/build"/*.O > /dev/null
-fi
+# The objects of pcsmp/build.sh: the distribution set, re-serialized, with the
+# modules that PC SMP changes (FILMGR, DOMGR, TPCSUP...) and adds in their place
+cp "$WORK"/*.O "$TMP_STAGE/build/"
 for p in STDSLAVE STDMASTR; do
     if [ -f "$REPO/pkg/$p.PKG" ]; then
         tr -d '\r' < "$REPO/pkg/$p.PKG" | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/;s/,CMDINT,/,CMDINT38,/;s/$/\r/' > "$TMP_STAGE/build/$p.PKG"
@@ -193,7 +246,7 @@ for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$REPO/NETREQ.A"; do
     fi
 done
 # Pre-create .GEN files for rebuilding utilities natively inside TurboDOS 86
-for u in CD MKDIR RMDIR CPM386 SMPLIST SMPRESET TDFDISK; do
+for u in SMPMAIN CD MKDIR RMDIR CPM386 SMPLIST SMPRESET TDFDISK; do
     printf '%s\r\n' "$u" > "$TMP_STAGE/build/$u.GEN"
 done
 printf 'TPC3,TPC3FS,TPC3SH\r\n' > "$TMP_STAGE/build/TPC3.GEN"
@@ -202,8 +255,9 @@ cat > "$TMP_STAGE/build/README.TXT" <<'EOF'
 Self-Hosting TurboDOS 86 SMP Build Kit (A:\BUILD\)
 ==================================================
 
-All distribution .O files (pre-serialized for TLINK), STDSLAVE.PKG,
-STDMASTR.PKG, and PC SMP .A/.GEN/.PAR sources are included here.
+All .O files (the distribution modules, pre-serialized for TLINK, and the
+PC SMP modules), STDSLAVE.PKG, STDMASTR.PKG, and the PC SMP .A/.GEN/.PAR
+sources are included here.
 
 Examples (run right inside TurboDOS 86):
   CD /BUILD
@@ -212,7 +266,9 @@ Examples (run right inside TurboDOS 86):
   TLINK TPC3.CMD           Link TPC3.CMD (uses TPC3.GEN)
   TLINK86 -o TPC3.CMD ...  Or link with native TLINK86 (.386 on APs, .CMD on BSP)
   PACKAGE STDMASTR         Build STDMASTR.O (includes CMDINT38 + DSPCHRID)
-  TLINK OSMASTFT.SYS       Link standalone master OSMASTFT.SYS (includes MPMSUP)
+  TLINK OSMASTFT.SYS       Link the FAT16 master, PC screen
+  TLINK OSMASTFC.SYS       Link the FAT16 master, serial consoles
+  TLINK OSSLAVES.SYS       Link the AP slave
 EOF
 sed -i 's/$/\r/' "$TMP_STAGE/build/README.TXT"
 for f in "$TMP_STAGE/build"/*; do
