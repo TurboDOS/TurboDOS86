@@ -23,14 +23,33 @@ QUICK THINGS TO TRY:
   DIR                      List files in current directory
   CD / MKDIR / RMDIR       Navigate & manage directories (use '/' for paths)
                            Example: CD DEMO   or   MKDIR TEST
-  TLINK86                  Native TurboDOS linker (runs .386 on APs, .CMD on BSP)
+  TLINK86                  Linker for .386, .CMD and .SYS files
   TDFDISK                  Inspect/partition local disks (BSP Alt-F12 only)
 
 NATIVE 32-BIT .386 PROTECTED MODE (switch to Alt-F1..Alt-F11):
   CD DEMO
-  STRES386 0 FAT           Run 12-test 32-bit Ring-3 API & file stress suite
   TYPE GUIDE386.TXT        Read the TurboDOS-386 Programmer's & API Guide
   TYPE TDOS386.H           Inspect the C/INT 30h BDOS/CDOS386/T-func header
+  TSTLIBC                  Test the C library (source: TSTLIBC.C)
+  ZIGHELLO                 A program written in Zig (source: ZIGHELLO.ZIG)
+  STRES386 0 FAT           Run 12-test 32-bit Ring-3 API & file stress suite
+                           (it ends in the root directory: CD DEMO again)
+  Other guides: LIBC386.TXT, FASM386.TXT, TCPIP.TXT, TPC3.TXT
+
+32-BIT TOOLS (APs only; start FASM and TCPIP from the root, CD /):
+  FASM DEMO/HELLO386.ASM HELLO386.386    Assemble with the flat assembler
+  HELLO386
+  CD LIB                   C library, with a copy of the linker
+  TLINK86 -M 512 -O TSTLIBC.386 CRT0_386.O TSTLIBC.O LIBC386.A
+  TSTLIBC                  (headers for C programs are in A:\INC)
+
+TCP/IP (VirtIO-Net only; it keeps the AP it runs on until you press Q):
+  Set a free address of your network in A:\TCPIP.CFG and A:\TELNET.CFG first,
+  with EDIT under FreeDOS. The address in them is 192.168.0.36.
+  TCPIP                    Answer ping
+  TCPIP TELNET.CFG         The same, and Telnet to APs 2 and 3.
+                           WARNING: there is NO PASSWORD. Anyone who can reach
+                           the address can use those APs with full privileges.
 
 BUILD A PROGRAM NATIVELY INSIDE TURBODOS 86:
   CD DEMO
@@ -39,9 +58,11 @@ BUILD A PROGRAM NATIVELY INSIDE TURBODOS 86:
   HELLO
 
 FULL SELF-HOSTING SOURCE & OBJECT KIT:
-  CD /BUILD                Contains all .O files, .PKG files (with CMDINT38),
-                           and PC SMP .A/.GEN/.PAR sources (LOD386, MPMSUP).
-                           Example: TASM CD.A -X / TLINK CD.CMD
+  CD /BUILD                Contains all .O files (also the PC SMP modules),
+                           .PKG files and PC SMP .A/.GEN/.PAR sources.
+                           Example: TASM CD.A -X, then TLINK CD.CMD
+                           Link a system: PACKAGE STDMASTR, then
+                           TLINK OSMASTFT.SYS (see README.TXT there)
   CD /SRC                  All 114 core TurboDOS 86 OS .A source files
                            (plus board subdirs CPS16X..MTVI925 and SMP/)
 
