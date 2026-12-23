@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -51,11 +51,18 @@ after a failure (or with --keep) the directory with all logs stays.
           once, aborted and lost transfers, a full disk, a file that is open
           elsewhere, wrong input. At the end fsck.fat looks at the FAT drive,
           which keeps what was written to it in this test
+  random  TCPIPS.386 on AP 1 (FAT boot only, alone; make -C tools/tcpip386 all
+          test), which starts the machine about 30 times: CPUs with and
+          without what it needs, wolfSSL's own tests, RDRAND that is broken, the
+          seed file and the host key at the first start and later, missing,
+          damaged, read-only, on a full disk and when the power fails in the
+          middle, a disk that forgets, and FTP, which must not give them away.
+          ssh-keygen says whether the key is good
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
 """
-import argparse, ctypes, ftplib, io, json, mmap, os, random, re, select, shutil, signal, socket, struct, subprocess
+import argparse, base64, ctypes, ftplib, hashlib, io, json, mmap, os, random, re, select, shutil, signal, socket, struct, subprocess
 import sys, tempfile, threading, time, traceback
 import netpeer
 from netpeer import ARP, BCAST, IPV4
@@ -74,6 +81,7 @@ ap.add_argument('--image', default=f'{REPO}/work/pcsmp-serial.img')
 ap.add_argument('--build', default=f'{REPO}/work/pcsmpbuild', help='output directory of pcsmp/build.sh')
 ap.add_argument('--programs', default=f'{REPO}/work/tpc3test', help='output directory of pcsmp/tests/build.sh')
 ap.add_argument('--tcpip', default=f'{REPO}/tools/tcpip386', help='directory with TCPIP.386 and TCPIP.CFG')
+ap.add_argument('--secure', action='store_true', help='ping, telnet and ftp with TCPIPS.386, under the name TCPIP.386')
 ap.add_argument('--tdfsd', default=os.environ.get('TDFSD', f'{REPO}/../tdfsd/tdfsd'))
 ap.add_argument('--dist86', default=os.environ.get('DIST86', f'{HOME}/src/turbodos86'), help='TurboDOS 86 .CMD files')
 ap.add_argument('--rounds', type=int, default=2, help='copy rounds for each AP')
@@ -88,12 +96,15 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp'} & set(TESTS))
-TCPTEST = bool({'telnet', 'ftp'} & set(TESTS))
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp')
-if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet and ftp need --boot fat (virtio-net)')
-if TCPTEST and A.cpus < 4: ap.error('telnet and ftp need at least 4 CPUs')
+NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random'} & set(TESTS))
+TCPTEST = bool({'telnet', 'ftp', 'random'} & set(TESTS))
+KEEPS = bool({'ftp', 'random'} & set(TESTS))             # the machine writes to its disk image
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random')
+if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp and random need --boot fat (virtio-net)')
+if TCPTEST and A.cpus < 4: ap.error('telnet, ftp and random need at least 4 CPUs')
+if 'random' in TESTS and TESTS != ['random']: ap.error('random starts the machine again and again: run it alone')
+if A.secure and 'random' in TESTS: ap.error('random has TCPIPS.386 anyway')
 APS = list(range(1, A.cpus))
 IDS = '0123456789AB'
 FAT = A.boot == 'fat'
@@ -237,7 +248,7 @@ def start_tdfsd():
     procs[:1] = [p]
 
 def boot():
-    for p in [A.ether + 2] + [A.ether + 5] * TCPTEST + [A.ether + n for n in (8, 9, 10) if 'ftp' in TESTS] + [A.base + 1 + k for k in range(A.cpus)]:
+    for p in [A.ether + 2] + [A.ether + 5] * TCPTEST + [A.ether + n for n in (8, 9, 10) if KEEPS] + [A.base + 1 + k for k in range(A.cpus)]:
         if not port_free(socket.SOCK_STREAM, p): raise SystemExit(f'TCP port {p} is in use')
     for p in (A.ether, A.ether + 1) + ((A.ether + 3, A.ether + 4) if NETTEST else ()) + ((A.ether + 6, A.ether + 7) if TCPTEST else ()):
         if not port_free(socket.SOCK_DGRAM, p): raise SystemExit(f'UDP port {p} is in use')
@@ -250,6 +261,12 @@ def boot():
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
     progs += [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
     if {'ping', 'telnet', 'ftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
+    if 'random' in TESTS: progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
+    if A.secure:                                # it asks for TCPIPS.CFG if nobody names a file
+        os.makedirs(f'{RUN}/secure')
+        shutil.copyfile(f'{A.tcpip}/TCPIPS.386', f'{RUN}/secure/TCPIP.386')
+        shutil.copyfile(f'{A.tcpip}/TCPIP.CFG', f'{RUN}/secure/TCPIPS.CFG')
+        progs = [p for p in progs if not p.endswith('/TCPIP.386')] + [f'{RUN}/secure/TCPIP.386', f'{RUN}/secure/TCPIPS.CFG']
     image = f'{RUN}/disk.img'
     shutil.copyfile(A.image, image); add_cpm(image)
     for f in progs:
@@ -263,6 +280,11 @@ def boot():
     start_tdfsd()
     time.sleep(0.5)
     if procs[0].poll() is not None: raise SystemExit(f'tdfsd did not start, see {RUN}/tdfsd.log')
+    if 'random' in TESTS: random_image(image)
+    return power_on(image)
+
+def power_on(image, **more):
+    """Start the machine (again): its consoles"""
     env = dict(os.environ, CPUS=str(A.cpus), BIND='127.0.0.1', BASE=str(A.base), TDFSD_ETHER=str(A.ether),
                NET_PORT=str(A.ether + 1), NBP=f'{A.build}/bootsmc.0', TFTP=f'{RUN}/tftp',
                MAC=f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:{0x5a if FAT else 0x5b:02x}')
@@ -270,14 +292,15 @@ def boot():
     if {'pause', 'watch', 'load'} & set(TESTS): env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
     if NETTEST:
         global peer
-        peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
+        if 'peer' not in globals(): peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
         env['PEER'] = str(A.ether + 4)
         if TCPTEST:
             env['TELNET'], env['TELNET_PEER'] = str(A.ether + 5), str(A.ether + 7)
-            peer.bridge(A.ether + 7)
-        if 'ftp' in TESTS: env['FTP'], env['FTP_DATA'], env['SNAPSHOT'] = str(A.ether + 8), str(A.ether + 9), 'off'
-    procs.append(subprocess.Popen([f'{REPO}/pcsmp/run-serial.sh', A.boot, image], env=env, stdin=subprocess.DEVNULL,
-                                  stdout=open(f'{RUN}/qemu.log', 'w'), stderr=subprocess.STDOUT))
+            if len(procs) < 2: peer.bridge(A.ether + 7)
+        if KEEPS: env['FTP'], env['FTP_DATA'], env['SNAPSHOT'] = str(A.ether + 8), str(A.ether + 9), 'off'
+    env.update(more)
+    procs[1:] = [subprocess.Popen([f'{REPO}/pcsmp/run-serial.sh', A.boot, image], env=env, stdin=subprocess.DEVNULL,
+                                  stdout=open(f'{RUN}/qemu.log', 'w'), stderr=subprocess.STDOUT)]
     say(f'tdfsd pid {procs[0].pid}, QEMU pid {procs[1].pid}, logs in {RUN}')
     end = time.time() + 240
     cons = []
@@ -295,7 +318,7 @@ def boot():
     before = nfail
     join(parallel([(c, prompt) for c in cons]))
     check(nfail == before, f'boot: the master and {A.cpus - 1} APs show a prompt')
-    if nfail: raise SystemExit
+    if nfail > before: raise SystemExit
     try: o = cons[1].cmd('NOSUCHCM'); seen = False
     except Hang as e: o, seen = str(e), UNKNOWN in str(e)
     check(seen, 'the script notices an unknown command', o)
@@ -1312,6 +1335,7 @@ def telnet_login(cons, mac, tcp):
     out = ''
     while d := a.read(0.5): out += d
     lines = [l for l in out.split('\n') if l.strip()]
+    if A.secure: check(sum(READY in l for l in lines) == 1, 'TCPIPS.386 has said once that its random numbers are ready'); lines = [l for l in lines if READY not in l]
     check(re.search(r'TEST logged on from 192\.168\.0\.\d+\n', out) and re.search(r'no login from 192\.168\.0\.\d+, 3 wrong\n', out), 'it shows logins and failed connections', out[-500:])
     check(re.search(r'\d+ more connections without a login\n', out), 'when there are many, only their number', out[-500:])
     check(not re.search(r'[^\n -~]', out) and all(l.startswith('TCPIP: Telnet: ') for l in lines), 'nothing else, no control characters', repr([l for l in lines if not l.startswith('TCPIP: Telnet: ')][:5]))
@@ -1523,8 +1547,19 @@ def fat_check():
     p = subprocess.run(['/sbin/fsck.fat', '-n', part], capture_output=True, text=True)
     check(p.returncode == 0, 'fsck.fat finds nothing wrong with the FAT drive', p.stdout[-800:])
     names = subprocess.run(['mdir', '-/', '-b', '-i', part, '::/'], capture_output=True, text=True).stdout
-    check('$FTP$' not in names, 'and no temporary file is left on it', str(re.findall(r'.*\$FTP\$.*', names)))
+    check('$FTP$' not in names and '.$$$' not in names, 'and no temporary file is left on it', str(re.findall(r'.*\$.*', names)))
     os.unlink(part)
+
+def fat_repair():
+    """Repair the FAT drive of the machine, which is off. What was wrong"""
+    image, part = f'{RUN}/disk.img', f'{RUN}/fat.img'
+    with open(image, 'r+b') as f:
+        f.seek(446 + 8); start, n = struct.unpack('<II', f.read(8))
+        f.seek(start * 512); open(part, 'wb').write(f.read(n * 512))
+        p = subprocess.run(['/sbin/fsck.fat', '-a', '-w', part], capture_output=True, text=True)
+        f.seek(start * 512); f.write(open(part, 'rb').read())
+    os.unlink(part)
+    return '\n'.join(l for l in p.stdout.split('\n') if l.strip() and not l.startswith(('fsck.fat', part, 'Performing changes'))).strip()
 
 class Ftp(ftplib.FTP):
     """ftplib with PASV or EPSV. ftplib itself uses EPSV only for IPv6."""
@@ -1981,11 +2016,230 @@ def test_ftp(cons):
     for d in (LOCAL, NET, CPM): f.delete(f'/{d}/KEEP.DAT')
     f.quit(); time.sleep(1); a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386')
 
+# ---- random --------------------------------------------------------------------
+# TCPIPS.386: its CPU check, its random numbers, its host key. The machine is started
+# again and again, and in between we look at its disk.
+KEY, SED, TMP = 'TCPIPS.KEY', 'TCPIPS.SED', 'TCPIPS.$$$'
+SETUP = f'ADDRESS {TELNET_IP}\r\nMASK 255.255.255.0\r\n'
+FILES = f'SEED {LOCAL}:{SED}\r\nHOSTKEY {LOCAL}:{KEY}\r\n'
+READY, PRINT = 'random numbers ready after', re.compile(r'host key 256 (SHA256:\S+) \(ED25519\)')
+
+def disk(tool, *args, ok=True):
+    at = f'{RUN}/disk.img@@1048576'
+    p = subprocess.run([tool, '-i', at, *args], capture_output=True)
+    if ok and p.returncode: raise Hang(f'{tool} {args}: {p.stderr[-200:]!r}')
+    return p.stdout if p.returncode == 0 else None
+
+def put(name, data):
+    open(f'{RUN}/put', 'wb').write(data)
+    disk('mattrib', '-r', f'::/{name}', ok=False); disk('mcopy', '-o', f'{RUN}/put', f'::/{name}')
+def get(name): return disk('mtype', f'::/{name}', ok=False)
+def remove(*names):
+    for n in names: disk('mattrib', '-r', f'::/{n}', ok=False); disk('mdel', f'::/{n}', ok=False)
+def disk_free(): return int(re.sub(r'\D', '', disk('mdir', '::/').decode().strip().split('\n')[-1]))
+
+def random_image(image):
+    subprocess.run(['mcopy', '-o', '-i', f'{image}@@1048576', f'{A.tcpip}/build/test/TCPIPS.386', '::/TESTS.386'], check=True)
+
+def power_off(cons):
+    """As if the power failed: QEMU gets no chance to do anything more"""
+    for c in cons: c.sock.close()
+    procs[1].kill(); procs[1].wait()
+
+def keygen(*args):
+    p = subprocess.run(['ssh-keygen', *args], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else f'ssh-keygen: {p.stderr.strip()}'
+
+def key_file(data):
+    p = f'{RUN}/key'
+    if os.path.exists(p): os.unlink(p)
+    os.close(os.open(p, os.O_CREAT, 0o600)); open(p, 'wb').write(data)
+    return p
+
+def new_key(*args):
+    for f in ('new', 'new.pub'):
+        if os.path.exists(f'{RUN}/{f}'): os.unlink(f'{RUN}/{f}')
+    keygen('-q', '-C', 'made elsewhere', '-f', f'{RUN}/new', *args)
+    return open(f'{RUN}/new', 'rb').read()
+
+class Secure:
+    """TCPIPS.386 on AP 1, or with test the build with the hooks"""
+    def __init__(self, a, config=FILES, test=''):
+        self.a = a
+        open(f'{host(NET)}/R.CFG', 'w', newline='').write(SETUP + config + test)
+        self.out = a.start(f'{PROG}{"TESTS" if test else "TCPIPS"} {NET}:R.CFG', 'TCPIP: ready')
+    def until(self, word, timeout=60):
+        if word not in self.out: self.out += self.a.until(lambda b: word in b or PROMPT.search(b), timeout, word)
+        return word in self.out
+    def key(self):
+        """Its fingerprint"""
+        self.until('host key 256')
+        m = PRINT.search(self.out)
+        return m[1] if m else ''
+    def s(self):
+        self.a.send('S')
+        return self.a.until(lambda b: 'TCPIPS: host key' in b, 30, 'counts')
+    def q(self):
+        self.a.send('Q'); self.out += self.a.until(PROMPT.search, 60, 'the end of TCPIPS.386')
+
+def seed_number(data): return struct.unpack('<I', data[12:16])[0] if data and len(data) == 128 else None
+def seed_good(data): return data is not None and len(data) == 128 and data[:12] == b'TCPIPS-SEED\0' and hashlib.sha256(data[:96]).digest() == data[96:]
+
+def random_cpus(image, cons):
+    say('--- random: CPUs')
+    a = cons[1]
+    for word, why in (('CPU386', 'is a 386'), ('CPU486', 'has no CPUID'), ('NOTSC', 'has no time stamp counter')):
+        o = a.cmd(f'{PROG}TESTS {NET}:NOTHERE.CFG {word}')
+        check(f'this CPU {why}' in o and 'use TCPIP.386' in o and 'NOTHERE' not in o.split('\n', 1)[1], f'a CPU that {why}: it says so and ends', o[-300:])
+    o = a.cmd(f'{PROG}WOLFTEST', 900)
+    check('WOLFTEST: 0 failed' in o and o.count('WOLFTEST ok') == 5, "wolfSSL's own tests", o[-600:])
+    for cpu, want in (('pentium', 'RDSEED no, RDRAND no'), ('pentium,-tsc', None), ('qemu64', 'RDSEED no, RDRAND no'), ('max', 'RDSEED yes, RDRAND yes'), ('max,-rdseed', 'RDSEED no, RDRAND yes')):
+        power_off(cons); cons = power_on(image, CPU=cpu); a = cons[1]
+        if want is None:
+            o = a.cmd(f'{PROG}TCPIPS {NET}:NOTHERE.CFG'); check('has no time stamp counter' in o and 'use TCPIP.386' in o, f'{cpu}: it says so and ends', o[-300:]); continue
+        p = Secure(a, ''); ready = p.until(READY); o = p.s(); p.q(); say('     ' + next((l for l in o.split('\n') if 'CPU' in l), ''))
+        hw = re.search(r'events (\d+) bits, seed file 0, CPU (\d+)', p.out)
+        check(ready and want in o and hw and int(hw[1]) >= 64 and (int(hw[2]) == 192) == ('yes' in want), f'{cpu}: {want}, random numbers ready', p.out[-300:] + o)
+        if cpu != 'max': continue
+        for how, bad in (('ONES', True), ('ZEROS', True), ('REPEAT', True), ('NONE', False)):
+            p = Secure(a, '', f'TEST HARDWARE {how}\r\n'); ready = p.until(READY); o = p.s(); p.q()
+            check(ready and 'seed file 0, CPU 0' in p.out and ('BAD VALUES' in o) == bad, f'RDSEED and RDRAND that give {how}: not counted, ready all the same', p.out[-300:] + o)
+        p = Secure(a, '', 'TEST CLOCK FIXED\r\nTEST HARDWARE REAL\r\n'); time.sleep(20); o = p.s()
+        check('NOT READY: events 0 of 64 bits' in o and READY not in p.out + o, 'a good CPU but events without any change: never ready', o)
+        check(peer.who_has(TELNET_IP) and peer.ping(peer.who_has(TELNET_IP)[0], TELNET_IP, 3, 56, os.urandom), 'and the network works', ''); p.q()
+    power_off(cons)
+
+def random_files(image):
+    say('--- random: the first start, and the next ones')
+    remove(KEY, SED, TMP); cons = power_on(image); a = cons[1]
+    p = Secure(a); f1 = p.key(); o = p.s(); say('     ' + ' / '.join(l[8:] for l in o.split('\n') if l.startswith('TCPIPS:')))
+    check('no seed file' in p.out and f'no host key {LOCAL}:{KEY} yet' in p.out and 'made a new host key' in p.out and 'has no SSH yet' in p.out, 'no seed and no key: both are made', p.out)
+    check(p.out.index('no host key') < p.out.index(READY) < p.out.index('made a new'), 'the key only after the random numbers are ready')
+    check(f1 and PRINT.search(o)[1] == f1 and 'seed file written' in o, 'S shows the same fingerprint', o)
+    p.q(); check(p.out.count('NOT SAFE') == 0, 'it is not the test build')
+    p = Secure(a); check(p.key() == f1 and 'made a new' not in p.out, 'the next start has the same key', p.out)
+    check(p.until(READY) and 'seed file 192' in p.out, 'and counts the seed file', p.out)
+    power_off(cons)
+    k, s1 = get(KEY), get(SED)
+    check(keygen('-lf', key_file(k)).split()[:2] == ['256', f1], 'ssh-keygen sees the same fingerprint', keygen('-lf', key_file(k)))
+    pub = keygen('-yf', key_file(k)); check(pub.startswith('ssh-ed25519 '), 'and makes the public key from the private one', pub)
+    open(f'{RUN}/msg', 'w').write('x'); [os.unlink(f'{RUN}/msg.sig') for _ in (1,) if os.path.exists(f'{RUN}/msg.sig')]
+    keygen('-Y', 'sign', '-n', 'file', '-f', f'{RUN}/key', f'{RUN}/msg')
+    sig = f'{RUN}/msg.sig'; v = subprocess.run(['ssh-keygen', '-Y', 'check-novalidate', '-n', 'file', '-s', sig], stdin=open(f'{RUN}/msg'), capture_output=True, text=True)
+    check(v.returncode == 0 and f1 in v.stdout, 'a signature of OpenSSH with it is good', v.stdout + v.stderr)
+    check(seed_good(s1), 'the seed file is as it should be', repr(s1))
+    cons = power_on(image); a = cons[1]; p = Secure(a); check(p.key() == f1, 'the same key after the power failed', p.out); p.until(READY); p.q(); power_off(cons)
+    s2 = get(SED); check(seed_good(s2) and seed_number(s2) == seed_number(s1) + 3 and s1[16:80] != s2[16:80], 'the seed was replaced at the start, when ready and at the end', f'{seed_number(s1)} {seed_number(s2)}')
+    check(get(TMP) is None and get(KEY) == k, 'the key file is as it was')
+
+    say('--- random: FTP and the two files')
+    cons = power_on(image); a = cons[1]; users(('Test,Secret1,0P,A:,DIR',))
+    p = Secure(a, FILES + f'FTP {A.ether + 9} 127.0.0.1\r\nUSERS {NET}:USERS.TXT\r\n'); p.key(); peer.arp_for = '192.168.0.10'
+    f = Ftp(); names = f.names(f'/{LOCAL}'); check('TCPIPS.386' in names and not {KEY, SED, TMP} & set(names), 'FTP does not list them', str(names)); bad = []
+    for n in (KEY, SED, TMP, KEY.lower()):
+        path = f'/{LOCAL}/{n}'
+        for what, fn in (('RETR', lambda: f.get(path)), ('STOR', lambda: f.put(path, b'x')), ('DELE', lambda: f.delete(path)), ('SIZE', lambda: f.sendcmd(f'SIZE {path}')),
+                         ('RNFR', lambda: f.rename(path, f'/{LOCAL}/X.X')), ('MDTM', lambda: f.sendcmd(f'MDTM {path}')), ('MKD', lambda: f.mkd(path)), ('dots', lambda: f.get(f'/{LOCAL}/../{LOCAL}/./{n}'))):
+            if (e := refused(fn, '550', '553', '450', '501', '500', '502')): bad.append(f'{what} {n}: {e}')
+        f.put(f'/{LOCAL}/Y.Y', b'x')
+        if (e := refused(lambda: f.rename(f'/{LOCAL}/Y.Y', path), '550', '553')): bad.append(f'RNTO {n}: {e}')
+        f.delete(f'/{LOCAL}/Y.Y')
+    check(not bad, 'and refuses to read, write, delete and rename them', '; '.join(bad))
+    f.put(f'/{NET}/{KEY}', b'x'); check(f.get(f'/{NET}/{KEY}') == b'x', 'a file with that name on another drive is only a file'); f.delete(f'/{NET}/{KEY}')
+    f.quit(); time.sleep(1); p.q()
+    check(all(n in a.cmd(f'DIR {LOCAL}:TCPIPS.*') for n in ('KEY', 'SED')), 'DIR on a console shows them')
+    say('--- random: other places')
+    for drive in (NET, CPM):
+        p = Secure(a, f'SEED {drive}:{SED}\r\nHOSTKEY {drive}:{KEY}\r\n'); p.until(READY); time.sleep(2); o = p.s(); p.q()
+        check(o.count('ERROR') == 1 and 'not on a FAT drive' in p.out and 'seed file 0' in p.out and not PRINT.search(p.out + o), f'{drive}: is not a FAT drive: no key, no seed', p.out + o)
+        check(not a.listed(drive, KEY) and not a.listed(drive, SED), f'nothing is written to {drive}:')
+    p = Secure(a, ''); p.until(READY); o = p.s(); p.q(); check('no HOSTKEY line' in o and 'seed file none' in o, 'without the lines there is neither', o)
+    for bad in ('SEED', 'SEED TCPIPS.SED', 'SEED A:', 'SEED A:X/Y', 'SEED A:*.SED', 'HOSTKEY A:X.$$$', 'SEED A:X.X Y', 'HOSTKEY A:X.X\r\nHOSTKEY A:X.Y', 'HOSTKEY A:X.X\r\nSEED A:X.X', 'TEST HARDWARE ONES', 'TEST CLOCK FIXED'):
+        open(f'{host(NET)}/RB.CFG', 'w', newline='').write(SETUP + bad + '\r\n'); o = a.cmd(f'{PROG}TCPIPS {NET}:RB.CFG'); check(' line ' in o and 'expected' in o or 'must be two' in o, f'{bad!r} is refused', o[-200:])
+    power_off(cons)
+    return k, f1
+
+def random_damage(image, k, f1):
+    say('--- random: a key from elsewhere, and keys that are no good')
+    text = k.decode(); body = ''.join(text.split('\n')[1:-2]); raw = base64.b64decode(body)
+    def wrap(b): e = base64.b64encode(b).decode(); return ('-----BEGIN OPENSSH PRIVATE KEY-----\n' + '\n'.join(e[i:i+70] for i in range(0, len(e), 70)) + '\n-----END OPENSSH PRIVATE KEY-----\n').encode()
+    def flip(at): b = bytearray(raw); b[at] ^= 1; return wrap(bytes(b))
+    other = new_key('-t', 'ed25519', '-N', ''); f2 = keygen('-lf', f'{RUN}/new').split()[1]
+    priv = raw.index(raw[62:94], 94)                   # the public half again, in the private part
+    cases = [('one bit of the private half', flip(priv + 32 + 4 + 5)), ('one bit of the first public half', flip(70)), ('one bit of the second', flip(priv + 3)), ('one bit of the last', flip(priv + 32 + 4 + 32 + 3)),
+             ('one bit of the check number', flip(99)), ('the file cut in half', k[:len(k) // 2]), ('without its last line', k[:k.index(b'-----END')]), ('an empty file', b''), ('zeros', bytes(400)),
+             ('more after it', k + b'more'), ('a file of 3000 bytes', k + b'\n' * 2600), ('a passphrase', new_key('-t', 'ed25519', '-N', 'secret')), ('an ECDSA key', new_key('-t', 'ecdsa', '-N', '')), ('an RSA key', new_key('-t', 'rsa', '-b', '2048', '-N', ''))]
+    for i, (_, data) in enumerate(cases): put(f'BAD{i}.KEY', data)
+    put('OTHER.KEY', other); put('OTHERCR.KEY'[:7] + '.KEY', other.replace(b'\n', b'\r\n')); put('RO.KEY', k); disk('mattrib', '+r', '::/RO.KEY')
+    cons = power_on(image); a = cons[1]
+    for n, want in (('OTHER', f2), ('OTHERCR', f2), ('RO', f1)):
+        p = Secure(a, f'HOSTKEY {LOCAL}:{n}.KEY\r\n'); f = p.key(); p.q(); check(f == want and 'made a new' not in p.out, {'OTHER': 'a key that ssh-keygen made is used', 'OTHERCR': 'also with CR LF', 'RO': 'a read-only key too'}[n], p.out)
+    for i, (what, _) in enumerate(cases):
+        p = Secure(a, f'HOSTKEY {LOCAL}:BAD{i}.KEY\r\n'); p.until(READY); time.sleep(0.5); o = p.s(); p.q()
+        why = {'a passphrase': 'passphrase', 'an ECDSA key': 'not an Ed25519', 'an RSA key': 'Ed25519|too long', 'a file of 3000 bytes': 'too long'}.get(what, 'damaged')
+        check(re.search(why, p.out) and 'ERROR' in o and 'made a new' not in p.out and not PRINT.search(p.out + o), f'{what}: an error, no new key', p.out + o)
+    power_off(cons)
+    check(all(get(f'BAD{i}.KEY') == d for i, (_, d) in enumerate(cases)) and get('OTHER.KEY') == other, 'none of these files was changed')
+    remove(*[f'BAD{i}.KEY' for i in range(len(cases))], 'OTHER.KEY', 'OTHERCR.KEY', 'RO.KEY')
+
+    say('--- random: seeds that are no good')
+    good = get(SED); bit = bytearray(good); bit[40] ^= 1
+    for what, data, why in (('one bit is wrong', bytes(bit), 'damaged'), ('it is short', good[:100], 'damaged'), ('it is long', good * 3, 'not a seed'), ('it is something else', b'KEEP ME!' * 16, 'not a seed'), ('it is something else, and short', b'KEEP', 'not a seed'), ('it is empty', b'', 'no seed file'), ('it is read-only', good, 'does not count')):
+        put(SED, data)
+        if 'read-only' in what: disk('mattrib', '+r', f'::/{SED}')
+        cons = power_on(image); p = Secure(cons[1]); ok = p.until(READY) and why in p.out and 'seed file 0' in p.out; f = p.key(); o = p.s(); p.q(); power_off(cons); s = get(SED)
+        if 'read-only' in what: check(ok and s == good and 'NOT WRITTEN' in o, f'{what}: does not count, is not changed, and it says so', p.out + o); remove(SED)
+        elif why == 'not a seed': check(ok and s == data and 'NOT WRITTEN' in o, f'{what}: does not count and is not changed', p.out + o); remove(SED)
+        else: check(ok and f == f1 and seed_good(s) and s[16:80] != good[16:80], f'{what}: does not count, and a new one is written', p.out + repr(s))
+
+def random_crash(image):
+    say('--- random: a full disk, and the power fails in the middle')
+    remove(KEY, SED, TMP); n = disk_free(); open(f'{RUN}/fill', 'wb').truncate(n); disk('mcopy', f'{RUN}/fill', '::/FILL.DAT'); os.unlink(f'{RUN}/fill')
+    cons = power_on(image); p = Secure(cons[1]); ready = p.until(READY); time.sleep(3); o = p.s(); p.q()
+    check(ready and 'cannot write the host key' in p.out + o and 'cannot write the seed file' in p.out + o and 'ERROR' in o and not PRINT.search(p.out + o), 'a full disk: ready, but no key and no seed, and it says so', p.out + o)
+    power_off(cons); left = [n for n in (KEY, SED, TMP) if get(n)]; check(not left, 'nothing of them is on the disk', str(left)); remove('FILL.DAT', KEY, SED, TMP)
+    key = f'HOSTKEY {LOCAL}:{KEY}\r\n'; seed = f'SEED {LOCAL}:{SED}\r\n'
+    for point in ('half', 'temporary'):
+        cons = power_on(image); p = Secure(cons[1], key, f'TEST STOP {point}\r\n'); stopped = p.until(f'TEST: stopped at {point}'); power_off(cons)
+        check(stopped and get(KEY) is None, f'the power fails while the key is written ({point}): there is no key file', p.out)
+        # A file that was being written has clusters that its directory entry does not name
+        # yet. Nothing else may be wrong, and we free them for the check at the end.
+        o = fat_repair(); check(not o or (point == 'half' and re.fullmatch(r'Reclaimed 1 unused cluster .*', o)), 'the FAT drive has at most one lost cluster from it', o)
+        cons = power_on(image); p = Secure(cons[1], key); f = p.key(); p.q(); power_off(cons)
+        check(f and 'made a new' in p.out and keygen('-lf', key_file(get(KEY))).split()[1:2] == [f] and get(TMP) is None, 'the next start makes one and leaves no temporary file', p.out); remove(KEY)
+    cons = power_on(image); p = Secure(cons[1], seed); p.until(READY); p.q(); power_off(cons); s0 = get(SED)
+    for point in ('half', 'seed'):
+        cons = power_on(image); p = Secure2(cons[1], seed, point); power_off(cons); s = get(SED)
+        check(seed_good(s) and s[16:80] != s0[16:80], f'the power fails at the start ({point}): the old seed is gone, and nothing of it was used', repr(s)); s0 = s
+        cons = power_on(image); p = Secure(cons[1], seed); p.until(READY); p.q(); power_off(cons); check('seed file 192' in p.out, 'the next start has a good one', p.out); s0 = get(SED)
+
+def Secure2(a, config, point):
+    """A test build that stops before it is ready"""
+    open(f'{host(NET)}/R.CFG', 'w', newline='').write(SETUP + config + f'TEST STOP {point}\r\n')
+    return a.start(f'{PROG}TESTS {NET}:R.CFG', f'TEST: stopped at {point}')
+
+def random_snapshot(image):
+    say('--- random: a disk that forgets')
+    remove(KEY, TMP); before = get(SED); seen = []
+    for i in range(3):
+        cons = power_on(image, SNAPSHOT='on'); p = Secure(cons[1]); f = p.key(); p.q(); power_off(cons)
+        m = re.search(r'events (\d+) bits, seed file (\d+)', p.out); seen.append((f, m and int(m[1]), m and int(m[2])))
+    say(f'     {seen}')
+    check(get(SED) == before and all(s[2] == 192 and s[1] >= 64 for s in seen), 'three starts with the same seed: it cannot be seen, but each has events of its own', str(seen))
+    check(len({s[0] for s in seen}) == 3 and seen[0][0], 'and each makes another key')
+
+def test_random(cons):
+    image = f'{RUN}/disk.img'
+    for f in ('ssh-keygen', 'mtype'):
+        if not shutil.which(f): raise SystemExit(f'the test random needs {f}')
+    random_cpus(image, cons)
+    k, f1 = random_files(image); random_damage(image, k, f1); random_crash(image); random_snapshot(image)
+
 def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp'):
+        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:
@@ -1993,7 +2247,7 @@ def main():
     except (Hang, OSError) as e: check(False, 'every console answers', str(e))
     except BaseException: check(False, 'test script', traceback.format_exc())
     finally: stop()
-    if 'ftp' in TESTS: fat_check()
+    if KEEPS: fat_check()
     ok = nfail == 0 and npass > 0
     say(f'RESULT {"PASS" if ok else "FAIL"} boot={A.boot} cpus={A.cpus} tests={A.tests} '
         f'passed={npass} failed={nfail} seconds={time.time() - t0:.0f}')

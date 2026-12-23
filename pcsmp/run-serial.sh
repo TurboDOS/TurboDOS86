@@ -10,7 +10,7 @@
 #                                 be in tdfsd's sysdir, and OSSLAVES.SYS on
 #                                 its drive A:; A:-J: tdfsd); HD is an
 #                                 optional disk with CP/M or FAT partitions
-# Environment: CPUS (4), MEM (64), BIND (127.0.0.1), BASE (2350, the console
+# Environment: CPUS (4), CPU (QEMU's -cpu, such as pentium), MEM (64), BIND (127.0.0.1), BASE (2350, the console
 #   port base), TDFSD_ETHER (7011), NET_PORT (TDFSD_ETHER + 110), MAC (the card,
 #   different for each VM on one tdfsd), TFTP (PXE directory, work/tftp-serial),
 #   PEER (fat only: UDP port of a second host on the same network, such as
@@ -37,6 +37,7 @@ LINK="local.type=inet,local.host=127.0.0.1,local.port=$NET_PORT,remote.type=inet
 APS=$((CPUS - 1)); [ "$APS" -le 11 ] || APS=11
 ARGS=(-machine pc -m "$MEM" -smp "$CPUS" -display none
       -serial "telnet:$BIND:$((BASE + 1)),server=on,wait=off")
+[ -z "${CPU:-}" ] || ARGS+=(-cpu "$CPU")
 if [ "$APS" -ge 1 ]; then
     ARGS+=(-device "virtio-serial-pci,id=vs0,disable-modern=on,max_ports=$((APS + 1))")
     for p in $(seq 1 "$APS"); do
