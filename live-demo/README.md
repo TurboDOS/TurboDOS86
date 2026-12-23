@@ -6,7 +6,7 @@ A self-contained, self-hosting **TurboDOS 86 1.43 SMP** demo system that boots d
 
 - **Multi-CPU TurboDOS 86 1.43 SMP** (BSP master + up to 11 AP Virtual-8086 slaves with ~958 KB private real-mode RAM + 2 MB flat 32-bit Ring-3 RAM each, switched via `Alt-F1..F11` and `Alt-F12`).
 - **Native 32-Bit `.386` Mode & Unified CLI (`CMDINT38` + `LOD386` + `MPMSUP`)**:
-  - Each AP runs flat 32-bit protected-mode `.386` programs natively from the `0A}` prompt without invoking `CPM386.CMD`, with Concurrent DOS 386–aligned `INT 30h` BDOS extensions, record locking (`MPMSUP`), and TurboDOS T-function bridge (`230..241`, including network-routable `T-41` RPC).
+  - Each AP runs flat 32-bit protected-mode `.386` programs natively from the `A}` prompt without invoking `CPM386.CMD`, with Concurrent DOS 386–aligned `INT 30h` BDOS extensions, record locking (`MPMSUP`), and TurboDOS T-function bridge (`230..241`, including network-routable `T-41` RPC).
   - `CMDINT38` searches **`.386` → `.CMD` → `.EXE`** on 386 APs and **`.CMD` → `.EXE`** on BSP/16-bit nodes, launching MS-DOS `.EXE` files transparently via `TPC3.CMD` while keeping `.COM` unambiguous for Z80/`TZ80`.
   - See [PROGRAMMERS_GUIDE_386.md](../pcsmp/PROGRAMMERS_GUIDE_386.md) (also included on-disk as `A:\DEMO\GUIDE386.TXT`) and [tools/tlink86/README.md](../tools/tlink86/README.md).
 - **32-Bit Tools and C Library** (APs only):

@@ -2,7 +2,8 @@
 ;  MODULE CMDINT - Command interpreter
 ;------------------------------------------------------------------------------
 ;  Runs in the local-user process (called from LCLUSR WARMST). CMDINT prompts
-;  ('[uu]D}' - user number if non-zero tens digit, drive letter, CLPCHR),
+;  ('[uu]D[\path]}' - user number, not shown for user 0 on a FAT drive, drive
+;  letter, current directory if not the root, CLPCHR),
 ;  reads a command line with C-function 10 (or takes the next piece of a
 ;  pending/saved line), parses the command name with C-function 152 (Parse
 ;  Filename), loads the command file with Open (C-15) + Program Load (C-59) -
@@ -191,6 +192,20 @@ EXELEN:
 	BYTE	0			;length of EXENAM prefix (" [d:]NAME.EXE")
 EXENAM:
 	RES	16			;" [d:]NAME.EXE"
+DRVTYP:
+	BYTE	0			;current drive: 0 = user areas only, 1 = FAT, 2 = both
+RQDRV:
+	BYTE	0			;drive QRYDRV asks about (0-15)
+ASKDRV:
+	BYTE	0			;drive + 1 while the prompt asks for its type, else 0
+EFFUSR:
+	BYTE	0			;user of the commands: USRSAV, or 0 on a FAT drive
+USRGVN:
+	BYTE	0			;CMDUFL of the command name (an open changes it)
+FATNAM:
+	BYTE	"FATDIR  "		;T-function 41 module with the directories
+PTHCMD:
+	BYTE	2,"CD",5,"MKDIR",5,"RMDIR",0	;commands that take a path
 TPCNAM:
 	BYTE	0,"TPC3    CMD"
 MSG386:
@@ -223,7 +238,7 @@ CLBNIT::
 ;  has been loaded (PGMSEG, base page ready) or after a drive/user change
 ;  (WARMST is jumped to instead).  Errors print '<command> <-- ' MSGnnn,
 ;  CLRCDC and jump to WARMST.
-;  STEPS: 1 prompt (CRLF, user if >=10 or tens digit, drive letter, CLPCHR);
+;  STEPS: 1 prompt (CRLF, CURTYP, user, drive letter, directory, CLPCHR);
 ;  2 CLPTR<>0 -> continue with the rest of the current line (echoed unless
 ;  QUIET); else if CLBFLG set pop SAVLST (restore flags, copy text to CLBUF,
 ;  free node by T-function 4); else read a new line (C-function 10), empty
@@ -241,7 +256,14 @@ CMDINT::
 	MOV	CL,=0x6E		;0018  B1 6E             C-function 110 delimiter
 	CALL	CCALL			;001A  E8 D5 02          set delimiter
 	CALL	CRLF			;001D  E8 AB 02          new line
+	CALL	CURTYP			;type and directory of the current drive
 	CALL	GETUSR			;0020  E8 C7 02          get user number
+	MOV	EFFUSR,AL
+	TEST	AL,AL
+	JNE	PRUSER
+	CMP	BYTE DRVTYP,=1		;user 0 on a FAT drive is not shown
+	JE	PRDRV
+PRUSER:
 	MOV	CL,=0x2F		;0023  B1 2F             CL = '/' (tens digit - 1)
 L0025:
 	INC	CL			;0025  FE C1             divide AL by 10
@@ -256,9 +278,11 @@ L0025:
 L0037:
 	POP	AX			;0037  58
 	CALL	PUTCH			;0038  E8 97 02          print units digit
+PRDRV:
 	CALL	GETDRV			;003B  E8 B2 02          get current drive
 	ADD	AL,=0x41		;003E  04 41             -> letter
 	CALL	PUTCH			;0040  E8 8F 02
+	CALL	PRPATH			;directory, if not the root
 	MOV	AL,CLPCHR		;0043  A0 12 00          CLPCHR prompt char
 	CALL	PUTCH			;0046  E8 89 02
 CMDLP:
@@ -331,8 +355,10 @@ HAVLIN:
 	MOV	BYTE [BX],=0		;00D4  C6 07 00          NUL terminate
 	JMPS	PARSEC			;00D7  EB 03
 ECHOPD:
+	CALL	FIXPTH			;echo the path of a CD as one command
 	CALL	ECHOCL			;00D9  E8 84 01          echo pending text
 PARSEC:
+	CALL	FIXPTH
 	MOV	AX,CLPTR		;00DC  A1 0A 00          PFCB input = current text
 	MOV	PFCBIN,AX		;00DF  A3 04 00
 	CALL	PARSEF			;00E2  E8 A6 01          parse command name -> CMDFCB
@@ -398,10 +424,14 @@ CHKEXE:
 	MOV	BYTE EXTMOD,=2
 CHKUSR:
 	MOV	AL,CMDUFL		;010C  A0 35 00          user number given?
+	MOV	USRGVN,AL
 	TEST	AL,AL			;010F  84 C0
-	JE	OPENCM			;0111  74 06
+	JE	CHKFAT			;0111  74 06
 	MOV	AL,CMDUSR		;0113  A0 33 00          AL = user
 	CALL	SETUSR			;0116  E8 11 01          set/verify user
+	JMPS	OPENCM
+CHKFAT:
+	CALL	FATUSR			;"A:command" on a FAT drive: user 0
 
 ;------------------------------------------------------------------------------
 ;  OPENCM - open and load the command file: set f7' attribute bit (CMDF7 bit
@@ -461,7 +491,7 @@ LD16:
 	JMP	ERRLD			;0140  E9 E2 00
 LOADED:
 	MOV	PGMSEG,BX		;0143  89 1E 0C 00       PGMSEG = base page segment
-	MOV	AL,USRSAV#		;0147  A0 00 00          restore logged user
+	MOV	AL,EFFUSR		;restore the user of the commands
 	CALL	SETUSR			;014A  E8 DD 00
 	MOV	BX,&BPFCB1		;014D  BB 4A 00          BX = &BPFCB1
 	CALL	INITFC			;0150  E8 1D 03          blank FCB1
@@ -599,6 +629,10 @@ REOPNC:
 	MOV	BYTE 1[BX],='M'
 	MOV	BYTE 2[BX],='D'
 REOPN:
+	CMP	BYTE USRGVN,=0		;user number given: keep it
+	JNE	REOPN1
+	CALL	FATUSR
+REOPN1:
 	JMP	OPENCM			;021D  E9 F9 FE          reopen
 ERRNF:
 	MOV	DX,&MSG003#		;0220  BA 00 00          Command not found
@@ -780,6 +814,11 @@ CALLK:
 ;  PGMSEG on success, else jumps to ERRLD.
 ;------------------------------------------------------------------------------
 PREEXE:
+	CMP	BYTE USRGVN,=0
+	JNE	__PENU
+	CALL	GETUSR			;FATUSR may have made it 0: TPC3 has to open
+	MOV	EFFUSR,AL		; the .EXE again, so it runs as this user
+__PENU:
 	MOV	DI,&EXENAM
 	MOV	BYTE [DI],=' '
 	INC	DI
@@ -816,7 +855,7 @@ __PENE:
 	MOV	DX,&CMDFCB
 	MOV	CL,=0x10		;C-16 F_CLOSE
 	CALL	CCALL
-	MOV	AL,USRSAV#
+	MOV	AL,EFFUSR
 	CALL	SETUSR
 	; Build CMDFCB for TPC3.CMD (drive 0 first)
 	MOV	BX,&CMDFCB
@@ -851,6 +890,7 @@ __PESD:
 	INC	AL
 __PEO2:
 	MOV	CMDFCB,AL
+	CALL	FATUSR
 	MOV	BYTE CMDEXT,=0
 	MOV	DX,&CMDFCB
 	MOV	CL,=0x0F
@@ -1221,6 +1261,8 @@ CHEXIT:
 	MOV	AL,0x69[SI]		;04CF  8A 44 69          DL=0: revert to original
 	MOV	DSKSAV#,AL		;04D2  A2 00 00          -> default drive
 	MOV	AL,0x6E[SI]		;04D5  8A 44 6E          original user
+	CMP	AL,EFFUSR		;not changed by the program: keep USRSAV,
+	JE	CHWARM			; which a FAT drive does not show
 	MOV	USRSAV#,AL		;04D8  A2 00 00          -> default user
 CHWARM:
 	CALL	ENADSP#			;04DB  E8 00 00          re-enable dispatching
@@ -1385,5 +1427,204 @@ CKQUIET:
 	MOV	BYTE QUIET,=0xFF	;05CB  C6 06 15 00 FF    -> quiet line
 CKQRET:
 	RET				;05D0  C3
+
+;------------------------------------------------------------------------------
+;  CURTYP - DRVTYP := type of the current drive, its directory in BPFCB1. On a
+;  FAT drive the commands run as user 0, because all its files belong to user
+;  0; USRSAV keeps the number for the other drives. C-32 ignores this for a
+;  non-privileged log-on, which stays confined to its own user number.
+;  An error in the request (server gone, then abort) ends in a warm start and
+;  so in the next prompt: ASKDRV is still set then, and that prompt does not
+;  ask again.
+;------------------------------------------------------------------------------
+CURTYP:
+	MOV	BYTE DRVTYP,=0
+	CALL	GETDRV
+	MOV	BL,AL
+	INC	BL
+	XCHG	BL,ASKDRV
+	CMP	BL,ASKDRV
+	JE	CTDONE
+	CALL	QRYDRV
+	MOV	DRVTYP,AL
+	CMP	AL,=1
+	JNE	CTDONE
+	MOV	DL,=0
+	CALL	SETUSC
+CTDONE:
+	MOV	BYTE ASKDRV,=0
+	RET
+
+;------------------------------------------------------------------------------
+;  FATUSR - before opening the command file on the drive in CMDFCB (0 = current
+;  drive, done by CURTYP): user 0 if that is a FAT drive.
+;------------------------------------------------------------------------------
+FATUSR:
+	CMP	BYTE EFFUSR,=0
+	JE	FURET
+	MOV	AL,CMDFCB
+	DEC	AL
+	JS	FURET
+	CALL	QRYDRV
+	CMP	AL,=1
+	JNE	FURET
+	MOV	DL,=0
+	JMP	SETUSC
+FURET:
+	RET
+
+;------------------------------------------------------------------------------
+;  QRYDRV - ask the owner of drive AL for its type, with T-function 41 module
+;  FATDIR. EXIT: AL = 0 user areas only (CP/M drive, or no FATDIR there), 1 =
+;  FAT, 2 = directories and user areas (tdfsd). BPFCB1 = current directory,
+;  valid if AL<>0. The base page image is free until a program is loaded.
+;------------------------------------------------------------------------------
+QRYDRV:
+	MOV	RQDRV,AL
+	MOV	DX,DS
+	MOV	CL,=0x33		;C-function 51 Set DMA Base
+	CALL	CCALL
+	MOV	DX,&BPFCB1
+	MOV	CL,=0x1A		;C-function 26 Set DMA Offset
+	CALL	CCALL
+	MOV	BX,&FATNAM
+	MOV	DX,&BPFCB1
+	MOV	CX,=8
+	MOV	AX,DS
+	MOV	BP,DS
+	CALL	LDIR#
+	XOR	BX,BX			;look up the module
+	CALL	QRYFCN
+	TEST	AL,AL
+	JE	QDRET
+	INC	AL
+	MOV	BL,AL			;its function 1: get directory
+	CALL	QRYFCN
+	TEST	AL,AL
+	MOV	AL,=0
+	JNE	QDRET
+	INC	AL
+	CMP	DH,=0xFA		;FATMGR: no user areas
+	JE	QDRET
+	INC	AL
+QDRET:
+	RET
+QRYFCN:
+	MOV	DL,RQDRV
+	MOV	DH,=0
+	MOV	CH,DL
+	OR	CH,=0x10		;send it to the owner of the drive
+	MOV	CL,=0x29		;T-function 41 User-Defined Function
+	JMP	TCALL
+
+;------------------------------------------------------------------------------
+;  PRPATH - print the current directory from BPFCB1 unless it is the root, or
+;  the user area shown has none.
+;------------------------------------------------------------------------------
+PRPATH:
+	MOV	AL,DRVTYP
+	TEST	AL,AL
+	JE	PPRET
+	CMP	AL,=1
+	JE	PPGO
+	CMP	BYTE EFFUSR,=0
+	JNE	PPRET
+PPGO:
+	MOV	BX,&BPFCB1
+	CMP	BYTE 1[BX],=0
+	JE	PPRET
+PPLOOP:
+	MOV	AL,[BX]
+	TEST	AL,AL
+	JE	PPRET
+	PUSH	BX
+	CALL	PUTCH
+	POP	BX
+	INC	BX
+	JMPS	PPLOOP
+PPRET:
+	RET
+
+;------------------------------------------------------------------------------
+;  FIXPTH - if the command at CLPTR is one of PTHCMD, a CLSCHR in its argument
+;  belongs to the path: change it to '/', which these programs take as well.
+;  The path ends at a blank, after which CLSCHR separates commands as always.
+;  "CD\X" gets the missing blank by moving "CD" one place to the left, over the
+;  length byte or the separator before it.
+;------------------------------------------------------------------------------
+FIXPTH:
+	PUSH	SI
+	MOV	BX,CLPTR
+__SK:	MOV	AL,[BX]
+	INC	BX
+	CMP	AL,=' '
+	JE	__SK
+	DEC	BX
+__TK:	MOV	DX,BX			;DX = start of the name
+__TL:	MOV	AL,[BX]
+	TEST	AL,AL
+	JE	__X
+	CMP	AL,=' '
+	JE	__TE
+	CMP	AL,CLSCHR
+	JE	__TE
+	INC	BX
+	CMP	AL,=':'			;user or drive before the name
+	JE	__TK
+	JMPS	__TL
+__TE:	MOV	SI,&PTHCMD
+__CM:	MOV	CL,[SI]			;next name of the table
+	XOR	CH,CH
+	INC	SI
+	JCXZ	__X
+	MOV	AX,BX
+	SUB	AX,DX
+	CMP	AX,CX
+	JNE	__CN
+	PUSH	SI
+	PUSH	CX
+	PUSH	BX
+	MOV	BX,DX
+__CC:	MOV	AL,[BX]
+	AND	AL,=0xDF		;upper case
+	CMP	AL,[SI]
+	JNE	__CE
+	INC	BX
+	INC	SI
+	LOOP	__CC
+	CMP	AL,AL			;equal
+__CE:	POP	BX
+	POP	CX
+	POP	SI
+	JE	__HIT
+__CN:	ADD	SI,CX
+	JMPS	__CM
+__HIT:	MOV	AL,[BX]
+	CMP	AL,=' '
+	JE	__PS
+	MOV	SI,CLPTR		;"CD\X": make room for a blank
+	DEC	WORD CLPTR
+__MV:	MOV	AL,[SI]
+	MOV	-1[SI],AL
+	INC	SI
+	CMP	SI,BX
+	JB	__MV
+	MOV	BYTE -1[BX],=' '
+	JMPS	__PA
+__PS:	INC	BX
+	CMP	BYTE [BX],=' '
+	JE	__PS
+__PA:	MOV	AL,[BX]
+	TEST	AL,AL
+	JE	__X
+	CMP	AL,=' '
+	JE	__X
+	CMP	AL,CLSCHR
+	JNE	__PN
+	MOV	BYTE [BX],='/'
+__PN:	INC	BX
+	JMPS	__PA
+__X:	POP	SI
+	RET
 
 	END
