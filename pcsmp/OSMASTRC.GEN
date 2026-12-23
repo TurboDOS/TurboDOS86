@@ -7,6 +7,7 @@ NETLOD		; remote program loader
 MSGFMT		; message format tables (required by NETREQ in a master)
 CPMSUP		; CP/M support functions
 MPMSUP		; MP/M & CDOS compatibility C-functions (134-142, 153, 159-161)
+FILDAT		; C-function 102: file date stamps
 CKTUND		; CKTDRA: PXE UNDI to tdfsd
 CKTSMPM		; CKTDRB: shared-memory ring driver to the AP slaves
 DLCSMP		; loader that CKTSMPM puts into each AP

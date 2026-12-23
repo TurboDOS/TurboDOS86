@@ -5,7 +5,7 @@ VM per date, and one more that changes files.
 
 usage: clocktest.py IMAGE
 IMAGE   made by pcsmp/mkfatimg.sh (it is not changed)
-It needs work/tpc3test/REWRITE.CMD (tests/build.sh) and mtools.
+It needs REWRITE.CMD and STAMPS.CMD in work/tpc3test (tests/build.sh) and mtools.
 Keys go in through QEMU's monitor, the text comes out of the video memory.
 The VMs run three at a time, without a network.
 """
@@ -15,9 +15,9 @@ from datetime import datetime, timedelta
 
 if len(sys.argv) != 2: sys.exit(__doc__)
 IMAGE = os.path.abspath(sys.argv[1])
-REWRITE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../work/tpc3test/REWRITE.CMD')
+TOOLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../work/tpc3test')
 RUN = tempfile.TemporaryDirectory(prefix='clocktest-')
-KEYS = {' ': 'spc', '\r': 'ret', ':': 'shift-semicolon', '.': 'dot', ';': 'semicolon'}
+KEYS = {' ': 'spc', '\r': 'ret', ':': 'shift-semicolon', '.': 'dot', '?': 'shift-slash', ';': 'semicolon'}
 # What the battery clock says at power on. The last two pass midnight.
 DATES = ('2026-12-23T21:15:00', '2000-02-29T12:00:00', '1999-12-31T23:59:40', '2028-12-31T23:59:40')
 
@@ -115,7 +115,7 @@ def fat_dates():
     open(f, 'wb').write(b'x' * 1000); os.utime(f, (old.timestamp() - time.timezone,) * 2)
     names = [k + n for n in '01' for k in ('SRC', 'SAME', 'REN', 'READ', 'DEL')]
     for n in names: mtool('mcopy', '-m', '-i', f'{disk}@@1048576', f, f'::/{n}.TXT')
-    mtool('mcopy', '-i', f'{disk}@@1048576', REWRITE, '::/')
+    for u in 'REWRITE', 'STAMPS': mtool('mcopy', '-i', f'{disk}@@1048576', f'{TOOLS}/{u}.CMD', '::/')
     vm = VM('fat', base.isoformat(), disk)
     try:
         for n, key in (('0', 'alt-f12'), ('1', 'alt-f1')):
@@ -124,6 +124,13 @@ def fat_dates():
                          f'TYPE READ{n}.TXT', f'COPY SRC{n}.TXT DEL{n}.TXT ;N', f'MKDIR SUB{n}'):
                 s = vm.type(line)
                 if line.startswith('REWRITE'): vm.check('rewritten' in s, line, s[-6:])
+            # C-function 102: AL, create stamp (none), day from 1 Jan 1978 = 1, hour, minute
+            now = [f'00 0000 0000 {(base - datetime(1977, 12, 31)).days:04X} 21{m}' for m in ('15', '16')]
+            for name, want in ((f'NEW{n}.TXT', now), (f'SAME{n}.TXT', now),
+                               (f'READ{n}.TXT', [f'00 0000 0000 {(old - datetime(1977, 12, 31)).days:04X} 0708']),
+                               ('NOFILE.TXT', ['FF']), (f'SUB{n}', ['FF']), ('READ?.TXT', ['FF'])):
+                s = vm.type(f'STAMPS {name}')
+                vm.check(s[-2] in want, f'STAMPS {name}: {s[-2]}', want)
         time.sleep(12)                                      # the buffer flusher
         end = base + timedelta(seconds=time.time() - vm.start + 5)
     finally:
