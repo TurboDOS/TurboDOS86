@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -58,11 +58,18 @@ after a failure (or with --keep) the directory with all logs stays.
           damaged, read-only, on a full disk and when the power fails in the
           middle, a disk that forgets, and FTP, which must not give them away.
           ssh-keygen says whether the key is good
+  ssh     the SSH server of TCPIPS.386 on AP 1 (FAT boot only; make -C
+          tools/tcpip386 all test), with OpenSSH and, if they are installed or
+          PLINK and DBCLIENT name them, PuTTY's plink and Dropbear's dbclient,
+          with pings all the time: logins, algorithms, what it must refuse,
+          sessions that go from SSH to Telnet and back, new keys, clients that
+          vanish or stop reading, damaged input, too many connections. The
+          memory of the machine must not have the private key after the end
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
 """
-import argparse, base64, ctypes, ftplib, hashlib, io, json, mmap, os, random, re, select, shutil, signal, socket, struct, subprocess
+import argparse, base64, ctypes, ftplib, hashlib, io, json, mmap, os, pty, random, re, select, shutil, signal, socket, struct, subprocess
 import sys, tempfile, threading, time, traceback
 import netpeer
 from netpeer import ARP, BCAST, IPV4
@@ -76,7 +83,7 @@ ap.add_argument('--boot', choices=('fat', 'pxe'), default='fat')
 ap.add_argument('--cpus', type=int, default=4, help='3 to 12 (default 4)')
 ap.add_argument('--tests', default='stress,copy,reset')
 ap.add_argument('--base', type=int, default=4350, help='console port base: master base+1, AP k base+1+k')
-ap.add_argument('--ether', type=int, default=7811, help='tdfsd UDP port; +1 (QEMU), +2 (tdfsd TCP) and for the network tests +3 to +10 (+5, +8 to +10 TCP) are used too')
+ap.add_argument('--ether', type=int, default=7811, help='tdfsd UDP port; +1 (QEMU), +2 (tdfsd TCP) and for the network tests +3 to +11 (+5, +8 to +11 TCP) are used too')
 ap.add_argument('--image', default=f'{REPO}/work/pcsmp-serial.img')
 ap.add_argument('--build', default=f'{REPO}/work/pcsmpbuild', help='output directory of pcsmp/build.sh')
 ap.add_argument('--programs', default=f'{REPO}/work/tpc3test', help='output directory of pcsmp/tests/build.sh')
@@ -96,13 +103,13 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random'} & set(TESTS))
-TCPTEST = bool({'telnet', 'ftp', 'random'} & set(TESTS))
-KEEPS = bool({'ftp', 'random'} & set(TESTS))             # the machine writes to its disk image
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random')
-if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp and random need --boot fat (virtio-net)')
-if TCPTEST and A.cpus < 4: ap.error('telnet, ftp and random need at least 4 CPUs')
+NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh'} & set(TESTS))
+TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh'} & set(TESTS))
+KEEPS = bool({'ftp', 'random', 'ssh'} & set(TESTS))             # the machine writes to its disk image
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh')
+if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random and ssh need --boot fat (virtio-net)')
+if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random and ssh need at least 4 CPUs')
 if 'random' in TESTS and TESTS != ['random']: ap.error('random starts the machine again and again: run it alone')
 if A.secure and 'random' in TESTS: ap.error('random has TCPIPS.386 anyway')
 APS = list(range(1, A.cpus))
@@ -248,7 +255,7 @@ def start_tdfsd():
     procs[:1] = [p]
 
 def boot():
-    for p in [A.ether + 2] + [A.ether + 5] * TCPTEST + [A.ether + n for n in (8, 9, 10) if KEEPS] + [A.base + 1 + k for k in range(A.cpus)]:
+    for p in [A.ether + 2] + [A.ether + 5] * TCPTEST + [A.ether + n for n in (8, 9, 10, 11) if KEEPS] + [A.base + 1 + k for k in range(A.cpus)]:
         if not port_free(socket.SOCK_STREAM, p): raise SystemExit(f'TCP port {p} is in use')
     for p in (A.ether, A.ether + 1) + ((A.ether + 3, A.ether + 4) if NETTEST else ()) + ((A.ether + 6, A.ether + 7) if TCPTEST else ()):
         if not port_free(socket.SOCK_DGRAM, p): raise SystemExit(f'UDP port {p} is in use')
@@ -261,7 +268,7 @@ def boot():
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
     progs += [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
     if {'ping', 'telnet', 'ftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
-    if 'random' in TESTS: progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
+    if {'random', 'ssh'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
     if A.secure:                                # it asks for TCPIPS.CFG if nobody names a file
         os.makedirs(f'{RUN}/secure')
         shutil.copyfile(f'{A.tcpip}/TCPIPS.386', f'{RUN}/secure/TCPIP.386')
@@ -280,7 +287,8 @@ def boot():
     start_tdfsd()
     time.sleep(0.5)
     if procs[0].poll() is not None: raise SystemExit(f'tdfsd did not start, see {RUN}/tdfsd.log')
-    if 'random' in TESTS: random_image(image)
+    if {'random', 'ssh'} & set(TESTS): random_image(image)
+    if 'ssh' in TESTS: ssh_image(image)
     return power_on(image)
 
 def power_on(image, **more):
@@ -289,7 +297,7 @@ def power_on(image, **more):
                NET_PORT=str(A.ether + 1), NBP=f'{A.build}/bootsmc.0', TFTP=f'{RUN}/tftp',
                MAC=f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:{0x5a if FAT else 0x5b:02x}')
     env['TMPDIR'] = RUN                         # QEMU keeps what the VM writes to its disk there, not in /var/tmp
-    if {'pause', 'watch', 'load'} & set(TESTS): env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
+    if {'pause', 'watch', 'load', 'ssh'} & set(TESTS): env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
     if NETTEST:
         global peer
         if 'peer' not in globals(): peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
@@ -297,7 +305,7 @@ def power_on(image, **more):
         if TCPTEST:
             env['TELNET'], env['TELNET_PEER'] = str(A.ether + 5), str(A.ether + 7)
             if len(procs) < 2: peer.bridge(A.ether + 7)
-        if KEEPS: env['FTP'], env['FTP_DATA'], env['SNAPSHOT'] = str(A.ether + 8), str(A.ether + 9), 'off'
+        if KEEPS: env['FTP'], env['FTP_DATA'], env['SNAPSHOT'], env['SSH_PORT'] = str(A.ether + 8), str(A.ether + 9), 'off', str(A.ether + 11)
     env.update(more)
     procs[1:] = [subprocess.Popen([f'{REPO}/pcsmp/run-serial.sh', A.boot, image], env=env, stdin=subprocess.DEVNULL,
                                   stdout=open(f'{RUN}/qemu.log', 'w'), stderr=subprocess.STDOUT)]
@@ -2092,7 +2100,7 @@ def random_cpus(image, cons):
         o = a.cmd(f'{PROG}TESTS {NET}:NOTHERE.CFG {word}')
         check(f'this CPU {why}' in o and 'use TCPIP.386' in o and 'NOTHERE' not in o.split('\n', 1)[1], f'a CPU that {why}: it says so and ends', o[-300:])
     o = a.cmd(f'{PROG}WOLFTEST', 900)
-    check('WOLFTEST: 0 failed' in o and o.count('WOLFTEST ok') == 5, "wolfSSL's own tests", o[-600:])
+    check('WOLFTEST: 0 failed' in o and o.count('WOLFTEST ok') == 11, "wolfSSL's own tests", o[-600:])
     for cpu, want in (('pentium', 'RDSEED no, RDRAND no'), ('pentium,-tsc', None), ('qemu64', 'RDSEED no, RDRAND no'), ('max', 'RDSEED yes, RDRAND yes'), ('max,-rdseed', 'RDSEED no, RDRAND yes')):
         power_off(cons); cons = power_on(image, CPU=cpu); a = cons[1]
         if want is None:
@@ -2113,7 +2121,7 @@ def random_files(image):
     say('--- random: the first start, and the next ones')
     remove(KEY, SED, TMP); cons = power_on(image); a = cons[1]
     p = Secure(a); f1 = p.key(); o = p.s(); say('     ' + ' / '.join(l[8:] for l in o.split('\n') if l.startswith('TCPIPS:')))
-    check('no seed file' in p.out and f'no host key {LOCAL}:{KEY} yet' in p.out and 'made a new host key' in p.out and 'has no SSH yet' in p.out, 'no seed and no key: both are made', p.out)
+    check('no seed file' in p.out and f'no host key {LOCAL}:{KEY} yet' in p.out and 'made a new host key' in p.out and 'SSH' not in p.out.replace('OPENSSH', ''), 'no seed and no key: both are made', p.out)
     check(p.out.index('no host key') < p.out.index(READY) < p.out.index('made a new'), 'the key only after the random numbers are ready')
     check(f1 and PRINT.search(o)[1] == f1 and 'seed file written' in o, 'S shows the same fingerprint', o)
     p.q(); check(p.out.count('NOT SAFE') == 0, 'it is not the test build')
@@ -2235,18 +2243,380 @@ def test_random(cons):
     random_cpus(image, cons)
     k, f1 = random_files(image); random_damage(image, k, f1); random_crash(image); random_snapshot(image)
 
+# ---- ssh -----------------------------------------------------------------------
+# The SSH server of TCPIPS.386 with the clients of others: OpenSSH, and PuTTY's plink and
+# Dropbear's dbclient if they are there. The host key is one that ssh-keygen made, so
+# every connection also checks that the server has the key it should have.
+SSHKEY = 'SSHTEST.KEY'
+PLINK, DBCLIENT = os.environ.get('PLINK') or shutil.which('plink'), os.environ.get('DBCLIENT') or shutil.which('dbclient')
+
+def ssh_image(image):
+    global ssh_pub, ssh_print
+    key = new_key('-t', 'ed25519', '-N', '')
+    ssh_pub = ' '.join(open(f'{RUN}/new.pub').read().split()[:2]); ssh_print = keygen('-lf', f'{RUN}/new').split()[1]
+    open(f'{RUN}/sshkey', 'wb').write(key)
+    subprocess.run(['mcopy', '-o', '-i', f'{image}@@1048576', f'{RUN}/sshkey', f'::/{SSHKEY}'], check=True)
+    open(f'{RUN}/known', 'w').write(f'[127.0.0.1]:{A.ether + 11} {ssh_pub}\n')
+    open(f'{RUN}/askpass', 'w').write('#!/bin/sh\necho x >> "$SSHTEST_ASKED"\nprintf "%s\\n" "$SSHTEST_PASSWORD"\n'); os.chmod(f'{RUN}/askpass', 0o700)
+
+def ssh_args(user='TEST', *more, tty='-tt'):
+    # ssh takes the first of two values, so more comes first
+    return ['ssh', '-F', 'none', *more, '-p', str(A.ether + 11), '-l', user, *([tty] if tty else []), '-e', 'none', '-o', f'UserKnownHostsFile={RUN}/known', '-o', 'GlobalKnownHostsFile=none',
+            '-o', 'StrictHostKeyChecking=yes', '-o', 'IdentityFile=none', '-o', 'IdentityAgent=none', '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=60', '127.0.0.1']
+
+def ssh_env(password, name='x'):
+    asked = f'{RUN}/asked-{name}'
+    if os.path.exists(asked): os.unlink(asked)
+    return dict(os.environ, SSH_ASKPASS=f'{RUN}/askpass', SSH_ASKPASS_REQUIRE='force', SSHTEST_PASSWORD=password, SSHTEST_ASKED=asked, DROPBEAR_PASSWORD=password, HOME=RUN, TERM='vt100')
+
+class Ssh(Telnet):
+    """A client on a terminal of its own. client: ssh, plink or dbclient"""
+    def __init__(self, name, user='TEST', password='Secret1', *more, client='ssh'):
+        self.name, self.k, self.how, self.raw, self.heard, self.left = name, name, None, b'', b'', b''
+        self.log = open(f'{RUN}/ssh-{name}.log', 'a'); self.errors = f'{RUN}/ssh-{name}.err'
+        port = str(A.ether + 11)
+        args = {'ssh': lambda: ssh_args(user, *more), 'plink': lambda: [PLINK, '-ssh', '-batch', '-t', '-P', port, '-l', user, '-pw', password, '-hostkey', ssh_print, *more, '127.0.0.1'],
+                'dbclient': lambda: [DBCLIENT, '-y', '-y', '-t', '-p', port, '-l', user, *more, '127.0.0.1']}[client]()
+        self.fd, tty = pty.openpty()
+        self.p = subprocess.Popen(args, stdin=tty, stdout=tty, stderr=open(self.errors, 'w'), env=ssh_env(password, name), start_new_session=True)
+        os.close(tty); clients.append(self.p)
+
+    def recv(self, wait):
+        if not select.select([self.fd], [], [], wait)[0]: return b''
+        try: return os.read(self.fd, 65536) or None
+        except OSError: return None
+
+    def write(self, data):
+        while data: n = os.write(self.fd, data[:512]); data = data[n:]
+    def send(self, text): self.write(text.encode('latin1'))
+
+    def read(self, wait):
+        d = self.recv(wait)
+        if d is None: raise Hang(f'{self.name}: connection closed: {self.error()}')
+        self.raw += d
+        text = d.decode('latin1').replace('\r', '').replace('\0', '')
+        self.log.write(text); self.log.flush()
+        return text
+
+    def error(self): return open(self.errors).read()[-300:]
+    def status(self, seconds=20):
+        try: return self.p.wait(seconds)
+        except subprocess.TimeoutExpired: return None
+
+    def close(self):
+        """Without a word, as when its machine stops: the kernel closes the connection"""
+        if self.p.poll() is None: self.p.kill()
+        self.p.wait(); os.close(self.fd)
+
+clients = []
+
+def ssh(name, k=None, user='TEST', password='Secret1', *more, client='ssh'):
+    """As telnet(): the session, with its menu if no AP is asked for"""
+    t = Ssh(name, user, password, *more, client=client); m = t.menu()
+    if k:
+        e = t.join(k)
+        if e: raise Hang(f'{name}: AP {k}: {e!r}')
+        t.send('\r'); t.until(PROMPT.search, 30, f'the prompt of AP {k}')
+    return t if k else (t, m)
+
+class Relay:
+    """A port here that leads to port 22 over a netpeer.TCP, so that this script can lose or
+    change what a client sends. flip: this byte of the client gets another bit."""
+    def __init__(self, tcp, flip=None):
+        self.tcp, self.flip, self.sent, self.data, self.up = tcp, flip, 0, b'', True
+        self.s = socket.create_server(('127.0.0.1', 0)); self.port = self.s.getsockname()[1]
+        threading.Thread(target=self.run, daemon=True).start()
+    def run(self):
+        c, _ = self.s.accept(); self.s.close(); e = self.tcp.connect()
+        while self.up and not e and not self.tcp.closed:
+            d = self.tcp.recv(0.01)
+            try:
+                if d: c.sendall(d)
+                if select.select([c], [], [], 0)[0]:
+                    d = bytearray(c.recv(1400))
+                    if not d: self.tcp.reset(); break
+                    if self.flip is not None and self.sent <= self.flip < self.sent + len(d): d[self.flip - self.sent] ^= 1 << self.flip % 8
+                    self.sent += len(d); self.data += d; self.tcp.send(bytes(d))
+            except OSError: self.tcp.reset(); break
+        c.close()
+    def args(self): return ('-p', str(self.port), '-o', f'HostKeyAlias=[127.0.0.1]:{A.ether + 11}')
+    def vanish(self): self.up = False; self.tcp.vanish()
+
+def ssh_try(user, password, *more, tty=None, command=(), stdin=b'', timeout=60, name='try'):
+    """One ssh that ends by itself: (status, output, errors, how often it asked for a password)"""
+    try: p = subprocess.run(ssh_args(user, *more, tty=tty) + list(command), input=stdin, capture_output=True, env=ssh_env(password, name), timeout=timeout, start_new_session=True)
+    except subprocess.TimeoutExpired as e: return None, e.stdout or b'', (e.stderr or b'').decode(), 0
+    asked = f'{RUN}/asked-{name}'
+    return p.returncode, p.stdout, p.stderr.decode(), len(open(asked).read().split()) if os.path.exists(asked) else 0
+
+def ssh_raw(data=b'', seconds=3, port=None):
+    """What the server says to someone who is no SSH client, and whether it has closed"""
+    s = socket.create_connection(('127.0.0.1', port or A.ether + 11), timeout=10); got, end = b'', time.time() + seconds
+    try:
+        s.sendall(data)
+        while time.time() < end:
+            if not select.select([s], [], [], 0.2)[0]: continue
+            d = s.recv(4096)
+            if not d: return got, True
+            got += d
+    except OSError: return got, True
+    finally: s.close()
+    return got, False
+
+def ssh_packet(payload):
+    n = 8 - (len(payload) + 5) % 8; n += 8 if n < 4 else 0
+    return struct.pack('>IB', len(payload) + n + 1, n) + payload + bytes(n)
+
+def ssh_kexinit(kex=b'curve25519-sha256', key=b'ssh-ed25519', cipher=b'aes128-ctr', mac=b'hmac-sha2-256'):
+    lists = [kex, key, cipher, cipher, mac, mac, b'none', b'none', b'', b'']
+    return ssh_packet(b'\x14' + os.urandom(16) + b''.join(struct.pack('>I', len(x)) + x for x in lists) + bytes(5))
+
+def ssh_counts(p):
+    o = p.s(); p.out += o; m = re.search(r'SSH connections (\d+), refused (\d+), not ready (\d+), lost (\d+)\n.*SSH key exchanges (\d+), longest step (\d+) ms, memory (\d+) KB, at most (\d+) KB', o)
+    return o, dict(zip(('connections', 'refused', 'unready', 'lost', 'keys', 'longest', 'memory', 'most'), map(int, m.groups()))) if m else {}
+
+def ssh_config(a, mac, base):
+    say('--- ssh: the config file')
+    for bad in ('SSH', 'SSH 0', 'SSH 12', 'SSH 2 2', 'SSH 22', 'SSH 2222', 'SSH 80 2', 'SSH 65535 2', 'SSH 2,3', 'SSH X', 'SSH 2222 2223 2', 'SSH 22 2 3 4 5 6 7 8 9 10 11 1 2'):
+        open(f'{host(NET)}/RB.CFG', 'w', newline='').write(SETUP + bad + '\r\n'); o = a.cmd(f'{PROG}TCPIPS {NET}:RB.CFG'); check('line 3: expected AP numbers' in o, f'{bad!r} is refused', o[-200:])
+    open(f'{host(NET)}/RB.CFG', 'w', newline='').write(SETUP + 'SSH 50022 2\r\nFTP\r\n'); o = a.cmd(f'{PROG}TCPIPS {NET}:RB.CFG'); check('has a port of the FTP data' in o, 'a port that FTP has is refused', o[-200:])
+    port = lambda n: netpeer.TCP(peer, mac, TELNET_IP, port=n)
+    for what, config, why in (('no SSH line', base, None), ('no HOSTKEY line', f'USERS {NET}:USERS.TXT\r\nSSH 2 3\r\n', 'SSH is OFF: it needs a HOSTKEY'), ('no users', f'USERS {NET}:NOUSERS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSSH 2 3\r\n', 'SSH is OFF: ')):
+        p = Secure(a, config); p.until(READY); time.sleep(0.5); closed = port(22).connect(); o = p.s(); p.q()
+        check(closed == 'refused' and 'SSH on port' not in p.out and 'SSH connections' not in o and (why is None and 'SSH is OFF' not in p.out or why is not None and why in p.out), f'{what}: SSH is off, port 22 closed', f'{closed} {p.out}')
+    p = Secure(a, base + 'SSH 2222 1 2\r\n'); p.until(READY); time.sleep(0.5); x = port(2222); e = x.connect(); d = x.recv(1); x.reset()
+    check('SSH cannot use AP 1' in p.out and f'SSH on port 2222 for the users in {NET}:USERS.TXT, AP 2\n' in p.out and not e and d.startswith(b'SSH-2.0-') and [port(n).connect() for n in (22, 23)] == ['refused'] * 2, 'SSH without Telnet, on another port, not for its own AP', f'{p.out[-500:]} {e} {d}')
+    p.q()
+    p = Secure(a, base + 'SSH 2 3\r\nTELNET 2 3\r\n', 'TEST CLOCK FIXED\r\n'); d, closed = ssh_raw(); o, n = ssh_counts(p); t, m = telnet('early'); t.close()
+    check(d.startswith(b'SSH is not ready') and closed and n.get('unready') == 1 and n.get('connections') == 0, 'no random numbers: SSH refuses everyone', f'{d} {n}')
+    check('SSH: refused 192.168.0.2, there are no random numbers yet' in o and ap_state(m, 2) == 'free', 'it says so on the console, and Telnet works', o[:300]); p.q()
+
+def ssh_logins(p):
+    say('--- ssh: who gets in')
+    k = subprocess.run(['ssh-keyscan', '-t', 'ed25519', '-p', str(A.ether + 11), '127.0.0.1'], capture_output=True, text=True).stdout
+    check(ssh_pub in k and p.key() == ssh_print, 'the key it shows is the one in the file, with the fingerprint on the console', k + ssh_print)
+    for user, pw in (('TEST', 'Secret1'), ('test', 'SECRET1'), ('Jo', 'pw'), ('OPEN', 'anything'), ('OPEN', '')):
+        r, o, e, n = ssh_try(user, pw, stdin=b'q\r'); check(r == 0 and b'Q = quit: ' in o and b'Bye' in o and n == 1 and b'Enter' not in o, f'{user!r}, {pw!r}: the menu, asked once', f'{r} {o} {e} {n}')
+    time.sleep(1)
+    rows = [('NOBODY', 'PW'), ('TEST', 'SECRET2'), ('TEST', ''), ('TEST', 'Secret1x9'), ('TESTTESTT', 'Secret1'), ('JO', 'PW\x01')]
+    for i in range(0, len(rows), 3):
+        got = {}
+        def one(k): t0 = time.time(); got[k] = ssh_try(*rows[k], stdin=b'q\r', name=f'bad{k}'), time.time() - t0
+        ts = [threading.Thread(target=one, args=(k,)) for k in range(i, i + 3)]; [t.start() for t in ts]; join(ts)
+        for k in range(i, i + 3):
+            (r, o, e, n), took = got[k]; check(r == 255 and not o and n == 3 and took >= 6, f'{rows[k][0]!r}, {rows[k][1]!r}: refused three times, two seconds each', f'{r} {o} {e} {n} {took:.1f}')
+    new_key('-t', 'ed25519', '-N', '')
+    r, o, e, n = ssh_try('TEST', 'Secret1', '-o', 'PreferredAuthentications=none'); check(r == 255 and '(password)' in e and not o, 'without a password: refused, and it offers only "password"', f'{r} {o} {e}')
+    r, o, e, n = ssh_try('OPEN', '', '-o', 'PreferredAuthentications=none'); check(r == 255 and not o, 'also for a user who has none', f'{r} {o} {e}')
+    r, o, e, n = subprocess.run([x if x != 'IdentityFile=none' else f'IdentityFile={RUN}/new' for x in ssh_args('TEST', '-o', 'PreferredAuthentications=publickey', '-v', tty=None)], capture_output=True, text=True, stdin=subprocess.DEVNULL), '', '', 0
+    check(r.returncode == 255 and not r.stdout and 'Authenticated' not in r.stderr, 'a key of the user: refused', r.stderr[-300:])
+    open(f'{RUN}/known2', 'w').write(f'[127.0.0.1]:{A.ether + 11} ' + ' '.join(open(f'{RUN}/new.pub').read().split()[:2]) + '\n')
+    r, o, e, n = ssh_try('TEST', 'Secret1', '-o', f'UserKnownHostsFile={RUN}/known2'); check(r == 255, 'a client that knows another key stops', e)
+    r, o, e, n = ssh_try('TEST', 'Secret1'); say(f'     nothing to read: {r}'); check(r == 0 and b'Q = quit: ' in o, 'input that has ended: the menu, and the connection ends', f'{r} {o} {e}')
+
+def ssh_algorithms():
+    say('--- ssh: algorithms')
+    r, o, e, n = ssh_try('TEST', 'Secret1', '-vv', stdin=b'q\r'); peer_part = e.split('peer server KEXINIT proposal')[1]
+    lists = {}
+    for k, v in re.findall(r'debug2: ([\w ]+?): (\S*)', peer_part): lists.setdefault(k, v); say('     ' + str({k: v for k, v in lists.items() if k in ('KEX algorithms', 'host key algorithms', 'ciphers stoc', 'MACs stoc', 'compression stoc')}))
+    check(set(lists['KEX algorithms'].split(',')) <= {'curve25519-sha256', 'curve25519-sha256@libssh.org', 'kex-strict-s-v00@openssh.com', 'kex-strict-s', 'ext-info-s'} and lists['host key algorithms'] == 'ssh-ed25519' and all(lists[f'ciphers {d}'] == 'aes128-gcm@openssh.com,aes128-ctr' and lists[f'MACs {d}'] == 'hmac-sha2-256' and lists[f'compression {d}'] == 'none' for d in ('ctos', 'stoc')), 'it offers what we want and nothing else', str(lists))
+    check('kex-strict-s-v00@openssh.com' in lists['KEX algorithms'], 'and strict key exchange')
+    for want in ('Ciphers=aes128-gcm@openssh.com', 'Ciphers=aes128-ctr'):
+        r, o, e, n = ssh_try('TEST', 'Secret1', '-o', want, '-v', stdin=b'q\r'); used = re.search(r'client->server cipher: (.*)', e); check(r == 0 and used and want.split('=')[1] in used[1], f'{want} works: {used and used[1]}', e[-300:])
+    for bad in ('KexAlgorithms=diffie-hellman-group14-sha256,ecdh-sha2-nistp256', 'KexAlgorithms=diffie-hellman-group1-sha1,diffie-hellman-group14-sha1', 'HostKeyAlgorithms=rsa-sha2-256,ecdsa-sha2-nistp256', 'Ciphers=aes128-cbc,3des-cbc', 'Ciphers=chacha20-poly1305@openssh.com,aes256-ctr'):
+        r, o, e, n = ssh_try('TEST', 'Secret1', '-o', bad); check(r == 255 and 'no matching' in e and n == 0, f'{bad}: refused', e)
+    r, o, e, n = ssh_try('TEST', 'Secret1', '-o', 'Ciphers=aes128-ctr', '-o', 'MACs=hmac-sha1,umac-64@openssh.com'); check(r == 255 and 'no matching MAC' in e, 'aes128-ctr with only weak MACs: refused', e)
+
+def ssh_refusals(p):
+    say('--- ssh: what it does not do')
+    for what, more, command in (('a command', (), ('DIR',)), ('a command on a terminal', ('-tt',), ('DIR',)), ('the subsystem sftp', ('-s',), ('sftp',))):
+        t0 = time.time(); r, o, e, n = ssh_try('TEST', 'Secret1', *more, command=command); check(r not in (0, None) and b'AP 2' not in o and time.time() - t0 < 20, f'{what}: refused', f'{r} {o} {e}')
+    r, o, e, n = ssh_try('TEST', 'Secret1', '-W', f'{TELNET_IP}:23'); check(r == 255 and 'open failed' in e and not o, 'a connection through it: refused', f'{r} {o} {e}')
+    r, o, e, n = ssh_try('TEST', 'Secret1', '-R', '2300:127.0.0.1:23', '-o', 'SetEnv=X=Y', '-A', stdin=b'q\r'); check(r == 0 and b'Bye' in o and 'forwarding failed' in e, 'a port of ours for the client and variables: refused, and the shell goes on', f'{r} {o} {e}')
+    r, o, e, n = ssh_try('TEST', 'Secret1', '-R', '2300:127.0.0.1:23', '-o', 'ExitOnForwardFailure=yes', stdin=b'q\r'); check(r == 255, 'or not, if the client wants that', f'{r} {o} {e}')
+
+def ssh_sessions(cons, p):
+    a, b, c = cons[1:4]
+    say('--- ssh: a session')
+    b.flush(); t, m = ssh('t'); check([ap_state(m, k) for k in (1, 2, 3)] == [None, 'free', 'free'], 'the menu shows the APs', m)
+    t.send('9\r'); check('Not a choice' in t.menu(), 'a wrong choice'); t.raw = b''; t.send('3\b2\r'); t.until(lambda x: 'Connected to AP 2.' in x, 30, 'AP 2'); is_taken(b)
+    check(b'3\b \b2\r\n' in t.raw, 'it shows what is typed', repr(t.raw[:40])); t.send('\r'); t.until(PROMPT.search, 30, 'the prompt of AP 2')
+    o = t.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, 'DIR', o[-200:])
+    import fcntl, termios
+    for size in ((50, 132), (1, 1), (24, 80)): fcntl.ioctl(t.fd, termios.TIOCSWINSZ, struct.pack('HHHH', *size, 0, 0)); t.p.send_signal(signal.SIGWINCH); time.sleep(0.1)
+    o = t.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, 'the window gets another size: nothing happens', o[-200:])
+    for client in CLIENTS:
+        if client != 'ssh': t.close(); wait_state(2, 'detached', 20); t = ssh('t', 2, client=client)
+        t.flush(); t.raw = b''; t.send(f'{PROG}CONTAKE E\r'); t.until(lambda x: ']' in x[100:], 30, 'CONTAKE E')
+        i = t.raw.find(b'['); check(t.raw[i + 1:i + 258] == bytes(range(256)) + b']', f'{client}: every byte value comes through', t.raw[i:i + 270].hex())
+        t.flush(); keys = bytes(x for x in range(1, 256) if x not in (3, 19, 17, 16, 12, 1, 90)); got = ''
+        for i in range(0, len(keys), 40): t.send(keys[i:i + 40].decode('latin1')); got += t.until(lambda x: x.count(' ') >= len(keys[i:i + 40]), 30, 'keys')
+        check(got.split() == [f'{x:02X}' for x in keys], f'{client}: and so does every key', got)
+        t.send('Z'); t.until(PROMPT.search, 30, 'end of CONTAKE E')
+    t.close(); wait_state(2, 'detached', 20)
+
+    say('--- ssh: long output, two at once, new keys')
+    global lines
+    text = ''.join(f'{i:06d} {"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop"[i % 30:]}\r\n' for i in range(3000))
+    open(f'{host(NET)}/TLINES.TXT', 'w', newline='').write(text); lines, show = text.replace('\r', ''), f'TYPE {NET}:TLINES.TXT'
+    def typed(x): t0 = time.time(); o = x.cmd(show); return lines in o, f'{len(text) / (time.time() - t0):.0f} bytes a second'
+    for client, more in [('ssh', ('-o', 'Ciphers=aes128-gcm@openssh.com')), ('ssh', ('-o', 'Ciphers=aes128-ctr'))] + [(x, ()) for x in CLIENTS[1:]]:
+        t = ssh('t', 2, 'TEST', 'Secret1', *more, client=client); ok, speed = typed(t); check(ok, f'TYPE of {len(text)} bytes, {client} {" ".join(more[1:])}: complete, {speed}'); t.close(); wait_state(2, 'detached', 20)
+    t, u, both = ssh('t', 2), ssh('u', 3), {}
+    join(parallel([(x, lambda x: both.__setitem__(x.name, typed(x))) for x in (t, u)])); check(both.get('t', [0])[0] and both.get('u', [0])[0], 'two sessions at once', str(both)); t.close(); u.close()
+    before = ssh_counts(p)[1]['keys']; wait_state(2, 'detached', 20)
+    t = ssh('t', 2, 'TEST', 'Secret1', '-o', 'RekeyLimit=16K'); ok, speed = typed(t); n = ssh_counts(p)[1]['keys'] - before
+    check(ok and n >= 5, f'the client wants new keys every 16 KB: {n} key exchanges, {speed}', str(n))
+    for i in range(3): o = t.cmd(f'DIR {PROG}CONTAKE.386')
+    check('1 FILE' in o, 'and the session goes on', o[-200:]); t.close(); wait_state(2, 'detached', 20)
+
+    say('--- ssh: from SSH to Telnet and back')
+    t = ssh('t', 2); t.flush(); u, m = telnet('u'); check(ap_state(m, 2, True) == 'in use by TEST' and 'is in use' in u.join(2), 'Telnet shows and refuses an AP that SSH uses', m)
+    t.send(show + '\r'); time.sleep(0.3); t.close(); check(wait_state(2, 'detached', 10), 'the client is killed while AP 2 types: detached')
+    u.send('2\r'); o = u.until(PROMPT.search, 60, 'the end of TYPE').split('it.\n', 1)[-1]; tail = o[:o.rfind('\n')].strip('\n')
+    check(len(tail) > 1000 and tail in lines and '002999' in tail, f'connected again with Telnet: the rest, {len(tail)} bytes, and the prompt', o[:100])
+    t, m = ssh('t'); check(ap_state(m, 2, True) == 'in use by TEST' and 'is in use' in t.join(2), 'SSH shows and refuses an AP that Telnet uses', m)
+    u.close(); wait_state(2, 'detached', 10); check(t.join(2) == '', 'and gets it when Telnet has left'); t.send('\r'); t.until(PROMPT.search, 30, 'the prompt of AP 2'); t.close(); wait_state(2, 'detached', 10)
+    t, m = ssh('t', None, 'JO', 'PW'); o = t.join(2); check('belongs to another user' in o, 'another user does not get it', o); t.close()
+    u, m = telnet('u'); u.send('R 2\r'); o = u.menu(); check('Given back' in o, 'Telnet gives back what SSH left', o); u.close(); gets_back(b, 'after R 2')
+
+    say('--- ssh: no terminal, end of the input')
+    r, o, e, n = ssh_try('TEST', 'Secret1', stdin=f'2\r{show}\r'.encode()); time.sleep(1); u, m = telnet('u')
+    check(r == 0 and b'Connected to AP 2.' in o and b'quit: 2' not in o and ap_state(m, 2) == 'detached', 'a pipe: no echo; when it has ended the AP is detached', f'{r} {o[-300:]} {e} {m}')
+    u.send('2\r'); u.until(PROMPT.search, 60, 'the prompt'); u.close(); wait_state(2, 'detached', 10); u, m = telnet('u'); u.send('R 2\r'); u.menu(); u.send('R 3\r'); u.menu(); u.close()
+
+def ssh_clients(cons, p, tcp):
+    say('--- ssh: clients that stop reading or vanish')
+    show = f'TYPE {NET}:TLINES.TXT'
+    t = ssh('stops', 2); t.flush(); t.raw = b''; t.send(show + '\r'); t.read(0.2); t.p.send_signal(signal.SIGSTOP)
+    u = ssh('u', 3); worst = 0
+    for i in range(15):
+        t0 = time.time(); o = u.cmd(f'DIR {PROG}CONTAKE.386'); worst = max(worst, time.time() - t0)
+        if '1 FILE' not in o: check(False, 'AP 3 works meanwhile', o); break
+    t.p.send_signal(signal.SIGCONT); o = t.until(PROMPT.search, 120, 'the rest'); check(lines in t.raw.replace(b'\r', b'').decode('latin1'), f'a client stopped while AP 3 did 15 times DIR (slowest {worst:.1f} s): then it gets every byte')
+    t.close(); wait_state(2, 'detached', 10)
+    r = Relay(tcp()); t = Ssh('gone', 'TEST', 'Secret1', *r.args()); t.menu(); t.join(2); t.send('\r'); t.until(PROMPT.search, 30, 'the prompt'); t.send(show + '\r'); t.read(0.3); r.vanish(); gone = time.time()
+    check(state(2) == 'in use', 'it vanishes without a word: still in use at first'); t.close(); u.close()
+    return gone
+
+def ssh_garbage(p, tcp):
+    say('--- ssh: who is no client, and damaged input')
+    left = ssh_counts(p)[1]['memory'] + 1; ver = b'SSH-2.0-test\r\n'; init = lambda **k: ver + ssh_kexinit(**k); rnd = random.Random(2)
+    ecdh = lambda e: ssh_packet(b'\x1e' + struct.pack('>I', len(e)) + e)
+    for what, data in (('HTTP', b'GET / HTTP/1.0\r\n\r\n'), ('SSH 1', b'SSH-1.5-old\r\n'), ('a line of 300 characters', b'SSH-2.0-' + b'x' * 300), ('zeros', bytes(500)), ('TLS', b'\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03' + os.urandom(300)),
+                       ('a packet of 4 GB', ver + b'\xff' * 100), ('one of 0 bytes', ver + bytes(100)), ('one of 60,000 bytes', ver + struct.pack('>IB', 60000, 4) + bytes(5000)), ('random bytes after the version', ver + bytes(rnd.randrange(256) for _ in range(2000))),
+                       ('a list that is too long', ver + ssh_packet(b'\x14' + bytes(16) + b'\xff\xff\xff\xf0' + bytes(100))), ('no algorithm in common', init(kex=b'diffie-hellman-group1-sha1')), ('cipher none', init(cipher=b'none')), ('mac none', init(mac=b'none')),
+                       ('a key of zeros', init() + ecdh(bytes(32))), ('a key of 31 bytes', init() + ecdh(b'\x09' * 31)), ('a key of 3000 bytes', init() + ecdh(b'\x09' * 3000)), ('a second KEXINIT', init() + ssh_kexinit()), ('a login without keys', ver + ssh_packet(b'\x32' + bytes(40))),
+                       ('a good key and then plain text', init() + ecdh(b'\x09' + bytes(31)) + ssh_packet(b'\x15') + ssh_packet(b'\x05\0\0\0\x0cssh-userauth'))):
+        d, closed = ssh_raw(data, 10); check(closed and d.startswith(b'SSH-2.0-'), f'{what}: closed', f'{d[:60]} {closed}')
+    for i in range(40): tcp(port=22).segment(netpeer.SYN); time.sleep(0.002)
+    o, n = ssh_counts(p); check(n and n['memory'] <= left, f'nothing of them is left: {n.get("memory")} KB', o)
+    time.sleep(25)                              # until the server forgets those 40
+    r = Relay(tcp(port=22)); t = Ssh('whole', 'TEST', 'Secret1', *r.args()); t.menu(); t.send('\r'); t.menu(); whole = r.sent; t.close(); wrong = []
+    clear = r.data.index(b'\n') + 1                # the version, KEXINIT, our half of the key and NEWKEYS are not enciphered
+    for _ in range(3): clear += 4 + struct.unpack('>I', r.data[clear:clear + 4])[0]
+    say(f'     a login and one line are {whole} bytes, the first {clear} of them in the clear')
+    for i in range(50):
+        at = rnd.randrange(whole); r = Relay(tcp(port=22), at); t = Ssh('flip', 'TEST', 'Secret1', *r.args())
+        end, o = time.time() + 6, ''
+        try:
+            while time.time() < end:
+                o += t.read(0.1)
+                if o.endswith('quit: '): t.send('\r')
+        except (Hang, OSError): pass
+        # A bit in the clear can be in the padding, which nobody looks at
+        if clear <= at < r.sent and time.time() > end: wrong.append(at)
+        t.close()
+    check(not wrong, '50 logins with one wrong bit: all that were changed after the first keys end', str(wrong))
+    t, m = ssh('after'); t.close(); time.sleep(1); o, n = ssh_counts(p); check(n and n['memory'] <= left, f'then a login works, and nothing is left: {n.get("memory")} KB', o)
+
+def ssh_limits(p, tcp):
+    say('--- ssh: too many, too slow')
+    held = [socket.create_connection(('127.0.0.1', A.ether + 11), timeout=10) for _ in range(4)]; t0 = time.time(); time.sleep(1); d, closed = ssh_raw(); check(d.startswith(b'All connections are in use') and closed, 'four who say nothing: the fifth is refused', repr(d))
+    ends = []
+    while held and time.time() < t0 + 40:
+        for x in select.select(held, [], [], 0.5)[0]:
+            try: d = x.recv(4096)
+            except OSError: d = b''
+            if not d: held.remove(x); x.close(); ends.append(time.time() - t0)
+    check(len(ends) == 4 and all(18 < x < 26 for x in ends), f'they are closed after {", ".join(f"{x:.0f}" for x in ends)} s'); t, m = ssh('t'); t.close()
+    open(f'{RUN}/slow', 'w').write('#!/bin/sh\nsleep 100\n'); os.chmod(f'{RUN}/slow', 0o700); t0 = time.time()
+    q = subprocess.Popen(ssh_args('TEST'), env=dict(ssh_env('x', 'slow'), SSH_ASKPASS=f'{RUN}/slow'), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(f'{RUN}/slow.err', 'w'), start_new_session=True); clients.append(q)
+    idle = subprocess.Popen(ssh_args('TEST', '-N', tty=None), env=ssh_env('Secret1', 'idle'), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); clients.append(idle)
+    many = []
+    for i in range(8): t, m = ssh(f'm{i}', None, 'TEST', 'Secret1'); many.append(t)
+    d, closed = ssh_raw(); check(d.startswith(b'All connections are in use'), 'ten connections: no more', repr(d)); o, n = ssh_counts(p); say(f'     memory with 8 in the menu, one without a shell, one that is asked for its password: {n.get("memory")} KB, at most {n.get("most")} KB')
+    for t in many: t.close()
+    time.sleep(1)
+    try: idle.wait(75); took = time.time() - t0
+    except subprocess.TimeoutExpired: took = 999
+    check(55 < took < 70, f'a login that wants no shell is closed after {took:.0f} s')
+    end = time.time() + 20
+    while time.time() < end and ssh_counts(p)[1].get('memory', 9) > 2: time.sleep(1)
+    n = ssh_counts(p)[1]; check(n.get('memory', 9) <= 2, 'who does not answer the question for the password is closed too', str(n)); os.killpg(q.pid, signal.SIGKILL)
+    for i in range(300): tcp(port=22).segment(netpeer.SYN); time.sleep(0.002)
+    t0 = time.time(); m = None
+    while m is None and time.time() < t0 + 90:
+        try: x, m = ssh('flood'); x.close()
+        except (Hang, OSError): time.sleep(1)
+    check(m, f'300 connections that are never completed: after {time.time() - t0:.0f} s a new one gets the menu')
+
+def ram_count(what):
+    with open(f'{RUN}/ram', 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+        n, i = 0, m.find(what)
+        while i >= 0: n, i = n + 1, m.find(what, i + 1)
+        return n
+
+def test_ssh(cons):
+    global CLIENTS
+    for f in ('ssh', 'ssh-keygen', 'ssh-keyscan'):
+        if not shutil.which(f): raise SystemExit(f'the test ssh needs {f}')
+    CLIENTS = ['ssh'] + ['plink'] * bool(PLINK) + ['dbclient'] * bool(DBCLIENT)
+    say(f'--- ssh: TCPIPS.386 on AP 1, clients: {", ".join(CLIENTS)}'); a, b = cons[1], cons[2]
+    users(('Test,Secret1,0P,A:,DIR', 'JO,PW,5', 'OPEN,,0')); base = f'USERS {NET}:USERS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSEED {LOCAL}:{SED}\r\n'
+    peer.arp_for = '192.168.0.10'; p = Secure(a, ''); mac = peer.who_has(TELNET_IP)[0]; p.q(); ssh_config(a, mac, base)
+    def tcp(port=22): return netpeer.TCP(peer, mac, TELNET_IP, port=port)
+    on = base + 'SSH 2 3\r\nTELNET 2 3\r\n'; p = Secure(a, on); check(p.until(READY), 'random numbers ready'); p.until('host key 256')
+    secret = open(f'{RUN}/sshkey').read().split('\n')[1:-2]; raw = base64.b64decode(''.join(secret)); half = raw[raw.index(raw[62:94], 94) + 36:][:32]
+    check(ram_count(half) >= 1, 'the private key is in the memory while SSH is on (so the search below can find it)')
+    stop, sent, bad, rtt = threading.Event(), [0], [], []
+    def ping_all_the_time():
+        while not stop.is_set(): t, x = peer.ping(mac, TELNET_IP, 10, 56, os.urandom); sent[0] += 10; bad.extend(x); rtt.extend(t); time.sleep(0.2)
+    pinger = threading.Thread(target=ping_all_the_time, daemon=True); pinger.start()
+    ssh_logins(p); ssh_algorithms(); ssh_refusals(p); ssh_sessions(cons, p); gone = ssh_clients(cons, p, tcp); ssh_garbage(p, tcp)
+    check(wait_state(2, 'detached', max(1, gone + 150 - time.time())), 'the client that vanished is noticed: detached'); ssh_limits(p, tcp)
+    stop.set(); pinger.join(); rtt.sort(); check(not bad, f'{sent[0]} pings during all that, all answered', f'{len(bad)} bad: ' + '; '.join(bad[:5]))
+    say(f'     ms: median {rtt[len(rtt) // 2]:.2f} 99 % {rtt[len(rtt) * 99 // 100]:.2f} max {rtt[-1]:.2f}')
+
+    say('--- ssh: the end')
+    out = p.out
+    while d := a.read(0.5): out += d
+    check(re.search(r'SSH: TEST logged on from 192\.168\.0\.\d+\n', out) and re.search(r'SSH: no login from 192\.168\.0\.\d+, 3 wrong\n', out), 'the console shows logins and failed ones', out[-500:])
+    check(not re.search(r'[^\n -~]', out) and not re.search('(?i:secret|nobody|anything)', out), 'and nothing that was typed', out[-500:])
+    o, n = ssh_counts(p); say('     ' + ' / '.join(l[7:] for l in o.split('\n') if 'SSH' in l)); t = ssh('t', 2); t.flush(); u, m = ssh('u'); p.q()
+    x, y = t.ends(20), u.ends(20); check(x is not None and y is not None and 'is ending' in x and 'is ending' in y and t.status() is not None, 'Q: the clients are told, and end', f'{x} {y} {t.error()}'); gets_back(b, 'TCPIPS.386 has ended')
+    check(ram_count(half) == 0, 'the private key is nowhere in the memory after the end', str(ram_count(half)))
+    p = Secure(a, on); p.until('host key 256'); p.until(READY); b.flush(); t = ssh('t', 2); a.send('\x13\x03'); a.until(PROMPT.search, 120, 'the prompt after ^S ^C'); gets_back(b, 'TCPIPS.386 ended with ^S ^C'); t.close(); say(f'     after ^S ^C the private key is {ram_count(half)} times in the memory')
+    p = Secure(a, on, 'TEST REKEY 9000\r\n'); p.until('host key 256'); p.until(READY)
+    for client in CLIENTS:
+        n0 = ssh_counts(p)[1]['keys']; t = ssh('t', 2, client=client); o = t.cmd(f'TYPE {NET}:TLINES.TXT'); n = ssh_counts(p)[1]['keys'] - n0; check(lines in o and n >= 8, f'{client}: we want new keys every 9,000 bytes: {n} key exchanges, all bytes come', f'{n} {o[-200:]}'); t.close(); wait_state(2, 'detached', 20)
+    p.q()
+
 def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random'):
+        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:
         if e.code: check(False, str(e.code))
     except (Hang, OSError) as e: check(False, 'every console answers', str(e))
     except BaseException: check(False, 'test script', traceback.format_exc())
-    finally: stop()
+    finally:
+        for p in clients:
+            if p.poll() is None: p.kill()
+        stop()
     if KEEPS: fat_check()
     ok = nfail == 0 and npass > 0
     say(f'RESULT {"PASS" if ok else "FAIL"} boot={A.boot} cpus={A.cpus} tests={A.tests} '
