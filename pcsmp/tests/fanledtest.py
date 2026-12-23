@@ -68,10 +68,12 @@ try:
         try: mon.connect(f'{RUN}/mon'); break
         except OSError: time.sleep(0.2)
     while not mon.recv(4096).endswith(b'(qemu) '): pass
+    wait(shows('A}'), 'the master is up and takes Alt keys', 90)
     for key, who in (('alt-f12', 'the master'), ('alt-f1', 'AP 1')):
         if ONLY and ONLY != ('ap' if who == 'AP 1' else 'master'): continue
         time.sleep(1); typed(f'{{{key}}}')
-        if not wait(shows('A}'), f'--- {who} boots', 90): break
+        master = who == 'the master'       # its sign-on tells the two consoles apart
+        if not wait(lambda s: s[-1] == 'A}' and master == any('PC SMP master' in x for x in s), f'--- {who} boots', 90): break
         # recall
         typed('{ctrl-r}{up}'); wait(shows('A}'), 'nothing to recall yet')
         typed('DIR ONE.TXT{ret}'); wait(lambda s: s[-1] == 'A}' and any('1 FILE' in x for x in s), 'a command')
