@@ -2,7 +2,7 @@
 
 **Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC.**
 
-Converted from the original Software 2000 WordStar manuals and updated with the TurboDOS 1.43 release bulletin. This is not the original publication.
+Converted from the original Software 2000 WordStar manuals and updated with the TurboDOS 1.43 release bulletin. Notes marked "Update (TurboDOS86)" describe later additions of the TurboDOS86 project, which are not part of release 1.43. This is not the original publication.
 
 ## Manuals
 

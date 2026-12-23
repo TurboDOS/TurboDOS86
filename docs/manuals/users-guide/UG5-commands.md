@@ -488,6 +488,8 @@ If "SET" is specified, the DATE command prompts you interactively to enter the n
 
 If "SET" is not specified, the DATE command simply displays the current system date and time.
 
+> **Update (TurboDOS86):** The DATE command of release 1.43 shows the years after 1999 wrongly ("<6" for 2026) and takes a typed 26 as 1926. The DATE command of TurboDOS86 corrects this. A year of two digits is 1978 to 1999 for 78 to 99, and 2000 to 2077 for 00 to 77. You may also type four digits, from 1948 to 2099. Wrong input is asked for again.
+
 **Examples**
 
 ```
@@ -627,6 +629,7 @@ If there are too many files to fit on the screen, DIR waits at the end of each s
 
 | Option | Explanation |
 |---|---|
+| ;D | The date and time of the last change is shown for each file (TurboDOS86 only). |
 | ;L | The directory is printed rather than displayed on the console. |
 
 **Examples**
@@ -646,6 +649,21 @@ and for privileged log-ons:
 ...(display of only 7B:*.DAT files)...
 0A}
 ```
+
+> **Update (TurboDOS86):** The DIR command of TurboDOS86 shows the years after 1999 correctly (release 1.43 shows "<6" for 2026). On FAT drives and on the drives of the Linux file server tdfsd, it also knows directories (user number 0 only):
+>
+> - Directories are listed before the files, as \<DIR\>. The third line of the display names the directory shown and gives the number of its subdirectories.
+> - "filename" may contain a path, with the names separated by "/". If it ends in the name of a directory, all of that directory is displayed. ".." is the directory above. The current directory does not change.
+> - Option ;D displays the date and time when each file was last changed. Files on CP/M format disks and under other user numbers of tdfsd have no dates.
+>
+> ```
+> A}DIR_LETTERS
+> ...(display of directory LETTERS)...
+> A}DIR_E:/JRL/SUB/*.TXT_;D
+> ...(display of some files of E:/JRL/SUB, with dates)...
+> ```
+>
+> There are two more error messages: "Directory not found" and "No directories on this drive".
 
 **Error Messages**
 

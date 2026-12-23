@@ -189,6 +189,7 @@ You'll need the Z80 guides if you are programming or configuring a TurboDOS syst
 - C-Function 57: Free Memory
 - C-Function 58: Free All Memory
 - C-Function 59: Program Load
+- C-Function 102: Read File Date Stamps
 - C-Function 104: Set Date and Time
 - C-Function 105: Get Date and Time
 - C-Function 107: Return Serial Number
@@ -210,6 +211,7 @@ You'll need the Z80 guides if you are programming or configuring a TurboDOS syst
 - C-Function 153: Get Console Number
 
 - C-Function 155: Get Date and Time
+- C-Function 159: Detach List Device
 - C-Function 160: Set List
 - C-Function 161: Cond'l Attach List
 

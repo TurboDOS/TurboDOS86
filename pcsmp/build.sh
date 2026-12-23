@@ -65,7 +65,7 @@ done
 cp "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$WORK"/
 
 cd "$WORK"
-for m in DSPCHRID IDLEPC IDLSMU CKTUND CKTVIO CKTANY NETREQ OSNTRY FILDAT CKTSMPM DLCSMP SLVHDR DSKBIO FATMGR FILMGR DOMGR FFOMGR TPCSUP CONVC CONBSM VSERSMP NITSMU RTCPC MSTSMU CKTSMP CONSMP NITSMP MSTSMP CMDINT38 FANLED LOD386 SMPMAIN SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE CPM386 TPC3 TPC3FS TPC3SH; do
+for m in DSPCHRID IDLEPC IDLSMU CKTUND CKTVIO CKTANY NETREQ OSNTRY FILDAT CKTSMPM DLCSMP SLVHDR DSKBIO FATMGR FILMGR DOMGR FFOMGR TPCSUP CONVC CONBSM VSERSMP NITSMU RTCPC MSTSMU CKTSMP CONSMP NITSMP MSTSMP CMDINT38 FANLED LOD386 SMPMAIN SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE DIR CPM386 TPC3 TPC3FS TPC3SH; do
     out=$(emu TASM.CMD $m.A)
     echo "$out" | grep -q "No errors" || { echo "TASM FAILED on $m.A"; echo "$out" | grep -B2 -A1 "\^" | head -n 40; echo "$out" | tail -n 5; exit 1; }
     o=$(ls | grep -i "^${m}\.o$" | head -n 1)
@@ -89,9 +89,10 @@ for s in SMPMAIN OSSLAVES OSMASTRS OSMASTFT OSMASTRC OSMASTFC; do
     [ -n "$sf" ] || { echo "TLINK FAILED on $s.SYS"; echo "$tout"; exit 1; }
     [ "$sf" = "$s.SYS" ] || mv "$sf" "$s.SYS"
 done
-for u in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE CPM386; do
+for u in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE DIR CPM386; do
     echo "$u" > $u.GEN
-    tout=$(emu TLINK.CMD $u.CMD)
+    opt=; [ $u != DIR ] || opt=-D       # DIR sorts in memory: a data group of up to 64 KB
+    tout=$(emu TLINK.CMD $u.CMD $opt)
     uc=$(ls | grep -i "^${u}\.cmd$" | head -n 1)
     [ -n "$uc" ] || { echo "TLINK FAILED on $u.CMD"; echo "$tout"; exit 1; }
     [ "$uc" = "$u.CMD" ] || mv "$uc" "$u.CMD"
