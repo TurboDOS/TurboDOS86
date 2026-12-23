@@ -16,6 +16,9 @@
 
 #include "files.h"
 #include "tdos386.h"
+#ifdef TCPIPS
+#include "test.h"
+#endif
 
 #define F_CLOSE     16
 #define F_SFIRST    17
@@ -189,6 +192,31 @@ static void leave(void)
     here.moved = false;
 }
 
+#ifdef TCPIPS
+/* The files with the host key and the seed, each with its temporary one. They are
+ * in the root of a FAT drive. Only the functions at the end of this file open them;
+ * for everyone else they are not in a list and refused by name. */
+static struct secret {
+    bool used;
+    uint8_t drive, name[11];
+} secrets[FILE_SECRETS][2];
+static bool secrets_open;
+
+static bool is_secret(unsigned drive, const uint8_t name[11])
+{
+    for (int i = 0; i < FILE_SECRETS * 2; i++) {
+        const struct secret *s = &secrets[i / 2][i % 2];
+        int n = 0;
+        while (n < 11 && (name[n] & 0x7F) == s->name[n]) n++;
+        if (s->used && s->drive == drive && n == 11) return !secrets_open;
+    }
+    return false;
+}
+#define HIDE_SECRET(l, name) || ((l)->secrets && is_secret((l)->drive, name))
+#else
+#define HIDE_SECRET(l, name)
+#endif
+
 /* The user areas 1 to 31 of a tdfsd drive are directories in its root */
 static bool user_area(const char *name)
 {
@@ -241,6 +269,9 @@ static int enter(const char *path)
     if (r != FILE_OK) return r;
     to_fcb(here.name, last + 1);                        /* file_path has checked it */
     if (here.base != 0 && !here.fat && here.root && user_area(last + 1)) { leave(); return FILE_NONE; }
+#ifdef TCPIPS
+    if (here.fat && here.root && is_secret(here.drive, here.name)) { leave(); return FILE_DENIED; }
+#endif
     return FILE_OK;
 }
 
@@ -342,7 +373,7 @@ static int find_next(struct file_list *l)
         if (fatdir(l->base, D_FIND, l->drive, 0) != 0) return FILE_END;
         l->next = number(block, 2);
         l->dir = number(block + 22, 2);
-    } while (!from_fcb(name, block + 2) || (l->hide && user_area(name)));
+    } while (!from_fcb(name, block + 2) || (l->hide && user_area(name)) HIDE_SECRET(l, block + 2));
     entry_info(&l->found, block[13]);
     strcpy(l->found.name, name);
     return FILE_OK;
@@ -370,6 +401,9 @@ int file_list(struct file_list *l, const char *path)
         l->dir = 0xFFFF;
         l->hide = here.root && !here.fat;
         l->base = here.base;
+#ifdef TCPIPS
+        l->secrets = here.root && here.fat;
+#endif
         l->first = find_next(l) == FILE_OK;
     } else {
         /* Any other file call would end this search, so take all names now */
@@ -666,3 +700,156 @@ static int make_or_remove(uint32_t function, const char *path)
 
 int file_mkdir(const char *path) { return make_or_remove(TDOS_MKDIR, path); }
 int file_rmdir(const char *path) { return make_or_remove(TDOS_RMDIR, path); }
+
+#ifdef TCPIPS
+/* ---- the host key and the seed ------------------------------------------- */
+
+/* Only a FAT drive will do. It belongs to this machine and not to the network, and
+ * its driver has every write on the disk when the call returns (FATMGR, UNLKF).
+ * On a CP/M drive that takes seconds, and nothing tells us when it was. */
+
+int file_secret(int which, const char *name)
+{
+    char path[FILE_PATH], typed[FILE_PATH] = "/A/";
+    struct secret *s = secrets[which];
+
+    if (strlen(name) < 3 || strlen(name) > 14 || name[1] != ':' || strchr(name, '/') != NULL) return FILE_NAME;
+    typed[1] = name[0];
+    strcat(typed, name + 2);
+    if (file_path(path, "/", typed) != FILE_OK || !to_fcb(s->name, path + 3) || memcmp(s->name + 8, "$$$", 3) == 0) return FILE_NAME;
+    s->drive = (uint8_t)(path[1] - 'A');
+    s->used = true;
+    s[1] = *s;
+    memcpy(s[1].name + 8, "$$$", 3);
+    for (int i = 0; i < FILE_SECRETS; i++)
+        if (i != which && secrets[i][0].used && secrets[i][0].drive == s->drive && memcmp(secrets[i][0].name, s->name, 11) == 0)
+            return FILE_EXISTS;
+    return FILE_OK;
+}
+
+static int enter_secret(int which)
+{
+    char root[3] = "/A";
+    int r;
+
+    root[1] = (char)('A' + secrets[which][0].drive);
+    r = enter_dir(root);
+    if (r != FILE_OK) return FILE_ERROR;
+    if (here.base == 0 || !here.fat) { leave(); return FILE_DENIED; }
+    memcpy(here.name, secrets[which][0].name, 11);
+    secrets_open = true;
+    return FILE_OK;
+}
+
+static void leave_secret(void)
+{
+    secrets_open = false;
+    memset(block, 0, sizeof(block));
+    leave();
+}
+
+/* In the current directory. The search reads the directory from the disk, so what
+ * comes after it does too: FATMGR keeps only one sector. */
+static int read_secret(const uint8_t name[11], uint8_t *buf, unsigned max, unsigned *len)
+{
+    struct file_info info;
+    uint8_t fcb[36];
+    uint32_t length;
+    int r = info_here(name, &info);
+
+    if (r != FILE_OK) return r;
+    if (info.dir) return FILE_ISDIR;
+    memcpy(here.name, name, 11);
+    r = open_here(fcb, &length);
+    if (r != FILE_OK) return r;
+    if (length > max) r = FILE_FULL;
+    call(F_DMAOFF, block);
+    for (uint32_t at = 0; r == FILE_OK && at < length; at += FILE_REC) {
+        put_number(fcb + 33, at / FILE_REC, 3);
+        if (call(F_READRAND, fcb) != 0) r = FILE_ERROR;
+        else memcpy(buf + at, block, length - at < FILE_REC ? length - at : FILE_REC);
+    }
+    call(F_CLOSE, fcb);
+    *len = length;
+    return r;
+}
+
+static int write_secret(uint8_t fcb[36], const uint8_t *data, unsigned len)
+{
+    int r = FILE_OK;
+
+    call(F_DMAOFF, block);
+    for (unsigned at = 0; r == FILE_OK && at < len; at += FILE_REC) {
+        memset(block, 0x1A, FILE_REC);
+        memcpy(block, data + at, len - at < FILE_REC ? len - at : FILE_REC);
+        put_number(fcb + 33, at / FILE_REC, 3);
+        if (call(F_WRITERAND, fcb) != 0) r = FILE_FULL;
+        if (at == 0) TEST_POINT("half");
+    }
+    put_number(fcb + 32, len, 4);
+    if (r == FILE_OK && call(TDOS_SET_LEN, fcb) != 0) r = FILE_ERROR;
+    if (call(F_CLOSE, fcb) == 0xFF && r == FILE_OK) r = FILE_ERROR;
+    return r;
+}
+
+static bool same_on_disk(const uint8_t name[11], const uint8_t *data, unsigned len)
+{
+    static uint8_t again[FILE_SECRET_MAX];
+    unsigned got = 0;
+    bool same = read_secret(name, again, sizeof(again), &got) == FILE_OK && got == len && memcmp(again, data, len) == 0;
+
+    memset(again, 0, sizeof(again));
+    return same;
+}
+
+int file_read_secret(int which, uint8_t *buf, unsigned max, unsigned *len)
+{
+    int r = enter_secret(which);
+
+    *len = 0;
+    if (r != FILE_OK) return r;
+    r = read_secret(here.name, buf, max, len);
+    leave_secret();
+    return r;
+}
+
+int file_put_secret(int which, const uint8_t rec[FILE_REC])
+{
+    uint8_t fcb[36];
+    struct file_info info;
+    int r = enter_secret(which);
+
+    if (r != FILE_OK) return r;
+    r = info_here(here.name, &info);
+    make_fcb(fcb, here.name);
+    if (r == FILE_NONE) r = call(TDOS_MAKE_LEN, fcb) == 0 ? FILE_OK : FILE_FULL;
+    else if (r == FILE_OK) r = info.dir ? FILE_ISDIR : info.readonly ? FILE_READONLY : call(TDOS_OPEN_LEN, fcb) == 0 ? FILE_OK : FILE_DENIED;
+    if (r == FILE_OK) r = write_secret(fcb, rec, FILE_REC);
+    if (r == FILE_OK && !same_on_disk(secrets[which][0].name, rec, FILE_REC)) r = FILE_ERROR;
+    leave_secret();
+    return r;
+}
+
+int file_new_secret(int which, const uint8_t *data, unsigned len)
+{
+    uint8_t fcb[36];
+    const uint8_t *name = secrets[which][0].name, *temp = secrets[which][1].name;
+    int r = enter_secret(which);
+
+    if (r != FILE_OK) return r;
+    if (exists(name)) r = FILE_EXISTS;
+    if (r == FILE_OK) {
+        delete_here(temp);                                      /* of a crash */
+        make_fcb(fcb, temp);
+        r = call(TDOS_MAKE_LEN, fcb) == 0 ? write_secret(fcb, data, len) : FILE_FULL;
+        if (r == FILE_OK && !same_on_disk(temp, data, len)) r = FILE_ERROR;
+        TEST_POINT("temporary");
+        /* rename_here looks again whether the name is free */
+        if (r == FILE_OK && !rename_here(temp, name)) r = FILE_ERROR;
+        if (r == FILE_OK && !same_on_disk(name, data, len)) r = FILE_ERROR;
+        if (r != FILE_OK) delete_here(temp);
+    }
+    leave_secret();
+    return r;
+}
+#endif

@@ -2,6 +2,8 @@
 
 `TCPIP.386` gives the whole machine one fixed IPv4 address on its virtio-net card, next to the `tdfsd` traffic on the same card. It uses [lwIP](https://github.com/lwip-tcpip/lwip) 2.2.1 without an operating system. It answers ARP and ping, and it can be a **Telnet server** for the consoles of other APs and an **FTP server** for the files of all drives. There is no UDP, DHCP or routing yet.
 
+[`TCPIPS.386`](#tcpips386), for a Pentium or later, is the same program with random numbers and a host key, for SSH and SFTP later.
+
 It needs a FAT boot with a virtio-net card: `INT 0x30` functions 242-244 ([Programmer's Guide](../../pcsmp/PROGRAMMERS_GUIDE_386.md)) give it the frames, and 245-247 the consoles.
 
 ## Running it
@@ -138,15 +140,111 @@ FTP 50021 192.0.2.7          ; and clients are told this address for data
 - A transfer in which nothing moves for a minute is given up, and a login without a command is closed after five minutes.
 - There is no `REST` (to go on with a broken transfer), `APPE`, `MLSD` or TLS.
 
+## TCPIPS.386
+
+> **There is no SSH in it yet.** `TCPIPS.386` is `TCPIP.386` with what SSH needs first: good random numbers and a host key. Telnet and FTP are the same as above, and just as open.
+
+It is a program of its own because it needs a **Pentium or later**, and because it is under [another licence](#licence-of-tcpips386). It asks the CPU before it does anything else. On a 386, on most 486s and on a CPU without a time stamp counter it says so, points to `TCPIP.386` and ends.
+
+Copy `TCPIPS.386` and `TCPIPS.CFG` to `A:`, set the address, and start it like `TCPIP`. It reads `A:TCPIPS.CFG`, or the file that you name, with the lines of `TCPIP.CFG` and two more:
+
+```text
+HOSTKEY A:TCPIPS.KEY
+SEED    A:TCPIPS.SED
+```
+
+```text
+A}TCPIPS
+TCPIP: address 192.168.0.36 mask 255.255.255.0 gateway none
+TCPIPS: this version has no SSH yet, only its random numbers and its host key
+TCPIPS: no seed file: no such file
+TCPIPS: no host key A:TCPIPS.KEY yet, it is made when there are random numbers
+TCPIP: ready, Q ends it, S shows counts
+TCPIPS: random numbers ready after 2180 ms: events 256 bits, seed file 0, CPU 0
+TCPIPS: made a new host key
+TCPIPS: host key 256 SHA256:S8oXhCakhKKsC+kvBgcXvkjSYkd3ZXIrNksT6SowBt4 (ED25519) in A:TCPIPS.KEY
+```
+
+`S` also shows the CPU, whether the random numbers are ready and what they come from, and the fingerprint. It shows nothing secret.
+
+### Where the two files go
+
+- **Only on a FAT drive**, in its root directory. A `tdfsd` drive would send the key over the network and share it with other machines, and on a CP/M drive a write is on the disk only seconds later, without a sign when. Without a line there is no such file.
+- **On a drive that keeps what is written to it.** Some VMs forget all writes to `A:` when they stop (`SNAPSHOT=on` of `run-serial.sh`, which is the default). There, name another FAT drive that is kept, for example `HOSTKEY B:TCPIPS.KEY`. If not, each start has another host key, and later every SSH client will warn about it.
+- **Do not copy them to another machine,** also not in the image of a VM. Two machines with one host key can pass for each other. Delete both files on the copy.
+
+> **Everyone who can log on can read the host key**, with `TYPE` over Telnet, until there is a System Manager with access rights. An FTP user can also replace `TCPIPS.386` or `TCPIPS.CFG`. Whoever has the key can pretend to be this machine.
+
+FTP does not list the two files and refuses every command on them (also on the temporary file `TCPIPS.$$$`). That is all it protects against. `TCPIP.386` knows nothing of them: its FTP server gives them away.
+
+### The host key
+
+- It is an Ed25519 key, in a file as OpenSSH writes it, without a passphrase. The line on the console is what `ssh-keygen -l` shows and what a client will ask about.
+- It is made once, when the random numbers are ready and there is no such file. It is written under a temporary name, read back and only then renamed, so a power failure leaves no half of a key. (As with any file on a FAT drive it can leave a lost cluster, which `fsck.fat` or `CHKDSK` frees.)
+- **It is never replaced.** If the file is damaged, has a passphrase or has another kind of key, that is an error on the console and there is no host key. Repair it, or delete it to get a new one. To the driver, though, a directory that cannot be read looks like one without the file. We look again before writing and `RENAME` never replaces a file, but on a failing disk a second key could still be made.
+- You can also make it elsewhere: `ssh-keygen -t ed25519 -N "" -C "" -f TCPIPS.KEY`.
+- The private half is wiped from the memory of the program after use, and this version keeps no copy. We looked for it in the whole memory of the VM: only the disk drivers' own buffers still had the text of the file, until the disk was used for something else.
+
+### The random numbers
+
+They come from wolfSSL's generator (Hash_DRBG with SHA-256, NIST SP 800-90A). It starts from a pool, one SHA-256 hash of these:
+
+| Source | What it is | Counts for |
+|---|---|---|
+| Events | The time stamp counter (one step per CPU cycle) when a frame arrives, when the disk has answered and when a key is seen | 1 bit for 4 events; keys nothing; of the frames at most one in 20 ms |
+| Seed file | What the last run left | 192 bits, only if it was replaced first |
+| CPU | `RDSEED` and `RDRAND`, if it has them | 192 bits; nothing, for good, if it ever gives zeros, ones or one value twice in a row |
+
+- **Ready** means 256 bits, with **at least 64 from events of this run**. So neither the CPU nor the file is ever enough alone. Until then the program reads its config file again and again, only for the time that takes: about 3 seconds in our VM when there is nothing else, and 1 with the seed file. There is no key and no random number before that. It can stay `NOT READY` for ever, and then only Telnet, FTP and ping work.
+- An event counts only if its time does not follow from those before it (the first three differences are all over 64 cycles). A source that fails this 32 times in a row loses what it had.
+- **The seed file is used once.** At the start a new one, made from the old one and all the rest, is written over it and read back from the disk. Only then does the old one count. If that fails, for example because the file is read-only or damaged, it is mixed in and counts for nothing. A file that is no seed at all, because the line `SEED` has a wrong name, is never written to. The seed is also written when the numbers are ready, each hour, and at `Q`.
+- **A disk that forgets** gives the same seed at each start, and the program cannot see that. The 64 bits from events of this run are for that case. The same goes for a copied image and for someone who has read the file.
+- Every 10 minutes the generator gets new material: at least 128 more bits from events, and from the CPU.
+- If wolfSSL ever returns an error, there are no more random numbers until the next start.
+
+#### Measured
+
+Each number is how many bits the best of six simple guesses leaves open for one event (the most common value; what followed the last one, two or four; the same as some events ago; the same place in another run). The guesser knows all other runs.
+
+| QEMU without KVM, from power on each time | Starts | Events | Disk, bits per event | Frames, bits per event |
+|---|---|---|---|---|
+| Normal | 20 | 40,000 | over 13 | |
+| Normal, with pings | 5 | 10,000 | over 11 | over 7 |
+| `-icount shift=3` | 20 | 40,000 | **4.1** | |
+| `-icount shift=3`, with pings | 5 | 10,000 | 4.8 | over 7 |
+
+"Over" means that no guess was right more often than chance allows in a sample of that size. Without the lowest 12 bits of the counter, a normal disk event still had more than 7 bits.
+
+`-icount` is the worst case that we could make: the counter counts instructions, so only the moment at which the disk answers differs. All 20 starts were ready after the same 560 ms, but the longest row of times that any two of them had in common was 11 events. We count a quarter of a bit for each event, 16 times less than the 4.1 there. The 256 events that are always needed then have about 1000 bits by the same measure, instead of 64.
+
+#### Assumed, not measured
+
+- That nobody guesses better than these simple methods. Such a test can only show that a source is bad, never that it is good.
+- That real hardware, KVM and Proxmox are not worse than the worst case here. **None of them was measured.** The disk of a real PC, or a RAM disk or a fast cache, can answer much more regularly. If all is regular the 64-cycle rule stops it, but a pattern that only looks irregular would pass.
+- That whoever runs the VM is trusted: they can see its memory and set its clock.
+- That a snapshot *with memory* (`savevm`, a Proxmox snapshot with RAM) is not started twice: both copies would go on with the same generator until new material comes, up to 10 minutes and more. Start the program again after going back to one.
+- That a sector is on the disk when the disk has answered. A drive with a write cache of its own, or QEMU with `cache=unsafe`, can lose it when the power fails, and then the next start sees the old seed as unused. The events of that start are for this case too.
+- That `RDRAND` is honest. If it is not, the events and the file are still in the pool.
+
+### Licence of TCPIPS.386
+
+`TCPIPS.386` has [wolfSSL](https://github.com/wolfSSL/wolfssl) in it, which is under the **GNU General Public License, version 3**. So **the whole program is under the GPLv3 when you give it to others**: with the binary go the licence text (`wolf-source/wolfssl/COPYING`) and lwIP's, and the sources or an offer of them, all of `tools/tcpip386`, `tools/libc386` and wolfSSL as built. For your own machines there is nothing to do. wolfSSL also sells a commercial licence. [wolfSSH](https://github.com/wolfSSL/wolfssh), for the next version, is the same.
+
+`TCPIP.386` has nothing of wolfSSL and stays free of this. The changes for `TCPIPS.386` in the shared files are under `#ifdef TCPIPS`.
+
 ## Building it
 
 ```bash
 cd tools/tcpip386
-make fetch      # once: lwIP into lwip-source/ (git-ignored), checksums verified
-make
+make fetch      # once: lwIP, wolfSSL and wolfSSH (git-ignored), checksums verified
+make            # TCPIP.386 and TCPIPS.386
 ```
 
-`make fetch` needs `curl`, `tar` and `sha256sum`. `LWIP=DIR` keeps the sources elsewhere. `make` also builds `libc386` and `tlink86` if needed.
+For `TCPIP.386` alone, without anything of wolfSSL: `make fetch-lwip` and `make TCPIP.386`.
+
+`make fetch` needs `curl`, `tar` and `sha256sum`. `LWIP=DIR` and `WOLF=DIR` keep the sources elsewhere. `make` also builds `libc386` and `tlink86` if needed.
+
+`make test` builds two programs for the tests into `build/test/`. One of them is a `TCPIPS.386` whose random numbers can be switched off. **Never use it for anything else.** It says `TEST BUILD, NOT SAFE` at its start and in `S`, and `make` refuses a normal `TCPIPS.386` that has these words in it.
 
 ## Files
 
@@ -158,7 +256,13 @@ make
 - `notes.c`, `notes.h`: a limit on the lines on the console
 - `hooks.h`: a function of `tcpip.c` that lwIP calls
 - `lwipopts.h`, `arch/cc.h`: lwIP options and compiler settings
+- `cpu.c`, `cpu.h`: `TCPIPS.386`: the CPU check, `RDTSC`, `RDRAND` and `RDSEED`
+- `random.c`, `random.h`: the pool, the seed file and the generator
+- `hostkey.c`, `hostkey.h`: the host key and its file
+- `wolf/user_settings.h`: wolfSSL options
+- `test.c`, `test.h`, `wolf/wolftest.c`, `wolf/wolftest.h`: only for `make test`
+- `fetch-wolf.sh`, `wolfssl-source.sha256`, `wolfssh-source.sha256`: the pinned wolfSSL 5.9.6 and wolfSSH 1.6.0 sources
 - `fetch-lwip.sh`, `lwip-source.sha256`: fetch and check the pinned lwIP sources, which are not kept in this repository
 - `lwip-source/COPYING` (after `make fetch`): lwIP's licence. Ship it with the binary.
 
-`pcsmp/tests/smptest.py --tests ping,telnet,ftp` tests it in QEMU.
+`pcsmp/tests/smptest.py --tests ping,telnet,ftp` tests it in QEMU, with `--secure` it does the same with `TCPIPS.386`, and `--tests random` tests what is new in that.

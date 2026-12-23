@@ -1,9 +1,13 @@
 # Build TCPIP.386: lwIP 2.2.1 for one TurboDOS 86 .386 program
+# and TCPIPS.386: the same with wolfSSL, for a Pentium. It is under the GPL version 3,
+# see README.md. "make TCPIP.386" and "make fetch-lwip" do without it.
 
 CC ?= gcc
 
 # The lwIP sources, see fetch-lwip.sh. Override on the command line.
 LWIP ?= lwip-source
+# and wolfSSL and wolfSSH, see fetch-wolf.sh
+WOLF ?= wolf-source
 LIBC  = ../libc386
 TLINK = ../tlink86/tlink86
 
@@ -20,19 +24,58 @@ OWN  = tcpip telnet ftp files users notes
 OBJS = $(OWN:%=build/%.o) build/ethernet.o $(CORE:%=build/%.o) $(IPV4:%=build/%.o)
 HDRS = lwipopts.h telnet.h ftp.h files.h users.h notes.h hooks.h arch/cc.h $(LIBC)/include/tdos386.h
 
-.PHONY: all clean fetch libc
+# TCPIPS.386. What runs before its CPU check must run on a 386, and only wolfSSL is
+# worth more. No unix macros: wolfSSL would believe them.
+SECURE = cpu random hostkey
+SFLAGS = $(CFLAGS) -DTCPIPS -DWOLFSSL_USER_SETTINGS -Iwolf -isystem $(WOLF)/wolfssl
+WOLFLAGS = $(filter-out -Wall -Wextra -std=c99 -march=i386,$(CFLAGS)) -std=gnu99 -march=i586 -w -O2 \
+           -U__unix__ -U__unix -Uunix -U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
+           -DWOLFSSL_USER_SETTINGS -Iwolf -I$(WOLF)/wolfssl
+CRYPT = coding ed25519 fe_operations ge_operations hash memory random sha256 sha512 wc_port
+TESTCRYPT = hmac logging
+LWOBJS = build/ethernet.o $(CORE:%=build/%.o) $(IPV4:%=build/%.o)
+SOBJS  = $(OWN:%=build/s/%.o) $(SECURE:%=build/s/%.o) $(CRYPT:%=build/s/wolf-%.o) $(LWOBJS)
+SHDRS  = $(HDRS) cpu.h random.h hostkey.h test.h wolf/user_settings.h
 
-all: TCPIP.386
+.PHONY: all clean fetch fetch-lwip fetch-wolf libc test
 
-fetch:
+all: TCPIP.386 TCPIPS.386
+
+fetch: fetch-lwip fetch-wolf
+
+fetch-lwip:
 	./fetch-lwip.sh "$(abspath $(LWIP))"
+
+fetch-wolf:
+	./fetch-wolf.sh "$(abspath $(WOLF))"
 
 $(LWIP)/src/%:
 	@echo "error: lwIP source $@ is missing. Run 'make fetch' first." >&2
 	@false
 
+$(WOLF)/%:
+	@echo "error: wolfSSL source $@ is missing. Run 'make fetch-wolf' first." >&2
+	@false
+
 TCPIP.386: $(OBJS) libc $(TLINK)
 	$(TLINK) -m 1024 -o $@ $(LIBC)/crt0_386.o $(OBJS) $(LIBC)/libc386.a
+
+# A program with the hooks of test.h must not come out of here
+TCPIPS.386: $(SOBJS) libc $(TLINK)
+	$(TLINK) -m 1024 -o build/s/TCPIPS.386 $(LIBC)/crt0_386.o $(SOBJS) $(LIBC)/libc386.a
+	@if grep -aqE "TEST BUILD|TEST: " build/s/TCPIPS.386; then echo "error: test code in TCPIPS.386" >&2; exit 1; fi
+	cp build/s/TCPIPS.386 $@
+
+# Only for pcsmp/tests/smptest.py, see test.h
+TESTOBJS = $(OWN:%=build/test/%.o) $(SECURE:%=build/test/%.o) build/test/test.o $(CRYPT:%=build/s/wolf-%.o) $(LWOBJS)
+test: build/test/TCPIPS.386 build/test/WOLFTEST.386
+
+build/test/TCPIPS.386: $(TESTOBJS) libc $(TLINK)
+	$(TLINK) -m 1024 -o $@ $(LIBC)/crt0_386.o $(TESTOBJS) $(LIBC)/libc386.a
+
+# wolfSSL's own tests of what we use
+build/test/WOLFTEST.386: build/test/wolftest.o build/test/wolf-test.o $(CRYPT:%=build/s/wolf-%.o) $(TESTCRYPT:%=build/s/wolf-%.o) libc $(TLINK)
+	$(TLINK) -m 1024 -o $@ $(LIBC)/crt0_386.o $(filter %.o,$^) $(LIBC)/libc386.a
 
 libc:
 	$(MAKE) -C $(LIBC)
@@ -49,8 +92,19 @@ $(IPV4:%=build/%.o): build/%.o: $(LWIP)/src/core/ipv4/%.c $(HDRS) | build
 build/ethernet.o: $(LWIP)/src/netif/ethernet.c $(HDRS) | build
 	$(CC) $(LWFLAGS) -c $< -o $@
 
-build:
+$(OWN:%=build/s/%.o) $(SECURE:%=build/s/%.o): build/s/%.o: %.c $(SHDRS) $(WOLF)/wolfssl/COPYING | build/s
+	$(CC) $(SFLAGS) -c $< -o $@
+$(OWN:%=build/test/%.o) $(SECURE:%=build/test/%.o) build/test/test.o: build/test/%.o: %.c $(SHDRS) $(WOLF)/wolfssl/COPYING | build/test
+	$(CC) $(SFLAGS) -DTCPIPS_TEST -c $< -o $@
+$(CRYPT:%=build/s/wolf-%.o) $(TESTCRYPT:%=build/s/wolf-%.o): build/s/wolf-%.o: $(WOLF)/wolfssl/wolfcrypt/src/%.c wolf/user_settings.h | build/s
+	$(CC) $(WOLFLAGS) -c $< -o $@
+build/test/wolftest.o: wolf/wolftest.c wolf/wolftest.h wolf/user_settings.h | build/test
+	$(CC) $(WOLFLAGS) -c $< -o $@
+build/test/wolf-test.o: $(WOLF)/wolfssl/wolfcrypt/test/test.c wolf/wolftest.h wolf/user_settings.h | build/test
+	$(CC) $(WOLFLAGS) -DWC_GENERATE_SEED_DEFAULT=wolftest_seed -include wolf/wolftest.h -c $< -o $@
+
+build build/s build/test:
 	mkdir -p $@
 
 clean:
-	rm -rf build TCPIP.386
+	rm -rf build TCPIP.386 TCPIPS.386
