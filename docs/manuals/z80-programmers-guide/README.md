@@ -198,6 +198,7 @@ You'll need the 8086 guides if you are programming or configuring a TurboDOS sys
 - C-Function 152: Parse Filename
 - C-Function 153: Get Console Number
 - C-Function 155: Get Date and Time
+- C-Function 159: Detach List Device
 - C-Function 160: Set List
 - C-Function 161: Cond'l Attach List
 
