@@ -1,0 +1,349 @@
+# TurboDOS 86 SMP: TCP/IP, Telnet sessions and CPU sharing
+
+> **Master Index:** Part of the [TurboDOS Evolution Roadmap](ROADMAP.md) — see `ROADMAP.md` for overall sequencing (Steps 1–4 active now, then `LOGON` and Big Message v2 `FT_MSG2`), shared memory/syscall invariants, and agent rules.
+
+Revised 2026-12-22 after review with John, against TurboDOS86 `main` e928bc1.
+Corrections come from reading the source, not from tests, unless a line says otherwise.
+
+## 1. Decisions (John, 2026-12-22)
+
+| Subject | Decision |
+|---|---|
+| Machines | Both real PCs and VMs (QEMU, Proxmox). |
+| Address | One fixed IP address for the whole machine, on its one network card. DHCP later. |
+| Telnet | Native, on the machine's own address, port 23. No host port forwarding. |
+| Choosing an AP | A simple menu on connect. |
+| Dropped connection | The session stays and its program keeps running. You can reconnect from the menu. No screen redraw. |
+| Login | Use the existing `LOGON`, but later. |
+| Background programs | Run on another slave through the `BATCH` queue, not as several programs in one session. Landed: PR `#16` (worker AP) and tdfsd PR `#19` (FIFO files). The worker is off in the lab. |
+| Slave OS download | After the reset work, as its own PR. `OSSLAVES.SYS` comes only from `A:`; no copy in memory and no fallback (2026-12-23). |
+| Watchdog | Resets APs that crash or hang. Own PR after the reset work, its AP side in the circuit driver. |
+| Delivery | Small PRs to `main`, each approved by John. |
+
+**Still open:** whether the CPU-sharing work (step 6) gets a long-term branch,
+the idle timeout for detached sessions, `LOGON` for Telnet, and trying it all on
+Proxmox.
+
+**Telnet default:** off, and turned on in `TCPIP.CFG` (PR `#25`).
+Every AP logs on automatically as a privileged user
+(`AUTUSR = 0x80` in `OSSLAVES.PAR`), so until `LOGON` is in place anyone who can
+reach port 23 gets a privileged session, including the tdfsd drives.
+
+## 2. Order of work *(Status synced to `main` `efc141d`)*
+
+| Step | What | Status / Where |
+|---|---|---|
+| 1a | Master AP reset cleanup in `CKTSMPM`; repeatable multi-AP test | Test harness **landed** (`smptest.py`, PR `#18`); reset cleanup in work (branch `ap-reset-cleanup`, PR to `main`) |
+| 1b | AP watchdog | Open, own PR after 1a |
+| 1c | Slave OS download (`MCNCPS`/`DLC86`/`NETSVC:SVDNLD` model), without a copy in memory | Open, own PR after 1a |
+| 2 | IP frames through the network drivers and `MON32` | **Landed for virtio-net** (`CKTANY`, `0x140000` 128-slot RX ring, `INT 0x30` `242..244`, PR `#20`/`#22`); UNDI/`CKTUND` still open |
+| 3 | `TCPIP.386` with a fixed address answers a ping | **Landed** (`tools/tcpip386`, lwIP 2.2.1, PR `#21`) |
+| 4 | Telnet: menu, sessions, detach and reconnect | **Landed** (`INT 0x30` `245..247`, `0xFE40`/`0xFE50`, `TELNET <aps>` in `TCPIP.CFG`, PR `#24`/`#25`); AP-initiated reset & idle timeout still open |
+| 5 | `LOGON` for Telnet first; then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools; then perhaps SSH | PRs to `main` |
+| 6a | Virtual interrupt flag for 8086 code in `MON32` (`IOPL=0`), see section 7 | Open, own PR to `main`, before 6 |
+| 6 | Several slaves sharing one CPU (`vslave`) | long-term branch proposed |
+
+Steps 1 to 4 must change nothing for a machine that does not run `TCPIP.386`.
+
+## 3. Step 1: AP reset cleanup, watchdog and slave OS download
+
+Three PRs. The reset work comes first and the download after it (John,
+2026-12-23). The watchdog needs 1a, not 1c.
+
+### 1a. Reset cleanup (branch `ap-reset-cleanup`)
+
+On `main`, `PCSRESET` (`SMPRESET.A`) restarts an AP with hardware `INIT` and the
+clean copy of `OSSLAVES.SYS` at `0x1E8000`, without telling the master that the
+AP died. The files of the old session are closed when the AP starts again, but
+answers to requests of the old session can reach the new one, and a request that
+waits on a FIFO keeps its server process.
+
+The branch moves the work into the circuit driver `CKTSMPM`, with the crash
+protocol of the 8086 Implementor's Guide (5-10, 5-11):
+
+1. `PCSRESET` only sets a request in the AP's IPC slot.
+2. `CKTSMPM` stops the AP with `INIT` and ignores its rings from then on.
+3. When the server processes have finished with the old session, or after a time
+   limit, `RECV` returns **`AL=-1`, `DX = 0x0200 + k`**.
+4. `NETMGR` runs `CRASH` and `NETSVC` runs `FNRESET`, which closes files and
+   locks. Then `NETMGR` sends **`MSGLEN = 0`**.
+5. On that message, `CKTSMPM` clears the rings, copies `OSSLAVES.SYS` from
+   `0x1E8000` and starts the AP. A session number in `MSGPID` keeps late answers
+   away from the new session.
+
+The `MSGLEN = 0` message alone does **not** rule out every race: steps 3 and 5
+need the wait for busy server processes and the session number.
+
+**`INIT` stays.** 8086 code on an AP runs with `IOPL=3` and can switch interrupts
+off, so a hung AP may never take a wake IPI.
+
+### 1b. Watchdog
+
+`CKTSMP` writes a heartbeat on the AP, and `CKTSMPM` watches it and resets a dead
+or hung AP through the path of 1a. `MON32` only flags a fatal stop and a running
+`.386` program. The watchdog needs **two** signs of life, because each has a gap:
+
+- **Heartbeat** (`CKTSMP`): stops when TurboDOS on the AP stops, but also while a
+  healthy `.386` program computes.
+- **`MON32` tick counter** (slot `+0x0C`, 50 Hz from the LAPIC timer): keeps
+  running during a `.386` program and stops when the CPU is stuck with interrupts
+  off. It also keeps running when an AP loops with interrupts on.
+
+| Tick counter | Heartbeat | `.386` program flagged | Meaning |
+|---|---|---|---|
+| stopped | any | any | dead: reset |
+| runs | runs | any | healthy |
+| runs | stopped | yes | busy: leave it alone |
+| runs | stopped | no | hung: reset |
+
+8086 code may switch interrupts off for a short time, and a healthy AP may pause,
+so measure both first and set the time limits from that. After several quick resets
+the AP stays stopped, and `PCSLIST` shows it.
+
+### 1c. Slave OS download
+
+Load the slave system the way TurboDOS masters load their slave boards
+(`MCDCPS_MCNCPS.A`, `MCDCPS_DLC86.A`). The server side, `NETSVC.A:SVDNLD`, is
+already in `STDMASTR`.
+
+- **Where the code goes:** in the circuit driver, as is normal in TurboDOS (John;
+  8086 Implementor's Guide 5-11, 5-12). `MCNCPS` holds the reload logic and the
+  suffix table, and carries the slave's loader `DLC86` as a second module in the
+  same `MCDCPS.O`. Do the same here: the restart logic and `SSTCS_` go into
+  `CKTSMPM.A`, and the loader `DLCSMP` is linked with it. No download
+  code goes into `SMPMAIN`, `MON32` or `PCSRESET`; `SMPMAIN` only stops copying
+  `OSSLAVES.SYS`. `NETSVC` needs no change.
+- **Why:** a new `OSSLAVES.SYS` can be tried by copying it to `A:` and resetting
+  one AP, without a new boot image or a reboot. Different APs can run different
+  systems (`OSSLAVES.SYS`, a future `OSSLAVE6.SYS`). The fixed 8 KB `SMPMAIN`
+  and 24 KB `OSSLAVES` places in the boot image go. It is not needed for the
+  reset cleanup.
+- **No copy in memory and no fallback** (John): this PR removes `OSSLAVES.SYS`
+  from the boot image and the copy at `0x1E8000`. If the file server is down,
+  the system is not in a workable state anyway.
+- **Start:** `CKTSMPM` starts every AP, at boot and after a reset, by the same path.
+  As in `MCNCPS`, an AP that has not been loaded yet is reported as crashed at the
+  first poll (`AL=-1`), and `NETMGR` answers with `MSGLEN = 0`. On that message,
+  where 1a copies `OSSLAVES.SYS`, `CKTSMPM` now copies the ~200-byte **`DLCSMP`**
+  loader to `0010:0000` in the AP's memory (flat unreal mode, as in `CKTANY` and
+  `VSERSMP`), with slave number, circuit and suffix, and starts the AP. At boot
+  the APs wait until the master runs, because the master serves the file.
+- **Suffix:** one patchable byte per slave (`SSTCS_`), default `'S'` →
+  `OSSLAVES.SYS`.
+- **Transfer (`DLCSMP` ↔ `SVDNLD`):** 12-byte requests (`MSGLEN = 0x0C`,
+  `DID = 0x0200`, `SID = 0x0200 + k`, `MSGPID`, `MSGOID` and
+  `MSGFCD` zero, body byte = suffix) over the TX ring. `SVDNLD`
+  opens `OSSLAVE<suffix>.SYS` on `SYSDSK` (`A:`) and answers with 128-byte records
+  (`MSGLEN = 0x8B`), then with a final `MSGLEN = 0x0C`. `A:` may be local FAT16
+  (`FATMGR`) or on `tdfsd` (`NETREQ`). `DLCSMP` steps the load **segment** by 8
+  paragraphs per record and ends with `JMPF 0050:0000` (`AL = SYSDSK`).
+- **Failure:** no answer, or a final reply before the first record (file not
+  found): show a clear message on the master's console and keep retrying, so the
+  AP comes back when the file server does. (`MCNCPS` gives up after 16 reloads,
+  `RESCS_`; don't copy that.) Never jump to an incomplete system.
+- **Version check:** the file on `A:` must match `MON32` and the ring layout in
+  the boot image. Today they ship together; from here on they can differ. Give
+  `OSSLAVES.SYS` a version that `DLCSMP` compares with the IPC header.
+- **Cost:** about 173 requests per AP at today's 22,144 bytes, so start only one
+  or two APs at a time, above all with PXE.
+- **Size check:** the 24 KB limit on `OSSLAVES.SYS` goes. `SMPMAIN.SYS` runs at
+  `0x60000`, below the AP start code at `0x6F000`, so `build.sh` keeps checking it
+  against the new boot image layout.
+- **Install** `OSSLAVES.SYS` on `A:` in `tdfsd`, `pcsmp/mkfatimg.sh` and
+  `live-demo/mkdemo.sh`.
+
+### 1d. Design rule for 1a-1c: leave room for large messages
+
+John, 2026-12-23: think about large messages while designing the circuit driver.
+Large messages themselves come in Stage B (`ROADMAP.md` 3.1). This proposal says how
+they fit, so that the driver does not have to be redone. Read from source, not
+built or tested.
+
+**Classic messages stay as they are.** `MSGLEN` is one byte, `NETMGR` and the driver
+allocate 188-byte buffers, and the 64 KB IPC block has no room for larger slots
+(1.5 KB slots would need about 270 KB). So large messages are a **second channel in
+the same circuit driver**, next to the classic rings and not through `NETMGR`.
+
+| Part | Proposal |
+|---|---|
+| Header | the 24-byte `FT_MSG2` header, as on Ethernet. Shared memory loses nothing and keeps the order, so no ACK or retry is needed here |
+| Descriptors, master and AP | a small ring in the unused 508 bytes behind each classic ring (`+0x604`-`+0x7FF` of each 2 KB) |
+| Buffers, master and AP | 4 buffers of 4 KB per direction and AP (352 KB) at `0x170000`-`0x1C7FFF` |
+| AP to AP | 2 buffers of 4 KB owned by each sending AP (88 KB) at `0x1C8000`-`0x1DDFFF`, and one small descriptor ring per pair of APs in the 8 KB at `0x1DE000`. `MON32` moves the data and the master is not involved |
+| Geometry | base, size and count are published in the IPC block (for example at `+0xB800`) and never fixed in the code, so Stage D can move or enlarge the buffers |
+| Who can do it | one feature bit per AP in its `MON32` slot, set by `CKTSMP` at start and cleared at every reset. Large messages are used only if both sides have the bit, so an older `OSSLAVES.SYS` from `A:` keeps working with classic messages |
+| Locks | none between CPUs: each ring has one writer and one reader, and the sender owns its buffers. `INIT` can stop an AP while it holds a lock |
+| Ring or buffers full | the sender gets "busy". It must not hold a server process, `TXMX` or the classic messages |
+| Driver calls | new public entries for send and receive. `NETMGR` keeps calling `CKTDR_` with `CL` 0 and 1 only |
+| Copying | straight between the 4 KB buffer and the destination, never through the master's 16 KB of message buffers. The master copies in short pieces in unreal mode, as `LOADOS` does |
+| 16-bit programs | they cannot reach the buffers, so `INT 0x30` gets new `AH=C3` subfunctions (`AL=8` and up) that copy for them |
+
+**Reset.** Every descriptor carries the sender's and the receiver's session number.
+The reader checks them before and after copying and drops the message if either AP
+was reset. The master clears its own rings with the AP while the AP is stopped. The
+rings between two APs are not cleared, because the other AP may be using them: the
+restarted AP skips what is old. `MON32` tells a program that its partner was reset.
+
+**What 1a-1c do now** (small, no large-message code):
+
+1. Keep one routine that stops and clears everything of one AP, and one place that
+   changes its session number. It already clears the whole 4 KB ring area.
+2. Publish the session number in the AP's `MON32` slot as a 16-bit number, before the
+   AP starts: proposed at slot `+0x2C`, after the reset request at `+0x28`. Slot `k`
+   starts at IPC `+0x20 + k*64`, so this is IPC `+0x4C + k*64`. The reset PR confirms it. Today it is only in the master's own data. The 3 bits in `MSGPID` come
+   from it and stay as they are.
+3. Keep loading the system (`LOADOS`) separate from clearing, so that 1c replaces
+   only the loading.
+4. Leave free: the 508 bytes behind each ring, IPC `+0xB400`-`+0xBFFF`,
+   `0x170000`-`0x1DFFFF`, and `INT 0x30` `AH=C3` from `AL=8`.
+5. In 1c, the version check compares the ring layout only. Optional abilities go into
+   the feature bits, so that a new one does not make older files unusable.
+
+The download itself keeps the classic 128-byte records. `SVDNLD` already serves them.
+
+### Test
+
+`pcsmp/tests/smptest.py`: all APs under load while APs are reset that hold files
+and locks, are in the middle of file I/O, or hang (also with interrupts off). For
+1c also: a new `OSSLAVES.SYS` taken from `A:` after a reset, a missing file, a
+wrong version, and a file server that goes away and comes back, on both FAT16
+and PXE/`tdfsd`. Later PRs use the same test.
+
+## 4. Step 2: IP frames
+
+**Landed for virtio-net** in `CKTANY` (PR `#20`, `#22`). UNDI (real PCs) is open,
+as its own PR; its points below still apply.
+
+**Drivers.** The masters use `CKTANY` (FAT boot: UNDI or virtio-net) and
+`CKTUND` (PXE boot). `CKTVIO` is in no `pcsmp` master, so leave it alone.
+
+- Link frames (EtherType 0x88B5) keep their present path unchanged.
+- IPv4 (0x0800) and ARP (0x0806) frames go to the IPC area only while
+  `TCPIP.386` has set its ready flag. Otherwise they are dropped as now.
+- UNDI: `RXONE` cuts every frame to 212 bytes (`16+MAXRX`) for a queue of 4.
+  IP frames must be taken out before that queue, straight from the UNDI buffer.
+  Handle a frame that UNDI returns in several pieces, or drop it.
+- virtio: take the frame from its 1536-byte receive buffer, not from `RXPKT`.
+- Transmit: `CKTANY` has 256-byte transmit buffers. IP needs one 1536-byte
+  buffer inside the area already reserved below 0x9F000.
+- The card's address is shared by tdfsd traffic and IP. tdfsd identifies a
+  machine by its MAC address, so do not use a second one.
+
+**Shared memory.** As built: header at `0x7000:EC00`, one transmit buffer at
+F840, console owner table at FE40 and a "driver uses the rings" table at FE50.
+Received frames wait in 128 slots of 1,536 bytes at `0x140000-0x16FFFF`, not in
+the IPC block.
+
+**MON32.** `INT 0x30` functions 242 (control and MAC address), 243 (receive)
+and 244 (transmit), handled in ring 0. Check every program pointer against the
+2 MB program area. There is no `slot_priv` in `MON32`, so the first plan's
+privilege check does not exist: let one AP claim the interface, and refuse the
+others.
+
+**Waiting.** Use the wake-up interrupts now on `main`. The BSP wakes the AP
+when a frame arrives, and the AP wakes the BSP after a transmit. Give 243 a
+blocking form that halts until a frame or a clock tick, so `TCPIP.386` does not
+spin.
+
+**Limits.** `SMPMAIN.SYS` 8,192 bytes (it contains `MON32`), `OSSLAVES.SYS`
+24,576, each master 61,440. `build.sh` checks them. 16-bit driver code should
+grow by less than 1 KB.
+
+**Gate.** These drivers serve every SMP machine: run the step 1 test on
+virtio-net and on PXE UNDI, with and without IP traffic.
+
+## 5. Step 3: ping
+
+**Landed** (PR `#21`).
+
+- lwIP without an OS (`NO_SYS`), IPv4, ARP and ICMP only at first, in
+  `tools/tcpip386/`, linked with `libc386` and `tlink86`. Fetch it with a script
+  that checks hashes, as `tools/fasm386/fetch-fasm.sh` does.
+- `TCPIP.CFG` holds the address, mask and gateway.
+- Millisecond clock from the 50 Hz tick, returned by function 242.
+- Done when a host on the same network segment gets ping replies, including
+  large ones, while the step 1 test passes on the tdfsd drives over the same
+  card.
+
+## 6. Step 4: Telnet
+
+**Landed** (PR `#24`, `#25`) and on the lab: menu, detach and reconnect, through
+`INT 0x30` functions 245-247. No password, off unless `TCPIP.CFG` has a `TELNET`
+line. Not built yet: the session timeout, and resetting the AP when a session ends.
+
+- `TCPIP.386` listens on port 23. The menu lists each AP as free, detached or
+  in use, and offers a new session or a reconnect.
+- A console ring has one reader. The owner table says who: the console driver
+  or `TCPIP.386`. `CONVC` **and** `VSERSMP` must both check it.
+- While a session is detached, `TCPIP.386` keeps reading its output and throws
+  it away. An unread ring would stop the program after 255 characters.
+- A dropped connection detaches the session. The AP is reset only when the user
+  ends the session or a timeout expires. Use TCP keepalive to notice dead
+  clients.
+- Until `LOGON` exists, anyone who can connect can take over a detached session.
+
+## 7. Step 6: several slaves on one CPU
+
+### 6a. First: a virtual interrupt flag for 8086 code
+
+Own PR to `main`, with its own test, before `vslave`. Run 8086 code with `IOPL=0`
+instead of 3. `CR4.VME` is already on, so `CLI`/`STI` then change only a virtual
+flag (`VIF`), and the scheduler tick and the wake IPI always get through. From
+reading `mon32.asm` and the Intel rules, not tested; `MON32` must also:
+
+- **Handle `INT 0x30` from 8086 code in `gp_isr`.** With `IOPL` below 3 it arrives
+  as `#GP`, not through its own gate, and today `gp_isr` would pass it on to the
+  8086 vector. `CKTSMP` uses it for every message it sends.
+- **Test `VIF`, not the real `IF`,** in `tmr_isr` and in the `HLT` path of `gp_isr`
+  before passing on a clock tick. Otherwise ticks arrive inside protected sections.
+  `v86_reflect_ecx` must save and clear `VIF` in the same way.
+- **Set `VIP` when a tick has to wait,** and handle the `#GP` that `STI`, `POPF` or
+  `IRET` then causes. Today an unknown `#GP` stops the AP for good.
+- **Start the AP with the real `IF` on** and `VIF` off. Today `IF` starts off.
+- Check for 8086 code that uses `PUSHFD`, `POPFD` or `IRETD`: they fault below
+  `IOPL=3`.
+
+Test: the full multi-AP test, a program that loops with interrupts off while the
+tick counter runs on, and clock and message speed before and after.
+
+### 6. `vslave`
+
+Needed only when a machine runs out of APs. `TCPIP.386` takes one and the batch
+worker another, so a 4-CPU machine has one left for a session.
+
+The first plan's scheduler design is the starting point, but it must also cover:
+
+- **Wake-ups:** the BSP sends to the APIC ID in the slot, and `wake_isr` marks
+  the slave that happens to be running. Both assume one slave per CPU. Use a
+  per-vslave `wake_pending[v]` bitmask in IPC before sending the IPI.
+- **Reset:** `INIT` stops a whole CPU, and every slave on it. Use the lifecycle
+  of Step 1 (1a and 1c), but without `INIT`: setting `reset_req[v]` in IPC
+  makes `CKTSMPM` report `AL=-1, DX=0x0200+v` to `NETMGR` (`CRASH`/`FNRESET`),
+  and on `MSGLEN=0`, `CKTSMPM` drops `DLCSMP` at `0010:0000` in vslave `v`'s
+  slice and sends a wake IPI so only vslave `v` downloads `OSSLAVE<suffix>.SYS`
+  and restarts (covering both `PCSRESET` and Step 4 Telnet's AP-initiated
+  reset). A slave that hangs with interrupts off would block the whole CPU, the
+  scheduler tick included; step 6a above solves that. Keep `INIT` as the last
+  resort, for a CPU on which `MON32` itself hangs.
+- **Clock:** a slave that is not running misses ticks, so its delays run slow.
+  Keep a single monotonic 64-bit `global_ticks` (50 Hz) counter in IPC and
+  catch up elapsed ticks when a vslave resumes.
+- **Slave count (lifting the current 11-slave cap; 32–64 is a goal, not proven):** `11` is only a limit of the *current* fixed-offset layout (`Alt-F1..F11`, `0x70000` IPC rings colliding with `CONSMP` at `0xC000`, `MON32` tables at `0x110000 + k*0x4000` hitting the `0x140000` IP RX ring, and `0x200000 + (k-1)*1 MB` RAM hitting `VSERSMP` at `0xD00000`). Note also that **`NMBSVC` is decoupled from the slave count**: `NMBSVC` is just the BSP's pool of concurrent server workers (`NETMGR` queues across it), so it need not equal the slave count. Whether `NMBSVC = 11..16` can serve 32 or more slaves is **unproven**: a request that waits on an empty FIFO holds its worker, and the master's message buffers are limited. Load-test it first. To scale past 11 in `vslave`:
+  - Move per-vslave IPC & `CONSMP` rings into extended memory (the BSP already uses unreal mode for `0x140000` in `CKTANY` and `0xD00000` in `VSERSMP`), leaving only a small control header in `0x70000`.
+  - Move per-vslave `MON32` page tables/IDT/TSS into the extended per-vslave block below, and allocate `v >= 12` 1 MB V86 RAM slices dynamically from BIOS `E820` above `0x01000000`.
+  - Keep local VGA `CONVC` on `Alt-F1..F11` while virtual slaves `12..N` run headless via Telnet, serial, `BATCH`, or service programs (`TCPIP.386`, etc.).
+- **FPU state and scheduler data** must not overlap the ring-0 stack, which
+  starts at `struct_base + 0x2AA0`. Place per-vslave scheduler state (including
+  a `mode` byte: `V86`, `R3_32`, with `R3_64`/`PURE64` reserved for
+  `PLAN_TURBODOS_1_5.md`) and a 512-byte 16-byte-aligned `FXSAVE`/`FXRSTOR`
+  buffer (falling back to `FNSAVE` if no `CPUID.FXSR`) in `0x00E20000 + v*0x8000`
+  (or an `E820`-allocated array of 32 KB blocks for `v > 11`; layout in `ROADMAP.md` 3.2), leaving room for
+  future 64-bit page tables without moving `vslave` structures. Note also that
+  once Step 1c removes `OSSLAVES.SYS` from the boot bundle via `SVDNLD`,
+  `SMPMAIN.SYS` is no longer constrained by the old 8,192-byte splice slot. It
+  still needs a limit: it runs at `0x60000`, below the AP start code at `0x6F000`.
+  `build.sh` must check the new one.
+
+If it gets a long-term branch: small PRs into it, merge `main` in after every
+`main` PR, never rebase it, and one final PR to `main`. `AGENTS.md` sends every
+PR to the default branch, so John must approve that exception.
