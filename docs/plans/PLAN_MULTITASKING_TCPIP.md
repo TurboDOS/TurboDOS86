@@ -14,20 +14,20 @@ Corrections come from reading the source, not from tests, unless a line says oth
 | Telnet | Native, on the machine's own address, port 23. No host port forwarding. |
 | Choosing an AP | A simple menu on connect. |
 | Dropped connection | The session stays and its program keeps running. You can reconnect from the menu. No screen redraw. |
-| Login | Use the existing `LOGON`, but later. |
+| Login | `TCPIP.386` asks for user id and password before the menu, like `LOGON` and with its file `USERID.SYS` (2026-12-23). No restrictions after that; they come with John's System Manager. A separate system for remote APs (`OSSLAVER.SYS`) is put off until then. |
 | Background programs | Run on another slave through the `BATCH` queue, not as several programs in one session. Landed: PR `#16` (worker AP) and tdfsd PR `#19` (FIFO files). The worker is off in the lab. |
 | Slave OS download | After the reset work, as its own PR. `OSSLAVES.SYS` comes only from `A:`; no copy in memory and no fallback (2026-12-23). |
 | Watchdog | Resets APs that crash or hang. Own PR after the reset work, its AP side in the circuit driver. |
 | Delivery | Small PRs to `main`, each approved by John. |
 
 **Still open:** whether the CPU-sharing work (step 6) gets a long-term branch,
-the idle timeout for detached sessions, `LOGON` for Telnet, and trying it all on
+the idle timeout for detached sessions, and trying it all on
 Proxmox.
 
 **Telnet default:** off, and turned on in `TCPIP.CFG` (PR `#25`).
 Every AP logs on automatically as a privileged user
-(`AUTUSR = 0x80` in `OSSLAVES.PAR`), so until `LOGON` is in place anyone who can
-reach port 23 gets a privileged session, including the tdfsd drives.
+(`AUTUSR = 0x80` in `OSSLAVES.PAR`), so whoever logs in to Telnet gets a
+privileged session, including the tdfsd drives.
 
 ## 2. Order of work *(Status synced to `main` `efc141d`)*
 
@@ -39,7 +39,7 @@ reach port 23 gets a privileged session, including the tdfsd drives.
 | 2 | IP frames through the network drivers and `MON32` | **Landed for virtio-net** (`CKTANY`, `0x140000` 128-slot RX ring, `INT 0x30` `242..244`, PR `#20`/`#22`); UNDI/`CKTUND` still open |
 | 3 | `TCPIP.386` with a fixed address answers a ping | **Landed** (`tools/tcpip386`, lwIP 2.2.1, PR `#21`) |
 | 4 | Telnet: menu, sessions, detach and reconnect | **Landed** (`INT 0x30` `245..247`, `0xFE40`/`0xFE50`, `TELNET <aps>` in `TCPIP.CFG`, PR `#24`/`#25`); AP-initiated reset & idle timeout still open |
-| 5 | `LOGON` for Telnet first; then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools; then perhaps SSH | PRs to `main` |
+| 5 | Login for Telnet: **built** (branch `telnet-login`); then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools; then perhaps SSH | PRs to `main` |
 | 6a | Virtual interrupt flag for 8086 code in `MON32` (`IOPL=0`), see section 7 | Open, own PR to `main`, before 6 |
 | 6 | Several slaves sharing one CPU (`vslave`) | long-term branch proposed |
 
@@ -300,7 +300,7 @@ virtio-net and on PXE UNDI, with and without IP traffic.
 ## 6. Step 4: Telnet
 
 **Landed** (PR `#24`, `#25`) and on the lab: menu, detach and reconnect, through
-`INT 0x30` functions 245-247. No password, off unless `TCPIP.CFG` has a `TELNET`
+`INT 0x30` functions 245-247. Off unless `TCPIP.CFG` has a `TELNET`
 line. Not built yet: the session timeout, and resetting the AP when a session ends.
 
 - `TCPIP.386` listens on port 23. The menu lists each AP as free, detached or
@@ -312,7 +312,7 @@ line. Not built yet: the session timeout, and resetting the AP when a session en
 - A dropped connection detaches the session. The AP is reset only when the user
   ends the session or a timeout expires. Use TCP keepalive to notice dead
   clients.
-- Until `LOGON` exists, anyone who can connect can take over a detached session.
+- A detached session belongs to the user who started it; privileged users can take it over.
 
 ## 7. Step 6: several slaves on one CPU
 

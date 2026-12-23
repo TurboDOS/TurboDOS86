@@ -5,7 +5,8 @@
  * It claims the virtio-net card (INT 0x30 functions 242-244 of MON32) and takes
  * over its AP: it halts the CPU while there is nothing to do. It answers ARP and
  * ping, and with a TELNET line in the config file it is a Telnet server for the
- * consoles of other APs (telnet.c). Q ends it.
+ * consoles of other APs (telnet.c), for the users in A:USERID.SYS (users.c).
+ * Q ends it.
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -14,6 +15,7 @@
 
 #include "tdos386.h"
 #include "telnet.h"
+#include "users.h"
 #include "lwip/etharp.h"
 #include "lwip/init.h"
 #include "lwip/ip4_frag.h"
@@ -101,6 +103,7 @@ static bool card_input(bool wait)
     p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
     if (p == NULL) return true;                 /* counted by lwIP */
     pbuf_take(p, frame, (u16_t)len);
+    memset(frame, 0, (size_t)len);              /* it can have a password in it */
     if (card.input(p, &card) != ERR_OK) pbuf_free(p);
     return true;
 }
@@ -109,6 +112,7 @@ static bool card_input(bool wait)
 
 static ip4_addr_t address, mask, gateway;
 static uint32_t telnet_aps;     /* TELNET: bit k = AP k */
+static char users[16] = "A:USERID.SYS";         /* USERS */
 
 static void bad_config(const char *file, int line, const char *why)
 {
@@ -177,10 +181,15 @@ static void read_config(const char *file)
             if (n < 2) bad_config(file, line, "expected AP numbers like TELNET 2 3");
             continue;
         }
+        if (!strcasecmp(word[0], "USERS")) {
+            if (n != 2 || !users_file(word[1])) bad_config(file, line, "expected one file like A:USERID.SYS");
+            strcpy(users, word[1]);
+            continue;
+        }
         ip4_addr_t *to = !strcasecmp(word[0], "ADDRESS") ? &address
                        : !strcasecmp(word[0], "MASK") ? &mask
                        : !strcasecmp(word[0], "GATEWAY") ? &gateway : NULL;
-        if (to == NULL) bad_config(file, line, "expected ADDRESS, MASK, GATEWAY or TELNET");
+        if (to == NULL) bad_config(file, line, "expected ADDRESS, MASK, GATEWAY, TELNET or USERS");
         if (n != 2 || !dotted(word[1], to)) bad_config(file, line, "expected one address like 192.168.0.36");
     }
     fclose(f);
@@ -212,6 +221,9 @@ static void counts(void)
 static void start_telnet(void)
 {
     tdos_con_t con = {0};
+    char nobody[USER_MAX + 1] = "";
+    bool privileged;
+    int r;
 
     if (telnet_aps == 0) return;
     con.ap = 1;                                 /* status: only to learn our own AP */
@@ -221,11 +233,19 @@ static void start_telnet(void)
         telnet_aps &= ~(1u << con.self);
     }
     if (telnet_aps == 0) return;
+    users_file(users);
+    r = users_check(nobody, "", &privileged);
+    if (r == USERS_NOFILE || r == USERS_NONE) {
+        printf("TCPIP: Telnet is OFF: %s %s\n", users,
+               r == USERS_NOFILE ? "cannot be read or is over 16 KB"
+                                 : "has no right line (userid,password,0)");
+        return;
+    }
     if (!telnet_start(telnet_aps)) {
         printf("TCPIP: cannot start Telnet\n");
         return;
     }
-    printf("TCPIP: Telnet on port 23, NO PASSWORD, for AP");
+    printf("TCPIP: Telnet on port 23 for the users in %s, AP", users);
     for (int ap = 1; ap <= TDOS_CON_MAX; ap++) if (telnet_aps & 1u << ap) printf(" %d", ap);
     printf("\n");
 }

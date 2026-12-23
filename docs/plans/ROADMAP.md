@@ -32,7 +32,7 @@
                       │
                       ▼  (TPCRDR Phases 1–2 can run in parallel on tpcnet/tdfsd)
 [STAGE B: NEXT] LOGON, then Unified Big Message v2 (FT_MSG2 = 0x07, LK_HF_BIGMSG = 0x10)
-                • FIRST: LOGON for Telnet (today anyone who reaches port 23 gets a privileged session)
+                • FIRST: login for Telnet (built, branch telnet-login: USERID.SYS, asked by TCPIP.386)
                 • Before any FT_MSG2 code: ACK/retry/duplicate rules (3.1) and a 32-bit AP-to-AP path for big messages
                 • TPCRDR Phase 3: 1,024 B OP_BULK_READ/WRITE + OP_DIR_BATCH (0x01xx)
                 • TCPIP  Step 5:  Socket API (0x03xx, up to 1,408 B/pkt), DHCP, tools
