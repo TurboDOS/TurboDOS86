@@ -606,7 +606,7 @@ def test_watch(cons):
     o = cons[0].cmd('PCSLIST'); up = [k for k in APS if re.search(rf'\n\s*{k}\s+UP', o)]
     check(up == APS and stops() == was + 5, 'all APs are up, and no other was stopped', o)
     # Last, and without a command afterwards: after 8 s of silence tdfsd counts its
-    # messages from 0 again, and the next answer can get lost (README, known limit).
+    # messages from 0 again in versions before PR 21, and the next answer can get lost.
     was = stops()
     for name, pause in (('AP2 gets no CPU time for 5 s', lambda: hold_threads([ap2], 5)),
                         ('the master gets no CPU time for 15 s', lambda: hold_threads([cpu[0]], 15)),
