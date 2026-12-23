@@ -13,6 +13,8 @@ Every documented OS module was checked: the 38 in STDMASTR, the other standard-p
 | Path | Contents |
 |---|---|
 | `*.A` | module sources; lines changed by the verification fixes are tagged `[fixed]` |
+| `docs/manuals/` | the TurboDOS 1.4 manuals in Markdown (User's, Programmer's and Implementor's Guides for 8086 and Z80, TurboDOS/PC Guide, 1.43 release bulletin); start at its README.md |
+| `docs/plans/` | the roadmap (`ROADMAP.md`) and its plans |
 | `pkg/STD*.PKG` | PACKAGE lists for the six standard packages, in the shipped module order. The slave packages use `DSKTBLS` and `LSTTBLS`. |
 | `build/` | rebuild and compare scripts, Python tools for `.O` files, and the report |
 | `pcsmp/` | PC SMP/V86 multi-CPU TurboDOS 86 for real PCs and QEMU (PXE UNDI & standalone FAT16/SYSLINUX, PC screen or serial consoles, `FATMGR`, `TPC3` MS-DOS 3.30 emulator, and native 32-bit Ring-3 `.386` mode) — see [pcsmp/README.md](pcsmp/README.md), [pcsmp/PROGRAMMERS_GUIDE_386.md](pcsmp/PROGRAMMERS_GUIDE_386.md), and [pcsmp/TPC3.md](pcsmp/TPC3.md) |

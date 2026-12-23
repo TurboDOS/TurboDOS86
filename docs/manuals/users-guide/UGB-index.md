@@ -1,0 +1,257 @@
+[TurboDOS 1.4 User's Guide](README.md)
+
+# Index
+
+_Page numbers refer to the original printed manual._
+
+- 8086 microprocessor, 1-5, 4-12
+- abort request, 1-11
+- activity (log-on), 1-7, 5-38
+- allocation map, 2-14, 5-31
+- archived attribute, 2-10, 2-22, 5-15, 5-53
+- ASCII file dump, 5-26
+- attention request, 1-11, 3-3, 5-29, 5-40
+- attribute
+  - archived, 2-10, 2-22, 5-15, 5-53
+  - FIFO, 2-22, 5-53
+  - global, 2-21, 5-53
+  - read-only, 2-21, 5-53
+- attributes, 2-21, 5-52
+- autoload facility, 4-7, 5-39
+- AUTOLOAD command, 4-7, 5-2
+- automatic spooling, 3-6
+- BACKSPACE key, 1-10
+- backup, 2-9, 2-22
+- BACKUP command, 2-9, 4-8, 4-12, 5-4
+- bad blocks, 5-57
+- BANK command, 5-6
+- banked memory, 1-5, 4-11, 5-6
+- BATCH command, 5-7
+- batch processing, 4-3
+- batch queue, 5-7, 5-51
+- BLOCKS.BAD, 5-57
+- BOOT command, 2-14, 4-8, 4-12, 5-9
+- boot tracks, 2-14, 5-9
+- BUFFERS command, 5-11
+- CHANGE command, 2-17, 5-13
+- cold start, 1-6, 4-7
+- COLDSTRT.AUT, 4-7
+- command
+  - format, 1-8
+  - prompt, 1-6, 1-7
+  - processing, 4-1
+  - strings, 1-9, 4-2
+  - syntax, 1-8, 5-1
+  - tail, 4-1
+- commands, 1-8
+- commands
+  - simple, 4-1
+  - local, 4-8
+- compatibility, 1-2
+- confirmation
+  - in COPY, 5-15
+  - in DELETE, 5-20
+  - in QUEUE, 5-47
+  - in RENAME, 5-50
+  - in SET, 5-53
+  - in SHOW, 5-55
+- console
+  - input from do-file, 4-4, 5-24
+  - printing to, 3-7, 5-43
+  - remote, 4-9, 5-40
+- COPY command, 2-7, 2-10, 2-22, 5-14
+- CP/M, 1-2
+- CTRL-H, 1-10
+- CTRL-U, 1-10
+- CTRL-X, 1-10
+- current drive, 2-5, 2-6
+- cursor, 1-10
+- date, 1-7, 5-18, 5-39
+- DATE command, 5-18
+- de-spooling, 1-4, 3-2, 3-5, 3-9, 5-44
+- DEL key, 1-10
+- DELETE command, 2-8, 5-19
+- diagnostic message, 1-4
+- DIR command, 2-3, 2-15, 5-21
+- direct printing, 3-1, 3-6, 5-43
+- directory
+  - disk, 2-3, 2-15
+  - display, 5-21
+  - hashed, 2-16, 5-27, 5-29
+  - linear, 2-16, 5-27, 5-29
+- disk, 2-1
+- disk
+  - capacity, 1-3
+  - directory, 2-3, 2-15, 5-21
+  - errors, 2-17
+  - formats, 2-12
+  - organization, 2-14
+  - floppy, 1-3, 2-11
+  - hard, 1-3, 2-11
+  - reserved tracks, 5-9
+- DO command, 4-3, 5-23
+- do-file, 4-3, 5-23
+- do-files
+  - console input, 4-4, 5-24
+  - nested, 4-6, 5-24
+  - parameters, 4-5, 5-24
+- DRIVE command, 2-15, 5-25
+- drive
+  - current, 2-5
+  - read-only, 2-22, 5-53
+  - search, 2-23
+  - selection, 2-5
+- DUMP command, 5-26
+- echo-print request, 1-11
+- editor, 2-6
+- end-print request, 1-11, 3-3
+- ERASEDIR command, 2-13, 2-16, 5-27
+- errors
+  - correcting keyboard, 1-10
+  - disk read and write, 2-17
+  - spooler, 3-11
+- exclusive sharing, 2-24
+- FIFO
+  - as batch queue, 5-7
+  - attribute, 2-22, 5-53
+  - files, 5-28, 5-48, 5-51
+- FIFO command, 5-28
+- file
+  - attribute, 2-21, 5-52, 5-54
+  - lock, 2-24
+  - name, 2-2
+  - searches, 2-23
+  - sharing, 2-24
+  - type, 2-2
+- files, 2-1
+- files
+  - copying, 2-7
+  - creating, 2-6
+  - deleting, 2-8
+  - renaming, 2-8
+- FIXDIR command, 2-15, 2-16, 5-29
+- FIXMAP command, 2-14, 5-31
+- floppy disk, 1-3, 2-11, 5-34
+- FORMAT command, 2-13, 4-8, 4-12, 5-33
+- format of disk, 2-12
+- global attribute, 2-21, 5-53
+- hard disk, 1-3, 2-11
+- hard-sectored, 2-12
+- hardware, 1-5
+- hashed directory, 2-16, 5-27, 5-29
+- hexadecimal file dump, 5-26
+- incremental backup, 2-22
+- kilobyte, 1-5, 2-3
+- LABEL command,  2-13, 2-14, 5-36
+- linear directory, 2-16, 5-27, 5-29
+- local command, 4-8
+- lock
+  - file, 2-24
+  - record, 2-24
+- log-on, 1-6, 1-7
+- LOGOFF command, 5-37
+- LOGON command, 4-7, 5-38
+- loosely-coupled network, 1-5
+- manual queuing, 3-4, 3-8, 5-46
+- manual spooling, 3-4, 3-7
+- map (allocation), 2-14, 2-15
+- MASTER command, 4-9, 5-40
+- master processor, 5-40
+- megabyte, 1-5
+- memory banks, 4-11
+- memory management, 4-9
+- MP/M, 1-2
+- multi-processor, 1-5
+- nested do-files, 4-6, 5-24
+- networking, 1-2, 1-5, 4-8
+- non-banked memory, 4-10
+- not ready error, 2-18
+- offline (printing to), 3-7
+- operating system, 1-1
+- organization of disk, 2-14
+- parameters in do-files, 4-5
+- password, 1-7, 5-38
+- performance, 1-3
+- permissive sharing, 2-24
+- PRINT command, 3-6, 5-42
+- print
+  - job, 3-3, 3-10
+  - queue, 1-4, 4-4
+  - routing, 3-6, 5-42
+  - spooling, 1-4
+- PRINTER command, 3-9, 5-44
+- printing
+  - methods, 3-1
+  - direct, 3-1, 3-6
+  - spooled, 3-2
+  - to console, 3-7
+  - to offline, 3-7
+- privileged log-on, 2-20, 5-38
+- processing
+  - batch, 4-3
+  - command, 4-1
+- prompt, 1-6
+- queue
+  - assignment, 3-9, 5-44
+  - print, 1-4, 3-3
+- QUEUE command, 3-8, 5-46
+- queuing manually, 3-4, 3-8, 5-46
+- random-access memory, 4-9
+- read error, 2-17
+- read-after-write, 1-3
+- read-only attribute, 2-21, 5-53
+- read-only drive, 2-22, 5-53
+- RECEIVE command, 5-48
+- record locks, 2-24
+- recovery options, 1-4, 2-17
+- reliability, 1-3
+- remote console, 4-9, 5-40
+- RENAME command, 2-8, 5-49
+- reserved tracks, 2-14, 5-9
+- search drive, 2-23
+- searching for files, 2-23
+- SEND command, 5-51
+- server processor, 5-40
+- SET command, 2-21, 5-52
+- sharing files, 2-24
+- SHOW command, 5-54
+- sign-on, 1-6
+- single processor system, 1-5
+- slave processor, 5-40
+- soft-sectored, 2-12
+- spooling, 1-4, 3-2
+- spooling
+  - automatic, 3-6
+  - errors, 3-11
+  - manual, 3-4, 3-7
+- strings of commands, 4-2
+- SYSLOG.SYS, 5-37, 5-39
+- tightly-coupled network, 1-5
+- time, 1-7, 5-18, 5-39
+- time-sharing, 1-2, 1-5
+- transient program area (TPA), 4-9, 4-10, 4-11, 4-12
+- TYPE command, 5-56
+- user-id, 1-7, 5-38
+- user number, 2-19, 5-1
+- user number
+  - copy to/from different, 5-16
+  - directory of different, 5-22
+- USERID.SYS, 5-37, 5-38
+- VERIFY command,  4-8, 4-12, 5-57
+- volume label, 2-14, 2-15, 5-36
+- warm start, 4-7
+- WARMSTRT.AUT, 4-7, 5-39
+- wild card characters, 2-4, 2-7, 2-8, 2-16, 5-14, 5-19, 5-21, 5-46, 5-49, 5-52, 5-54
+- Winchester disk, 2-12
+- word processor, 2-6
+- write error, 2-17
+- Z80 microprocessor, 1-5
+- Z80 memory
+  - non-banked, 4-10
+  - banked, 4-11
+
+---
+
+_Copyright 1984 Software 2000, Inc. All rights reserved._
+
+_Second Edition © 2026 Lodden Services, LLC. Not an original Software 2000 publication._

@@ -1,0 +1,322 @@
+[TurboDOS 1.4 Z80 Programmer's Guide](README.md)
+
+# Index
+
+_Page numbers refer to the original printed manual._
+
+- $.DIR, 2-7
+- $.DSK, 2-7
+- abort intercept, 3-4, 5-10
+- activate do-file (T16), 5-18
+- all-inclusive lock, 4-42, 4-43
+- allocate memory (T3), 5-5
+- allocation block size, 2-1
+- allocation map, 2-2, 5-13
+- application notes, D-1
+- archived file attribute, 2-9
+- ASCII files, 2-3
+- attention requests, 3-4
+- attributes
+  - file, 2-9, 4-33
+  - interface, 2-9, 4-17, 4-18
+- autoload, 1-10, 5-19
+- BACKUP command, 5-25, 5-28
+- banked memory, 1-3, 5-46
+- base page, 1-1, 1-11
+- basic console I/O, 3-1
+- basic print output, 3-6
+- batch processing, 1-10
+- baud rate, 5-40
+- BDOS
+  - functions, 1-4
+  - version, 4-14
+- BIOS branch table, 1-7, 1-11
+- block size, 2-1
+- BOOT command, 5-25
+- BREAK, 3-4
+- buffer management, 2-17, 5-26
+- BUFFERS command, 1-2, 5-26
+- C-function
+  - calling sequence, 4-1
+  - definition, 1-4
+  - entrypoint, 1-11
+  - summary of, B-1
+- capacity of disks, 2-1
+- chain to prog (C47), 4-46, 4-50
+- CHANGE command, 5-28
+- changing media, 2-18, 5-29
+- character control block, 4-52
+- close file (C16), 4-18
+- cold-start, 1-10
+- COLDSTRT.AUT, 1-10
+- comm channel
+  - get baud rate (T38), 5-41
+  - get modem status (T40), 5-43
+  - get comm status (T34), 5-37
+  - I/O, 3-5
+  - input (T35), 5-38
+  - output (T36), 5-39
+  - set baud rate (T37), 5-40
+  - set modem contrls (T39), 5-42
+- command
+  - format, 1-8
+  - parsing, 1-9
+  - processing, 1-8
+  - prompt, 1-8
+  - sending, 5-20
+  - strings, 1-9
+  - tail, 1-8
+- common memory, 1-3
+- compatibility modes, 2-13, 5-15
+- compute file size (C35), 4-38
+- conditional
+  - attach list (C161), 4-69
+  - read queue (C138), 4-58
+  - write queue (C140), 4-60
+- CONREM driver, 5-36
+- console
+  - I/O, 3-1
+  - identification, 3-3
+  - input (C1), 4-3
+  - output (C2), 4-4
+- CP/M compatibility, 1-4, 4-14
+- CPMSUP module, 4-9, 4-10, 4-27, 4-31, 4-32, 4-40, 4-49
+- create process (T1), 5-3
+- CTRL-C, 3-4
+- CTRL-L, 3-4
+- CTRL-P, 3-4
+- CTRL-Q, 3-4
+- CTRL-S, 3-4
+- current drive, 1-8
+- deallocate memory (T4), 5-6
+- default FCB, 1-12
+- default record buffer, 1-12
+- delay (C141), 4-61
+- delay process (T2), 5-4
+- delete file (C19), 4-22
+- delete queue (C136), 4-56
+- delimiter, 4-11, 4-51
+- despool mode, 5-32
+- direct console I/O (C6), 4-8
+- directory, 2-2
+- directory formats, 2-3
+- dis/enable autoload (T17), 5-19
+- disk
+  - capacity, 2-1
+  - directory, 2-2
+  - organization, 2-2
+  - parameter block, 4-34
+  - specification table, 5-25
+- dispatch (C142), 4-62
+- DMA address, 4-15, 4-29
+- do-file, 1-10, 5-18
+- drive letter, 2-6, 2-7
+- end-of-print, 5-31
+- entrypoint
+  - C-function, 1-11
+  - T-function, 1-11
+  - warm-start, 1-11
+- error handling, 2-19
+- error intercept routine, 5-9
+- exclusive open mode, 2-11
+- FCB organization, 2-7
+- FIFO file attribute, 2-9
+- FIFO files, 2-15
+- file
+  - attributes, 2-9, 4-33
+  - control block format, 2-7
+  - libraries, 2-10
+  - locks, 2-11
+  - names, 2-6, 2-7
+  - operations, 2-4
+  - organization, 2-3
+  - sharing, 2-10
+  - special ($.DIR/$.DSK), 2-7
+  - system, 2-1
+  - type, 2-7
+- FIXDIR command, 5-28, 5-45
+- FIXMAP command, 5-13, 5-28
+- floppy disks, 2-1
+- flush list buffer (T31), 5-34
+- flush/free buffers (T26), 5-29
+- FORMAT command, 5-25, 5-28
+- get
+  - ALV address (C27), 4-30
+  - buffer params (T24), 5-27
+  - comm baud rate (T38), 5-41
+  - comm status (T34), 5-37
+  - console number (C153), 4-66
+  - console status (C11), 4-13
+  - date and time (C105), 4-48
+  - date and time (C155), 4-67
+  - date and time (T10), 5-12
+  - disk free space (C46), 4-45
+  - DPB address (C31), 4-34
+  - I/O byte (C7), 4-9
+  - modem status (T40), 5-43
+  - R/O vector (C29), 4-32
+- get/set
+  - despool mode (T29), 5-32
+  - delimiter (C110), 4-11, 4-51
+  - drive status (T21), 5-23
+  - print mode (T27), 5-30
+  - pgm return code (C108), 4-50
+  - user number (C32), 4-35
+- global files, 2-9, 2-10, 2-14
+- hard disks, 2-1
+- hashed directory format, 2-3
+- intercepting errors, 5-9
+- intercepting aborts, 5-10
+- interface attributes, 4-17
+- label on volume, 2-2
+- linear directory format, 2-3
+- list block (C112), 4-53
+- list output (C5), 4-7
+- load file (T15), 5-17
+- load optimization, 2-18
+- lock record (C42), 4-42
+- lock/unlock drive (T25), 5-28
+- locks
+  - file, 2-11
+  - record, 2-12
+- log-on/log-off (T14), 5-16
+- logical compatibility, 2-14
+- make file (C22), 4-25
+- make queue (C134), 4-54
+- map, 2-2, 5-13
+- MASTER command, 5-36
+- media changes, 2-18, 5-29
+- memory
+  - banked, 1-3, 5-46
+  - non-banked, 1-2
+  - organization, 1-1
+- message node, 5-7, 5-8
+- mixed-mode compatibility, 2-14
+- modem controls, 5-42
+- modem status, 5-43
+- MONITOR command, A-1
+- MP/M, 1-5, 2-13
+- MP/M queues, 2-16
+- MPMSUP module, 4-54 to 4-63, 4-66 to 4-69
+- naming files, 2-6
+- network list out (T32), 5-35
+- non-banked memory, 1-2
+- non-privileged, 2-10, 4-35
+- open file (C15), 4-17
+- open modes, 2-11, 4-17
+- open queue (C135), 4-55
+- optimization of loading, 2-18
+- organization
+  - ASCII files, 2-3
+  - disk, 2-2
+  - file, 2-3
+  - file control block, 2-7
+  - memory, 1-1
+  - text files, 2-3
+- output delimiter, 4-11, 4-51
+- parse file name (C152), 4-64
+- parsing command tail, 1-9
+- partial close, 4-18
+- PDR packet, 5-24
+- permissive open mode, 2-11
+- permissive compatibility, 2-13
+- physical disk access (T22), 5-24, 5-29
+- physical disk request, 5-24
+- print block (C111), 4-52
+- print mode, 5-30
+- print string (C9), 4-11
+- PRINTER command, 5-32
+- printer control, 3-7
+- printer output, 3-6
+- privileged log-on, 2-10, 4-35
+- program interface, 1-4
+- program termination, 1-6, 4-2
+- queue a print file (T30), 5-33
+- queues, emulation of MP/M, 2-16
+- QUEMGR module, 4-54 to 4-60
+- QUEUE command, 5-33
+- raw console I/O, 3-2
+- raw console input (C3), 4-5
+- raw console output (C4), 4-6
+- read console buffer (C10), 4-12
+- read queue (C137), 4-57
+- read random (C33), 4-36
+- read sequential (C20), 4-23
+- read-only file attribute, 2-9
+- read-only open mode, 2-11
+- rebuild disk map (T11), 5-13
+- receive I/P message (T6), 5-8
+- record locks, 2-12
+- remote console I/O (T33), 5-36
+- rename file (C23), 4-26
+- reorg directory (T42), 5-45
+- reserved tracks, 2-2
+- reset disk system (C13), 4-15
+- reset drive (C37), 4-4-
+- reset O/S (T0), 5-2
+- return alloc info (T19), 5-21
+- return current disk (C25), 4-28
+- return login vector (C24), 4-27
+- return phys info (T20), 5-22
+- return serial nr (C107), 4-49
+- return serial nr (T12), 5-14
+- return version (C12), 4-14
+- search for first (C17), 4-19
+- search for next (C18), 4-21
+- select disk (C14), 4-16
+- select memory bank (T43), 5-46
+- send command line (T18), 5-20
+- send I/P message (T5), 5-7
+- serial I/O, 3-1
+- set abort address (T8), 5-10
+- set buffer parms (T23), 5-26
+- set comm baud rate (T37), 5-40
+- set compatibility (T13), 5-15
+- set date and time (C104), 4-47
+- set date and time (T9), 5-11
+- set DMA address (C26), 4-29
+- set error address (T7), 5-9
+- set file attributes (C30), 4-33
+- set I/O byte (C8), 4-10
+- set list (C160), 4-68
+- set multi-sector (C44), 4-44
+- set modem controls (T39), 5-42
+- set random record (C36), 4-39
+- shared open mode, 2-11
+- sharing files, 2-10
+- signal end-of-print (T28), 5-31
+- special file names, 2-7
+- stacked command lines, 5-20
+- stacked do-files, 5-18
+- string console I/O, 3-2
+- suspend compatibility, 2-14
+- system reset (C0), 4-2
+- t-function
+  - calling sequence, 5-1
+  - entrypoint, 1-12
+  - summary, C-1
+- tail parsing, 1-9
+- terminate (C143), 4-63
+- terminating programs, 1-6, 4-2
+- text files, 2-3
+- transient program area (TPA), 1-1, 1-2, 1-3, 1-8, 1-11
+- unlock record (C43), 4-43
+- user number, 2-6, 2-10, 4-35
+- user-defined fcn (T41), 5-44
+- USRFCN routine, 5-44
+- VERIFY command, 5-25, 5-28
+- volume label, 2-2
+- warm-start, 1-7, 1-10, 4-2
+- WARMSTRT.AUT, 1-10, 5-19
+- wild-cards, 2-3, 2-6, 4-19, 4-22, 4-26
+- write protect disk (C28), 4-31
+- write queue (C139), 4-59
+- write random (C34), 4-37
+- write random w/zero-fill (C40), 4-41
+- write sequential (C21), 4-24
+
+---
+
+_Copyright 1984 Software 2000, Inc. All rights reserved._
+
+_Second Edition © 2026 Lodden Services, LLC. Not an original Software 2000 publication._

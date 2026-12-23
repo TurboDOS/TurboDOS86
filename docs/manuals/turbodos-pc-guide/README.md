@@ -1,0 +1,126 @@
+# TurboDOS/PC 1.0 Guide
+
+[All manuals](../README.md)
+
+_March 1985_
+
+_Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC_
+
+TurboDOS® is a registered trademark of Software 2000, Inc.
+
+## Notices
+
+### Edition Notice
+
+This is the Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC. It is a reformatted and updated version of the original Software 2000, Inc. manual, not the original publication. It was converted from the original WordStar files, and the changes from the TurboDOS 1.43 release bulletin (May 1986) were added; those changes are marked "Update (TurboDOS 1.43 release bulletin)". The original text remains copyright Software 2000, Inc. The Second Edition formatting and additions are © 2026 Lodden Services, LLC.
+
+### Copyright Notice
+
+Copyright 1985 by Software 2000, Inc. All rights reserved. No part of this publication may be reproduced, transmitted, transcribed, stored in a retrieval system, or translated into any language or computer language, in any form or by any means, electronic, mechanical, magnetic, optical, chemical, manual or otherwise, without the prior written permission of Software 2000, Inc., 1127 Hetrick Avenue, Arroyo Grande, California 93420, U.S.A.
+
+### Trademark Notice
+
+TurboDOS is a registered trademark of Software 2000, Inc., and has been registered in the United States and in most major countries of the free world.
+
+IBM is a trademark of International Business Machines Corporation.
+
+### Disclaimer
+
+Software 2000, Inc., makes no representations or warranties with respect to the contents of this publication, and specifically disclaims any implied warranties of merchantability or fitness for any particular purpose. Software 2000, Inc., shall under no circumstances be liable for consequential damages or related expenses, even if it has been notified of the possibility of such damages.
+
+Software 2000, Inc., reserves the right to revise this publication from time to time without obligation to notify any person of such revision.
+
+```
+First Edition: March 1985
+Second Edition: 2026, with Release 1.43 updates
+                (Lodden Services, LLC)
+```
+
+## About This Guide
+
+### Purpose
+
+We've designed this _Guide_ to provide the information you need to use TurboDOS/PC. This document tells you what TurboDOS/PC does, how to load it into your computer, and how to use its various facilities. It describes the various TurboDOS/PC commands. It explains the use of the TurboDOS/PC program interface, and discusses various limitations. Finally, it gives details about how to implement the network drivers required to install TurboDOS/PC on a new hardware configuration.
+
+### Organization
+
+This guide is organized into four sections. The first section explains some of the fundamentals: what TurboDOS/PC is, what it does, how to start it running, and how to use its basic facilities. The second section describes the various TurboDOS/PC commands in detail. Both are of interest to all users.
+
+The third section is intended for assembly- language programmers writing application programs, and explains the TurboDOS/PC program interface in detail. The fourth section is intended for OEMs and other implementors, and provides information about how to implement hardware-dependent network drivers and bootstrap ROMs.
+
+### Assumptions
+
+In writing this guide, we've assumed that you are thoroughly familiar with the use of the MS-DOS or PC-DOS operating system provided with your computer. The last two sections (program interface and driver implementation) also assume you are an experienced assembly- language programmer with in-depth familiarity with the TurboDOS operating system. There has been no attempt to duplicate material covered in the MS-DOS or TurboDOS manuals.
+
+## Contents
+
+### [User's Guide](PCG1-users-guide.md)
+
+- Overview of TurboDOS/PC
+  - Remote Disks
+  - Remote Printing
+  - Mostly Invisible
+- Hardware Required
+- Getting Started
+  - MS-DOS 1.xx Startup
+  - MS-DOS 2.xx Startup
+  - MS-DOS 3.0x Startup
+  - Automatic Startup
+  - Startup Errors
+- Drives and Files
+  - Drive Letters
+  - Remote Drives vs. Local Drives
+  - Sub-Directories
+  - Remote Disk Changes
+  - Disk Errors
+- Printing
+  - Local Printing
+  - Direct Printing
+  - Spooled Printing
+  - Print Jobs
+  - Print Queues
+  - Queue Assignment
+  - Print Job Control
+  - Spooler Errors
+
+### [Command Reference](PCG2-command-reference.md)
+
+- Presentation
+- CHANGE Command
+- MASTER Command
+- PRINT Command
+- PRINTER Command
+- REASSIGN Command
+- RESET Command
+- TURBOPC Command
+- TURBOPRN Command
+
+### [Programmer's Guide](PCG3-programmers-guide.md)
+
+- Program Interface
+  - C-Function Summary
+  - T-Function Summary
+- Implementation of Sub-Directories
+- Known Limitations
+
+### [Implementor's Guide](PCG4-implementors-guide.md)
+
+- Network Driver
+  - Driver Calling Conventions
+  - Network Parameter Block
+  - Message Structure
+- Print Filter
+- Bootstrap ROM
+- Distribution Disks
+
+### Appendices
+
+- Sample Network Driver Source
+- Sample Print Filter Source
+- Sample Bootstrap ROM Source
+
+---
+
+_Copyright 1985 Software 2000, Inc. All rights reserved._
+
+_Software 2000, Inc., 1127 Hetrick Avenue, Arroyo Grande, CA 93420, U.S.A._

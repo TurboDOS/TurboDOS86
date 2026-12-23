@@ -695,3 +695,5 @@ holdfat c      ; AP 3: must print records=128 good=128
 ```
 
 [holddel.c](tests/holddel.c) (`HOLDDEL.386`) deletes, renames or replaces a file that another AP has open. With `holddel m` waiting on AP 1, run `holddel y` on AP 2 (it deletes the file and makes another), then press Enter on AP 1: AP 1 must report `werr=64` and a non-zero `read0`, and `holddel r y` must show `records=32 A=0 B=32`. After `holddel n` (rename) instead of `y`, AP 1 must report `werr=0` and `read0=0`. `holddel l` deletes its own open file: it must report `DEL rc=0`, and `fsck.fat -n` on the disk image must then find no lost clusters. The source lists the other cases.
+
+[bigfat.c](tests/bigfat.c) (`BIGFAT.386`) checks the size, directory entry and record numbers of a large file made on the PC, as described in the source. `bigfat big8 dat 65537` must end with `PASS`. FCB functions reach the first 1,048,576 records (128 MB) of a file; beyond that, random access returns error 6 and sequential access stops.
