@@ -1510,14 +1510,13 @@ __ZR:	ES MOV	[DI],AL
 	MOV	CX,AX
 	OR	CX,DX
 	JZ	__DMOK			; 0-byte file or subdir -> 0K
-	ADD	AX,=127
-	ADC	DX,=0
-	MOV	CL,=7
-	SHR	AX,CL
-	MOV	CL,=9
-	SHL	DX,CL
-	OR	AX,DX			; AX = 128B records
-	PUSH	AX
+	CALL	BYT2RC			; DX:AX = 128B records
+	TEST	DX,DX
+	JNZ	__BIG
+	CMP	AX,=4096
+	JB	__NBG
+__BIG:	MOV	AX,=4096		; fills the map with any block size
+__NBG:	PUSH	AX
 	MOV	AL,WDRV
 	CALL	DRVPTR
 	MOV	CL,2[BX]		; spc
@@ -1569,30 +1568,48 @@ __NONE:	MOV	AL,=0xFF
 	RET
 
 ;  SZ2EXT - DX:AX byte size -> CL=EX(0..31), CH=S2, BL=RC(0..128)
-SZ2EXT:	ADD	AX,=127
-	ADC	DX,=0
-	MOV	CL,=7
-	SHR	AX,CL
-	MOV	CL,=9
-	SHL	DX,CL
-	OR	AX,DX			; AX = 128B records (up to 65535)
-	TEST	AX,AX
+SZ2EXT:	CALL	BYT2RC			; DX:AX = 128B records
+	MOV	BX,AX
+	OR	BX,DX
 	JNZ	__NZ
 	XOR	CX,CX
-	XOR	BL,BL
 	RET
-__NZ:	DEC	AX
-	MOV	BX,AX
+__NZ:	SUB	AX,=1
+	SBB	DX,=0
+	CMP	DX,=0x10		; an FCB can hold 0x100000 records
+	JB	__OK
+	MOV	AX,=0xFFFF
+	MOV	DX,=0x0F
+__OK:	MOV	BX,AX
 	AND	BX,=0x7F
 	INC	BL			; RC = 1..128
 	MOV	CL,=7
 	SHR	AX,CL
-	MOV	DX,AX			; save total_ext in DL
+	MOV	CL,=9
+	SHL	DX,CL
+	OR	AX,DX			; AX = total_ext (0..8191)
+	MOV	DX,AX
 	MOV	CL,=5
-	SHR	AL,CL
+	SHR	AX,CL
 	MOV	CH,AL			; S2 = total_ext >> 5
 	MOV	CL,DL
 	AND	CL,=0x1F		; EX = total_ext & 0x1F
+	RET
+
+;  BYT2RC - DX:AX byte size -> DX:AX = 128B records, rounded up
+BYT2RC:	PUSH	CX
+	ADD	AX,=127
+	ADC	DX,=0
+	PUSH	DX
+	MOV	CL,=7
+	SHR	AX,CL
+	MOV	CL,=9
+	SHL	DX,CL
+	OR	AX,DX
+	POP	DX
+	MOV	CL,=7
+	SHR	DX,CL
+	POP	CX
 	RET
 
 ;------------------------------------------------------------------------------
@@ -1645,16 +1662,12 @@ __UOK:	CALL	ALLOCF
 	ES MOV	BYTE 14[BX],=0
 	MOV	AX,WSIZLO
 	MOV	DX,WSIZHI
-	ADD	AX,=127
-	ADC	DX,=0
-	MOV	CL,=7
-	SHR	AX,CL
-	MOV	CL,=9
-	SHL	DX,CL
-	OR	AX,DX
+	CALL	BYT2RC
+	TEST	DX,DX
+	JNZ	__RCM
 	CMP	AX,=128
 	JBE	__RC
-	MOV	AL,=128
+__RCM:	MOV	AL,=128
 __RC:	ES MOV	15[BX],AL
 	XOR	AL,AL
 	RET
@@ -1890,18 +1903,12 @@ DOCFS:	MOV	BX,WPCB
 	JC	__NF
 	MOV	AX,WSIZLO
 	MOV	DX,WSIZHI
-	ADD	AX,=127
-	ADC	DX,=0
-	MOV	CL,=7
-	SHR	AX,CL
-	MOV	CL,=9
-	SHL	DX,CL
-	OR	AX,DX
+	CALL	BYT2RC
 	MOV	ES,WFCBS
 	MOV	BX,WFCBO
 	ES MOV	33[BX],AL
 	ES MOV	34[BX],AH
-	ES MOV	BYTE 35[BX],=0
+	ES MOV	35[BX],DL
 	XOR	AL,AL
 	RET
 __NF:	MOV	AL,=0xFF
@@ -2159,13 +2166,12 @@ __HAVE:	MOV	ES,WFCBS
 	MOV	BX,WFCBO
 	TEST	WRES,=2
 	JNZ	__RND
-	; Sequential: rec = (S2&0x3F)*4096 + (EX&0x1F)*128 + CR
+	; Sequential: rec = S2*4096 + (EX&0x1F)*128 + CR
 	ES MOV	AL,14[BX]
-	AND	AL,=0x3F
 	XOR	AH,AH
 	MOV	DX,AX
 	MOV	CL,=4
-	SHR	DX,CL			; DX = (S2 & 0x3F) >> 4
+	SHR	DX,CL			; DX = S2 >> 4
 	MOV	CL,=12
 	SHL	AX,CL			; AX = (S2 & 0x0F) << 12
 	PUSH	AX
@@ -2180,11 +2186,19 @@ __HAVE:	MOV	ES,WFCBS
 	POP	CX
 	ADD	AX,CX
 	ADC	DX,=0
-	JMPS	__REC
-__RND:	; Random: rec = R0 + R1*256 + (R2&3)*65536
+	CMP	DX,=0x10		; past the last record an FCB can hold
+	JB	__REC
+	MOV	AL,=1
+	RET
+__RND:	; Random: rec = R0 + R1*256 + R2*65536, R2 < 16 as in FILMGR
 	ES MOV	AX,33[BX]
 	ES MOV	DL,35[BX]
-	AND	DX,=0x0003
+	XOR	DH,DH
+	CMP	DL,=0x10
+	JB	__ROK2
+	MOV	AL,=6
+	RET
+__ROK2:
 	; Also update EX, S2, CR to match random record
 	PUSH	AX
 	PUSH	DX
@@ -2347,7 +2361,11 @@ ADVSEQ:	MOV	ES,WFCBS
 	ES INC	BYTE 32[BX]		; CR++
 	ES CMP	BYTE 32[BX],=128
 	JB	__X
-	ES MOV	BYTE 32[BX],=0
+	ES CMP	BYTE 14[BX],=0xFF
+	JNZ	__NXE
+	ES CMP	BYTE 12[BX],=31
+	JZ	__X			; last record: keep CR=128, DORW stops
+__NXE:	ES MOV	BYTE 32[BX],=0
 	ES INC	BYTE 12[BX]		; EX++
 	ES CMP	BYTE 12[BX],=32
 	JB	__X
@@ -2361,22 +2379,22 @@ SEEKCL:	XOR	AL,AL
 	JMPS	SEEKGO
 SEEKEX:	MOV	AL,=1
 SEEKGO:	MOV	WCNT,AX
-	MOV	AX,WRECL
-	MOV	DX,WRECH
-	MOV	CL,=2
-	SHR	AX,CL
-	MOV	CL,=14
-	SHL	DX,CL
-	OR	AX,DX			; AX = 512B sector index in file
-	PUSH	AX
 	MOV	AL,WDRV
 	CALL	DRVPTR
 	XOR	CH,CH
 	MOV	CL,2[BX]		; spc
-	POP	AX
-	XOR	DX,DX
-	DIV	CX			; AX = target clus_idx, DX = sec_in_clus
-	MOV	WSUB,DX
+	SHL	CX,=1
+	SHL	CX,=1			; records per cluster
+	MOV	AX,WRECL
+	MOV	DX,WRECH
+	CMP	DX,CX
+	JB	__DIV
+	STC				; beyond any cluster index
+	RET
+__DIV:	DIV	CX			; AX = target clus_idx, DX = rec_in_clus
+	SHR	DX,=1
+	SHR	DX,=1
+	MOV	WSUB,DX			; sec_in_clus
 	MOV	BX,AX			; BX = target clus_idx
 	MOV	AX,12[DI]
 	TEST	AX,AX
