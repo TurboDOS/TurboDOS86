@@ -46,7 +46,6 @@
 ;  to the file system) and SVABRT as abort address (T8: resets the stack and
 ;  replies with a bare 11-byte header, FCD=0).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0644 bytes, Data# 0x00D4 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -113,8 +112,6 @@
 ;              (NETMGR)
 ;==============================================================================
 	MODULE	"NETSVC"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

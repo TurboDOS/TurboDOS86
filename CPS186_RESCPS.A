@@ -14,7 +14,6 @@
 ;  (not described in the Implementor's Guide; function inferred from the
 ;  code).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x001C bytes, Data# 0x0003 bytes
 ;
 ;  PUBLIC SYMBOLS

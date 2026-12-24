@@ -22,7 +22,6 @@
 ;  physical sector shift obtained from T-function 20 (Return Physical Info),
 ;  then C-function 33 (Read Random) or 34 (Write Random) is issued (?).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x00B9 bytes, Data# 0x0052 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -42,8 +41,6 @@
 ;    WARMST#  LCLUSR warm start entry (BIOS WBOOT)
 ;==============================================================================
 	MODULE	"BIOS"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

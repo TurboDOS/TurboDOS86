@@ -54,7 +54,6 @@
 ;  (stack area, tables, variables, text) at 0x0476..0x058B and 0x065C..0x0696
 ;  which is shown correctly as BYTE/WORD/RES.
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0697 bytes
 ;
 ;  PUBLIC SYMBOLS

@@ -1,12 +1,23 @@
-# TurboDOS 8086 (1.43) source
+# TurboDOS 8086 (1.44) source
 
 This repository holds the disassembled TurboDOS 8086 operating-system modules as TASM source files (`*.A`), with the source defects found during verification fixed. It also holds the PACKAGE lists for the standard packages and the scripts that rebuild the modules and check them against the shipped distribution.
 
 ## Verification status
 
-Every documented OS module was checked: the 38 in STDMASTR, the other standard-package and optional modules, and the DSKTBL and LSTTBL table variants. Each one assembles cleanly with TurboDOS `TASM.CMD`. Its code, data, symbols and fixups match the shipped `.O` file with serial number Origin 21, Unit 1118. The device-driver sources are included as they are and have not been verified yet.
+Every documented OS module was checked: the 38 in STDMASTR, the other standard-package and optional modules, and the DSKTBL and LSTTBL table variants. Each one assembles cleanly with TurboDOS `TASM.CMD`. Its code, data, symbols and fixups match the shipped `.O` file of release 1.43, except for the modules that 1.44 changes on purpose:
 
-`build/build-*.sh` also adds an `exact` stage. That stage changes only the source layout, never the bytes produced. With it, all six standard packages come out **byte-identical** to the shipped files: STDLOADR, STDSINGL, STDSPOOL, STDMASTR, STDSLAVE and STDSLAVX. See [build/REPORT.md](build/REPORT.md) for the details, the list of defects, and notes on the `.O` format.
+| Module | Change in 1.44 |
+|---|---|
+| `FILMGR` | Opening `$.DIR` or `$.DSK` with CR = 0xFF returns 0 for the S1 byte (the Software 2000 patch 1.43-01, now in the source) |
+| `LCLUSR` | New sign-on line, `TurboDOS 1.44, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC`, without the serial number |
+| `NETREQ` | T-function 41 goes to the machine that owns the drive |
+| `NONFIL` | T-function 12 returns 0 for the origin and the unit number. The version byte stays 0x14 |
+| `OSLOAD` | The copyright line of the loader no longer ends with the serial number |
+| all | The serial number (`Origin` and `Unit`) is gone |
+
+The device-driver sources are included as they are and have not been verified yet.
+
+`build/build-stdmastr.sh` and `build/build-modules.sh` also have an `exact` stage. That stage changes only the source layout, never the bytes produced. With it, all six standard packages of the last 1.43 state (tag `v1.43-last`) come out **byte-identical** to the shipped files: STDLOADR, STDSINGL, STDSPOOL, STDMASTR, STDSLAVE and STDSLAVX. See [build/REPORT.md](build/REPORT.md) for the details, the list of defects, and notes on the `.O` format.
 
 ## Layout
 
@@ -29,7 +40,7 @@ Every documented OS module was checked: the 38 in STDMASTR, the other standard-p
 
 `build/build-dist.sh OUTDIR` assembles every OS module and builds the six standard packages, in a few seconds. It needs the `emu2-cpm86` emulator (`EMU`) and a folder with `TASM.CMD`, `TLINK.CMD` and `PACKAGE.CMD` (`TOOLS`), but none of the `.O` files of 1986. `pcsmp/build.sh` runs it by itself. For [tdfsd](https://github.com/TurboDOS/tdfsd), give OUTDIR to `scripts/sysgen.sh` as its tools directory.
 
-TLINK wants its own serial origin and a single unit number in all modules, so the script stamps every module with origin 18h and unit 45Eh. It does not build the board drivers (`BOARD_MODULE.A`), which are not verified.
+The modules have no serial number, and TLINK accepts them like that. An old driver that you only have as a `.O` file must have origin 18h and the same unit number as other old files: `build/tools/reserial16.py 18 45E FILE.O` sets both. The script does not build the board drivers (`BOARD_MODULE.A`), which are not verified.
 
 A system with this `FILMGR` must not have patch 1.43-01 (the lines `OPNFIL+0X4A = [PATCH]` and `PATCH = ...`) in its `.PAR` file: the correction is in the source.
 

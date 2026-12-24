@@ -11,7 +11,6 @@
 ;  added/subtracted); hours/minutes/seconds are BCD in the packet and binary
 ;  in the kernel.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x00FE bytes, Data# 0x0003 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -44,15 +43,12 @@
 ;    COMPAT#  System compatibility flag byte (patch point), copied to
 ;              0x8A[SI]
 ;    FREDRV#  DRVLOK: free all drives locked by this process
-;    Origin#  Linker constant: TurboDOS origin number (serial number)
 ;    USRFCN#  Implementor-supplied user function (T-function 41);
 ;              ES:CX -> 128-byte record
-;    Unit#    Linker constant: TurboDOS unit number (serial number)
 ;    XTNTRY#  Recursive kernel entry for T-functions (callable from
 ;              inside kernel / USRFCN)
 ;==============================================================================
 	MODULE	"NONFIL"
-;Origin/Unit supplied by serialization [fixed]
 
 	LOC	Data#
 
@@ -223,8 +219,8 @@ CLOFCN::
 
 ;------------------------------------------------------------------------------
 ;  ROUFCN - T-function 12 Return Serial Number: CL = 0x14 (version 1.4), CH =
-;  0x80 if privileged log-on else 0, DX = Unit number, BX = Origin number
-;  (both linker constants, impl guide).
+;  0x80 if privileged log-on else 0, DX = 0, BX = 0. Up to 1.43 DX was the
+;  unit and BX the origin number; 1.44 has no serial number.
 ;------------------------------------------------------------------------------
 ROUFCN::
 	MOV	BYTE 0x53[SI],=0x14	;00C5  C6 44 53 14       CL = version 1.4
@@ -234,8 +230,8 @@ ROUFCN::
 	OR	AL,=0x80		;00D2  0C 80             CH = 0x80
 L00D4:
 	MOV	0x54[SI],AL		;00D4  88 44 54          CH in frame
-	MOV	WORD 0x55[SI],&Unit#	;00D7  C7 44 55 00 00    DX = unit number
-	MOV	WORD 0x51[SI],&Origin#	;00DC  C7 44 51 00 00    BX = origin number
+	MOV	WORD 0x55[SI],=0	;00D7  C7 44 55 00 00    DX = 0 (was unit number)
+	MOV	WORD 0x51[SI],=0	;00DC  C7 44 51 00 00    BX = 0 (was origin number)
 	RET				;00E1  C3
 
 ;------------------------------------------------------------------------------

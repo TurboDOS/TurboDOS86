@@ -36,7 +36,6 @@
 ;  unchanged) and DH = LSTDEV + 1 (printer assignment A=1..P=16), i.e. routes
 ;  list output to that printer; always returns AL = 0.
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0066 bytes, Data# 0x0015 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -69,8 +68,6 @@
 ;              inside kernel / USRFCN)
 ;==============================================================================
 	MODULE	"MPMSUP"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

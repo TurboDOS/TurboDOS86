@@ -36,7 +36,6 @@
 ;  FCB data +0x17 (drive byte, +0x18..: 35 FCB bytes), compat +0x3B, record
 ;  +0x3C). MSGFCD bit 2 = 'continuation follows' (impl p5-10).
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0146 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -80,8 +79,6 @@
 ;    XCHGSD#  NETMGR: DI=&message: swap MSGDID and MSGSID
 ;==============================================================================
 	MODULE	"NETFWD"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Code#
 

@@ -19,7 +19,6 @@
 ;  characters from DOMGR (DOCONI). SRTFCN C110 gets/sets the print-string
 ;  delimiter (default '$').
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0198 bytes, Data# 0x0002 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -84,8 +83,6 @@
 ;    TSTUND#  ZF=1 if BX is an undefined external (driver not linked)
 ;==============================================================================
 	MODULE	"CONMGR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 COLCNT::

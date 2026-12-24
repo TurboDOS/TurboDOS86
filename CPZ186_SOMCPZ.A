@@ -14,7 +14,6 @@
 ;  Unlike SOMCPS / SOMIPC, this variant does not print the circuit and node
 ;  number.
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0051 bytes
 ;
 ;  PUBLIC SYMBOLS

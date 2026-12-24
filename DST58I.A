@@ -30,7 +30,6 @@
 ;  5.25-inch formats (8/9 sectors, SS/DS, 512 bytes, linear sector
 ;  addressing) and the 8-inch single-density IBM 3740 (243K) format.
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Data# 0x00F7 bytes
 ;
 ;  PUBLIC SYMBOLS

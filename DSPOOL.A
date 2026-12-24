@@ -19,7 +19,6 @@
 ;  error handler DPERR (printer goes off line) and abort handler DPABRT
 ;  (cleanup then restart at DPRESET).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x03D5 bytes, Data# 0x004E bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -74,8 +73,6 @@
 ;              CH=channel byte
 ;==============================================================================
 	MODULE	"DSPOOL"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

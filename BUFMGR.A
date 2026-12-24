@@ -37,7 +37,6 @@
 ;  0x22 buffer segment, 0x24 count of records). 0x00..0x1A of the process
 ;  area is the PDR packet (see Implementor's Guide disk driver).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x04D9 bytes, Data# 0x0011 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -104,8 +103,6 @@
 ;              blocks if count<0
 ;==============================================================================
 	MODULE	"BUFMGR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

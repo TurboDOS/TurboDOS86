@@ -18,7 +18,6 @@
 ;  WAIT/DELAY/DSPIFR need SI = current process area, SIGNAL/CRPROC/SNDMSG do
 ;  not and are safe from ISRs after GETSDS. See STRUCTURES.md.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0249 bytes, Data# 0x0056 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -86,8 +85,6 @@
 ;              inside kernel / USRFCN)
 ;==============================================================================
 	MODULE	"DSPCHR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

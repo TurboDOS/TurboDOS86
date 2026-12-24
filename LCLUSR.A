@@ -26,8 +26,8 @@
 ;  See STRUCTURES.md for process-area fields (0x67 console flag, 0x88 flag
 ;  bits 0x10, 0x89 bit 0x40).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
-;  Segments      : Code# 0x041E bytes, Data# 0x009D bytes
+;  Segments      : Code# 0x03B6 bytes, Data# 0x00AA bytes
+;  The offsets and bytes behind the instructions are those of release 1.43.
 ;
 ;  PUBLIC SYMBOLS
 ;    LCLNIT   Code+0014  Local user init (called by SYSNIT): CRPROC with
@@ -44,11 +44,11 @@
 ;                           CINTRY CL=0xFF): banner, T7/T8 handlers, print mode,
 ;                           autoload, then falls into the common start-up
 ;                           (L0144)
-;    WARMST   Code+012A  Warm start: reset stack, flush print, run SUBMIT /
+;    WARMST   Code+0104  Warm start: reset stack, flush print, run SUBMIT /
 ;                           warm autoload / CMDINT, then run the loaded program
 ;                           and loop (never returns); BIOS function 1, CINTRY
 ;                           C-function 0, C-function 143
-;    CLRCDC   Code+03C7  Clear command/do-file: T-function 16 with DX=0
+;    CLRCDC   Code+03A1  Clear command/do-file: T-function 16 with DX=0
 ;                           (cancel do-file) then T-function 18 with DX=0
 ;                           (cancel command line); returns T-function result
 ;    DSKSAV   Data+0000  Saved default drive (0=A) of the local user,
@@ -112,14 +112,12 @@
 ;              code
 ;==============================================================================
 	MODULE	"LCLUSR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 
 ;------------------------------------------------------------------------------
 ;  DSKSAV/USRSAV/GSX86 bytes, then 0x60 bytes of stack (Data+3..0x62) and the
-;  '$'-terminated BANNER, LPAR '(', SLASH '/', RPAR ')' strings.
+;  '$'-terminated BANNER string.
 ;------------------------------------------------------------------------------
 DSKSAV::
 	BYTE	0			;0000
@@ -129,13 +127,7 @@ GSX86::
 	BYTE	0			;0002
 	RES	0x60			;0003
 BANNER:
-	BYTE	"TurboDOS 1.43, Copyright 1986, Software 2000, Inc. $"	;0063
-LPAR:
-	BYTE	0x28,0x24		;0097
-SLASH:
-	BYTE	0x2F,0x24		;0099
-RPAR:
-	BYTE	0x29,0x24		;009B
+	BYTE	"TurboDOS 1.44, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC$"	;0063
 
 	LOC	Code#
 
@@ -263,8 +255,7 @@ LOCDON:
 ;  area, 0x67[SI]=1 (local console); T-function 14 (Log-On) with DX=-1
 ;  (default user/drive); installs LCLUSR's T7/T8 handlers (ERRHDL/ABTHDL);
 ;  C-function 110 sets the print-string delimiter to '$'; prints the BANNER
-;  and, if T-function 12 returns a serial number, ' (n/n)' plus the optional
-;  USRSOM sign-on text; configures spooling with T-function 27 (DL=PRTMOD,
+;  and the optional USRSOM sign-on text; configures spooling with T-function 27 (DL=PRTMOD,
 ;  DH=QUEPTR, CH=SPLDRV or SYSDSK); WRMINI; COLDLD (cold autoload); CLRCDC;
 ;  then joins WARMST at RUNCMD.
 ;  CALLED BY: process creation (LCLNIT), BIOS function 0, CINTRY CL=0xFF.
@@ -294,23 +285,6 @@ CSTK:
 	CALL	OCNTRY#			;00C9  E8 00 00          C-function 110: Get/Set Delimiter
 	MOV	DX,&BANNER		;00CC  BA 63 00          DX = banner
 	CALL	PRSTR			;00CF  E8 47 03          print it
-	MOV	CL,=0x0C		;00D2  B1 0C             T-function 12 Return Serial Number
-	CALL	OTNTRY#			;00D4  E8 00 00          T-function 12: Return Serial Number
-	CALL	TSTUND#			;00D7  E8 00 00          serial number present?
-	JE	CHKUSM			;00DA  74 1C
-	PUSH	DX			;00DC  52
-	PUSH	BX			;00DD  53
-	MOV	DX,&LPAR		;00DE  BA 97 00          '('
-	CALL	PRSTR			;00E1  E8 35 03
-	POP	BX			;00E4  5B
-	CALL	PRNUM			;00E5  E8 EF 02          print first serial number
-	MOV	DX,&SLASH		;00E8  BA 99 00          '/'
-	CALL	PRSTR			;00EB  E8 2B 03
-	POP	BX			;00EE  5B
-	CALL	PRNUM			;00EF  E8 E5 02          print second serial number
-	MOV	DX,&RPAR		;00F2  BA 9B 00          ')'
-	CALL	PRSTR			;00F5  E8 21 03
-CHKUSM:
 	MOV	BX,&USRSOM#		;00F8  BB 00 00          optional user sign-on message
 	CALL	TSTUND#			;00FB  E8 00 00          ZF=1 if BX is an undefined external (driver not linked)
 	JE	SPLCFG			;00FE  74 05
@@ -739,47 +713,6 @@ CLRCDC::
 	MOV	DX,=0			;03CF  BA 00 00          DX = 0: cancel
 	MOV	CL,=0x12		;03D2  B1 12             T-function 18 Send Command Line
 	JMP	OTNTRY#			;03D4  E9 00 00          T-function 18: Send Command Line
-
-;------------------------------------------------------------------------------
-;  PRNUM - print BX as decimal, leading zeros suppressed (5 digits max) using
-;  C-function 2.  CH = 'digit printed' flag; PRDIG/PRDIV divide by
-;  10000,1000,100,10,1.
-;------------------------------------------------------------------------------
-PRNUM:
-	MOV	CH,=0			;03D7  B5 00             no digit printed yet
-	MOV	DX,=0x2710		;03D9  BA 10 27          10000
-	CALL	PRDIG			;03DC  E8 17 00
-	MOV	DX,=0x3E8		;03DF  BA E8 03          1000
-	CALL	PRDIG			;03E2  E8 11 00
-	MOV	DX,=0x64		;03E5  BA 64 00          100
-	CALL	PRDIG			;03E8  E8 0B 00
-	MOV	DX,=0xA			;03EB  BA 0A 00          10
-	CALL	PRDIG			;03EE  E8 05 00
-	INC	CH			;03F1  FE C5
-	MOV	DX,=1			;03F3  BA 01 00          1
-PRDIG:
-	MOV	CL,=0xFF		;03F6  B1 FF             CL = quotient
-PRDIV:
-	INC	CL			;03F8  FE C1
-	SUB	BX,DX			;03FA  29 D3             BX -= divisor
-	JAE	PRDIV			;03FC  73 FA
-	ADD	BX,DX			;03FE  01 D3             undo last subtract
-	TEST	CL,CL			;0400  84 C9
-	JNE	PRCHR			;0402  75 04             leading zero?
-	TEST	CH,CH			;0404  84 ED
-	JE	PRRET			;0406  74 10
-PRCHR:
-	ADD	CL,=0x30		;0408  80 C1 30          -> ASCII digit
-	PUSH	CX			;040B  51
-	PUSH	BX			;040C  53
-	MOV	DL,CL			;040D  88 CA
-	MOV	CL,=2			;040F  B1 02
-	CALL	OCNTRY#			;0411  E8 00 00          C-function 2 Console Output
-	POP	BX			;0414  5B
-	POP	CX			;0415  59
-	INC	CH			;0416  FE C5
-PRRET:
-	RET				;0418  C3
 
 ;------------------------------------------------------------------------------
 ;  PRSTR - C-function 9 (Print String) of DX with the current delimiter

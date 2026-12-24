@@ -31,7 +31,6 @@
 ;  registers saved in the process area, see STRUCTURES.md); AL result in
 ;  0x4F[SI] (0=ok, FF=failed).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x048D bytes, Data# 0x006B bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -97,8 +96,6 @@
 ;              doubly linked)
 ;==============================================================================
 	MODULE	"MEMMGR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

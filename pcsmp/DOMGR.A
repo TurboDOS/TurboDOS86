@@ -25,7 +25,6 @@
 ;  clears with CLRCLB. Reads and closes run under the saved drive via
 ;  recursive C-function calls (XCNTRY CL=20 read, 15 open, 16 close).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x019C bytes, Data# 0x0009 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -55,8 +54,6 @@
 ;              inside kernel / USRFCN)
 ;==============================================================================
 	MODULE	"DOMGR"
-Origin::	EQU	2
-Unit::	EQU	0x045E
 
 	LOC	Data#
 

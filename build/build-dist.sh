@@ -47,9 +47,6 @@ asm() {
 }
 export -f asm
 printf '%s\n' $modules | xargs -P "$(nproc)" -I{} bash -c 'asm {}'
-# TLINK wants its own origin (18 hex) in every module, and one unit number.
-# The sources have two (5DE and 45E, the serial number of the shipped set).
-python3 "$here/tools/reserial16.py" 18 45E ./*.O > /dev/null
 
 for p in $packages; do
     run PACKAGE.CMD "$p" > "$p.log"

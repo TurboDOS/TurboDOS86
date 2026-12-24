@@ -26,7 +26,6 @@
 ;  Data: POLNOD (poll node: fwd, back, routine address; 1.43 style, routine
 ;  address at +4) and two byte counters.
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0052 bytes, Data# 0x0008 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -52,8 +51,6 @@
 ;              0x80); serviced by next ENADSP/DSPIFR
 ;==============================================================================
 	MODULE	"RTCNUL"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

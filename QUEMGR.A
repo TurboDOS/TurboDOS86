@@ -51,7 +51,6 @@
 ;  the FIFOs) and QUEDLY (default 0 ticks: polling delay for a Read Queue on
 ;  an empty queue / Write Queue on a full queue, impl p2-18; 0 = just yield).
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0478 bytes, Data# 0x00AB bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -104,8 +103,6 @@
 ;              inside kernel / USRFCN)
 ;==============================================================================
 	MODULE	"QUEMGR"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

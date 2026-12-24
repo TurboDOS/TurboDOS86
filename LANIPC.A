@@ -83,7 +83,6 @@
 ;  appear as D-labels (e.g. D0006, LANIO_, LANRP_) and the comments give the
 ;  variable names.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x03DB bytes, Data# 0x024E bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -155,8 +154,6 @@
 ;              blocks if count<0
 ;==============================================================================
 	MODULE	"LANIPC"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

@@ -58,7 +58,6 @@
 ;  release the slave, 1 then 2 request the slave bus (status bit 6 =
 ;  granted), 0x43 nudge.
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0573 bytes, Data# 0x00F5 bytes
 ;
 ;  PUBLIC SYMBOLS

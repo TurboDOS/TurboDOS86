@@ -10,7 +10,6 @@
 ;  message text itself (CS-relative loads of the 'I' of 'Ignore' and the 'A'
 ;  of 'Abort').
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x005E bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -32,8 +31,6 @@
 ;    UPRCAS#  Convert AL to upper case
 ;==============================================================================
 	MODULE	"SPLMSG"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Code#
 

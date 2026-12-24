@@ -23,7 +23,6 @@
 ;  modem controls, 6 get modem status) and is also called for console/printer
 ;  serial devices (LSTSER, xref).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0042 bytes, Data# 0x000C bytes
 ;
 ;  PUBLIC SYMBOLS

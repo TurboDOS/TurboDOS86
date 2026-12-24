@@ -31,7 +31,6 @@
 ;  (0x1E, 0x1A, 0x9E, 0x9A) are left out to save space (boot / small
 ;  systems).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0091 bytes
 ;
 ;  PUBLIC SYMBOLS

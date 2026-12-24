@@ -12,7 +12,6 @@
 ;  Note: MINS/HOURS are adjacent so the caller's DX (DL=minutes, DH=hours) is
 ;  moved as one word.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x005F bytes, Data# 0x0005 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -32,8 +31,6 @@
 ;              T-function 10)
 ;==============================================================================
 	MODULE	"RTCMGR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 JDATE::

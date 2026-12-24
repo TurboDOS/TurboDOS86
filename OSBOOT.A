@@ -42,7 +42,6 @@
 ;  load/read offset in ES; 17-26 = copy of the 16-byte directory allocation
 ;  map.
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0164 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -68,8 +67,6 @@
 ;==============================================================================
 	MODULE	"OSBOOT"
 	TLINK	"H"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Code#
 

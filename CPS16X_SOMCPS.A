@@ -14,7 +14,6 @@
 ;  cells + ", Node: " + 3 digit cells + "$". Unused digit cells stay 0
 ;  (leading zeros suppressed).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0040 bytes, Data# 0x006A bytes
 ;
 ;  PUBLIC SYMBOLS

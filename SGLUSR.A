@@ -28,7 +28,6 @@
 ;  reuse the buffers.
 ;  Data: one byte, FLAGS (the caller's flag byte).
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x006F bytes, Data# 0x0001 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -57,8 +56,6 @@
 ;              (TurboDOS-specific calls): CL=T-function number
 ;==============================================================================
 	MODULE	"SGLUSR"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

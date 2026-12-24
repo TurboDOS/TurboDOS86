@@ -39,7 +39,6 @@
 ;  header other than the length and the suffix are inferred from the header
 ;  layout in the manual, not from the code.
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x00E1 bytes
 ;
 ;  PUBLIC SYMBOLS

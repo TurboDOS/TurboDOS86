@@ -15,7 +15,6 @@
 ;  word 0. Default: printer A local on LSTDRA, queue A local, everything else
 ;  invalid.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0071 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -36,8 +35,6 @@
 ;              CH=channel, DL=2 print CL / DL=7 end-of-print)
 ;==============================================================================
 	MODULE	"LSTTBL"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

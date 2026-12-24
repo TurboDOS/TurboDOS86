@@ -38,7 +38,6 @@
 ;  open-mode flags, 0x55/0x5D saved DX/DS = caller FCB offset/segment,
 ;  0x4F[SI] result AL.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x087E bytes, Data# 0x001A bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -207,8 +206,6 @@
 ;              blocks if count<0
 ;==============================================================================
 	MODULE	"FILLOK"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

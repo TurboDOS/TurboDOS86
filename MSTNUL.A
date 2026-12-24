@@ -17,7 +17,6 @@
 ;  more specific MEMTBL (counterparts: CPS186_MSTCPS, CPZ186_MSTCPZ for slave
 ;  boards).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0005 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -26,8 +25,6 @@
 ;                           1 region, base 0x50, length 0x1FB0 (to 128K)
 ;==============================================================================
 	MODULE	"MSTNUL"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 
