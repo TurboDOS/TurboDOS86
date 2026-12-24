@@ -26,7 +26,6 @@
 ;  BPTAIL (0x81..0xFF); copied to the loaded program's base page (segment
 ;  PGMSEG) with LDIR.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x05D1 bytes, Data# 0x00EE bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -91,8 +90,6 @@
 ;    WARMST#  LCLUSR warm start entry (BIOS WBOOT)
 ;==============================================================================
 	MODULE	"CMDINT"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

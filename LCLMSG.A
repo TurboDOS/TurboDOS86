@@ -7,7 +7,6 @@
 ;  sector, then Retry/Ignore/Abort prompt). Uses the in-line message
 ;  convention: CALL DMS# followed by a NUL-terminated string.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0111 bytes, Data# 0x0057 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -38,8 +37,6 @@
 ;    UPRCAS#  Convert AL to upper case
 ;==============================================================================
 	MODULE	"LCLMSG"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

@@ -48,7 +48,6 @@
 ;  no directory space for new extent, 6 random record number out of range,
 ;  0xFF file not found / error.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0A35 bytes, Data# 0x0002 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -215,8 +214,6 @@
 ;    ZERODN#  FILSUP: directory entry number := 0
 ;==============================================================================
 	MODULE	"FILMGR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

@@ -21,7 +21,6 @@
 ;  address at offset 4); 0 selects the older style in which the 4 bytes in
 ;  front of the poll routine act as the node (inferred from the code).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x008B bytes, Data# 0x0001 bytes
 ;
 ;  PUBLIC SYMBOLS

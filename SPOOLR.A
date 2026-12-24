@@ -26,7 +26,6 @@
 ;  SPLOUT (char in CL), SPLEOP (end of job) - both called from LSTMGR - and
 ;  FLBFCN (T-function 31).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0261 bytes, Data# 0x000F bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -62,8 +61,6 @@
 ;              inside kernel / USRFCN)
 ;==============================================================================
 	MODULE	"SPOOLR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

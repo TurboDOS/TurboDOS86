@@ -11,7 +11,6 @@
 ;  and starts the dispatcher by jumping to RESUME. A second entry (INITFL
 ;  set) is treated as a warm start: ENASUB then WARMST.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0062 bytes, Data# 0x0041 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -53,8 +52,6 @@
 ;==============================================================================
 	MODULE	"SYSNIT"
 	TLINK	"HB"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

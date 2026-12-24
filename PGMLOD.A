@@ -35,7 +35,6 @@
 ;  BASPAG (public, 0x30 bytes). The caller's registers are in the process
 ;  area: FCB at 0x5D:0x55[SI]; result stored in 0x4F[SI].
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x02CB bytes, Data# 0x015F bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -59,8 +58,6 @@
 ;              inside kernel / USRFCN)
 ;==============================================================================
 	MODULE	"PGMLOD"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 CURMAX:

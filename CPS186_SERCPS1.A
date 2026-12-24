@@ -21,7 +21,6 @@
 ;  p5-3 console, p5-13 comm driver; T-functions 37-40 for DL=3..6). AS186S is
 ;  the version stamp "061086".
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0452 bytes, Data# 0x00A6 bytes
 ;
 ;  PUBLIC SYMBOLS

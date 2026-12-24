@@ -60,7 +60,6 @@
 ;  segment (code and data mixed; see the routine headers), and 'IRET' at
 ;  0x26F is padding between main code and subroutines (never executed).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0518 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -79,8 +78,6 @@
 ;==============================================================================
 	MODULE	"LANLODPG"
 	TLINK	"DX"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Code#
 

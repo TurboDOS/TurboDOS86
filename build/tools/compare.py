@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Compare freshly assembled .o modules against shipped modules.
 usage: compare.py <builddir> <shippeddir> MOD...
+
+Modules listed in ../changed-1.44.txt differ on purpose: they are reported as
+CHANGED IN 1.44 with the reason, not as DIFFERS.
 """
 import sys, os
 sys.path.insert(0, os.path.dirname(__file__))
@@ -41,6 +44,8 @@ def img_diff(a, b):
 
 def main():
     bdir, sdir, mods = sys.argv[1], sys.argv[2], sys.argv[3:]
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'changed-1.44.txt')) as f:
+        changed = dict(line.rstrip().split(None, 1) for line in f if line.strip())
     res = {}
     for m in mods:
         bp = find(bdir, m); sp = find(sdir, m)
@@ -63,7 +68,7 @@ def main():
             pre = ' + 4-byte prefix in shipped' if junk else ''
             res[m] = ('SAME CODE/DATA (serial%s; shipped has %d extra LOC switch records)' % (pre, extra), [])
         else:
-            res[m] = ('DIFFERS', notes)
+            res[m] = ('CHANGED IN 1.44 (%s)' % changed[m] if m in changed else 'DIFFERS', notes)
     for m in mods:
         st, notes = res[m]
         print('%-8s %s' % (m, st))

@@ -14,7 +14,6 @@
 ;  local (DSKAST byte bit 7 clear) and has a disk specification table pointer
 ;  in DSTPT.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x009E bytes, Data# 0x0016 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -37,8 +36,6 @@
 ;              (TurboDOS-specific calls): CL=T-function number
 ;==============================================================================
 	MODULE	"FLUSHR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

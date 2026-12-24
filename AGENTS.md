@@ -1,10 +1,12 @@
 # AGENTS.md: working on TurboDOS86
 
-The TurboDOS 8086 1.43 operating-system modules as TASM source (`*.A`),
-disassembled and verified against the shipped `.O` files (serial origin 21,
-unit 1118). Every documented OS module assembles with TurboDOS `TASM.CMD` and
-matches the shipped object in code, data, symbols and fixups; with the
-layout-only `exact` stage the six standard packages come out byte-identical.
+The TurboDOS 8086 1.44 operating-system modules as TASM source (`*.A`),
+disassembled from the `.O` files of release 1.43 and verified against them.
+Every documented OS module assembles with TurboDOS `TASM.CMD` and matches the
+shipped object in code, data, symbols and fixups, except the modules that 1.44
+changes on purpose (`build/changed-1.44.txt`). At the tag `v1.43-last`, before
+those changes, the six standard packages come out byte-identical with the
+layout-only `exact` stage.
 Read README.md and build/REPORT.md before changing a module.
 
 The sources are also the reference for the other projects: tdfsd takes its
@@ -115,10 +117,11 @@ shipped system does what the manuals describe.
 | `docs/manuals/` | the TurboDOS 1.4 manuals in Markdown (User's, Programmer's and Implementor's Guides for 8086 and Z80, TurboDOS/PC Guide, 1.43 release bulletin); start at its README.md |
 | `docs/plans/` | the roadmap (`ROADMAP.md`) and its plans |
 | `pkg/STD*.PKG` | PACKAGE lists for the six standard packages, in shipped order. Slave packages use `DSKTBLS` and `LSTTBLS` |
-| `build/build-dist.sh OUTDIR` | assemble all OS modules and the six packages from source, stamped for TLINK (origin 18h, unit 45Eh): the distribution for `pcsmp/build.sh` and tdfsd's `sysgen.sh`, with no 1986 `.O` file |
+| `build/build-dist.sh OUTDIR` | assemble all OS modules and the six packages from source: the distribution for `pcsmp/build.sh` and tdfsd's `sysgen.sh`, with no 1986 `.O` file |
 | `build/build-stdmastr.sh` | rebuild the 38 STDMASTR modules in three stages and compare |
 | `build/build-modules.sh OUTDIR "MODS"` | the same for any list of modules |
 | `build/build-packages.sh` | package all six STDxxxx and compare (needs the two above first) |
+| `build/changed-1.44.txt` | the modules that differ from 1.43 on purpose, with the reason. `compare.py` reports them as `CHANGED IN 1.44` |
 | `build/tools/` | `tobj.py` (.O parser), `compare.py`, `serialize.py` (stamp origin/unit), `fix_sources.py`, `joinlabels.py`, `addloc.py` |
 | `pcsmp/` | multi-CPU TurboDOS for PCs and QEMU (it replaced the older `smp/` directory). The console is chosen by `.GEN`/`.PAR` set: PC screen or serial. See `pcsmp/README.md` |
 | `release/` | bootable release image that rebuilds itself. A module added to `pcsmp/build.sh` goes into `release/BUILDSMP.DO` too. See `release/README.md` |
@@ -150,8 +153,8 @@ build/build-packages.sh
 Each stage prints a line only for a module that fails to assemble or
 differs. After changing a module, all three stages must still assemble it
 with no errors, and its code, data, symbols and fixups must still match the
-shipped object unless the change is a deliberate fix (then tag it
-`[fixed]` and list it in build/REPORT.md).
+shipped object unless the change is deliberate (then list the module in
+build/changed-1.44.txt and build/REPORT.md).
 
 The stages: `asis` (sources as they are), `fixed` (plus
 `tools/fix_sources.py`), `exact` (plus label joins and LOC records that only
@@ -160,12 +163,13 @@ the real sources, on purpose.
 
 ## Rules and gotchas
 
-* **Serial numbers.** Modules are stamped with origin 21 / unit 1118
-  (0x15 / 0x45E) to compare with the shipped set. TLINK checks the origin
-  of every module against its own and says "Serial number violation" on a
-  mismatch; it says the same when two modules have different unit numbers,
-  as the sources here do. `build/build-dist.sh` stamps all with origin 0x18,
-  unit 0x45E.
+* **Serial numbers.** Since 1.44 the sources have none: don't define `Origin`
+  or `Unit` in a module, and don't refer to them. TLINK accepts modules
+  without them, also together with modules that have its own origin (0x18) and
+  one common unit number. It says "Serial number violation" for any other
+  origin or when two unit numbers differ, so an old `.O` file may need
+  `build/tools/reserial16.py 18 45E FILE.O`. The compare scripts stamp their
+  copies with origin 21 / unit 1118, the serial number of the shipped set.
 * **Patch 1.43-01** is in `FILMGR.A`. A `.PAR` file for a system with this
   module must not have the patch lines (`OPNFIL+0X4A = [PATCH]`) any more:
   they would change the wrong bytes.

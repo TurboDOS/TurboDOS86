@@ -6,7 +6,6 @@
 ;  in FCB format (patch points). Implements T-function 17 (ALDFCN, Dis/Enable
 ;  Autoload).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0092 bytes, Data# 0x003F bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -37,8 +36,6 @@
 ;              calls): CL=C-function number
 ;==============================================================================
 	MODULE	"AUTLOD"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

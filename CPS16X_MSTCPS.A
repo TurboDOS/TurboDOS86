@@ -11,7 +11,6 @@
 ;  0x4000 = 256K of RAM. The 256K matches the slave boards described in the
 ;  manual's complex-network example.
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0005 bytes
 ;
 ;  PUBLIC SYMBOLS

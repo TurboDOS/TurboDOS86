@@ -23,7 +23,6 @@
 ;  and a jump to ISRXIT for the dispatcher time slice.
 ;  This module is identical in CPZ186B_RTCCPZ (aliased).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x006A bytes, Data# 0x0002 bytes
 ;
 ;  PUBLIC SYMBOLS

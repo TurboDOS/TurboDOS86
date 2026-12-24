@@ -4,6 +4,10 @@
 ;  Implements do-files (command batch files, T-function 16 Activate Do-File,
 ;  used by the DO command) and feeds their characters to the console input
 ;  routine CONIN (via DOCONI) as if typed. Nested do-files are stacked.
+;  Changed in 1.44: DOCONI skips NUL characters. SEND and BATCH fill a FIFO
+;  record with NULs after the CR LF. Taken as text, they went in front of the
+;  next queued command, which was then ignored, so only the first job of a
+;  DO BATCH queue ever ran.
 ;  Data: DOSTK = list head of stacked (outer) do-files, each stacked as two
 ;  blocks: buffer then FCB (both with 4-byte linkage before the pointer kept
 ;  in the variables); DOFCB = pointer to the active do-file FCB (0 = none),
@@ -21,12 +25,11 @@
 ;  clears with CLRCLB. Reads and closes run under the saved drive via
 ;  recursive C-function calls (XCNTRY CL=20 read, 15 open, 16 close).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x019C bytes, Data# 0x0009 bytes
 ;
 ;  PUBLIC SYMBOLS
 ;    DOCONI   Code+0000  Return in AL the next character of the active
-;                           do-file (LF skipped; CR at EOF); called by jump from
+;                           do-file (LF and NUL skipped; CR at EOF); called by jump from
 ;                           CONMGR CNGET when no key is waiting
 ;    ADFFCN   Code+0087  T-function 16 Activate Do-File: DS:DX=FCB (name
 ;                           bytes 0-11) -> AL=0 / 0xFF not found; DX=0 cancels
@@ -51,8 +54,6 @@
 ;              inside kernel / USRFCN)
 ;==============================================================================
 	MODULE	"DOMGR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 
@@ -88,7 +89,7 @@ DODRV:
 ;  EXIT: AL=char. Decrements the buffer counter; at 0 reads the next 128-byte
 ;  record with C-function 20 (DMA = buffer+1, drive := DODRV, flag 0x8B
 ;  cleared, saved/restored around the call); AL<>0 (EOF) puts Control-Z at
-;  the start. LF characters are skipped. On Control-Z the do-file is closed
+;  the start. LF and NUL characters are skipped. On Control-Z the do-file is closed
 ;  (CLOSEA), the previous one restored from DOSTK (POPNOD) and a CR returned
 ;  after SETCBF. CALLER: CONMGR (jump).
 ;------------------------------------------------------------------------------
@@ -126,6 +127,8 @@ DOCHAR:
 	MOV	AH,=0			;0052  B4 00
 	ADD	BX,AX			;0054  01 C3
 	MOV	AL,[BX]			;0056  8A 07             fetch character
+	TEST	AL,AL			;NUL (rest of a FIFO record): skip
+	JE	DOCONI
 	CMP	AL,=0x0A		;0058  3C 0A             LF: skip
 	JE	DOCONI			;005A  74 A4
 	CMP	AL,=0x1A		;005C  3C 1A             Control-Z: end of do-file

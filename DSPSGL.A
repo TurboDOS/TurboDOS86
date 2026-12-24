@@ -38,7 +38,6 @@
 ;  LNKPOL loads BX with the address of the poll list head (&PLLHEAD,
 ;  Data+0x06) and tail-jumps to LNKBEG.
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x009D bytes, Data# 0x0010 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -89,8 +88,6 @@
 ;    LNKBEG#  Link node at BEGINNING of list: BX=&list head, DX=&node
 ;==============================================================================
 	MODULE	"DSPSGL"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

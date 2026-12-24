@@ -22,7 +22,6 @@
 ;  the result of PAROUT is the result of the driver (none defined for printer
 ;  drivers).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0014 bytes
 ;
 ;  PUBLIC SYMBOLS

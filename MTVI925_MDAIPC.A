@@ -35,7 +35,6 @@
 ;  No manual covers this driver (the Implementor's Guide only specifies
 ;  CONDR_, p5-3); descriptions are derived from the code.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0694 bytes, Data# 0x01D3 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -63,8 +62,6 @@
 ;              blocks if count<0
 ;==============================================================================
 	MODULE	"MDAIPC"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 INITFL:

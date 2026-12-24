@@ -23,7 +23,6 @@
 ;  queue = 0,0,0; remote queue = 0x80 | queue letter + network address;
 ;  invalid = 0xFF + 0. Compare LSTTBLS for the slave version (all remote).
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0071 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -45,8 +44,6 @@
 ;              end-of-print)
 ;==============================================================================
 	MODULE	"LSTTBL"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

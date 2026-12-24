@@ -119,3 +119,22 @@ Re-running all three build scripts on the updated sources gives these results:
 - 24 of 38 STDMASTR modules and 14 of 19 other modules are byte-identical after the serial stamp. CMDHDR, which carries no serial stamp, is identical as produced.
 - The remaining modules differ only in record layout: an extra LOC record or a different symbol order.
 - With the `exact` layout changes added, all six STDxxxx packages are byte-identical to the shipped files.
+
+---
+
+# Part 4: release 1.44, serial numbers removed (2026-12-24)
+
+The `Origin::` and `Unit::` lines are gone from all sources. Parts 1 to 3 describe the 1.43 state, which has the tag `v1.43-last`.
+
+Compared with the shipped objects, six modules now differ on purpose. They are listed in `changed-1.44.txt`, and `compare.py` reports them as `CHANGED IN 1.44`:
+
+- **DOMGR:** do-files skip NUL characters (it was the PC system's own copy until 1.44).
+- **FILMGR:** the S1 byte of `$.DIR` and `$.DSK` (patch 1.43-01).
+- **LCLUSR:** new sign-on line for 1.44, without the serial number. `PRNUM`, which printed it, is gone.
+- **NETREQ:** T-function 41 goes to the machine that owns the drive.
+- **NONFIL:** T-function 12 returns 0 for both numbers. Only 4 bytes differ, the two references to `Unit#` and `Origin#`. Without this change TLINK would fill in the address of its routine for undefined symbols.
+- **OSLOAD:** the copyright line of the loader has no serial number. `DECOUT`, which printed it, is gone.
+
+The packages that contain these modules can't be byte-identical to the shipped files any more, so `build-packages.sh` is useful only at `v1.43-last`.
+
+`build-modules.sh` was run with the 54 modules for which the published 1.43 set has an object: in the `exact` stage 47 match, 6 are changed in 1.44, and NETTBL differs because that set has the variant with 16 circuits. DRVLOK, FFOMGR, FILLOK, FLUSHR, CMDHDR and the tables DSKTBLML and LSTTBLM are not in it. They were compared with a build of the sources before this change.

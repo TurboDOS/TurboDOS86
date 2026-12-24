@@ -33,7 +33,6 @@
 ;  interface.
 ;  This module is identical in CPZ186B_NITCPZ (aliased).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0119 bytes, Data# 0x0013 bytes
 ;
 ;  PUBLIC SYMBOLS

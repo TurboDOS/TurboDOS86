@@ -15,7 +15,6 @@
 ;  the master table. Order of the data differs from LSTTBLM: PTRAST, QUEAST,
 ;  DSPPAT, EOPCHR.
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0071 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -28,8 +27,6 @@
 ;    EOPCHR   Data+0070  End-of-print character (0 = none)
 ;==============================================================================
 	MODULE	"LSTTBL"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

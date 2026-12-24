@@ -1,6 +1,6 @@
 #!/bin/bash
 # Assemble the TurboDOS 86 distribution from the sources: every OS module
-# (.O), the six standard packages and the .PKG lists.
+# (.O), the six standard packages, the .PKG lists, and DATE.CMD and DIR.CMD.
 #
 #   build/build-dist.sh OUTDIR
 #
@@ -47,13 +47,23 @@ asm() {
 }
 export -f asm
 printf '%s\n' $modules | xargs -P "$(nproc)" -I{} bash -c 'asm {}'
-# TLINK wants its own origin (18 hex) in every module, and one unit number.
-# The sources have two (5DE and 45E, the serial number of the shipped set).
-python3 "$here/tools/reserial16.py" 18 45E ./*.O > /dev/null
 
 for p in $packages; do
     run PACKAGE.CMD "$p" > "$p.log"
     [ -f "$p.O" ] || mv "$(echo "$p" | tr A-Z a-z).o" "$p.O" || { cat "$p.log"; exit 1; }
     rm "$p.log"
 done
+# The commands that replace those of 1.43 (years after 1999)
+mkdir cmds
+cp TASM.CMD TLINK.CMD "$src"/pcsmp/{DATE,DIR}.A cmds/
+cd cmds
+for c in DATE DIR; do
+    asm $c
+    echo $c > $c.GEN
+    opt=; [ $c != DIR ] || opt=-D       # DIR sorts in memory: a data group of up to 64 KB
+    run TLINK.CMD $c.CMD $opt > $c.log
+    mv "$(echo $c | tr A-Z a-z).cmd" ../$c.CMD || { cat $c.log; exit 1; }
+done
+cd ..
+rm -r cmds
 echo "$(printf '%s\n' $modules | wc -l) modules and $(echo $packages | wc -w) packages in $out"

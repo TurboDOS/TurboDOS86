@@ -14,7 +14,6 @@
 ;  receive / CL=1 send, DX=message buffer). Only the first NMBCKT entries are
 ;  used; CKTDRx not linked resolve to undefined addresses.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0064 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -51,8 +50,6 @@
 ;    CKTDRP# 
 ;==============================================================================
 	MODULE	"NETTBL"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

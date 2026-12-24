@@ -21,7 +21,6 @@
 ;  unresolved and the drivers detect that (TSTUND-style test against
 ;  UndCode#/UndData#) and then never forward.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0011 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -30,8 +29,6 @@
 ;                           gateways [patch point]
 ;==============================================================================
 	MODULE	"LANFWT"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

@@ -18,7 +18,6 @@
 ;  to the 8259A (0x21 to port 0x410) and exits through ISRXIT#
 ;  (time-slicing).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0052 bytes, Data# 0x0002 bytes
 ;
 ;  PUBLIC SYMBOLS

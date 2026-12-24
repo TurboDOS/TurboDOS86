@@ -18,7 +18,6 @@
 ;  invalid (0xFF,0). The 'ML' suffix in the file name suggests master/local;
 ;  contents are the same as the table in STDMASTR.
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0030 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -33,8 +32,6 @@
 ;              DSKCPZ1/DSKCPZB
 ;==============================================================================
 	MODULE	"DSKTBL"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

@@ -47,7 +47,6 @@
 ;  escapes, so the offsets printed after those lines are slightly off (for
 ;  example 003B for the line that really starts at 0038).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x00B5 bytes
 ;
 ;  PUBLIC SYMBOLS

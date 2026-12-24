@@ -15,7 +15,6 @@
 ;  Used with the slave-side network driver; requests for drive n are
 ;  forwarded by NETREQ (DEXLAT maps replies back to the local drive).
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0030 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -24,8 +23,6 @@
 ;                           master) [patch point, Impl. Guide p2-11]
 ;==============================================================================
 	MODULE	"DSKTBL"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

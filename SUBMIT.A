@@ -29,7 +29,6 @@
 ;  ', type 'SUB', then EX/S1/S2/RC/allocation (0x14 bytes) and CR at
 ;  Data+0xA1 (current record, set to 0 after the open).
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x005A bytes, Data# 0x00A5 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -54,8 +53,6 @@
 ;              (TurboDOS-specific calls): CL=T-function number
 ;==============================================================================
 	MODULE	"SUBMIT"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

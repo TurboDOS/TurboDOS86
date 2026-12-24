@@ -15,7 +15,6 @@
 ;  unmasks it (preserves DX, unlike the CPS-186 version). GEV143 is the 1.43
 ;  poll-node format flag (see NITCPS1).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0084 bytes, Data# 0x0001 bytes
 ;
 ;  PUBLIC SYMBOLS

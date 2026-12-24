@@ -45,13 +45,6 @@ if d and not d.endswith(b'\n'):
 open(sys.argv[2], 'wb').write(d + b'\x1a' * (-len(d) % 128))
 PY
 }
-# TLINK takes only one serial number: origin 18 (its own) and one unit number.
-# The sources of 1.43 have several.
-source86() {    # source86 FILE DEST
-    sed -E 's/^(Origin::[[:space:]]+EQU[[:space:]]+)[0-9A-Fa-fx]+/\10x18/
-            s/^(Unit::[[:space:]]+EQU[[:space:]]+)[0-9A-Fa-fx]+/\10x45E/' "$1" > "$W/src"
-    text "$W/src" "$2"
-}
 mkdir "$W"/{1,2,6}
 
 # User 1: the operating system. BUILDOS makes the modules that a package
@@ -60,7 +53,7 @@ optional="CMDHDR CONREM CPMSUP MPMSUP MSGFMT NETFWD NETLOD NETREQ NETSVC
     OSBOOT PATCH QUEMGR RTCMGR RTCNUL SUBMIT TPCSUP USRSUP DSKTBLML LSTTBLM"
 for f in "$REPO"/*.A; do
     n=$(basename "$f")
-    case $n in *_*) ;; *) source86 "$f" "$W/1/$n" ;; esac
+    case $n in *_*) ;; *) text "$f" "$W/1/$n" ;; esac
 done
 for f in "$REPO"/pkg/STD*.PKG; do text "$f" "$W/1/$(basename "$f")"; done
 {   { sed 's/;.*//' "$REPO"/pkg/STD*.PKG | tr -d ' \r' | tr ',' '\n'; printf '%s\n' $optional; } |
@@ -71,7 +64,7 @@ text "$W/do" "$W/1/BUILDOS.DO"
 text "$HERE/REBUILD.DO" "$W/1/REBUILD.DO"
 
 # User 2: PC SMP. The packages are the ones pcsmp/build.sh made.
-for f in "$PC"/*.A "$HERE"/*.A; do source86 "$f" "$W/2/$(basename "$f")"; done
+for f in "$PC"/*.A "$HERE"/*.A; do text "$f" "$W/2/$(basename "$f")"; done
 for f in "$PC"/*.{GEN,PAR} "$HERE"/*.GEN "$BUILT"/STD{SLAVE,MASTR}.PKG "$HERE"/{BUILDSMP,INSTALL}.DO; do
     text "$f" "$W/2/$(basename "$f")"
 done

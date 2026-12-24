@@ -15,7 +15,6 @@
 ;  values by storing into that frame, which RESTOR reloads before returning
 ;  to the caller.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x013B bytes, Data# 0x00EE bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -274,8 +273,6 @@
 ;              (dispatched by OSNTRY)
 ;==============================================================================
 	MODULE	"OSNTRY"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

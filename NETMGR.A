@@ -38,7 +38,6 @@
 ;  (MSGFCD bit 7): deliver to reply mailbox (RPLYIN); if request: deliver via
 ;  SVCMGR mailbox (REQIN) }.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0356 bytes, Data# 0x0023 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -102,8 +101,6 @@
 ;              doubly linked)
 ;==============================================================================
 	MODULE	"NETMGR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

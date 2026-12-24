@@ -21,7 +21,6 @@
 ;  used) to up to three ASCII digits at [DI]: it divides by 100, 10, 1 and
 ;  suppresses leading zeros; the last digit is always printed.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0040 bytes, Data# 0x0056 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -37,8 +36,6 @@
 ;                           bytes)
 ;==============================================================================
 	MODULE	"SOMIPC"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 
