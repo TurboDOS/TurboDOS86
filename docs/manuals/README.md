@@ -2,7 +2,7 @@
 
 **Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC.**
 
-Converted from the original Software 2000 WordStar manuals and updated with the TurboDOS 1.43 release bulletin. Notes marked "Update (TurboDOS86)" describe later additions of the TurboDOS86 project, which are not part of release 1.43. The 32-Bit Programmer's Guide is new and describes such additions only. This is not the original publication.
+Converted from the original Software 2000 WordStar manuals and updated with the TurboDOS 1.43 release bulletin. Notes marked "Update (TurboDOS86)" describe later additions of the TurboDOS86 project, which are not part of release 1.43. The 32-Bit Programmer's Guide is new and describes such additions only. The TDFSD File Server Guide is new, too, and describes the Linux file server tdfsd. This is not the original publication.
 
 ## Manuals
 
@@ -68,6 +68,17 @@ Converted from the original Software 2000 WordStar manuals and updated with the 
   - [Chapter 2: Command Reference](turbodos-pc-guide/PCG2-command-reference.md)
   - [Chapter 3: Programmer's Guide](turbodos-pc-guide/PCG3-programmers-guide.md)
   - [Chapter 4: Implementor's Guide](turbodos-pc-guide/PCG4-implementors-guide.md)
+- [TDFSD File Server Guide](tdfsd-guide/README.md) (new)
+  - [Chapter 1: Introduction](tdfsd-guide/FSG1-introduction.md)
+  - [Chapter 2: Getting Started](tdfsd-guide/FSG2-getting-started.md)
+  - [Chapter 3: Connecting Computers](tdfsd-guide/FSG3-connecting-computers.md)
+  - [Chapter 4: Drives and Files](tdfsd-guide/FSG4-drives-and-files.md)
+  - [Chapter 5: Printing and Queues](tdfsd-guide/FSG5-printing-and-queues.md)
+  - [Chapter 6: Building a Network](tdfsd-guide/FSG6-building-a-network.md)
+  - [Chapter 7: Operation](tdfsd-guide/FSG7-operation.md)
+  - [Appendix A: Configuration File](tdfsd-guide/FSGA-configuration-file.md)
+  - [Appendix B: Command Line](tdfsd-guide/FSGB-command-line.md)
+  - [Appendix C: Link Protocol](tdfsd-guide/FSGC-link-protocol.md)
 
 ## Other documents
 
