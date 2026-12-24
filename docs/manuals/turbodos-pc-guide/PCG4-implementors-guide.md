@@ -88,6 +88,60 @@ The message format code field of the message header contains bit-encoded flags t
 | 6 | reply includes record data |
 | 7 | this is a reply message |
 
+### The tpcnet Network Driver
+
+> **Update (TurboDOS86):** This part describes the TURBOPC.DRV of tpcnet, which is not in TurboDOS/PC 1.08. See Chapter 5.
+
+The TURBOPC.DRV of tpcnet is a network driver as described above. Its source file is "src/tpcpkt.asm" (in NASM syntax), and it calls itself TPCPKT. It sends each message to tdfsd in an Ethernet frame of type 0x88B5, by way of the packet driver. The protocol is described in the file "docs/link-protocol.md" of tdfsd.
+
+A fixed header follows the entrypoint. You may change these bytes in the file:
+
+| Offset | Contents |
+|---|---|
+| 0x02 | "TPCPKT" |
+| 0x08 | Version of the header (1) |
+| 0x0A-0x0B | Offset of the network parameter block |
+| 0x0C | Interrupt of the packet driver (0 = search 0x60 to 0x80) |
+| 0x0D | Version of the link protocol (1) |
+| 0x0E-0x13 | Ethernet address of tdfsd (0 = find it) |
+| 0x14 | Flags: bit 0 = the PC answers only during its own requests |
+
+The network parameter block has these values:
+
+| Offset | Contents | Value |
+|---|---|---|
+| 0 | User number of root directory | 0 |
+| 1 | MKDIR/RMDIR flag | 0xFF (allowed) |
+| 2 | TurboDOS compatibility flags | 0xB8 |
+| 3 | Print mode | 2 (local) |
+| 4 | Queue/printer assignment | 0 (A) |
+| 5 | Spool drive | 1 (B) |
+| 6 | End-of-print character | 0 (none) |
+| 7-8 | Network address of this PC | 0x0100 |
+| 9-10 | Network address of default dest. | 0x0101 |
+| 11 | Number of local drives | 0xFF (auto) |
+| 12 | Number of remote drives | 8 (A to H of 0x0101) |
+| 15 | Number of remote printers | 1 (A of 0x0101) |
+| 18 | Number of remote print queues | 1 (A of 0x0101) |
+
+The assignment tables have room for 16 drives, 4 printers and 4 queues. All PCs may keep the address 0x0100, because tdfsd tells them apart by their Ethernet addresses.
+
+WARNING: Do not use the CFGTPC program on this file. It is made for a different network driver.
+
+TPCRDR.COM has a similar header. The offsets are those in the file:
+
+| Offset | Contents |
+|---|---|
+| 0x03 | "TPCRDR" |
+| 0x09 | Version of the header (1) |
+| 0x0A | Interrupt of the packet driver (0 = search 0x60 to 0x80) |
+| 0x0B | Version of the link protocol (3) |
+| 0x0C-0x11 | Ethernet address of tdfsd (0 = find it) |
+| 0x12 | Flags: bit 0 as above, bit 1 = ask tdfsd for a network address |
+| 0x13-0x14 | Network address of this PC, until tdfsd assigns one |
+| 0x15-0x16 | Network address of the default server (0x0101) |
+| 0x17 | User number of the root directory, on drives without FATDIR |
+
 ### Print Filter
 
 Many MS-DOS applications produce print output by means of direct calls on BIOS, bypassing the operating system. (WordStar, Lotus 1-2-3 and even Microsoft BASIC work this way.) In order to support remote printing in a useful fashion, therefore, TurboDOS/PC must intercept print requests at the BIOS level.

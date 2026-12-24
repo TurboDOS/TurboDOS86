@@ -68,6 +68,7 @@ Converted from the original Software 2000 WordStar manuals and updated with the 
   - [Chapter 2: Command Reference](turbodos-pc-guide/PCG2-command-reference.md)
   - [Chapter 3: Programmer's Guide](turbodos-pc-guide/PCG3-programmers-guide.md)
   - [Chapter 4: Implementor's Guide](turbodos-pc-guide/PCG4-implementors-guide.md)
+  - [Chapter 5: Networking with tpcnet](turbodos-pc-guide/PCG5-tpcnet.md) (new, TurboDOS86)
 
 ## Other documents
 

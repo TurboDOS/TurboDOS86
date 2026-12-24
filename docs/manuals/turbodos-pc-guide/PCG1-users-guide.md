@@ -30,6 +30,8 @@ As you can see, there's not a great deal to learn about using TurboDOS/PC. For t
 
 TurboDOS/PC works with an IBM Personal Computer or any other machine that uses MS-DOS. Your PC must be equipped with a suitable high-speed network port (usually an accessory board) that connects to the TurboDOS network.
 
+> **Update (TurboDOS86):** A PC with an Ethernet card and a packet driver can use the drives of the Linux file server tdfsd, either with TurboDOS/PC or with the new program TPCRDR, which also works with FreeDOS and later versions of MS-DOS. See [Chapter 5](PCG5-tpcnet.md).
+
 ### Getting Started
 
 In most cases, you should load TurboDOS/PC right after MS-DOS boots up. TurboDOS/PC consists of several MS-DOS transient programs (.COM files). Each program can be installed simply by typing its name as an MS-DOS command. Which ones you should install depends on the MS-DOS version you are using:
@@ -145,7 +147,7 @@ You can use remote drives to do just about anything that is allowed on local dri
 
 1. Physical disk operations that bypass the MS-DOS file system are not allowed on remote drives. Don't try to use commands like CHKDSK, DISKCOMP, DISKCOPY or FORMAT on remote drives. If you do, you will get an error message like "invalid drive specification" (no harm will be done).
 
-2. Files on remote drives are not "stamped" with the date and time of creation. If you use the DIR command to look at the directory of a remote drive, you will see that the date and time fields of the directory display will be blank.
+2. Files on remote drives are not "stamped" with the date and time of creation. If you use the DIR command to look at the directory of a remote drive, you will see that the date and time fields of the directory display will be blank. (TPCRDR shows the dates of files on servers that keep them. See Chapter 5.)
 
 3. Files on remote drives may be shared by other MS-DOS and TurboDOS computers connected to your network. This can be a great advantage because common programs and data may be accessed several users at the same time. On the other hand, you may wish to keep private files on your local drives to prevent others from accessing them.
 
@@ -175,6 +177,8 @@ A>MKDIR_D:20#TWENTY
 ```
 
 Not more than one sub-directory may be assigned to a particular user number on a remote drive.
+
+> **Update (TurboDOS86):** TPCRDR makes real directories on the drives of tdfsd and on FAT drives. TurboDOS/PC cannot use those, and TPCRDR cannot use the ones described here. See "Sub-Directories and Mixed Networks" in Chapter 5.
 
 ### Remote Disk Changes
 
