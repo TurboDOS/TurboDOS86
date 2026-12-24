@@ -22,6 +22,7 @@ Every documented OS module was checked: the 38 in STDMASTR, the other standard-p
 | `tools/libc386/` | Freestanding C99 runtime library (`crt0_386.o`, `libc386.a`, 14 8.3 headers) — see [LibC386 Programmer's Guide](tools/libc386/PROGRAMMERS_GUIDE.md) |
 | `tools/fasm386/` | Native self-hosting Flat Assembler 1.73.32 (`FASM.386`) — see [FASM.386 Programmer's Guide](tools/fasm386/PROGRAMMERS_GUIDE.md) |
 | `tools/zig386/` | Zig 0.13/0.14 cross-compiling SDK (`tdos386.zig`, `zig build-obj` / `zig cc`) — see [Zig386 Programmer's Guide](tools/zig386/PROGRAMMERS_GUIDE.md) |
+| `tools/ansible/` | Ansible collection `turbodos.tdos`: files, settings and users of TurboDOS machines over SFTP — see [its README](tools/ansible/ansible_collections/turbodos/tdos/README.md) |
 
 ## Rebuilding
 
