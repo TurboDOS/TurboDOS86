@@ -484,10 +484,11 @@ void file_close(struct file *f)
 /* ---- writing ------------------------------------------------------------- */
 
 /* $FTP$n.NEW while it is written, $FTP$n.OLD for the file that it replaces */
-static void temporary(uint8_t name[11], int digit, const char *type)
+static void temporary(uint8_t name[11], int number, const char *type)
 {
     memcpy(name, "$FTP$   ", 8);
-    name[5] = (uint8_t)('0' + digit);
+    if (number < 10) name[5] = (uint8_t)('0' + number);
+    else { name[5] = (uint8_t)('0' + number / 10); name[6] = (uint8_t)('0' + number % 10); }
     memcpy(name + 8, type, 3);
 }
 
@@ -533,14 +534,18 @@ int file_create(struct file *f, const char *path, int slot)
     r = replaceable();
     strcpy(f->path, path);
     f->length = 0;
+#ifdef TCPIPS
+    f->aside = false;
+#endif
     /* A .NEW is what a crash or a power failure has left. With a .OLD next to it
-     * it was replacing that file: then both stay, and another digit is used.
+     * it was replacing that file: then both stay, and another number is used.
      * Another machine can be writing a .NEW here too; that cannot be deleted. */
-    for (f->digit = slot; r == FILE_OK; f->digit += 2) {
-        if (f->digit > 9) { r = FILE_FULL; break; }
-        temporary(name, f->digit, "OLD");
+    f->step = slot < 10 ? 2 : FILE_MORE;
+    for (f->number = slot; r == FILE_OK; f->number += f->step) {
+        if (f->number > (slot < 10 ? 9 : 99)) { r = FILE_FULL; break; }
+        temporary(name, f->number, "OLD");
         if (exists(name)) continue;
-        temporary(name, f->digit, "NEW");
+        temporary(name, f->number, "NEW");
         delete_here(name);
         make_fcb(f->fcb, name);
         if (call(TDOS_MAKE_LEN, f->fcb) == 0) break;
@@ -591,8 +596,8 @@ int file_commit(struct file *f)
     if (r != FILE_OK) { file_abandon(f); return r; }
     if (call(F_CLOSE, f->fcb) == 0xFF) r = FILE_ERROR;
     if (enter(f->path) != FILE_OK) return FILE_ERROR;   /* the directory is gone, or the drive */
-    temporary(new, f->digit, "NEW");
-    temporary(old, f->digit, "OLD");
+    temporary(new, f->number, "NEW");
+    temporary(old, f->number, "OLD");
     if (r == FILE_OK) r = replaceable();                /* it can have changed */
     if (r == FILE_OK) {
         replace = exists(here.name);
@@ -603,6 +608,10 @@ int file_commit(struct file *f)
             if (replace) rename_here(old, here.name);
         } else if (replace) delete_here(old);
     }
+#ifdef TCPIPS
+    if (f->aside && r == FILE_OK) delete_here(old);
+    else if (f->aside) rename_here(old, here.name);
+#endif
     if (r != FILE_OK) delete_here(new);
     leave();
     return r;
@@ -611,13 +620,44 @@ int file_commit(struct file *f)
 void file_abandon(struct file *f)
 {
     uint8_t new[11];
+#ifdef TCPIPS
+    uint8_t old[11];
+#endif
 
     call(F_CLOSE, f->fcb);
     if (enter(f->path) != FILE_OK) return;
-    temporary(new, f->digit, "NEW");
+    temporary(new, f->number, "NEW");
     delete_here(new);
+#ifdef TCPIPS
+    temporary(old, f->number, "OLD");
+    if (f->aside) rename_here(old, here.name);          /* not if there is another one now */
+#endif
     leave();
 }
+
+#ifdef TCPIPS
+void file_temporary(const struct file *f, char name[13])
+{
+    uint8_t new[11];
+
+    temporary(new, f->number, "NEW");
+    from_fcb(name, new);
+}
+
+int file_aside(struct file *f)
+{
+    uint8_t old[11];
+    int r = enter(f->path);
+
+    if (r != FILE_OK) return r;
+    r = exists(here.name) ? replaceable() : FILE_NONE;
+    temporary(old, f->number, "OLD");
+    if (r == FILE_OK && !rename_here(here.name, old)) r = FILE_DENIED;
+    if (r == FILE_OK) f->aside = true;
+    leave();
+    return r;
+}
+#endif
 
 /* ---- names and directories ----------------------------------------------- */
 
