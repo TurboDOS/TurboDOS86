@@ -57,6 +57,18 @@
 #define TDOS_CON_WRITE   247  /* EDX = tdos_conio_t * -> bytes taken as its input, NET_E*, CON_E* */
 #define TDOS_CON_MAX     11   /* APs 1..11 */
 
+/* Comm channels (T-34 to T-40): EDX = value | channel << 8 | T-function << 16 */
+#define TDOS_COMM        248  /* -> AL of the T-function, 0xFFFF bad T-function. Use tdos_comm() */
+#define COMM_STATUS      34   /* -> 0xFF a character is waiting, 0 none */
+#define COMM_IN          35   /* -> character; waits for one */
+#define COMM_OUT         36   /* send value; can wait */
+#define COMM_SETRATE     37   /* value = baud rate code 0..15 and options */
+#define COMM_GETRATE     38   /* -> the same; 0xFF = no such port (COMPC) */
+#define COMM_SETMODEM    39   /* value = 0x80 RTS, 0x40 DTR */
+#define COMM_GETMODEM    40   /* -> 0x80 CTS, 0x40 DSR, 0x20 DCD, 0x10 RI, COMM_ROOM */
+#define COMM_ROOM        0x01 /* COMM_OUT would not wait now (COMPC) */
+#define COMM_REMOTE      0x80 /* add to the channel: a channel of the master */
+
 /* T-41 routing byte (tdos_usrfn_t.route_ch) */
 #define TDOS_ROUTE_LOCAL   0x00  /* local processor */
 #define TDOS_ROUTE_DRV(d)  ((uint8_t)(0x10u | ((d) & 0x0Fu))) /* drive 0..15 owner */
@@ -158,6 +170,11 @@ static inline uint32_t tdos_bdos(uint32_t func, uint32_t info) {
                       : "a"(func), "d"(info)
                       : "memory", "cc");
     return ret;
+}
+
+/* T-function fn (34..40) on a comm channel. Channels 0-3 of the master are COM1-COM4 */
+static inline uint32_t tdos_comm(uint32_t fn, uint8_t channel, uint8_t value) {
+    return tdos_bdos(TDOS_COMM, fn << 16 | (uint32_t)channel << 8 | value);
 }
 
 #endif /* TDOS386_H */

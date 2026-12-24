@@ -23,6 +23,7 @@
 #   FTP_DATA (with FTP, 50021: this port and the next are forwarded to the same
 #   ones, the FTP line of TCPIP.CFG must have them),
 #   SSH_PORT (with TELNET: TCP port on BIND that is forwarded to port 22),
+#   HOSTPORT (path of a socket that is the other end of COM2, comm channel 1),
 #   SNAPSHOT (on: what the machine writes to IMG is lost when QEMU ends),
 #   QMP (path of a socket for QEMU's machine protocol), RAMFILE (path of a file
 #   that holds the memory of the machine, to look at it from outside)
@@ -47,6 +48,7 @@ if [ "$APS" -ge 1 ]; then
     done
 fi
 [ -z "${RAMFILE:-}" ] || ARGS+=(-object "memory-backend-file,id=ram0,size=${MEM}M,mem-path=$RAMFILE,share=on" -machine memory-backend=ram0)
+[ -z "${HOSTPORT:-}" ] || ARGS+=(-chardev "socket,id=qga0,path=$HOSTPORT,server=on,wait=off" -device isa-serial,chardev=qga0)
 [ -z "${QMP:-}" ] || ARGS+=(-qmp "unix:$QMP,server=on,wait=off")
 [ -z "$DISK" ] || ARGS+=(-drive "file=$DISK,format=raw,if=ide,snapshot=${SNAPSHOT:-on}")
 

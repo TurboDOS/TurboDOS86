@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build TPC3TEST.COM + TPC3CHLD.EXE, stage TPC3TEST.BAT, build FPUV86.COM
-# RINGFUL.CMD, DEADAP.CMD, REWRITE.CMD, STAMPS.CMD, READBUF.CMD, SPIN86.CMD and SPINDOS.COM and, with gcc and
+# RINGFUL.CMD, DEADAP.CMD, REWRITE.CMD, STAMPS.CMD, READBUF.CMD, COMIO.CMD, SPIN86.CMD and SPINDOS.COM and, with gcc and
 # tlink86, STRES386.386, FPU386.386, HOLDFAT.386, BIGFAT.386, FARFAT.386,
-# HOLDDEL.386, HOLD386.386, SPIN386.386, NETECHO.386 and CONTAKE.386
+# HOLDDEL.386, HOLD386.386, SPIN386.386, NETECHO.386, CONTAKE.386 and COMTEST.386
 set -euo pipefail
 DIR=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 REPO=$(cd "$DIR/../.." && pwd)
@@ -16,6 +16,7 @@ cp "$DIR/TPC3TEST.BAT" "$OUT/TPC3TEST.BAT"
 "$NASM" -f bin -o "$OUT/RINGFUL.CMD" "$DIR/ringful.asm"
 "$NASM" -f bin -o "$OUT/DEADAP.CMD" "$DIR/deadap.asm"
 "$NASM" -f bin -o "$OUT/READBUF.CMD" "$DIR/readbuf.asm"
+"$NASM" -f bin -o "$OUT/COMIO.CMD" "$DIR/comio.asm"
 "$NASM" -f bin -o "$OUT/REWRITE.CMD" "$DIR/rewrite.asm"
 "$NASM" -f bin -o "$OUT/STAMPS.CMD" "$DIR/stamps.asm"
 "$NASM" -f bin -DCMD -o "$OUT/SPIN86.CMD" "$DIR/spin.asm"
@@ -71,6 +72,11 @@ if [ -x "$REPO/tools/tlink86/tlink86" ] && command -v gcc >/dev/null 2>&1; then
         -I"$REPO/tools/tlink86" -c "$DIR/contake.c" -o "$OUT/contake.o"
     "$REPO/tools/tlink86/tlink86" -m 64 -o "$OUT/CONTAKE.386" "$OUT/contake.o"
     rm -f "$OUT/contake.o"
+    gcc -Os -m32 -march=i386 -ffreestanding -fno-builtin -fno-pic -fno-pie \
+        -fno-stack-protector -nostdlib -Wall -Wextra \
+        -I"$REPO/tools/tlink86" -c "$DIR/comtest.c" -o "$OUT/comtest.o"
+    "$REPO/tools/tlink86/tlink86" -m 64 -o "$OUT/COMTEST.386" "$OUT/comtest.o"
+    rm -f "$OUT/comtest.o"
 fi
 ls -la "$OUT"/*.COM "$OUT"/*.EXE "$OUT"/*.BAT
 ls -la "$OUT"/*.386 2>/dev/null || true
