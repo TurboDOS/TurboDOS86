@@ -962,7 +962,7 @@ The User-Defined Function provides a means for adding user-defined extensions to
 
 ### FATDIR Module
 
-> **Update (TurboDOS86):** FATDIR was added by the TurboDOS86 project. It is not in release 1.43.
+> **Update (TurboDOS86):** FATDIR was added by the TurboDOS86 project. It is not in release 1.43. 32-bit programs (type .386) have functions 232 through 235 for the same purpose, described in Chapter 4 of the _TurboDOS 86 32-Bit Programmer's Guide_.
 
 FATDIR is a user-defined module which programs call through T-function 41. It provides directories on FAT drives (module FATMGR) and on the drives of the Linux file server tdfsd. The commands CD, MKDIR, RMDIR and DIR use it.
 
