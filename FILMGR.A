@@ -261,7 +261,7 @@ OPNFIL::
 	MOV	0x8C[SI],AL		;000D  88 84 8C 00       remember open mode
 	CALL	VALOPN#			;0011  E8 00 00          mode compatible with other openers?
 	TEST	AL,AL			;0014  84 C0
-	JNE	L0094			;0016  75 7C             no: fail
+	JNE	OPNRET			;no: fail
 	CALL	OPNEXT#			;0018  E8 00 00          find extent 0 in directory
 	TEST	AL,AL			;001B  84 C0
 	JE	OPNDONE			;001D  74 23             found -> finish open
@@ -301,6 +301,7 @@ OPNS1:
 	ES MOV	[BX],AL			;CR := S1 byte (0 for $.DIR / $.DSK)
 OPNOK:
 	XOR	AL,AL			;AL = 0 success
+OPNRET:
 	RET
 OPNFAIL:
 	CALL	DAFCBP#			;006F  E8 00 00          release the open-file node
