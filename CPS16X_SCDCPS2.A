@@ -44,7 +44,6 @@
 ;  and node numbers are patched into the sign-on message with PTMCKT# and
 ;  PTMNOD#.
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x019A bytes, Data# 0x0021 bytes
 ;
 ;  PUBLIC SYMBOLS

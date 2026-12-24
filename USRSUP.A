@@ -34,7 +34,6 @@
 ;  User module handlers are inside the kernel, so C/T-functions must be
 ;  called through XCNTRY/XTNTRY (impl guide p4-14).
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x00D5 bytes, Data# 0x005A bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -74,8 +73,6 @@
 ;    USRINH# 
 ;==============================================================================
 	MODULE	"USRSUP"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

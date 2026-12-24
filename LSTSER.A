@@ -23,7 +23,6 @@
 ;  character per channel (patch point, default 0x0C form feed); INIT =
 ;  first-use flags (0 = baud rate not yet set).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0037 bytes, Data# 0x000C bytes
 ;
 ;  PUBLIC SYMBOLS

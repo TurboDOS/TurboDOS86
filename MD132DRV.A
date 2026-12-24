@@ -67,7 +67,6 @@
 ;  Data:0xFD. The driver therefore serves units 1 and 2 (unit 3 would alias
 ;  unit 2).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x02CF bytes, Data# 0x0105 bytes
 ;
 ;  PUBLIC SYMBOLS

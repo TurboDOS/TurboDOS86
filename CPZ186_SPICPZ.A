@@ -45,7 +45,6 @@
 ;  (WR1=0, ISR ignores the channel); bit 4 (XON/XOFF) is not examined by this
 ;  driver.
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x04C1 bytes, Data# 0x00C5 bytes
 ;
 ;  PUBLIC SYMBOLS

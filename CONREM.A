@@ -32,7 +32,6 @@
 ;  Console number (CH) is ignored. Hardware-free: all state lives in this
 ;  module's data.
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0162 bytes, Data# 0x009F bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -72,8 +71,6 @@
 ;              blocks if count<0
 ;==============================================================================
 	MODULE	"CONREM"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

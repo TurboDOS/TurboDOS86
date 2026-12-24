@@ -61,7 +61,6 @@
 ;  Differences to MD132DRV: that module is the same driver for two drives
 ;  (two info blocks, selected by bit 1 of the unit number).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x02BE bytes, Data# 0x0094 bytes
 ;
 ;  PUBLIC SYMBOLS

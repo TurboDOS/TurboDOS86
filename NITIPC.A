@@ -23,7 +23,6 @@
 ;  the pre-1.43 style where the routine's code starts at +4 inside the node
 ;  itself (see KBRIPC L01AC/L01BE and LANIPC L03B9).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x002E bytes, Data# 0x0001 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -50,8 +49,6 @@
 ;    SPINIT#  Serial/parallel driver init hook (SPDCPZ/SPICPZ here)
 ;==============================================================================
 	MODULE	"NITIPC"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

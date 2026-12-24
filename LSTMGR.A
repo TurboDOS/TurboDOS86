@@ -21,7 +21,6 @@
 ;  p5-5): CH = channel byte from PTRAST, DL = 2 print character in CL / 7
 ;  end-of-print-job.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0147 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -55,8 +54,6 @@
 ;    TSTUND#  ZF=1 if BX is an undefined external (driver not linked)
 ;==============================================================================
 	MODULE	"LSTMGR"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Code#
 

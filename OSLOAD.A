@@ -40,8 +40,8 @@
 ;  loading at ' (MSG005 ', unexpected end-of-file' is not used by this
 ;  module).
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
-;  Segments      : Code# 0x038D bytes, Data# 0x00F7 bytes
+;  Segments      : Code# 0x032E bytes, Data# 0x00F7 bytes
+;  The offsets and bytes behind the instructions are those of release 1.43.
 ;
 ;  PUBLIC SYMBOLS
 ;    LODSEG   Code+0000  WORD 0x0040: paragraph address at which OSMASTER.SYS
@@ -50,17 +50,17 @@
 ;    SYSDAT   Code+0039  System data segment paragraph variable (here = CS,
 ;                           set at start-up); read by GETSDS in the kernel
 ;                           modules linked into the loader
-;    LDRDMS   Code+0329  Loader inline message print: CALL LDRDMS followed by
+;    LDRDMS   Code+02CA  Loader inline message print: CALL LDRDMS followed by
 ;                           NUL-terminated text; prints it on the console via
 ;                           C-function 4 (bit 7 stripped), returns after the
 ;                           NUL; flags and registers preserved. Used by LDRMSG
 ;                           MSG001-MSG005
-;    ALLOC    Code+037F  Memory allocation for the loader's kernel modules
+;    ALLOC    Code+0320  Memory allocation for the loader's kernel modules
 ;                           (bump pointer): BX = size in bytes -> BX = start
 ;                           address of the block (DS offset), AL = 0. Takes
 ;                           space from FREEPTR (initially EndData#); no failure
 ;                           check
-;    DEALOC   Code+038A  Deallocate stub: AL = 0, does nothing (the loader
+;    DEALOC   Code+032B  Deallocate stub: AL = 0, does nothing (the loader
 ;                           never frees memory)
 ;    LOADFN   Data+0000  Patch point: default load file in FCB format, 12
 ;                           bytes: drive 0 (= scan all drives), name 'OSMASTER',
@@ -91,8 +91,6 @@
 ;==============================================================================
 	MODULE	"OSLOAD"
 	TLINK	"8D"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 
@@ -381,30 +379,12 @@ GNRET:
 	RET				;0183  C3
 
 ;------------------------------------------------------------------------------
-;  SIGNON - print banner '\r\nCopyright 1986, Software 2000, Inc. ', then
-;  T-function 12 Return Serial Number; if BX is not an undefined external
-;  (TSTUND ZF=0 (?)) print '(' origin '/' unit ')' in decimal (DECOUT); then
-;  if USRSOM is linked (TSTUND) print it with C-function 9 Print String.
+;  SIGNON - print banner '\r\nCopyright 1986, Software 2000, Inc.', then, if
+;  USRSOM is linked (TSTUND), print it with C-function 9 Print String.
 ;------------------------------------------------------------------------------
 SIGNON:
 	CALL	LDRDMS			;0184  E8 A2 01
-	BYTE	"\r\nCopyright 1986, Software 2000, Inc. \0"	;0187
-	MOV	CL,=0x0C		;01AE  B1 0C
-	CALL	OTNTRY#			;01B0  E8 00 00          T-function 12: Return Serial Number
-	CALL	TSTUND#			;01B3  E8 00 00          COMSUB: ZF=1 if BX is an undefined external
-	JE	SNRET			;01B6  74 28
-	PUSH	DX			;01B8  52
-	PUSH	BX			;01B9  53
-	CALL	LDRDMS			;01BA  E8 6C 01
-	BYTE	0x28,0			;01BD
-	POP	BX			;01BF  5B
-	CALL	DECOUT			;01C0  E8 09 01
-	CALL	LDRDMS			;01C3  E8 63 01
-	BYTE	0x2F,0			;01C6
-	POP	BX			;01C8  5B
-	CALL	DECOUT			;01C9  E8 00 01
-	CALL	LDRDMS			;01CC  E8 5A 01
-	BYTE	0x29,0			;01CF
+	BYTE	"\r\nCopyright 1986, Software 2000, Inc.\0"	;0187
 	MOV	BX,&USRSOM#		;01D1  BB 00 00
 	CALL	TSTUND#			;01D4  E8 00 00          COMSUB: ZF=1 if BX is an undefined external
 	JE	SNRET			;01D7  74 07
@@ -584,41 +564,6 @@ PNAMLP:
 PNAMNX:
 	LOOP	PNAMLP			;02C9  E2 F2
 	RET				;02CB  C3
-
-;------------------------------------------------------------------------------
-;  DECOUT - print BX in decimal without leading zeros (divisors
-;  10000,1000,100,10,1 via DIGIT; last digit always printed) through PUTCHR.
-;------------------------------------------------------------------------------
-DECOUT:
-	MOV	CH,=0			;02CC  B5 00
-	MOV	DX,=0x2710		;02CE  BA 10 27
-	CALL	DIGIT			;02D1  E8 17 00
-	MOV	DX,=0x3E8		;02D4  BA E8 03
-	CALL	DIGIT			;02D7  E8 11 00
-	MOV	DX,=0x64		;02DA  BA 64 00
-	CALL	DIGIT			;02DD  E8 0B 00
-	MOV	DX,=0xA			;02E0  BA 0A 00
-	CALL	DIGIT			;02E3  E8 05 00
-	INC	CH			;02E6  FE C5
-	MOV	DX,=1			;02E8  BA 01 00
-DIGIT:
-	MOV	CL,=0xFF		;02EB  B1 FF
-L02ED:
-	INC	CL			;02ED  FE C1
-	SUB	BX,DX			;02EF  29 D3
-	JAE	L02ED			;02F1  73 FA
-	ADD	BX,DX			;02F3  01 D3
-	MOV	AL,CL			;02F5  88 C8
-	TEST	AL,AL			;02F7  84 C0
-	JNE	L02FF			;02F9  75 04
-	TEST	CH,CH			;02FB  84 ED
-	JE	L0306			;02FD  74 07
-L02FF:
-	ADD	AL,=0x30		;02FF  04 30
-	CALL	PUTCHR			;0301  E8 53 00
-	INC	CH			;0304  FE C5
-L0306:
-	RET				;0306  C3
 
 ;------------------------------------------------------------------------------
 ;  HEXWORD - print BX as 4 hex digits; HEXBYTE (0x30E) prints AL as 2 hex

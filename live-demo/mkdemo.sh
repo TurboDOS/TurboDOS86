@@ -230,8 +230,8 @@ puttext "$TOOLS/tcpip386/lwip-source/COPYING" DEMO/LWIPLIC.TXT
 # 6. Populate A:\BUILD\ (full self-hosting TurboDOS 86 SMP build kit!)
 mmd -i "$TMP_PART" "::/BUILD"
 mkdir -p "$TMP_STAGE/build"
-# The objects of pcsmp/build.sh: the distribution set, re-serialized, with the
-# modules that PC SMP changes (FILMGR, DOMGR, TPCSUP...) and adds in their place
+# The objects of pcsmp/build.sh: the distribution set, with the
+# modules that PC SMP changes (FILMGR, TPCSUP...) and adds in their place
 cp "$WORK"/*.O "$TMP_STAGE/build/"
 for p in STDSLAVE STDMASTR; do
     tr -d '\r' < "$WORK/$p.PKG" | sed 's/$/\r/' > "$TMP_STAGE/build/$p.PKG"
@@ -254,9 +254,8 @@ cat > "$TMP_STAGE/build/README.TXT" <<'EOF'
 Self-Hosting TurboDOS 86 SMP Build Kit (A:\BUILD\)
 ==================================================
 
-All .O files (the distribution modules, pre-serialized for TLINK, and the
-PC SMP modules), STDSLAVE.PKG, STDMASTR.PKG, and the PC SMP .A/.GEN/.PAR
-sources are included here.
+All .O files (the distribution modules and the PC SMP modules), STDSLAVE.PKG,
+STDMASTR.PKG, and the PC SMP .A/.GEN/.PAR sources are included here.
 
 Examples (run right inside TurboDOS 86):
   CD /BUILD

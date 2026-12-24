@@ -358,8 +358,8 @@ Used by `TDOS_NODE_INFO` (`230`) / `getNodeInfo()`:
 
 | Offset | Field | Type | Default | Description |
 |---:|---|---|---|---|
-| `+0` | `origin` | `u16` | `0` | TurboDOS origin number |
-| `+2` | `unit` | `u16` | `0` | TurboDOS unit / serial number |
+| `+0` | `origin` | `u16` | `0` | TurboDOS origin number, 0 since 1.44 |
+| `+2` | `unit` | `u16` | `0` | TurboDOS unit number, 0 since 1.44 |
 | `+4` | `version` | `u8` | `0` | OS version (e.g. `0x14` = 1.4x) |
 | `+5` | `priv` | `u8` | `0` | Privilege flags (`0x80` = privileged) |
 | `+6` | `rsvd` | `u16` | `0` | Reserved |

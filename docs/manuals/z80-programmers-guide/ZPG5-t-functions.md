@@ -314,6 +314,8 @@ The Rebuild Disk Map function regenerates the allocation map on the disk drive s
 
 The Return Serial Number function returns the origin and unit numbers with which this particular copy of TurboDOS was serialized, and may be used in application programs to help prevent unauthorized use.
 
+> **Update (TurboDOS 1.44):** Release 1.44 has no serial number. HL and DE are always 0. The version number is still 14H, and the flag works as before.
+
 This function also returns the TurboDOS version number, and a flag which indicates whether or not the current log-on is privileged.
 
 ### T-Function 13

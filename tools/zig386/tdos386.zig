@@ -238,8 +238,8 @@ pub const CdosDateTime = extern struct {
 
 /// 8-byte TurboDOS node info (`TDOS_NODE_INFO` = 230).
 pub const TdosNodeInfo = extern struct {
-    origin: u16 = 0, // +0: TurboDOS origin number
-    unit: u16 = 0, // +2: TurboDOS unit / serial number
+    origin: u16 = 0, // +0: TurboDOS origin number, 0 since 1.44
+    unit: u16 = 0, // +2: TurboDOS unit number, 0 since 1.44
     version: u8 = 0, // +4: OS version (e.g. 0x14 = 1.4x)
     priv: u8 = 0, // +5: privilege flags (0x80 = privileged)
     rsvd: u16 = 0, // +6: reserved

@@ -20,7 +20,6 @@
 ;  used by SPICPS1 the real rate would be about 46 Hz (inferred, not
 ;  verified).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0054 bytes, Data# 0x0001 bytes
 ;
 ;  PUBLIC SYMBOLS

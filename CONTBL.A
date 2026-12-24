@@ -12,7 +12,6 @@
 ;  table (process-area byte 0x67 = console number, 1-based, selects the
 ;  entry).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0009 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -38,8 +37,6 @@
 ;              on/off, 10 conditional output; Impl. Guide p5-3)
 ;==============================================================================
 	MODULE	"CONTBL"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

@@ -4,7 +4,6 @@
 ;  Console input line editor used by CMDINT and C-function 10 (Read Console
 ;  Buffer).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x00A8 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -21,8 +20,6 @@
 ;              aware)
 ;==============================================================================
 	MODULE	"INPLN"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Code#
 

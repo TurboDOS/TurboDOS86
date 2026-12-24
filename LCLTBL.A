@@ -4,7 +4,6 @@
 ;  Three option bytes for the local user: initial print mode (PRTMOD, patch
 ;  point), printer/queue pointer and spool drive.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0003 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -17,8 +16,6 @@
 ;                           system disk [patch point]
 ;==============================================================================
 	MODULE	"LCLTBL"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

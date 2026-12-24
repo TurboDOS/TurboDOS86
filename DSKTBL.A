@@ -13,7 +13,6 @@
 ;  DSPOOL/FLUSHR/NETSVC (DEXLAT reverse translation from a remote drive and
 ;  network address back to the local drive letter).
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0030 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -27,8 +26,6 @@
 ;              package; supplied by the implementor, impl guide p83-90)
 ;==============================================================================
 	MODULE	"DSKTBL"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

@@ -15,7 +15,6 @@
 ;  SYS loading at nnnn'. MSG005 is not referenced from within this package
 ;  (end-of-file diagnostic, probably reached from a patched/other loader).
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x007A bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -35,8 +34,6 @@
 ;              NUL-terminated text follows the CALL in-line (like DMS)
 ;==============================================================================
 	MODULE	"LDRMSG"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Code#
 

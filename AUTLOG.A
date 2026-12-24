@@ -5,7 +5,6 @@
 ;  Byte AUTUSR (patch point) is the automatic user number; 0xFF requires a
 ;  normal LOGON, sign bit set = privileged.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0014 bytes, Data# 0x0001 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -21,8 +20,6 @@
 ;              OTNTRY/OCNTRY
 ;==============================================================================
 	MODULE	"AUTLOG"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 

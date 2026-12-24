@@ -26,6 +26,8 @@ After obtaining the list of modules from the file or console, TLINK links all of
 
 NOTE: Each module of the TurboDOS operating system is magnetically serialized with a unique serial number. The serial number consists of two components: an "origin number" which identifies the issuing TurboDOS licensee, and a "unit number" which uniquely identifies each copy of TurboDOS issued by that licensee. When used for TurboDOS operating system generation, TLINK verifies that all modules to be linked are serialized consistently, and serializes the executable file accordingly.
 
+> **Update (TurboDOS 1.44):** The modules of release 1.44 have no serial number, and TLINK links them as they are. It still checks modules that have one, such as an old driver: their origin number must be 0x18, the one of TLINK, and all of their unit numbers must be the same. Otherwise it reports a serial number violation.
+
 > **Update (TurboDOS86):** The TurboDOS86 project has a second linker, TLINK86. It makes .CMD and .SYS files from the same .GEN and .PAR files, and also 32-bit programs. Its options are different. See Appendix A of the [_32-Bit Programmer's Guide_](../32-bit-programmers-guide/386GA-tlink86-linker.md).
 
 ### Options

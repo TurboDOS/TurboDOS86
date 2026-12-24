@@ -42,7 +42,6 @@
 ;  starts at 0x3C). All offsets quoted in the table headers below are the
 ;  real (function number) indices.
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Data# 0x006E bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -55,8 +54,6 @@
 ;                           bytes (starts at Data+0x3C)
 ;==============================================================================
 	MODULE	"MSGFMT"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

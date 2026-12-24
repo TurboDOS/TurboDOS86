@@ -47,7 +47,6 @@
 ;  CONNIT also points interrupt vector 5 (BIOS Shift-PrtSc print screen) at
 ;  an IRET so that the key does nothing.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x01CE bytes, Data# 0x00D9 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -103,8 +102,6 @@
 ;              blocks if count<0
 ;==============================================================================
 	MODULE	"KBRIPC"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 
 	LOC	Data#
 CIBSIZ::

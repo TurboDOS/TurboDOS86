@@ -7,7 +7,8 @@
 # The standard modules are assembled from the sources in this repository
 # (build/build-dist.sh, into work/dist86). TOOLS is the folder with the three
 # .CMD files. With DIST86=DIR the modules (.O) and the tools of DIR are used
-# instead, for example those of the 1986 distribution.
+# instead, for example those of the 1986 distribution. Their serial number is
+# then changed to the origin that TLINK wants; our own modules have none.
 #
 # Outputs (work/pcsmpbuild):
 #   OSSLAVEP.SYS  boot image fetched by bootsmp.0 from tdfsd:
@@ -44,7 +45,8 @@ RESERIAL=${RESERIAL:-$REPO/build/tools/reserial16.py}
 FANLED=${FANLED-STDSLAVE STDMASTR}
 WORK=$REPO/work/pcsmpbuild
 rm -rf "$WORK" && mkdir -p "$WORK"
-if [ -z "${DIST86:-}" ]; then
+OLDOBJ=${DIST86:+yes}
+if [ -z "$OLDOBJ" ]; then
     DIST86=$REPO/work/dist86
     rm -rf "$DIST86"
     EMU=$EMU TOOLS=$TOOLS "$REPO/build/build-dist.sh" "$DIST86"
@@ -64,7 +66,7 @@ cp "$DIST86"/*.O "$DIST86"/TASM.CMD "$DIST86"/TLINK.CMD "$DIST86"/PACKAGE.CMD "$
 rm -f "$WORK"/STD*.O        # packages are made again below
 cp "$DIST86"/DSKTBLS.O "$WORK"/DSKTBL.O
 cp "$DIST86"/LSTTBLS.O "$WORK"/LSTTBL.O
-for f in DSPCHRID.A IDLEPC.A CKTUND.A CKTVIO.A NETREQ.A; do
+for f in DSPCHRID.A IDLEPC.A CKTUND.A CKTVIO.A NETREQ.A DOMGR.A; do
     if [ -f "$PC/$f" ]; then cp "$PC/$f" "$WORK/"
     elif [ -f "$REPO/$f" ]; then cp "$REPO/$f" "$WORK/"
     elif [ -f "$HOME/src/TurboDOS86/$f" ]; then cp "$HOME/src/TurboDOS86/$f" "$WORK/"
@@ -83,7 +85,7 @@ for m in DSPCHRID IDLEPC IDLSMU CKTUND CKTVIO CKTANY NETREQ OSNTRY FILDAT CKTSMP
     [ "$o" = "$m.O" ] || mv "$o" "$m.O"
 done
 echo "TASM: all modules assembled"
-python3 "$RESERIAL" 18 "$WORK"/*.O > /dev/null
+[ -z "$OLDOBJ" ] || python3 "$RESERIAL" 18 "$WORK"/*.O > /dev/null
 
 for p in STDSLAVE STDMASTR; do
     tr -d '\r' < $p.PKG | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/;s/,CMDINT,/,CMDINT38,/' > pkg && mv pkg $p.PKG

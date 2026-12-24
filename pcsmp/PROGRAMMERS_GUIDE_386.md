@@ -313,15 +313,15 @@ All structures below are defined in [tools/tlink86/tdos386.h](../tools/tlink86/t
 - **Entry:** `EAX = 230`, `EDX = ptr` to 8-byte `tdos_nodeinfo_t`:
   ```c
   typedef struct {
-      uint16_t origin;  /* +0: TurboDOS origin number */
-      uint16_t unit;    /* +2: TurboDOS unit / serial number */
+      uint16_t origin;  /* +0: TurboDOS origin number, 0 since 1.44 */
+      uint16_t unit;    /* +2: TurboDOS unit number, 0 since 1.44 */
       uint8_t  version; /* +4: OS version (0x14 = TurboDOS 1.4x) */
       uint8_t  priv;    /* +5: privilege flags (0x80 = privileged log-on) */
       uint16_t rsvd;    /* +6: 0 */
   } tdos_nodeinfo_t;
   ```
 - **Exit:** `EAX = 0` on success (struct populated).
-- **Description:** Returns the node's TurboDOS version, license serial (`origin`/`unit`), and current privilege status.
+- **Description:** Returns the node's TurboDOS version, serial number (`origin`/`unit`, always 0 since 1.44), and current privilege status.
 
 ---
 

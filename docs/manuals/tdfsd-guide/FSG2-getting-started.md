@@ -12,7 +12,8 @@ This section is a complete example. At its end, a diskless TurboDOS slave runs i
 sudo apt install git build-essential nasm qemu-system-x86
 ```
 
-- The TurboDOS 1.43 distribution for the 8086: the commands (.CMD files) and the relocatable modules (.O files).
+- The TurboDOS commands for the 8086 (.CMD files), among them TASM.CMD, TLINK.CMD and PACKAGE.CMD.
+- The repository [TurboDOS86](https://github.com/TurboDOS/TurboDOS86) with the sources of the operating system.
 - The CP/M-86 emulator "emu2" from the repository [emu2-cpm86-TurboDOS](https://github.com/TurboDOS/emu2-cpm86-TurboDOS). It runs the TurboDOS assembler and linker on Linux.
 
 ### Building tdfsd
@@ -33,7 +34,11 @@ The slave loads its operating system from tdfsd. The script "sysgen.sh" assemble
 EMU=/path/to/emu2 scripts/sysgen.sh /path/to/tools build Q
 ```
 
-The directory "tools" has to contain TASM.CMD, TLINK.CMD, PACKAGE.CMD, the .O modules, and STDSLAVE.PKG from the directory "pkg" of the TurboDOS86 repository. The modules must have the same serial number origin as TLINK. Otherwise, TLINK reports a serial number violation.
+The directory "tools" is made by the script "build/build-dist.sh" of the TurboDOS86 repository. It assembles the modules (.O files) from their sources and copies TASM.CMD, TLINK.CMD, PACKAGE.CMD and STDSLAVE.PKG. TOOLS is the directory with the three .CMD files:
+
+```
+EMU=/path/to/emu2 TOOLS=/path/to/commands build/build-dist.sh /path/to/tools
+```
 
 The result is the file build/OSSLAVEQ.SYS. The last letter of its name, Q, is the _download suffix_. It tells the systems for the different connections apart: Q stands for the serial line.
 
@@ -101,7 +106,7 @@ The script starts QEMU with the diskette and connects the second serial port of 
 
 ```
 TurboDOS serial boot...........................................................
-TurboDOS 1.43, Copyright 1986, Software 2000, Inc. (24/1118)
+TurboDOS 1.44, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC
 QEMU PC slave, drives A-O served by tdfsd
 0A}
 ```
@@ -137,7 +142,7 @@ HELLO   .TXT  2K
 Hello from Linux.
 ```
 
-The DIR command of release 1.43 shows the year 2026 as "<6". The DIR command of the TurboDOS86 project shows it correctly.
+The DIR command of release 1.43 shows the year 2026 as "<6". The DIR command of release 1.44 shows it correctly. The script "build/build-dist.sh" of TurboDOS86 makes it, too.
 
 A file that you make under TurboDOS appears on Linux at once:
 

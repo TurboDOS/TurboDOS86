@@ -34,7 +34,6 @@
 ;  FILMGR that a T-function length is to be stored; 0x99[SI] receives the
 ;  byte count of the last 128-byte record.
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x019F bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -99,8 +98,6 @@
 ;              (AL<>0 error)
 ;==============================================================================
 	MODULE	"TPCSUP"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Code#
 

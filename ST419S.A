@@ -24,7 +24,6 @@
 ;  0 (no sector translation table), +0xD byte 1 (drive type code), +0xE word
 ;  0x0011 = 17 (physical sectors per head-track, (?)).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0010 bytes
 ;
 ;  PUBLIC SYMBOLS

@@ -79,7 +79,6 @@
 ;  itself; the driver interface (CL=0 receive / CL=1 send, DX=&message) is
 ;  behind NETMGR's SNDREQ/SNDREP/RCVREP.
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0594 bytes, Data# 0x00DC bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -169,8 +168,6 @@
 ;    XCHGSD#  NETMGR: DI=&message: swap MSGDID and MSGSID
 ;==============================================================================
 	MODULE	"NETREQ"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

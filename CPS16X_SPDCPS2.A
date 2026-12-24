@@ -33,7 +33,6 @@
 ;  channels 0/1 (default 0x44 = x16 clock, 1 stop bit, no parity), patch
 ;  points.
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x046D bytes, Data# 0x00B1 bytes
 ;
 ;  PUBLIC SYMBOLS

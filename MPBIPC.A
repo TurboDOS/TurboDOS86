@@ -26,7 +26,6 @@
 ;  memory at 07B7:0000 (probably 0); the intended probe is probably 'does the
 ;  disk have a second side', see the routine header.
 ;
-;  Serial number : Origin=2 Unit=0x05DE (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0096 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -48,8 +47,6 @@
 ;                           Execution Models)
 ;==============================================================================
 	MODULE	"MPBIPC"
-Origin::	EQU	2
-Unit::	EQU	0x5DE
 CODE::	EQU	0x7C0
 DATA::	EQU	0x7B7
 

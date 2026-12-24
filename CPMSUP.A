@@ -36,7 +36,6 @@
 ;  looks swapped relative to CP/M's AL0/AL1 as coded (?)), +0xB CKS = 0, +0xD
 ;  OFF = reserved tracks.
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0103 bytes, Data# 0x0010 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -68,8 +67,6 @@
 ;              inside kernel / USRFCN)
 ;==============================================================================
 	MODULE	"CPMSUP"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Data#
 

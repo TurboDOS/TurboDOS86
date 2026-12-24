@@ -54,7 +54,6 @@
 ;  (0x04) = ? (tested in NOMOT). Bits 4 and 5 are merged into the type code
 ;  that selects the DST entry (see DST58I).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Code# 0x06C7 bytes, Data# 0x0045 bytes
 ;
 ;  PUBLIC SYMBOLS

@@ -26,7 +26,6 @@
 ;  Register usage: SI = process area; DI = current message buffer; caller's
 ;  DMA address 0x6C:0x6A[SI].
 ;
-;  Serial number : Origin=0x15 Unit=0x045E (checked by TLINK for consistency)
 ;  Segments      : Code# 0x0144 bytes
 ;
 ;  PUBLIC SYMBOLS
@@ -68,8 +67,6 @@
 ;              AL=0 ok
 ;==============================================================================
 	MODULE	"NETLOD"
-Origin::	EQU	0x15
-Unit::	EQU	0x45E
 
 	LOC	Code#
 

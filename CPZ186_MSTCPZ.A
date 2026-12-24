@@ -15,7 +15,6 @@
 ;  at paragraph 0x3000 = 192K. The first (and only) region is large enough
 ;  for the resident TurboDOS plus its dynamic workspace (OSMLEN).
 ;
-;  Serial number : Origin=0 Unit=0x0000 (checked by TLINK for consistency)
 ;  Segments      : Data# 0x0005 bytes
 ;
 ;  PUBLIC SYMBOLS
