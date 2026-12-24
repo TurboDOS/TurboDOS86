@@ -123,7 +123,7 @@ FTP 50021 192.0.2.7          ; and clients are told this address for data
 - `/` lists the drives: `/A`, `/B` and so on. Below that there are directories on FAT drives and on those of `tdfsd`. CP/M drives have none.
 - Names have 8 and 3 characters, and capitals do not matter. `*` and `?` work only in `LIST` and `NLST`, for `mget` of simple clients. `$.DIR` and `$.DSK` are not files here.
 - All files are those of user 0. The directories of users 1 to 31 on a `tdfsd` drive are not shown.
-- `LIST` looks like that of Unix. TurboDOS writes no dates on FAT and CP/M drives: such files show 1 January 1980, and `MDTM` says that there is none.
+- `LIST` looks like that of Unix, with the date but not the time. Files on FAT and `tdfsd` drives have the date of their last change, and `MDTM` gives it with the time, as the clock of this machine or of the server has it, not converted to UTC. TurboDOS writes no dates on CP/M drives: such files show 1 January 1980, and `MDTM` says that there is none.
 
 ### What happens to files
 
