@@ -34,7 +34,7 @@ comptime {
 | File | Files (see below) |
 | lookupUserModule, userFunc, userFuncRouted | User-defined functions on this and other processors (function 241) |
 
-The constants for the functions have the names of tdos386.h, such as TDOS_CHDIR. The module does not cover functions 242 through 247. You can call them with "bdos".
+The constants for the functions have the names of tdos386.h, such as TDOS_CHDIR. The module does not cover functions 242 through 248. You can call them with "bdos".
 
 ### Memory
 

@@ -4,7 +4,7 @@
 
 This section describes the functions that are unique to TurboDOS. All structures are defined in the file tdos386.h, and the name of each is given with the function. Numbers with 16 and 32 bits have their lowest byte first. Fields that are not mentioned are reserved and should be zero.
 
-Functions 230 through 241 use T-functions, which the _8086 Programmer's Guide_ describes in detail. Functions 242 through 247 are new.
+Functions 230 through 241 use T-functions, which the _8086 Programmer's Guide_ describes in detail. Functions 242 through 247 are new. Function 248 calls T-functions 34 through 40.
 
 ### Function 230
 
@@ -514,6 +514,43 @@ This function returns what the other processor has displayed. At most 255 charac
 ### Explanation
 
 This function passes characters to the other processor as if they were typed on its keyboard. The structure is that of function 246, with the number of characters at offset 8. If fewer were taken than you sent, send the rest later.
+
+### Function 248
+
+**Comm Channel I/O**
+
+**Entry Arguments**
+
+| Register | Value |
+|---|---|
+| EAX | 248 (TDOS_COMM) |
+| EDX | bits 0-7: value for the T-function<br>bits 8-15: channel number, plus 0x80 if remote channel<br>bits 16-23: T-function, 34 through 40 |
+
+**Returned Value**
+
+| Register | Value |
+|---|---|
+| EAX | value returned by the T-function<br>0xFFFF if the number is not 34 through 40 |
+
+### Explanation
+
+This function calls one of the T-functions for comm channels, which the _8086 Programmer's Guide_ describes. In C, use tdos_comm (function, channel, value).
+
+On a PC, channels 0 through 3 of the master are the serial ports COM1 through COM4. The other processors have no channels of their own, so a program always adds 0x80 to the channel number. If the console of the master is a serial port, that port is not a channel.
+
+| T-Function | Name | Value | Returns |
+|---|---|---|---|
+| 34 | COMM_STATUS | - | 0xFF if a character is available, 0 if not |
+| 35 | COMM_IN | - | input character |
+| 36 | COMM_OUT | output character | - |
+| 37 | COMM_SETRATE | baud rate code and options | - |
+| 38 | COMM_GETRATE | - | baud rate code and options<br>0xFF if the PC has no such port |
+| 39 | COMM_SETMODEM | modem control vector | - |
+| 40 | COMM_GETMODEM | - | modem status vector<br>plus bit 0 set if there is room for output |
+
+T-function 35 waits until a character arrives, and T-function 36 waits while the port is busy. A program that must not wait calls T-functions 34 and 40 first. T-function 36 waits 10 seconds at most. After that, the character is lost.
+
+A port has 9600 baud, 8 data bits, no parity and 1 stop bit until a program changes the rate. TurboDOS does not reserve a channel for one program.
 
 ---
 
