@@ -16,7 +16,7 @@ The TurboDOS manuals describe the same functions and the tools for programmers w
 4. [Developing & Building `.386` Programs](#4-developing--building-386-programs)
 5. [System Call Calling Convention (`INT 0x30`)](#5-system-call-calling-convention-int-0x30)
 6. [Standard CP/M & Concurrent DOS 386 Functions (`0`–`228`)](#6-standard-cpm--concurrent-dos-386-functions-0228)
-7. [TurboDOS-386 Extended Functions (`230`–`247`)](#7-turbodos-386-extended-functions-230247)
+7. [TurboDOS-386 Extended Functions (`230`–`248`)](#7-turbodos-386-extended-functions-230248)
 8. [Worked Examples](#8-worked-examples)
 9. [Fault Handling, Testing & Diagnostics](#9-fault-handling-testing--diagnostics)
 
@@ -166,7 +166,7 @@ All 32-bit OS services are invoked via software interrupt **`INT 0x30`**:
 
 | Register | Direction | Meaning |
 |---|---|---|
-| `EAX` | Entry | Function number (`0`–`247`) |
+| `EAX` | Entry | Function number (`0`–`248`) |
 | `EDX` | Entry | Scalar parameter (8/16/32-bit value) or **flat 32-bit TPA pointer** to FCB / buffer / request structure |
 | `EAX` | Exit | Return value (zero-extended 16-bit result from BDOS/TurboDOS; `0x0000FFFF` on unsupported function or invalid pointer) |
 
@@ -301,7 +301,7 @@ Where a service matches a standard Digital Research CP/M-86, MP/M-86, CP/M 3, or
 
 ---
 
-## 7. TurboDOS-386 Extended Functions (`230`–`247`)
+## 7. TurboDOS-386 Extended Functions (`230`–`248`)
 
 All structures below are defined in [tools/tlink86/tdos386.h](../tools/tlink86/tdos386.h).
 
@@ -556,6 +556,36 @@ while (r == 0 && !con.ready) {                  /* until the driver has let go *
 ```
 
 `pcsmp/tests/contake.c` is a complete example.
+
+### Function 248 (`F8h`) — Comm Channels (`TDOS_COMM`, T-34 to T-40)
+
+Passes one of the T-functions 34 to 40 on to TurboDOS, which the 8086 Programmer's Guide describes. Channels 0 to 3 of the master are `COM1` to `COM4` (`COMPC.A`). An AP has no channels of its own, so add `COMM_REMOTE` (`0x80`) to the channel.
+
+`EDX` = value + channel × 256 + T-function × 65536. `tdos_comm(function, channel, value)` in `tdos386.h` does that. The result is `AL` of the T-function, or `0xFFFF` if the function is not 34 to 40.
+
+| Function | Value | Result |
+|---|---|---|
+| `34` `COMM_STATUS` | – | `0xFF` = a character is waiting, 0 = none |
+| `35` `COMM_IN` | – | The next character. Waits until there is one |
+| `36` `COMM_OUT` | Character | – |
+| `37` `COMM_SETRATE` | Rate code 0 to 15, plus `0x40` = send only while CTS is on, `0x20` = input off | – |
+| `38` `COMM_GETRATE` | – | The same, or `0xFF` = the machine has no such port |
+| `39` `COMM_SETMODEM` | `0x80` RTS, `0x40` DTR | – |
+| `40` `COMM_GETMODEM` | – | `0x80` CTS, `0x40` DSR, `0x20` DCD, `0x10` RI, and `COMM_ROOM` (`0x01`) = `COMM_OUT` would not wait now |
+
+- **Waiting:** `COMM_IN` and `COMM_OUT` stop the program, and hold one of the master's server processes, until they are done. Ask with `COMM_STATUS` and `COMM_GETMODEM` first. After `COMM_ROOM` there is room for 16 characters. `COMM_OUT` gives up after 10 seconds, and the character is lost.
+- **Speed:** each call from an AP is one request to the master, about 0.1 ms in QEMU without KVM.
+- **Sharing:** TurboDOS does not reserve a channel for one program.
+
+```c
+#define COM2 (COMM_REMOTE | 1)
+if (tdos_comm(COMM_GETRATE, COM2, 0) != 0xFF) {         /* there is a COM2 */
+    tdos_comm(COMM_SETRATE, COM2, 15);                  /* 19200 baud */
+    if (tdos_comm(COMM_STATUS, COM2, 0)) c = (uint8_t)tdos_comm(COMM_IN, COM2, 0);
+}
+```
+
+`pcsmp/tests/comtest.c` is a complete example.
 
 ---
 

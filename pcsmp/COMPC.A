@@ -1,0 +1,409 @@
+;
+;	COMPC.A - comm channel driver (COMDRV, T-functions 34-40) for the
+;	serial ports of a PC: channels 0-3 are COM1-COM4. For the master;
+;	the APs reach it with bit 7 of the channel number (NETREQ).
+;
+;	Implementor's Guide, chapter 5, "Comm Driver": CH=channel, DL=op:
+;	  0 status: AL=-1 if a character is waiting, else 0
+;	  1 input:  AL=char, waiting if necessary
+;	  2 output: char in CL, waiting if necessary
+;	  3 set baud rate and options from CL: bit 6 = send only while CTS
+;	    is on, bit 5 = input disabled, bit 7 (attention) has no effect
+;	  4 get them in AL; 0xFF = there is no such port
+;	  5 set modem controls from CL: bit 7 RTS, bit 6 DTR
+;	  6 get modem status in AL: bit 7 CTS, 6 DSR, 5 DCD, 4 RI, and
+;	    bit 0 = op 2 would not have to wait
+;
+;	Nothing touches a port before the first call for its channel. That
+;	call looks for the UART and sets it to COMTBL's rate, 8N1.
+;
+;	Input goes to a ring of 256 bytes, by interrupt. When the ring is
+;	full the rest stays in the UART, with its interrupt off. If other
+;	software has the IRQ already, the port is read at each call only.
+;
+;	Output waits at most COMTMO ticks. After that the character is
+;	dropped, and so are the next ones until the UART is free again: a
+;	device that takes nothing must not hold a server process for good.
+;
+	MODULE	"COMPC"
+;
+PIC1	==	0x20
+PIC1M	==	0x21
+;
+; one entry of COMTBL
+;
+BASE	==	0			; word: I/O address, 0 = not for us
+IRQ	==	2			; its interrupt (3-7; 0xFF = none)
+RATE	==	3			; baud rate code and options
+STATE	==	4			; 0 = not used yet, 1 = open, 0xFF = no UART
+IRQON	==	5			; interrupt enable value: 1, or 0 = polled
+HEAD	==	6			; ring: next free place
+TAIL	==	7			;       next character
+RING	==	8			; word: &ring
+FULL	==	10			; 0xFF = ring full, interrupt off
+TXN	==	11			; room left in the transmit FIFO
+STUCK	==	12			; 0xFF = output timed out
+ENTLEN	==	13
+;
+	LOC	Data#
+;
+COMTBL::				; patch points: base, IRQ, rate
+	WORD	0x3F8
+	BYTE	4,14,0,0,0,0,0,0,0,0,0	; COM1, 9600 baud
+	WORD	0x2F8
+	BYTE	3,14,0,0,0,0,0,0,0,0,0	; COM2
+	WORD	0x3E8
+	BYTE	4,14,0,0,0,0,0,0,0,0,0	; COM3
+	WORD	0x2E8
+	BYTE	3,14,0,0,0,0,0,0,0,0,0	; COM4
+COMTMO::WORD	182			; patch point: ticks of 55 ms
+DIVTBL:	WORD	2304,1536,1047,857	; 50, 75, 110, 134.5 baud
+	WORD	768,384,192,96		; 150, 300, 600, 1200
+	WORD	64,58,48,32		; 1800, 2000, 2400, 3600
+	WORD	24,16,12,6		; 4800, 7200, 9600, 19200
+;
+	LOC	Code#
+;
+COMDRV::
+	PUSH	SI
+	CALL	CHANL
+	POP	SI
+	RET
+;
+CHANL:	CMP	CH,=4
+	JAE	NOPORT
+	MOV	AL,=ENTLEN
+	MUL	CH
+	MOV	BX,AX
+	ADD	BX,&COMTBL		; BX = &entry
+	CMP	BYTE STATE[BX],=0
+	JNE	__1
+	CALL	OPEN
+__1:	CMP	BYTE STATE[BX],=1
+	JNE	NOPORT
+	DEC	DL
+	JS	STATUS			; 0
+	JZ	INPUT			; 1
+	DEC	DL
+	JNZ	__2
+	JMP	OUTPUT			; 2
+__2:	DEC	DL
+	JNZ	__3
+	MOV	RATE[BX],CL		; 3
+	AND	BYTE RATE[BX],=0x7F
+	JMP	SETDIV
+__3:	DEC	DL
+	JNZ	__4
+	MOV	AL,RATE[BX]		; 4
+	RET
+__4:	DEC	DL
+	JNZ	__5
+	JMP	SETMDM			; 5
+__5:	DEC	DL
+	JNZ	NOPORT
+	JMP	GETMDM			; 6
+;
+; no such port: AL = 0xFF for op 4, else 0
+;
+NOPORT:	XOR	AL,AL
+	CMP	DL,=4
+	JNE	__X
+	DEC	AL
+__X:	RET
+;
+; op 0
+;
+STATUS:	PUSHF
+	CLI
+	CALL	FILL
+	POPF
+	MOV	AL,HEAD[BX]
+	SUB	AL,TAIL[BX]
+	JZ	__X
+	MOV	AL,=0xFF
+__X:	RET
+;
+; op 1
+;
+INPUT:	CALL	STATUS
+	TEST	AL,AL
+	JNZ	__1
+	PUSH	BX
+	MOV	BX,=1
+	CALL	DELAY#
+	POP	BX
+	JMPS	INPUT
+__1:	XOR	AH,AH
+	MOV	AL,TAIL[BX]
+	MOV	SI,RING[BX]
+	ADD	SI,AX
+	MOV	AL,[SI]
+	INC	BYTE TAIL[BX]
+	CMP	BYTE FULL[BX],=0
+	JE	__X
+	MOV	AH,HEAD[BX]		; interrupts on again when half empty
+	SUB	AH,TAIL[BX]
+	CMP	AH,=128
+	JA	__X
+	PUSH	AX
+	MOV	BYTE FULL[BX],=0
+	MOV	AL,IRQON[BX]
+	CALL	SETIER
+	POP	AX
+__X:	RET
+;
+SETIER:	MOV	DX,BASE[BX]
+	INC	DX
+	OUT	DX,AL
+	RET
+;
+; move what the UART has to the ring. Interrupts are off
+;
+FILL:	MOV	DX,BASE[BX]
+	ADD	DX,=5
+	IN	AL,DX			; line status
+	TEST	AL,=0x01
+	JZ	__X
+	MOV	AL,HEAD[BX]
+	INC	AL
+	CMP	AL,TAIL[BX]
+	JE	__F
+	MOV	DX,BASE[BX]
+	IN	AL,DX
+	TEST	BYTE RATE[BX],=0x20	; input disabled: forget it
+	JNZ	FILL
+	MOV	DL,AL
+	XOR	AH,AH
+	MOV	AL,HEAD[BX]
+	PUSH	SI
+	MOV	SI,RING[BX]
+	ADD	SI,AX
+	MOV	[SI],DL
+	POP	SI
+	INC	BYTE HEAD[BX]
+	JMPS	FILL
+__F:	MOV	BYTE FULL[BX],=0xFF
+	XOR	AL,AL
+	CALL	SETIER
+__X:	RET
+;
+COMISR:	PUSH	AX
+	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	PUSH	SI
+	PUSH	DS
+	CALL	GETSDS#
+	MOV	BX,&COMTBL
+	MOV	CX,=4
+__L:	CMP	BYTE IRQON[BX],=0
+	JE	__N
+	CALL	FILL
+__N:	ADD	BX,=ENTLEN
+	LOOP	__L
+	MOV	AL,=0x20		; end of interrupt
+	OUT	=PIC1,AL
+	POP	DS
+	POP	SI
+	POP	DX
+	POP	CX
+	POP	BX
+	POP	AX
+	IRET
+;
+; op 2. DELAY# needs SI as TurboDOS has it: &process
+;
+OUTPUT:	PUSH	PCTICK#			; when it began
+__L:	CALL	TXRDY
+	JNZ	__S
+	CMP	BYTE STUCK[BX],=0
+	JNE	__X			; it was given up: drop this one too
+	POP	DX
+	PUSH	DX
+	MOV	AX,PCTICK#
+	SUB	AX,DX
+	CMP	AX,COMTMO
+	JAE	__T
+	PUSH	BX
+	PUSH	CX
+	XOR	BX,BX			; give way while the FIFO drains
+	CALL	DELAY#
+	POP	CX
+	POP	BX
+	JMPS	__L
+__T:	MOV	BYTE STUCK[BX],=0xFF
+	JMPS	__X
+__S:	MOV	BYTE STUCK[BX],=0
+	DEC	BYTE TXN[BX]
+	MOV	DX,BASE[BX]
+	MOV	AL,CL
+	OUT	DX,AL
+__X:	POP	DX
+	RET
+;
+; NZ, AL not 0 = a character can be sent now
+;
+TXRDY:	MOV	DX,BASE[BX]
+	ADD	DX,=6
+	TEST	BYTE RATE[BX],=0x40	; only while CTS is on?
+	JZ	__1
+	IN	AL,DX
+	AND	AL,=0x10
+	JZ	__X
+__1:	MOV	AL,TXN[BX]
+	TEST	AL,AL
+	JNZ	__X
+	DEC	DX
+	IN	AL,DX
+	AND	AL,=0x20		; transmitter and its FIFO empty
+	JZ	__X
+	MOV	BYTE TXN[BX],=16
+__X:	RET
+;
+; op 5: RTS is bit 7, in the UART bit 1; DTR is bit 6, there bit 0
+;
+SETMDM:	MOV	AL,CL
+	ROL	AL,=1
+	ROL	AL,=1			; bit 1 = RTS, bit 0 = DTR
+	AND	AL,=0x03
+	OR	AL,=0x08		; OUT2 lets the interrupt through
+	MOV	DX,BASE[BX]
+	ADD	DX,=4
+	OUT	DX,AL
+	RET
+;
+; op 6: the UART has CTS, DSR, RI and DCD in bits 4 to 7
+;
+GETMDM:	CALL	TXRDY
+	MOV	CL,=0
+	JZ	__1
+	INC	CL
+__1:	MOV	DX,BASE[BX]
+	ADD	DX,=6
+	IN	AL,DX
+	TEST	AL,=0x10
+	JZ	__2
+	OR	CL,=0x80
+__2:	TEST	AL,=0x20
+	JZ	__3
+	OR	CL,=0x40
+__3:	TEST	AL,=0x80
+	JZ	__4
+	OR	CL,=0x20
+__4:	TEST	AL,=0x40
+	JZ	__5
+	OR	CL,=0x10
+__5:	MOV	AL,CL
+	RET
+;
+; set the divisor for the rate in RATE, 8N1
+;
+SETDIV:	PUSHF
+	CLI
+	MOV	DX,BASE[BX]
+	ADD	DX,=3
+	MOV	AL,=0x80
+	OUT	DX,AL
+	MOV	AL,RATE[BX]
+	AND	AX,=0x0F
+	SHL	AX,=1
+	MOV	SI,AX
+	ADD	SI,&DIVTBL
+	MOV	AX,[SI]
+	MOV	DX,BASE[BX]
+	OUT	DX,AL
+	INC	DX
+	MOV	AL,AH
+	OUT	DX,AL
+	INC	DX
+	INC	DX
+	MOV	AL,=0x03
+	OUT	DX,AL
+	POPF
+	RET
+;
+; first call for a channel: STATE = 1 if the port can be used.
+; Keeps BX, CX, DX
+;
+OPEN:	PUSH	CX
+	PUSH	DX
+	MOV	DX,BASE[BX]
+	TEST	DX,DX
+	JZ	__NO
+	ADD	DX,=7			; scratch register: a UART there?
+	MOV	AL,=0x5A
+	OUT	DX,AL
+	IN	AL,DX
+	CMP	AL,=0x5A
+	JNE	__NO
+	MOV	AL,=0xA5
+	OUT	DX,AL
+	IN	AL,DX
+	CMP	AL,=0xA5
+	JNE	__NO
+	PUSH	BX
+	MOV	BX,=256
+	CALL	ALLOC#
+	MOV	SI,BX
+	POP	BX
+	TEST	AL,AL
+	JNZ	__X			; no memory now: try again next time
+	MOV	RING[BX],SI
+	PUSHF
+	CLI
+	CALL	SETDIV			; divisor latch off again: now IER is there
+	XOR	AL,AL
+	CALL	SETIER
+	INC	DX
+	MOV	AL,=0x87		; FIFOs on and empty, interrupt at 8
+	OUT	DX,AL
+	MOV	CL,=0xC0
+	CALL	SETMDM			; RTS and DTR on
+	CALL	HOOK
+	MOV	AL,IRQON[BX]
+	CALL	SETIER
+	MOV	BYTE STATE[BX],=1
+	POPF
+	JMPS	__X
+__NO:	MOV	BYTE STATE[BX],=0xFF
+__X:	POP	DX
+	POP	CX
+	RET
+;
+; take the interrupt, unless it is in use by something else (IRQON stays 0)
+;
+HOOK:	MOV	CL,IRQ[BX]
+	CMP	CL,=8
+	JAE	__X
+	PUSH	ES
+	XOR	AX,AX
+	MOV	ES,AX
+	MOV	AL,CL
+	ADD	AL,=8			; vector 8 + IRQ
+	SHL	AX,=1
+	SHL	AX,=1
+	MOV	SI,AX
+	MOV	CH,=1
+	SHL	CH,CL
+	IN	AL,=PIC1M
+	TEST	AL,CH
+	JNZ	__1			; masked: nobody uses it
+	ES CMP	WORD [SI],&COMISR	; the other port of a pair?
+	JNE	__R
+	MOV	AX,CS
+	ES CMP	2[SI],AX
+	JNE	__R
+	JMPS	__2
+__1:	NOT	CH
+	AND	AL,CH
+	ES MOV	WORD [SI],&COMISR
+	PUSH	AX
+	MOV	AX,CS
+	ES MOV	2[SI],AX
+	POP	AX
+	OUT	=PIC1M,AL
+__2:	MOV	BYTE IRQON[BX],=1
+__R:	POP	ES
+__X:	RET
+;
+	END

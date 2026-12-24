@@ -115,7 +115,8 @@ The 64-bit rows are a proposal that has never been built. Check them again when 
 | `0..241` | Existing ABI | CP/M-86, Concurrent DOS 386, and TurboDOS T-functions |
 | `242..244` | `TCPIP.386` *(landed on `main`)* | `242` net control/MAC/ms clock, `243` RX (blocking + non-blocking), `244` TX |
 | `245..247` | AP Console Share *(landed on `main`)* | `245` `tdos_con_ctl` (claim/release AP console), `246` `tdos_con_read`, `247` `tdos_con_write` |
-| `248..249` | Free | Not assigned |
+| `248` | Comm channels *(`LOD386`, `CPM386`)* | `tdos_comm`: passes T-functions 34 to 40 on. `COM1` to `COM4` are channels of the master (`COMPC.A`) |
+| `249` | Free | Not assigned |
 | `250..255` | TurboDOS 1.5 (`.X64`) | `250` `MEM_INFO`, `251` `MALLOC_PAGES`, `252` `BULK_IO`, `253` `GET_TICKS`, `254` `SPAWN` (sync or spare-AP async), `255` `WAIT` |
 
 ### 3.4 Shared `vslave` ↔ `MON64` Runtime Contracts
