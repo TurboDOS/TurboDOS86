@@ -56,9 +56,9 @@ mcopy -o -i FREEDOS.IMG CKTRDR.COM AUTOEXEC.BAT ::
 
 3. Choose the AP. In the .PAR file of the master, the symbol SSTCSB holds one letter for each AP, starting with AP 1. "S" stands for OSSLAVES.SYS, which is TurboDOS, and "D" for OSSLAVED.SYS. This line puts FreeDOS on AP 2 only:
 
-```
-SSTCSB = "SDSSSSSSSSS"
-```
+   ```
+   SSTCSB = "SDSSSSSSSSS"
+   ```
 
 4. Make the boot image of the master again and restart the PC.
 
@@ -121,7 +121,6 @@ A: is then drive A: of the master, with all files, and you can write to it. Read
 
 - The root of that drive must contain the COMMAND.COM of the same FreeDOS version. FreeDOS reads it again while it runs. Without it, every command ends in "Failed to load the strings resource into memory", and you must restart the AP.
 - Drive A: of the master holds the system files of all APs. Anyone at this console can delete them.
-- Use only the root directory of this drive. The next heading explains why.
 
 It is safer to leave the image as A: and give drive A: of the master another letter. FreeDOS then keeps its own COMMAND.COM:
 
@@ -129,7 +128,7 @@ It is safer to leave the image as A: and give drive A: of the master another let
 A:\>CKTRDR C:=A E:=0101:A
 ```
 
-The last two points apply here, too.
+The second point applies here, too.
 
 ### Restarting the AP
 
