@@ -35,7 +35,7 @@
                 • FIRST: login for Telnet (landed, PR #40: USERID.SYS, asked by TCPIP.386)
                 • FTP server in TCPIP.386 (landed, PR #41), for the same users
                 • SSH and SFTP in TCPIPS.386 (Pentium or later, GPLv3), three PRs: random numbers and host key
-                  (landed, PR #42), SSH to the Telnet menu (built, branch ssh-telnet-menu), SFTP
+                  (landed, PR #42), SSH to the Telnet menu (landed, PR #52), SFTP (built, branch sftp-server)
                 • Before any FT_MSG2 code: ACK/retry/duplicate rules (3.1) and a 32-bit AP-to-AP path for big messages
                 • TPCRDR Phase 3: 1,024 B OP_BULK_READ/WRITE + OP_DIR_BATCH (0x01xx)
                 • TCPIP  Step 5:  Socket API (0x03xx, up to 1,408 B/pkt), DHCP, tools

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh,sftp]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -65,6 +65,13 @@ after a failure (or with --keep) the directory with all logs stays.
           sessions that go from SSH to Telnet and back, new keys, clients that
           vanish or stop reading, damaged input, too many connections. The
           memory of the machine must not have the private key after the end
+  sftp    the SFTP server of TCPIPS.386 on AP 1 (FAT boot only; make -C
+          tools/tcpip386 all test), with OpenSSH's sftp and scp, PuTTY's psftp
+          if it is installed or PSFTP names it, and requests made here: files
+          of many lengths on a FAT, a tdfsd and a CP/M drive, right and wrong
+          requests, uploads as WinSCP sends them, lost connections, too much
+          sent ahead, garbage, a full disk, and two users with FTP, Telnet,
+          SSH and ping at once
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
@@ -103,13 +110,13 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh'} & set(TESTS))
-TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh'} & set(TESTS))
-KEEPS = bool({'ftp', 'random', 'ssh'} & set(TESTS))             # the machine writes to its disk image
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh')
-if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random and ssh need --boot fat (virtio-net)')
-if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random and ssh need at least 4 CPUs')
+NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'sftp'} & set(TESTS))
+TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'sftp'} & set(TESTS))
+KEEPS = bool({'ftp', 'random', 'ssh', 'sftp'} & set(TESTS))             # the machine writes to its disk image
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'sftp'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, sftp')
+if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh and sftp need --boot fat (virtio-net)')
+if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh and sftp need at least 4 CPUs')
 if 'random' in TESTS and TESTS != ['random']: ap.error('random starts the machine again and again: run it alone')
 if A.secure and 'random' in TESTS: ap.error('random has TCPIPS.386 anyway')
 APS = list(range(1, A.cpus))
@@ -268,7 +275,7 @@ def boot():
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
     progs += [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
     if {'ping', 'telnet', 'ftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
-    if {'random', 'ssh'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
+    if {'random', 'ssh', 'sftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
     if A.secure:                                # it asks for TCPIPS.CFG if nobody names a file
         os.makedirs(f'{RUN}/secure')
         shutil.copyfile(f'{A.tcpip}/TCPIPS.386', f'{RUN}/secure/TCPIP.386')
@@ -279,7 +286,7 @@ def boot():
     for f in progs:
         shutil.copyfile(f, f'{drives["A"]}/{os.path.basename(f)}')
         subprocess.run(['mcopy', '-o', '-i', f'{image}@@1048576', f, '::/'], check=True)
-    if 'ftp' in TESTS: ftp_image(image)
+    if {'ftp', 'sftp'} & set(TESTS): ftp_image(image)
     with open(f'{RUN}/tdfsd.conf', 'w') as f:
         f.write(f'node = 0x0101\nlisten = 127.0.0.1:{A.ether + 2}\nether = udp:127.0.0.1:{A.ether}\n'
                 f'sysdir = {drives["A"]}\nsysdrive = A\nspooldir = {RUN}/drives/spool\nnodefile = {RUN}/nodes\n')
@@ -287,8 +294,8 @@ def boot():
     start_tdfsd()
     time.sleep(0.5)
     if procs[0].poll() is not None: raise SystemExit(f'tdfsd did not start, see {RUN}/tdfsd.log')
-    if {'random', 'ssh'} & set(TESTS): random_image(image)
-    if 'ssh' in TESTS: ssh_image(image)
+    if {'random', 'ssh', 'sftp'} & set(TESTS): random_image(image)
+    if {'ssh', 'sftp'} & set(TESTS): ssh_image(image)
     return power_on(image)
 
 def power_on(image, **more):
@@ -2437,6 +2444,29 @@ def ssh_refusals(p):
     r, o, e, n = ssh_try('TEST', 'Secret1', '-R', '2300:127.0.0.1:23', '-o', 'SetEnv=X=Y', '-A', stdin=b'q\r'); check(r == 0 and b'Bye' in o and 'forwarding failed' in e, 'a port of ours for the client and variables: refused, and the shell goes on', f'{r} {o} {e}')
     r, o, e, n = ssh_try('TEST', 'Secret1', '-R', '2300:127.0.0.1:23', '-o', 'ExitOnForwardFailure=yes', stdin=b'q\r'); check(r == 255, 'or not, if the client wants that', f'{r} {o} {e}')
 
+def on_screen(text):
+    """The last line, as a terminal shows it"""
+    line, x = [], 0
+    for ch in text:
+        if ch == '\n': line, x = [], 0
+        elif ch == '\r': x = 0
+        elif ch == '\b': x = max(0, x - 1)
+        elif ch >= ' ': line[x:x + 1] = ch; x += 1
+    return ''.join(line).rstrip()
+
+def ssh_editing(b):
+    """FANLED through SSH: the keys of a terminal are escape sequences"""
+    say('--- ssh: editing the command line'); want, left = f'DIR {PROG}TYPE.CMD', '\x1b[D'
+    for client in CLIENTS:
+        t = ssh('edit', 2, client=client)
+        for keys, what in ((f'DIR {PROG}TYPX.CMD{left * 4}\x7fE', 'arrows and Backspace'), ('\x1b[A', 'up, the last command'), (f'IR {PROG}TYPE.CMD\x1b[HD\x1b[F', 'Home and End'), (f'RUBBISH\x15{want}', '^U')):
+            t.flush(); t.raw = b''; t.send(keys); t.until(lambda x: x, 20, what); t.flush(); line = on_screen(t.raw.decode('latin1')); t.send('\r'); o = t.until(PROMPT.search, 30, what)
+            check(line.split('}')[-1] == want and '1 FILE' in o, f'{client}: {what}', f'{line!r} {o[-200:]!r}')
+        t.flush(); t.send(f'DIR {PROG}TYPX'); t.flush(); t.close(); wait_state(2, 'detached', 20)
+        u, m = telnet('edit'); u.join(2); u.send('\x7fE.CMD\r'); o = u.until(PROMPT.search, 30, 'the prompt'); check('1 FILE' in o, f'{client}: a line left half typed goes on in Telnet', repr(o[-200:]))
+        u.close(); wait_state(2, 'detached', 20)
+    u, m = telnet('edit'); u.send('R 2\r'); u.menu(); u.close(); gets_back(b, 'after the line editor')
+
 def ssh_sessions(cons, p):
     a, b, c = cons[1:4]
     say('--- ssh: a session')
@@ -2585,7 +2615,7 @@ def test_ssh(cons):
     def ping_all_the_time():
         while not stop.is_set(): t, x = peer.ping(mac, TELNET_IP, 10, 56, os.urandom); sent[0] += 10; bad.extend(x); rtt.extend(t); time.sleep(0.2)
     pinger = threading.Thread(target=ping_all_the_time, daemon=True); pinger.start()
-    ssh_logins(p); ssh_algorithms(); ssh_refusals(p); ssh_sessions(cons, p); gone = ssh_clients(cons, p, tcp); ssh_garbage(p, tcp)
+    ssh_logins(p); ssh_algorithms(); ssh_refusals(p); ssh_editing(b); ssh_sessions(cons, p); gone = ssh_clients(cons, p, tcp); ssh_garbage(p, tcp)
     check(wait_state(2, 'detached', max(1, gone + 150 - time.time())), 'the client that vanished is noticed: detached'); ssh_limits(p, tcp)
     stop.set(); pinger.join(); rtt.sort(); check(not bad, f'{sent[0]} pings during all that, all answered', f'{len(bad)} bad: ' + '; '.join(bad[:5]))
     say(f'     ms: median {rtt[len(rtt) // 2]:.2f} 99 % {rtt[len(rtt) * 99 // 100]:.2f} max {rtt[-1]:.2f}')
@@ -2604,11 +2634,410 @@ def test_ssh(cons):
         n0 = ssh_counts(p)[1]['keys']; t = ssh('t', 2, client=client); o = t.cmd(f'TYPE {NET}:TLINES.TXT'); n = ssh_counts(p)[1]['keys'] - n0; check(lines in o and n >= 8, f'{client}: we want new keys every 9,000 bytes: {n} key exchanges, all bytes come', f'{n} {o[-200:]}'); t.close(); wait_state(2, 'detached', 20)
     p.q()
 
+# ---- sftp ----------------------------------------------------------------------
+# The SFTP server of TCPIPS.386: OpenSSH's sftp and scp, PuTTY's psftp if it is there or PSFTP
+# names it, and requests made here, among them those of WinSCP in its order. What WinSCP
+# sends was read in its source (SftpFileSystem.cpp); the program itself runs on Windows only.
+PSFTP = os.environ.get('PSFTP') or shutil.which('psftp')
+SFTP_USERS, SFTP_FILES, SFTP_LISTS = 4, 4, 2
+WINSCP_BLOCK = 4064                     # what fits into a channel packet of 4096, a multiple of 16
+(INIT, OPEN, CLOSE, READ, WRITE, LSTAT, FSTAT, SETSTAT, FSETSTAT, OPENDIR, READDIR, REMOVE, MKDIR, RMDIR, REALPATH, STAT, RENAME, READLINK, SYMLINK) = (1, *range(3, 21))
+OK, EOF, NOFILE, DENIED, FAILURE, BAD, UNSUPPORTED = 0, 1, 2, 3, 4, 5, 8
+FR, FW, FA, FC, FT, FX = 1, 2, 4, 8, 16, 32
+S = lambda b: struct.pack('>I', len(b)) + b
+U = lambda *n: b''.join(struct.pack('>I', x) for x in n)
+Q = lambda n: struct.pack('>Q', n)
+NOATTR = U(0)
+
+class Sftp:
+    """The subsystem over OpenSSH's ssh. send() does not wait, so requests can be sent ahead"""
+    def __init__(self, user='TEST', password='Secret1', *more, name='sftp', init=True):
+        self.err = f'{RUN}/{name}.err'
+        self.p = subprocess.Popen(ssh_args(user, *more, '-s', tty=None) + ['sftp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.err, 'w'), env=ssh_env(password, name), start_new_session=True)
+        clients.append(self.p); self.n, self.buf, self.got, self.over = 100, b'', {}, False
+        if init:
+            self.raw(U(5) + bytes([1]) + U(3)); r = self.packet(60)
+            if r is None or r[0] != 2: raise Hang(f'no SFTP: {r} {self.error()}')
+            self.version = r[1:]
+    def error(self): return open(self.err).read()[-300:]
+    def raw(self, data):
+        """Write, and meanwhile take what comes"""
+        fd = self.p.stdin.fileno(); os.set_blocking(fd, False)
+        while data:
+            r, w, _ = select.select([self.p.stdout], [fd], [], 60)
+            if not r and not w: raise Hang('the server takes no more requests')
+            if r: self.take()
+            if w:
+                try: data = data[os.write(fd, data[:65536]):]
+                except BlockingIOError: pass
+            if self.over: raise Hang(f'the server has ended it: {self.error()}')
+    def take(self):
+        d = os.read(self.p.stdout.fileno(), 1 << 20); self.buf += d; self.over = not d
+    def packet(self, seconds=60):
+        end = time.time() + seconds
+        while True:
+            if len(self.buf) >= 4 and len(self.buf) >= 4 + (n := struct.unpack('>I', self.buf[:4])[0]): r, self.buf = self.buf[4:4 + n], self.buf[4 + n:]; return r
+            if self.over or time.time() > end: return None
+            if select.select([self.p.stdout], [], [], 0.2)[0]: self.take()
+    def send(self, kind, body):
+        self.n += 1; self.raw(U(5 + len(body)) + bytes([kind]) + U(self.n) + body); return self.n
+    def reply(self, n, seconds=60):
+        while n not in self.got:
+            r = self.packet(seconds)
+            if r is None: raise Hang(f'no answer to {n}: {self.error()}')
+            self.got[struct.unpack('>I', r[1:5])[0]] = (r[0], r[5:])
+        return self.got.pop(n)
+    def ask(self, kind, body, seconds=60): return self.reply(self.send(kind, body), seconds)
+    def code(self, kind, body, seconds=60):
+        """The status, or -type for another answer"""
+        t, d = self.ask(kind, body, seconds); self.said = d[8:8 + struct.unpack('>I', d[4:8])[0]].decode() if t == 101 else ''
+        return struct.unpack('>I', d[:4])[0] if t == 101 else -t
+    def open(self, path, flags, attrs=NOATTR):
+        t, d = self.ask(OPEN, S(path.encode()) + U(flags) + attrs)
+        if t == 102: return d
+        self.said = d[8:-4].decode(); return struct.unpack('>I', d[:4])[0]
+    def write(self, h, at, data): return self.send(WRITE, h + Q(at) + S(data))
+    def close(self, h): return self.code(CLOSE, h)
+    def attrs(self, path, kind=LSTAT):
+        """(length, mode, date) or a status"""
+        t, d = self.ask(kind, path if kind == FSTAT else S(path.encode()))
+        return parse_attrs(d)[0] if t == 105 else struct.unpack('>I', d[:4])[0]
+    def path(self, path):
+        t, d = self.ask(REALPATH, S(path.encode())); n = struct.unpack('>II', d[:8])
+        return d[8:8 + n[1]].decode() if t == 104 and n[0] == 1 else n[0]
+    def ls(self, path):
+        t, h = self.ask(OPENDIR, S(path.encode()))
+        if t != 102: return struct.unpack('>I', h[:4])[0]
+        out = {}
+        while True:
+            t, d = self.ask(READDIR, h)
+            if t != 104:
+                if d[:4] != U(1): raise Hang(f'a list ends with {d!r}')
+                break
+            n, d = struct.unpack('>I', d[:4])[0], d[4:]
+            for _ in range(n):
+                k = struct.unpack('>I', d[:4])[0]; name, d = d[4:4 + k].decode(), d[4 + k:]; k = struct.unpack('>I', d[:4])[0]; line, d = d[4:4 + k].decode(), d[4 + k:]; a, d = parse_attrs(d); out[name] = (*a, line)
+            if d: raise Hang(f'NAME has {len(d)} bytes too many')
+        self.close(h); return out
+    def get(self, path, block=32768, ahead=16):
+        h = self.open(path, FR)
+        if isinstance(h, int): return h
+        out, at, q = b'', 0, []
+        while True:
+            while len(q) < ahead: q.append(self.send(READ, h + Q(at) + U(block))); at += block
+            t, d = self.reply(q.pop(0))
+            if t != 103: break
+            if len(d) - 4 < block: out += d[4:]; break
+            out += d[4:]
+        for n in q: self.reply(n)
+        self.close(h); return out
+    def put(self, path, data, flags=FW | FC | FT, block=32768):
+        h = self.open(path, flags)
+        if isinstance(h, int): return h
+        r = [self.write(h, i, data[i:i + block]) for i in range(0, len(data), block)]; r = [self.reply(n)[1][:4] for n in r]
+        bad = [x for x in r if x != U(0)]; e = self.close(h)
+        return struct.unpack('>I', bad[0])[0] if bad else e
+    def quit(self): self.p.stdin.close(); r = self.p.wait(20); self.p.stdout.close(); return r
+    def kill(self): self.p.kill(); self.p.wait()
+
+def parse_attrs(d):
+    f, d = struct.unpack('>I', d[:4])[0], d[4:]; size = mode = date = None
+    if f & 1: size, d = struct.unpack('>Q', d[:8])[0], d[8:]
+    if f & 2: d = d[8:]
+    if f & 4: mode, d = struct.unpack('>I', d[:4])[0], d[4:]
+    if f & 8: date, d = struct.unpack('>I', d[4:8])[0], d[8:]
+    return (size, mode, date), d
+
+def winscp_put(x, path, data, stop=None, attrs=U(4 | 8, 0o644, 1000000000, 1000000000)):
+    """An upload as WinSCP does it with its default settings: 100 KB and more with a name
+    that ends in .filepart. stop: 'cancel', 'cut' or 'before rename'. Returns the steps with an error."""
+    size, bad, big = U(1) + Q(len(data)), [], len(data) >= 100 * 1024
+    def want(what, got, *good):
+        if got not in good: bad.append(f'{what}: {got} {x.said if hasattr(x, "said") else ""}')
+    real, there, at, h = path, False, 0, None
+    if big:
+        there = isinstance(x.attrs(path), tuple); real = path + '.filepart'; part = x.attrs(real)
+        if isinstance(part, tuple):
+            at = part[0]
+            if at > len(data): want('REMOVE of the part', x.code(REMOVE, S(real.encode())), OK); at = 0
+        else: want('LSTAT of the part', part, NOFILE)
+        h = x.open(real, FW | FC | (0 if at else FT), size)
+    else:
+        h = x.open(path, FW | FC | FX, size)
+        if h == FAILURE: there = True; want('LSTAT of what exists', isinstance(x.attrs(path), tuple), True); h = x.open(path, FW | FC | FT, size)      # after asking the user
+    if isinstance(h, int): return [f'OPEN: {h} {x.said}']
+    end = len(data) if stop in (None, 'before rename') else len(data) // 2; first = at
+    q = [x.write(h, i, data[i:min(end, i + WINSCP_BLOCK)]) for i in range(at, end, WINSCP_BLOCK)]
+    if stop == 'cut': return bad
+    q.append(x.send(CLOSE, h)); late = x.send(SETSTAT, S(path.encode()) + attrs) if not big and stop is None else None
+    for n in q: want(f'answer {n - q[0]}', x.reply(n)[1][:4], U(0))
+    if bad: return bad                                          # it says so and stops
+    if stop == 'cancel':
+        if not big: want('REMOVE after a cancel', x.code(REMOVE, S(path.encode())), OK)
+        return bad
+    if big:
+        if there: want('REMOVE of the old file', x.code(REMOVE, S(path.encode())), OK)
+        if stop: return bad
+        want('RENAME', x.code(RENAME, S(real.encode()) + S(path.encode())), OK); late = x.send(SETSTAT, S(path.encode()) + attrs)
+    want('SETSTAT', x.reply(late)[1][:4], U(0)); x.resumed = first
+    return bad
+
+def sftp_run(batch, *more, user='TEST', password='Secret1', timeout=300, args=()):
+    """OpenSSH's sftp with these commands: (status, output, errors)"""
+    a = ssh_args(user, tty=None); a = ['sftp', '-o', 'BatchMode=no', '-b', '-', *args] + [('-P' if x == '-p' else x) for x in a[1:-1] if x not in ('-F', '-l', '-e', 'none', user)]
+    a += ['-F', 'none', f'{user}@127.0.0.1']
+    p = subprocess.run([x for x in a], input='\n'.join(batch).encode() + b'\n', capture_output=True, env=ssh_env(password, 'sftprun'), timeout=timeout, start_new_session=True)
+    return p.returncode, p.stdout.decode(), p.stderr.decode()
+
+def scp_run(*w, user='TEST', timeout=300):
+    a = [('-P' if x == '-p' else x) for x in ssh_args(user, tty=None)[1:-1] if x not in ('-F', '-l', '-e', 'none', user)]
+    p = subprocess.run(['scp', '-F', 'none', '-o', 'BatchMode=no', *a, *(x.replace('R:', f'{user}@127.0.0.1:') for x in w)], capture_output=True, env=ssh_env('Secret1', 'scp'), timeout=timeout, start_new_session=True)
+    return p.returncode, p.stderr.decode()
+
+def sftp_counts(p):
+    o = p.s(); p.out += o; m = re.search(r'SFTP users (\d+), since the start (\d+), refused (\d+), files sent (\d+), received (\d+), given up (\d+)\n', o)
+    return dict(zip(('users', 'begun', 'refused', 'sent', 'received', 'lost'), map(int, m.groups()))) if m else {}
+
+def sftp_config(a, mac, base):
+    say('--- sftp: the config file')
+    for bad, why in (('SFTP 0', 'expected SFTP'), ('SFTP X', 'expected SFTP'), ('SFTP 80', 'expected SFTP'), ('SFTP 65535', 'expected SFTP'), ('SFTP 2222 2', 'expected SFTP'), ('SFTP 2222\r\nSSH 2223 2', 'have the same port'), ('SSH 2222 2\r\nSFTP 22', 'have the same port')):
+        open(f'{host(NET)}/RB.CFG', 'w', newline='').write(SETUP + bad + '\r\n'); o = a.cmd(f'{PROG}TCPIPS {NET}:RB.CFG'); check(why in o, f'{bad!r} is refused', o[-200:])
+    open(f'{host(NET)}/RB.CFG', 'w', newline='').write(SETUP + 'SFTP 50022\r\nFTP\r\n'); o = a.cmd(f'{PROG}TCPIPS {NET}:RB.CFG'); check('has a port of the FTP data' in o, 'a port that FTP has is refused', o[-200:])
+    port = lambda n: netpeer.TCP(peer, mac, TELNET_IP, port=n)
+    for what, config, why in (('no HOSTKEY line', f'USERS {NET}:USERS.TXT\r\nSFTP\r\n', 'SFTP is OFF: it needs a HOSTKEY'), ('no users', f'USERS {NET}:NOUSERS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSFTP\r\n', 'SFTP is OFF: ')):
+        p = Secure(a, config); p.until(READY); time.sleep(0.5); closed = port(22).connect(); p.q(); check(closed == 'refused' and why in p.out and 'SFTP on port' not in p.out, f'{what}: SFTP is off, port 22 closed', f'{closed} {p.out}')
+    for line in ('SFTP 2222\r\nSSH 2 3\r\n', 'SSH 2222 2 3\r\nSFTP\r\n', 'SFTP 2222\r\n'):
+        p = Secure(a, base + line); p.until(READY); time.sleep(0.5); e = port(2222).connect(), port(22).connect(); p.q(); check(e == ('', 'refused') and f'SFTP on port 2222 for the users in {NET}:USERS.TXT, {SFTP_USERS} at once\n' in p.out and ('SSH on port 2222' in p.out) == ('SSH' in line), f'{line!r}: one port for both', f'{e} {p.out}')
+    p = Secure(a, base + 'SSH 2 3\r\n'); p.until(READY); p.until('host key 256'); r = ssh_try('TEST', 'Secret1', '-s', command=('sftp',)); o = p.s(); p.q(); check(r[0] == 255 or r[0] == 1 and not r[1], 'without an SFTP line there is none', str(r)); check('SFTP' not in p.out + o, 'and nothing speaks of it', p.out + o)
+    p = Secure(a, base + 'SFTP\r\n'); p.until(READY); p.until('host key 256')
+    x = Sftp(); check(sorted(x.ls('/'))[0] == 'A', 'SFTP alone, without any AP'); r = ssh_try('TEST', 'Secret1', timeout=30); check(r[0] not in (0, None) and b'AP' not in r[1], 'then there is no shell', str(r)); check(x.path('.') == '/', 'and SFTP goes on'); x.quit()
+    r, o, e = sftp_run(['ls'], password='wrong'); check(r == 255 and not o.count('A'), 'a wrong password gets nothing', f'{r} {o} {e}')
+    r, o, e, n = ssh_try('TEST', 'Secret1', '-s', command=('sftpx',)); check(r not in (0, None) and not o, 'another subsystem is refused', f'{r} {o} {e}'); p.q()
+
+def sftp_requests():
+    say('--- sftp: requests')
+    x = Sftp(); L, N, C = f'/{LOCAL}', f'/{NET}', f'/{CPM}'
+    check(x.version == U(3), 'version 3, no extensions', repr(x.version))
+    for a, b in (('.', '/'), ('', '/'), ('/', '/'), ('a', '/A'), (f'{L.lower()}/x/../y.txt', f'{L}/Y.TXT'), ('/a:', '/A'), (L + '/', L), ('/../../a', '/A'), ('/Z', NOFILE), (f'{L}/toolongname.txt', FAILURE), (f'{L}/big.dat.filepart', f'{L}/BIG.DAT.filepart')): check(x.path(a) == b, f'REALPATH {a!r}: {b}', str(x.path(a)))
+    r = x.attrs('/'); d = x.attrs(L); check(r[1] == d[1] == 0o40755, 'the list of drives and a drive are directories', f'{r} {d}'); r = x.ls('/'); check({LOCAL, NET, CPM} <= set(r) and all(v[1] == 0o40755 and v[3][0] == 'd' for v in r.values()), 'OPENDIR /', str(r))
+    a = x.attrs(f'{L}/ro.txt'); check(a[:2] == (14, 0o100444) and x.attrs(f'{L}/ro.txt', STAT) == a, 'LSTAT and STAT of a read-only file', str(a))
+    for p in (f'{L}/NOFILE.TXT', f'{L}/NODIR/X', '/P/X', '/Z/X', f'{L}/a name that is much too long', f'{L}/X.TXT.filepart', f'{L}/A*.TXT', f'{L}/\xe4.TXT', 'X' * 200, f'{L}/' + 'D/' * 100): check(x.attrs(p) == NOFILE, f'LSTAT {p[:40]!r}: no such file', str(x.attrs(p)))
+    for k in (REMOVE, RMDIR): check(x.code(k, S(f'{L}/NOFILE.TXT'.encode())) == NOFILE, 'and it cannot be deleted')
+    check(x.ls(f'{L}/NODIR') == NOFILE and x.ls(f'{L}/RO.TXT') == FAILURE, 'OPENDIR of nothing and of a file')
+    for p, f, want in ((f'{L}/NOFILE.TXT', FR, NOFILE), (f'{L}/NOFILE.TXT', FW, NOFILE), (f'{L}/NOFILE.TXT', FR | FW | FC, UNSUPPORTED), (f'{L}/NOFILE.TXT', 0, UNSUPPORTED), (f'{L}/RO.TXT', FW | FC | FT, DENIED), (f'{L}/RO.TXT', FW, DENIED), (f'{L}/RO.TXT', FW | FC | FX, FAILURE), (L, FR, FAILURE), (L, FW | FC, FAILURE), ('/', FW | FC, FAILURE),
+                       ('/X', FW | FC, NOFILE), (f'{L}/long name.text', FW | FC, FAILURE), (f'{L}/NODIR/X', FW | FC, NOFILE), (f'{L}/RO.TXT.filepart', FW | FC | FT, DENIED), (f'{L}/X.TXT.filepart', FR, NOFILE), (f'{L}/X.TXT.filepart', FW, NOFILE), (f'{L}/.filepart', FW | FC, FAILURE)):
+        h = x.open(p, f); check(h == want, f'OPEN {p} with {f}: {want}', f'{h} {x.said}')
+    data = os.urandom(5000); check(x.put(f'{L}/T1.DAT', data) == OK and x.get(f'{L}/t1.dat') == data, 'write and read')
+    h = x.open(f'{L}/T1.DAT', FR); check(x.attrs(h, FSTAT)[0] == 5000 and x.attrs(h, FSTAT)[2] == x.attrs(f'{L}/T1.DAT')[2], 'FSTAT'); now = x.attrs(f'{L}/T1.DAT')[2]; check(now and abs(now - time.time()) < 86400, f'a new file has the date of now: {time.time() - (now or 0):.0f} s ago by our clock', str(now))
+    for at, n in ((0, 1), (127, 2), (128, 128), (4999, 100), (1000, 4000), (0, 100000)): t, d = x.ask(READ, h + Q(at) + U(n)); check(t == 103 and d[4:] == data[at:at + n], f'READ {n} at {at}', f'{t} {len(d)}')
+    check([x.code(READ, h + Q(at) + U(10)) for at in (5000, 6000, 1 << 33)] == [EOF] * 3, 'READ behind the end: EOF'); check(x.ask(READ, h + Q(0) + U(0)) == (103, U(0)), 'READ of nothing')
+    check(x.code(WRITE, h + Q(0) + S(b'x')) == FAILURE and x.close(h) == OK and x.close(h) == FAILURE and x.code(READ, h + Q(0) + U(10)) == FAILURE, 'WRITE to a file opened to read, and a handle that is closed')
+    n = lambda: sorted(k for k in x.ls(L) if k.startswith('$FTP$') or 'filepart' in k)
+    h = x.open(f'{L}/T1.DAT', FW | FC | FT); x.reply(x.write(h, 0, b'new')); check(x.get(f'{L}/T1.DAT') == data and len(n()) == 1, 'until CLOSE the old file is there', str(n())); check(x.code(WRITE, h + Q(50) + S(b'x')) == FAILURE and x.code(WRITE, h + Q(3) + S(b'x')) == FAILURE and x.close(h) == FAILURE and x.get(f'{L}/T1.DAT') == data and not n(), 'a gap: refused, and the old file stays', x.said)
+    h = x.open(f'{L}/T1.DAT', FW); x.reply(x.write(h, 1000, b'ABC')); check(x.close(h) == OK and x.get(f'{L}/T1.DAT') == data[:1000] + b'ABC' + data[1003:], 'writing in the middle without TRUNC changes only that')
+    h = x.open(f'{L}/T1.DAT', FW | FC); x.reply(x.write(h, 0, b'short')); check(x.code(FSETSTAT, h + U(1) + Q(5)) == OK and x.close(h) == OK and x.get(f'{L}/T1.DAT') == b'short', 'FSETSTAT with the length cuts it, as scp does')
+    h = x.open(f'{L}/T1.DAT', FW); x.reply(x.write(h, 5, b'er')); check(x.close(h) == OK and x.get(f'{L}/T1.DAT') == b'shorter', 'written on from its end'); h = x.open(f'{L}/T1.DAT', FW | FA); x.reply(x.write(h, 0, b' now')); check(x.close(h) == OK and x.get(f'{L}/T1.DAT') == b'shorter now', 'APPEND')
+    h = x.open(f'{L}/T1.DAT', FW); check(x.close(h) == OK and x.get(f'{L}/T1.DAT') == b'shorter now', 'opened and closed: nothing happens'); h = x.open(f'{L}/T1.DAT', FW | FC | FT); check(x.close(h) == OK and x.get(f'{L}/T1.DAT') == b'', 'with TRUNC it is empty')
+    d0 = x.attrs(f'{L}/T1.DAT'); check(x.code(SETSTAT, S(f'{L}/T1.DAT'.encode()) + U(4 | 8, 0o600, 1, 1)) == OK and x.attrs(f'{L}/T1.DAT') == d0, 'SETSTAT of permissions and dates: accepted, nothing happens'); check(x.code(SETSTAT, S(f'{L}/T1.DAT'.encode()) + U(1) + Q(9)) == UNSUPPORTED and x.code(SETSTAT, S(f'{L}/NO.DAT'.encode()) + U(4, 0o600)) == NOFILE, 'SETSTAT of a length, and of nothing')
+    for k, body, want in ((READLINK, S(f'{L}/T1.DAT'.encode()), UNSUPPORTED), (SYMLINK, S(b'/A/X') + S(b'/A/Y'), UNSUPPORTED), (200, S(b'posix-rename@openssh.com') + S(b'/A/X') + S(b'/A/Y'), UNSUPPORTED), (77, b'', UNSUPPORTED), (OPEN, b'', BAD), (OPEN, S(b'/A/X'), BAD), (CLOSE, b'', BAD), (CLOSE, S(b'abcdefgh'), BAD), (READ, S(b'abcd'), BAD), (WRITE, b'', BAD), (WRITE, S(b'abcd') + Q(0) + U(5) + b'abc', BAD),
+                          (WRITE, S(b'abcd') + Q(0) + U(1) + b'abc', BAD), (LSTAT, U(0xFFFFFFFF) + b'x', NOFILE), (MKDIR, b'', FAILURE), (RENAME, S(b'/A/X'), BAD), (READDIR, S(b'abcd'), FAILURE), (REMOVE, S(b'x' * 5000), FAILURE), (WRITE, S(b'abcd') + Q(0) + S(bytes(100000)), FAILURE)):
+        r = x.code(k, body); check(r == want, f'request {k} with {len(body)} bytes {body[:20]!r}: status {want}', f'{r} {x.said}')
+    hs = [x.open(f'{L}/T1.DAT', FR) for _ in range(SFTP_FILES)]; check(not any(isinstance(h, int) for h in hs) and x.open(f'{L}/T1.DAT', FR) == FAILURE, f'{SFTP_FILES} open files, no more', x.said); [x.close(h) for h in hs]
+    hs = [x.ask(OPENDIR, S(L.encode())) for _ in range(SFTP_LISTS + 1)]; check([h[0] for h in hs] == [102] * SFTP_LISTS + [101], f'{SFTP_LISTS} open directories, no more', str(hs)); [x.close(h[1]) for h in hs[:-1]]
+    check(x.code(RENAME, S(f'{L}/T1.DAT'.encode()) + S(f'{L}/RO.TXT'.encode())) == FAILURE, 'RENAME over a file: refused', x.said); check(x.code(RENAME, S(f'{L}/T1.DAT'.encode()) + S(f'{L}/t2.dat'.encode())) == OK and x.attrs(f'{L}/T2.DAT')[0] == 0 and x.code(REMOVE, S(f'{L}/T2.DAT'.encode())) == OK, 'RENAME, REMOVE')
+    k = [x.code(c, S(f'{L}/{f}'.encode())) for f in (SSHKEY, SED, 'TCPIPS.$$$') for c in (LSTAT, REMOVE)]; o = x.open(f'{L}/{SSHKEY}', FR), x.open(f'{L}/{SED}', FW | FC | FT), x.open(f'{L}/{SSHKEY}.filepart', FW | FC | FT), x.code(RENAME, S(f'{L}/RO.TXT'.encode()) + S(f'{L}/{SSHKEY}'.encode()))
+    check(k[:4] == [DENIED] * 4 and o == (DENIED,) * 4 and not {SSHKEY, SED} & set(x.ls(L)), 'the host key and the seed: refused, and not in the list', f'{k} {o}')
+    check(x.quit() == 0, 'the client leaves: status 0', x.error())
+
+def sftp_winscp(mac):
+    say('--- sftp: uploads as WinSCP does them')
+    x = Sftp(); small, big, other = os.urandom(3000), os.urandom(300000), os.urandom(250001)
+    temps = lambda y, d: sorted(k for k in y.ls(f'/{d}') if k.startswith('$FTP$') or 'filepart' in k)
+    for drive in (LOCAL, NET, CPM):
+        p = f'/{drive}/Win.dat'; P = f'/{drive}/WIN.DAT'
+        for what, data in (('a small file', small), ('over it', small[::-1]), ('a large one over it', big), ('a large one over that', other), ('a small one again', small), ('nothing', b'')):
+            e = winscp_put(x, p, data); g = differs(x.get(P), data); check(not e and not g and not temps(x, drive), f'{drive}: {what}', f'{e} {g} {temps(x, drive)}')
+        x.put(P, small)
+        h = x.open(f'{p}.filepart', FW | FC | FT, U(1) + Q(len(big))); [x.reply(x.write(h, i, big[i:i + 4000])) for i in range(0, 20000, 4000)]
+        l = x.ls(f'/{drive}'); check(l.get('WIN.DAT.filepart', [0])[0] == 20000 and l['WIN.DAT'][0] == 3000 and not [k for k in l if k[0] == '$'] and x.attrs(f'{p}.FILEPART')[0] == 20000, f'{drive}: the part is in the list and in LSTAT under its name', str(l.get('WIN.DAT.filepart')))
+        check(x.code(REMOVE, S(f'{p}.filepart'.encode())) == DENIED and x.code(RENAME, S(f'{p}.filepart'.encode()) + S(b'/A/Y')) == DENIED and x.open(f'{p}.filepart', FW) == FAILURE, 'while it is open it stays that')
+        x.close(h); check(x.code(RENAME, S(f'{p}.filepart'.encode()) + S(p.encode())) == FAILURE and x.code(REMOVE, S(f'{p}.filepart'.encode())) == OK and not temps(x, drive) and x.get(P) == small, 'it does not replace a file that is there, and can be deleted')
+        e = winscp_put(x, p, big, 'cancel'); check(not e and x.get(P) == small and x.attrs(f'{p}.filepart')[0] == 150000, f'{drive}: cancelled in the middle: the old file and the part', str(e))
+        e = winscp_put(x, p, big); check(not e and x.resumed == 150000 and x.get(P) == big and not temps(x, drive), 'then resumed', f'{e} {x.resumed}')
+        x.put(P, small); winscp_put(x, p, other, 'cancel'); e = winscp_put(x, p, os.urandom(110000)); check(not e and x.attrs(P)[0] == 110000 and not temps(x, drive), 'or, if the part is longer than the file, sent again', str(e)); x.put(P, small)
+        x.put(P, small); winscp_put(x, p, big, 'cancel'); check(x.code(REMOVE, S(P.encode())) == OK and x.attrs(P) == NOFILE, 'the user deletes the old file after a cancel'); x.quit(); time.sleep(1); x = Sftp(); check(x.attrs(P) == NOFILE and not temps(x, drive), 'and it does not come back')
+        x.put(P, small)
+        for stop in ('cut', 'before rename'):
+            y = Sftp('JO', 'PW', name='cut'); e = winscp_put(y, p, big, stop); time.sleep(1); gone = x.attrs(P) == NOFILE; y.kill(); time.sleep(1.5)
+            check(not e and gone == (stop != 'cut') and x.get(P) == small and not temps(x, drive), f'{drive}: the client is killed {"in the middle" if stop == "cut" else "between REMOVE and RENAME"}: the old file is there', f'{e} {gone} {temps(x, drive)}')
+        y = Sftp('JO', 'PW', name='cut'); check(y.attrs(f'{p}.filepart') == NOFILE and not winscp_put(y, p, big) and x.get(P) == big, 'connected again: it starts from the beginning'); y.quit(); time.sleep(0.5)
+        for i in range(6): e = winscp_put(x, f'/{drive}/G{i}.DAT', big[:120000], 'cancel'); check(not e, f'given up {i + 1} times', str(e)) if e else None
+        check(len(temps(x, drive)) == SFTP_FILES and not winscp_put(x, p, other) and x.get(P) == other, 'many cancelled uploads do not keep the next from working', str(temps(x, drive)))
+        x.quit(); time.sleep(0.5); x = Sftp(); check(not temps(x, drive), 'and leave nothing'); x.code(REMOVE, S(P.encode()))
+    x.code(MKDIR, S(f'/{NET}/WIN'.encode()) + NOATTR); q = [winscp_put(x, f'/{NET}/WIN/F{i}.TXT', small[:i * 100]) for i in range(20)]; l = x.ls(f'/{NET}/WIN'); check(not any(q) and [l[f'F{i}.TXT'][0] for i in range(20)] == [i * 100 for i in range(20)], 'a directory with 20 files')
+    check(x.code(RMDIR, S(f'/{NET}/WIN'.encode())) == FAILURE and all(x.code(REMOVE, S(f'/{NET}/WIN/{k}'.encode())) == OK for k in l) and x.ls(f'/{NET}/WIN') == {} and isinstance(x.attrs(f'/{NET}/WIN/..'), tuple) and x.code(RMDIR, S(f'/{NET}/WIN'.encode())) == OK, 'and is deleted as WinSCP does it')
+    x.quit()
+
+def sftp_files(cons, drive, sizes=FTP_SIZES):
+    """OpenSSH's sftp and scp, and psftp, on one drive"""
+    dirs = drive != CPM; top = f'/{drive}/SFTPDIR' if dirs else f'/{drive}'; here, back = f'{RUN}/up', f'{RUN}/down'
+    say(f'--- sftp: files on {drive}: with sftp, scp{" and psftp" if PSFTP else ""}')
+    for d in (here, back): shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
+    data = {f's{i}.dat': os.urandom(n) for i, n in enumerate(sizes)}
+    for n, d in data.items(): open(f'{here}/{n}', 'wb').write(d)
+    same = lambda: '; '.join(f'{n}: {e}' for n, d in data.items() if (e := differs(open(f'{back}/{n.upper()}', 'rb').read() if os.path.exists(f'{back}/{n.upper()}') else b'missing', d)))
+    r, o, e = sftp_run([f'mkdir {top}'] * dirs + [f'cd {top}', f'lcd {here}', 'mput s*.dat', f'lcd {back}', 'mget S*.DAT', 'ls -l']); m = {x[-1]: x for x in map(LISTED.findall, o.split('\n')) for x in x}
+    check(r == 0 and not same() and all(int(m[n.upper()][2]) == len(d) for n, d in data.items()), f'sftp: {len(sizes)} files of 0 to {max(sizes)} bytes go there and back, the same bytes; ls -l', f'{r} {same()} {e[-300:]}')
+    if drive == NET: check(not [n for n, d in data.items() if differs(on_host(f'SFTPDIR/{n}'), d)], 'and are the same on the host')
+    shutil.rmtree(back); os.makedirs(back); f = [f'{here}/{n}' for n in data]
+    r, e = scp_run('-p', *f, f'R:{top}/'); q, e2 = scp_run(*(f'R:{top}/{n.upper()}' for n in data), back); check(r == q == 0 and not same(), 'scp -p over them, and back', f'{r} {q} {same()} {e} {e2}')
+    open(f'{here}/short', 'wb').write(b'short'); r, e = scp_run(f'{here}/short', f'R:{top}/S9.DAT'); q, e2 = scp_run(f'R:{top}/S9.DAT', f'{back}/x'); check(r == q == 0 and open(f'{back}/x', 'rb').read() == b'short', 'scp of a short file over a long one', f'{e} {e2}')
+    r, o, e = sftp_run([f'cd {top}', f'put -p {here}/s5.dat New.One', 'rename New.One TWO.X', 'ls -1', 'rm TWO.X', 'chmod 644 S1.DAT', f'-put {here}/short toolongname.x', f'-get NOFILE {back}/no', f'-rename S1.DAT S2.DAT', 'pwd']); check(r == 0 and 'TWO.X' in o and top in o, 'put -p, rename, rm, chmod, and errors that it survives', f'{r} {o} {e}')
+    r, o, e = sftp_run([f'reput {here}/s11.dat {top}/S9.DAT'] ); say(f'     reput: {r} {e.strip()[-100:]}')
+    half = data['s11.dat']; x = Sftp(); x.put(f'{top}/S9.DAT', half[:50000]); x.quit(); r, o, e = sftp_run([f'reput {here}/s11.dat {top}/S9.DAT', f'get {top}/S9.DAT {back}/x']); check(r == 0 and open(f'{back}/x', 'rb').read() == half, 'reput goes on with half a file', f'{r} {o} {e}')
+    open(f'{back}/x', 'wb').write(half[:30001]); r, o, e = sftp_run([f'reget {top}/S9.DAT {back}/x']); check(r == 0 and open(f'{back}/x', 'rb').read() == half, 'reget too', f'{r} {o} {e}')
+    if dirs:
+        shutil.rmtree(f'{RUN}/tree2', ignore_errors=True); os.makedirs(f'{RUN}/tree2/one/two'); [open(f'{RUN}/tree2/{p}', 'wb').write(data[n]) for p, n in (('A.X', 's5.dat'), ('one/B.X', 's9.dat'), ('one/two/C.X', 's3.dat'))]
+        r, o, e = sftp_run([f'mkdir {top}/tree', f'put -r {RUN}/tree2/. {top}/tree', f'get -r {top}/tree {back}/tree']); got = {p: open(f'{back}/tree/{p}', 'rb').read() if os.path.exists(f'{back}/tree/{p}') else None for p in ('A.X', 'ONE/B.X', 'ONE/TWO/C.X')}
+        check(r == 0 and got == {'A.X': data['s5.dat'], 'ONE/B.X': data['s9.dat'], 'ONE/TWO/C.X': data['s3.dat']}, 'put -r and get -r of a tree', f'{r} {e[-300:]} {[k for k, v in got.items() if v is None]}')
+        r, o, e = sftp_run([f'rm {top}/tree/ONE/TWO/C.X', f'rmdir {top}/tree/ONE/TWO', f'rm {top}/tree/ONE/B.X', f'rmdir {top}/tree/ONE', f'rm {top}/tree/A.X', f'rmdir {top}/TREE']); check(r == 0, 'and deleting it', e)
+    if PSFTP:
+        shutil.rmtree(back); os.makedirs(back)
+        p = subprocess.run([PSFTP, '-batch', '-b', '/dev/stdin', '-P', str(A.ether + 11), '-l', 'TEST', '-pw', 'Secret1', '-hostkey', ssh_print, '127.0.0.1'], input='\n'.join([f'cd {top}', f'lcd {here}', 'mput s*.dat', f'lcd {back}', 'mget S*.DAT', 'ls', 'quit', '']).encode(), capture_output=True, env=ssh_env('Secret1', 'psftp'), timeout=300, start_new_session=True)
+        check(p.returncode == 0 and not same() and b'S12.DAT' in p.stdout, 'psftp: the same files there and back', f'{p.returncode} {same()} {p.stderr[-300:]} {p.stdout[-300:]}')
+    x = Sftp(); x.put(f'/{drive}/ONDISK.DAT', half); o = cons[2].cmd(f'COPY {drive}:ONDISK.DAT {OUT}:ONSFTP{drive}.DAT ;N'); got = on_host(f'ONSFTP{drive}.DAT', OUT); x.code(REMOVE, S(f'/{drive}/ONDISK.DAT'.encode())); x.quit()
+    check(got[:len(half)] == half and len(got) <= len(half) + 127, 'another AP reads the same file', f'{len(got)} {o[-100:]!r}')
+    r, o, e = sftp_run([f'cd {top}', 'rm S*.DAT', 'ls -1'] + [f'rmdir {top}'] * dirs); x = Sftp(); l = x.ls(f'/{drive}'); x.quit(); check(r == 0 and not [k for k in l if k[0] == '$' or 'SFTPDIR' in k], 'all deleted, no temporary files', f'{r} {e} {list(l)[:20]}')
+
+def sftp_broken(cons, p, tcp):
+    say('--- sftp: lost, too much ahead, garbage')
+    x = Sftp(); old, big = os.urandom(3000), os.urandom(1 << 20); temps = lambda d: sorted(k for k in x.ls(f'/{d}') if k.startswith('$FTP$'))
+    for drive in (LOCAL, NET, CPM):
+        P = f'/{drive}/KEEP.DAT'; x.put(P, old)
+        for how in ('killed', 'channel closed', 'gone without a word')[:2 + (drive == LOCAL)]:
+            r = Relay(tcp()) if how[0] == 'g' else None; y = Sftp('JO', 'PW', *(r.args() if r else ()), name='lost'); h = y.open(P, FW | FC | FT); q = [y.write(h, i, big[i:i + 32768]) for i in range(0, 200000, 32768)]
+            for n in q[:-1]: y.reply(n)
+            if how == 'killed': y.kill()
+            elif r: y.reply(q[-1]); r.vanish(); y.kill(); time.sleep(130)
+            else: y.p.stdin.close(); y.p.wait(20)
+            time.sleep(1.5); check(x.get(P) == old and not temps(drive), f'{drive}: an upload that is not closed, {how}: the old file', str(temps(drive)))
+        z = Ftp(); z.quit()
+    n = sftp_counts(p); check(n.get('users') == 1, 'their places are free again', str(n)); x.put(f'/{LOCAL}/BIG.DAT', big)
+    y = Sftp('JO', 'PW', name='ahead'); P = f'/{LOCAL}/KEEP.DAT'; hs = [(z, z.open(P, FW | FC | FT), d) for z, d in ((x, b'first' * 99), (y, b'second' * 99))]
+    for z, h, d in hs: z.reply(z.write(h, 0, d))
+    check([z.close(h) for z, h, d in hs] == [OK, OK] and x.get(P) == b'second' * 99 and not temps(LOCAL), 'two write the same file at once: it is that of the last who closes it'); x.put(P, old)
+    h = y.open(f'/{LOCAL}/BIG.DAT', FR); q = [y.send(READ, h + Q(i % 32 << 15) + U(32768)) for i in range(64)] + [y.send(LSTAT, S(b'/A/RO.TXT')) for _ in range(1500)]
+    bad = sum(y.reply(n)[1][4:] != big[i % 32 << 15:][:32768] for i, n in enumerate(q[:64])) + sum(y.reply(n)[0] != 105 for n in q[64:]); check(not bad, '64 READs of 32 KB and 1,500 LSTATs ahead: every answer comes', str(bad)); y.close(h)
+    y.p.send_signal(signal.SIGSTOP); y.kill()
+    # it sends for ever and takes no answer: only its own connection stops
+    y = Sftp('JO', 'PW', name='deaf'); fd = y.p.stdin.fileno(); os.set_blocking(fd, False); h = y.open(f'/{LOCAL}/BIG.DAT', FR); one = b''.join(U(9 + len(h) + 8) + bytes([READ]) + U(i) + h + Q(i % 32 << 15) + U(32768) for i in range(200)); sent, t0 = 0, time.time()
+    while time.time() < t0 + 5:
+        try: sent += os.write(fd, one[sent % len(one):])
+        except BlockingIOError: time.sleep(0.1)
+    m, lost = peer.ping(MAC, TELNET_IP, 50, 56, os.urandom); t0 = time.time(); ok = x.get(f'/{LOCAL}/BIG.DAT') == big; check(ok and not lost, f'a client that sent {sent} bytes of requests and takes no answers: another gets 1 MB in {time.time() - t0:.1f} s', str(lost[:3]))
+    end = time.time() + 90
+    while time.time() < end and y.p.poll() is None and sftp_counts(p).get('users') != 1: time.sleep(3)
+    check(sftp_counts(p).get('users') == 1, f'and it is given up after {time.time() - end + 90:.0f} s'); y.kill()
+    y = Sftp('JO', 'PW', name='half'); y.raw(U(1000) + bytes([OPEN])); t0 = time.time(); y.packet(80); check(y.over and 50 < time.time() - t0 < 75, f'half a request and then nothing: closed after {time.time() - t0:.0f} s'); y.kill(); rnd = random.Random(5)
+    for what, data in (('a length of 4 GB', b'\xff' * 100), ('a length of 0', bytes(100)), ('a length of 1 MB', U(1 << 20) + b'\x06' * 100), ('no INIT', U(9) + bytes([LSTAT]) + U(1, 0)), ('INIT of version 2', U(5) + b'\x01' + U(2)), ('HTTP', b'GET / HTTP/1.0\r\n\r\n')):
+        y = Sftp('JO', 'PW', name='bad', init=False); y.raw(data); r = y.packet(10); check(r is None and y.over, f'{what}: closed', repr(r)); y.kill()
+    y = Sftp('JO', 'PW', name='bad'); y.raw(U(5) + b'\x01' + U(3)); r = y.packet(10); check(r is None and y.over, 'a second INIT: closed', repr(r)); y.kill(); ends = 0
+    for i in range(60):
+        y = Sftp('JO', 'PW', name='bad'); h = y.open(f'/{LOCAL}/BIG.DAT', FR)
+        try:
+            for _ in range(30):
+                k = rnd.choice((*range(3, 21), 200, rnd.randrange(256))); body = rnd.choice((S(rnd.choice((b'/A/RO.TXT', b'/A', b'/', h[4:], b'/A/X.filepart', bytes(rnd.randrange(256) for _ in range(rnd.randrange(300)))))), b'')) + bytes(rnd.randrange(256) for _ in range(rnd.randrange(60)))
+                if k in (REMOVE, RENAME, OPEN, WRITE, MKDIR): body = bytes(b ^ 0x80 for b in body)
+                y.send(k, body)
+            y.ask(LSTAT, S(b'/'), 20)
+        except (Hang, OSError, BlockingIOError): ends += 1
+        y.kill()
+    check(x.get(f'/{LOCAL}/BIG.DAT') == big and x.attrs('/A/RO.TXT')[0] == 14, f'60 connections with 30 random requests each ({ends} were closed): the server goes on')
+    procs[0].send_signal(signal.SIGSTOP); q = x.send(LSTAT, S(f'/{NET}/KEEP.DAT'.encode())); time.sleep(4); procs[0].send_signal(signal.SIGCONT); t, d = x.reply(q); say(f'     4 s without tdfsd: answer {t}'); time.sleep(1); check(x.get(f'/{NET}/KEEP.DAT') == old, 'after 4 s without tdfsd it goes on')
+    x.code(REMOVE, S(f'/{LOCAL}/BIG.DAT'.encode())); x.quit()
+
+def sftp_full():
+    say('--- sftp: full disks'); big = os.urandom(12 << 20)
+    for drive in (LOCAL, CPM):
+        x = Sftp(); P = f'/{drive}/KEEP.DAT'; old = x.get(P); t0 = time.time(); e = x.put(P, big); check(e == FAILURE, f'{drive}: an error when it is full, after {time.time() - t0:.0f} s', str(e)); check(x.get(P) == old and not [k for k in x.ls(f'/{drive}') if k[0] == '$'], 'the old file is there, the new one is not')
+        e = winscp_put(x, P, big); check(e and x.get(P) == old and x.attrs(f'{P}.filepart') == NOFILE and not [k for k in x.ls(f'/{drive}') if k[0] == '$'], 'and as WinSCP does it', str(e)[-200:])
+        check(x.put(P, big[:100000]) == OK and x.get(P) == big[:100000], 'and there is room again'); x.put(P, old); x.quit()
+
+def sftp_limits(p, mac):
+    say('--- sftp: how many'); xs = [Sftp(name=f'm{i}') for i in range(SFTP_USERS)]
+    r = ssh_try('TEST', 'Secret1', '-s', command=('sftp',)); check(r[0] not in (0, None) and not r[1], f'{SFTP_USERS} at once, the next is refused', str(r)); check(all(x.path('.') == '/' for x in xs), 'the others go on')
+    t, m = ssh('t'); check(ap_state(m, 2) == 'free' and ap_state(m, 3) == 'free', 'no AP is used by them, and SSH has a menu', m); t.close(); xs[0].quit(); time.sleep(1); x = Sftp(); check(x.path('.') == '/', 'and gets in when one has left'); x.quit(); [x.quit() for x in xs[1:]]
+    time.sleep(1); n = sftp_counts(p); check(n.get('users') == 0 and n.get('refused') == 1, 'nobody is left', str(n))
+
+def sftp_together(cons, mac):
+    say('--- sftp: two users with FTP, Telnet, SSH and ping at once')
+    x, y, f = Sftp(name='one'), Sftp('JO', 'PW', '-o', 'Ciphers=aes128-ctr', '-o', 'RekeyLimit=300K', name='two'), Ftp(); t, s = telnet('t', 2), ssh('s', 3); bad, count = [], {}
+    x.code(MKDIR, S(f'/{LOCAL}/ONE'.encode()) + NOATTR); y.code(MKDIR, S(f'/{NET}/TWO'.encode()) + NOATTR); f.mkd(f'/{NET}/THREE'); end = time.time() + 60
+    def user(put, get, name):
+        n = 0
+        while time.time() < end:
+            data = os.urandom(random.randrange(300000))
+            try:
+                if (e := put(data)): bad.append(f'{name}: {e}')
+                if (e := differs(get(), data)): bad.append(f'{name}: {e}')
+            except (Hang, ftplib.Error, OSError) as e: bad.append(f'{name}: {e!r}'); return
+            n += 1
+        count[name] = n
+    def term(z):
+        n = 0
+        while time.time() < end:
+            t0 = time.time(); o = z.cmd(f'DIR {PROG}CONTAKE.386', 60); n = max(n, time.time() - t0)
+            if '1 FILE' not in o: bad.append(f'{z.name}: {o[-100:]}')
+        count[f'slowest DIR {z.name}'] = round(n, 1)
+    ts = [threading.Thread(target=user, args=j) for j in ((lambda d: winscp_put(x, f'/{LOCAL}/ONE/SAME.DAT', d), lambda: x.get(f'/{LOCAL}/ONE/SAME.DAT'), 'one'), (lambda d: y.put(f'/{NET}/TWO/SAME.DAT', d), lambda: y.get(f'/{NET}/TWO/SAME.DAT'), 'two'), (lambda d: f.put(f'/{NET}/THREE/SAME.DAT', d) and None, lambda: f.get(f'/{NET}/THREE/SAME.DAT'), 'ftp'))]
+    ts += [threading.Thread(target=term, args=(z,)) for z in (t, s)]; [z.start() for z in ts]; ms, lost = [], []
+    while any(z.is_alive() for z in ts): m, l = peer.ping(mac, TELNET_IP, 20, 56, os.urandom); ms += m; lost += l
+    ms.sort(); check(not bad and count.get('one') and count.get('two') and count.get('ftp'), f'files there and back: {count}', '; '.join(bad[:5])); check(ms and not lost, f'{len(ms)} pings, all answered', str(lost[:5])); say(f'     ping ms: median {ms[len(ms) // 2]:.1f} 99 % {ms[len(ms) * 99 // 100]:.1f} max {ms[-1]:.1f}')
+    for z, d in ((x, f'/{LOCAL}/ONE'), (y, f'/{NET}/TWO')): z.code(REMOVE, S(f'{d}/SAME.DAT'.encode())); check(z.code(RMDIR, S(d.encode())) == OK, f'{d} is empty then'); z.quit()
+    f.delete(f'/{NET}/THREE/SAME.DAT'); f.rmd(f'/{NET}/THREE'); f.quit(); t.close(); s.close(); wait_state(2, 'detached', 20); wait_state(3, 'detached', 20)
+
+def sftp_speed():
+    say('--- sftp: speed, 1 MB alone'); data = os.urandom(1 << 20); open(f'{RUN}/speed', 'wb').write(data)
+    for drive in (LOCAL, NET):
+        P = f'/{drive}/SPEED.DAT'; f = Ftp(); t0 = time.time(); f.put(P, data); t1 = time.time(); f.get(P); t2 = time.time(); f.quit(); row = [f'FTP in {1024 / (t1 - t0):.0f} out {1024 / (t2 - t1):.0f}']
+        for name, cipher in (('gcm', 'aes128-gcm@openssh.com'), ('ctr', 'aes128-ctr')):
+            x = Sftp('TEST', 'Secret1', '-o', f'Ciphers={cipher}'); t0 = time.time(); e = winscp_put(x, P, data); t1 = time.time(); ok = x.get(P, WINSCP_BLOCK, 32) == data; t2 = time.time(); g = x.get(P); t3 = time.time(); x.put(P, data); t4 = time.time(); row.append(f'{name}: as WinSCP in {1024 / (t1 - t0):.0f} out {1024 / (t2 - t1):.0f}, 32 KB requests in {1024 / (t4 - t3):.0f} out {1024 / (t3 - t2):.0f}'); check(not e and ok and g == data, f'{drive}: 1 MB with {name}', str(e)); x.code(REMOVE, S(P.encode())); x.quit()
+        say(f'     KB/s on {drive}: ' + '; '.join(row))
+
+def test_sftp(cons):
+    global MAC
+    for f in ('ssh', 'sftp', 'scp', 'ssh-keygen'):
+        if not shutil.which(f): raise SystemExit(f'the test sftp needs {f}')
+    say(f'--- sftp: TCPIPS.386 on AP 1'); a, b = cons[1], cons[2]
+    users(('Test,Secret1,0P,A:,DIR', 'JO,PW,5', 'OPEN,,0')); base = f'USERS {NET}:USERS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSEED {LOCAL}:{SED}\r\n'
+    peer.arp_for = '192.168.0.10'; p = Secure(a, ''); MAC = mac = peer.who_has(TELNET_IP)[0]; p.q(); sftp_config(a, mac, base)
+    def tcp(port=22): return netpeer.TCP(peer, mac, TELNET_IP, port=port)
+    on = base + f'SSH 2 3\r\nSFTP\r\nTELNET 2 3\r\nFTP {A.ether + 9} 127.0.0.1\r\n'; p = Secure(a, on); check(p.until(READY), 'random numbers ready'); p.until('host key 256')
+    stop, sent, bad = threading.Event(), [0], []
+    def ping_all_the_time():
+        while not stop.is_set(): t, x = peer.ping(mac, TELNET_IP, 10, 56, os.urandom); sent[0] += 10; bad.extend(x); time.sleep(0.2)
+    pinger = threading.Thread(target=ping_all_the_time, daemon=True); pinger.start()
+    sftp_requests(); sftp_winscp(mac)
+    for drive in (LOCAL, NET, CPM): sftp_files(cons, drive)
+    sftp_limits(p, mac); stop.set(); pinger.join(); check(not bad, f'{sent[0]} pings during all that, all answered', '; '.join(bad[:5]))
+    sftp_speed(); sftp_together(cons, mac); sftp_broken(cons, p, tcp); sftp_full()
+
+    say('--- sftp: the end'); out = p.out
+    while d := a.read(0.5): out += d
+    check(not re.search(r'[^\n -~]', out) and not re.search('(?i:secret)', out), 'the console shows nothing that was typed', out[-500:]); n = ssh_counts(p)[1]; c = sftp_counts(p); say(f'     {n} {c}'); check(n.get('memory', 9) <= 2 and c.get('users') == 0, 'nothing is left of them', f'{n} {c}')
+    P = f'/{LOCAL}/KEEP.DAT'; x = Sftp(); old = x.get(P); h = x.open(P, FW | FC | FT); x.reply(x.write(h, 0, b'x' * 50000)); p.q(); check(x.p.wait(20) is not None, 'Q in the middle of an upload: the client ends')
+    p = Secure(a, on); p.until('host key 256'); p.until(READY); x = Sftp(); check(x.get(P) == old and not [k for k in x.ls(f'/{LOCAL}') if k[0] == '$'], 'the old file is there, no other is left')
+    h = x.open(P, FW | FC | FT); x.reply(x.write(h, 0, b'x' * 50000)); a.send('\x13\x03'); a.until(PROMPT.search, 120, 'the prompt after ^S ^C'); x.kill()
+    p = Secure(a, on, 'TEST REKEY 100000\r\n'); p.until('host key 256'); p.until(READY); x = Sftp(); check(x.get(P) == old, 'after ^S ^C in the middle of an upload too'); say(f'     left: {[k for k in x.ls(f"/{LOCAL}") if k[0] == "$"]}')
+    data = os.urandom(1 << 20); n = ssh_counts(p)[1]['keys']; ok = not winscp_put(x, P, data) and x.get(P) == data; n = ssh_counts(p)[1]['keys'] - n; check(ok and n >= 8 and not [k for k in x.ls(f'/{LOCAL}') if k[0] == '$'], f'1 MB there and back with new keys every 100,000 bytes: {n} key exchanges; and what was left is gone')
+    for d in (LOCAL, NET, CPM): x.code(REMOVE, S(f'/{d}/KEEP.DAT'.encode()))
+    x.quit(); p.q()
+
 def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh'):
+        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'sftp'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:

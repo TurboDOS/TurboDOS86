@@ -221,6 +221,7 @@ _Page numbers refer to the original printed manual._
 - SEND command, 5-51
 - server processor, 5-40
 - SET command, 2-21, 5-52
+- SFTP (TCPIPS command), Chapter 5
 - sharing files, 2-24
 - SHOW command, 5-54
 - sign-on, 1-6

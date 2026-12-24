@@ -25,7 +25,10 @@ struct file {
     uint32_t length;
     uint8_t rec[FILE_REC];      /* writing: the last record while it is not full */
     char path[FILE_PATH];
-    int digit;                  /* writing: of the temporary name */
+    int number, step;           /* writing: of the temporary name; and to the next try */
+#ifdef TCPIPS
+    bool aside;                 /* file_aside() has moved the old file */
+#endif
 };
 
 struct file_list {
@@ -56,12 +59,20 @@ int file_read(struct file *f, uint32_t at, uint8_t buf[FILE_REC], unsigned *got)
 void file_close(struct file *f);
 
 /* Write a new file. It has a temporary name until file_commit, which puts it in
- * the place of an old one; file_abandon deletes it. slot: 0 or 1, not the same
- * for two files at once. */
+ * the place of an old one; file_abandon deletes it. slot: not the same for two files
+ * at once. 0 and 1 are FTP's, and SFTP has the FILE_MORE from 10 on. */
+#define FILE_MORE 16
 int file_create(struct file *f, const char *path, int slot);
 int file_write(struct file *f, const uint8_t *data, unsigned len);
 int file_commit(struct file *f);
 void file_abandon(struct file *f);
+#ifdef TCPIPS
+/* While f is written: move the file that it will replace out of the way, for a client
+ * that deletes it first. file_commit deletes it, file_abandon puts it back. */
+int file_aside(struct file *f);
+/* The name that it has meanwhile */
+void file_temporary(const struct file *f, char name[13]);
+#endif
 
 int file_delete(const char *path);
 int file_rename(const char *from, const char *to);

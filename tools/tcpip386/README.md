@@ -2,7 +2,7 @@
 
 `TCPIP.386` gives the whole machine one fixed IPv4 address on its virtio-net card, next to the `tdfsd` traffic on the same card. It uses [lwIP](https://github.com/lwip-tcpip/lwip) 2.2.1 without an operating system. It answers ARP and ping, and it can be a **Telnet server** for the consoles of other APs and an **FTP server** for the files of all drives. There is no UDP, DHCP or routing yet.
 
-[`TCPIPS.386`](#tcpips386), for a Pentium or later, is the same program with an **SSH server** for the same consoles, which encrypts what Telnet does not. SFTP is to follow.
+[`TCPIPS.386`](#tcpips386), for a Pentium or later, is the same program with an **SSH server** for the same consoles and an **SFTP server** for the files, which encrypt what Telnet and FTP do not.
 
 It needs a FAT boot with a virtio-net card: `INT 0x30` functions 242-244 ([Programmer's Guide](../../pcsmp/PROGRAMMERS_GUIDE_386.md)) give it the frames, and 245-247 the consoles.
 
@@ -143,16 +143,17 @@ FTP 50021 192.0.2.7          ; and clients are told this address for data
 
 ## TCPIPS.386
 
-`TCPIPS.386` is `TCPIP.386` with SSH, and with what SSH needs: good random numbers and a host key. There is no SFTP yet. **Telnet and FTP are the same as above, and just as open**: whoever wants only SSH leaves out their lines.
+`TCPIPS.386` is `TCPIP.386` with SSH and SFTP, and with what they need: good random numbers and a host key. **Telnet and FTP are the same as above, and just as open**: whoever wants only SSH and SFTP leaves out their lines.
 
 It is a program of its own because it needs a **Pentium or later**, and because it is under [another licence](#licence-of-tcpips386). It asks the CPU before it does anything else. On a 386, on most 486s and on a CPU without a time stamp counter it says so, points to `TCPIP.386` and ends.
 
-Copy `TCPIPS.386` and `TCPIPS.CFG` to `A:`, set the address, and start it like `TCPIP`. It reads `A:TCPIPS.CFG`, or the file that you name, with the lines of `TCPIP.CFG` and three more:
+Copy `TCPIPS.386` and `TCPIPS.CFG` to `A:`, set the address, and start it like `TCPIP`. It reads `A:TCPIPS.CFG`, or the file that you name, with the lines of `TCPIP.CFG` and four more:
 
 ```text
 HOSTKEY A:TCPIPS.KEY
 SEED    A:TCPIPS.SED
 SSH 2 3
+SFTP
 USERS A:USERID.SYS
 ```
 
@@ -160,6 +161,7 @@ USERS A:USERID.SYS
 A}TCPIPS
 TCPIP: address 192.168.0.36 mask 255.255.255.0 gateway none
 TCPIP: SSH on port 22 for the users in A:USERID.SYS, AP 2 3
+TCPIP: SFTP on port 22 for the users in A:USERID.SYS, 4 at once
 TCPIPS: no seed file: No such file or directory
 TCPIPS: no host key A:TCPIPS.KEY yet, it is made when there are random numbers
 TCPIP: ready, Q ends it, S shows counts
@@ -193,7 +195,7 @@ barbara@192.168.0.36's password:
 - **The client asks for user id and password**, and the menu comes at once, with no second login. The rules are those of Telnet: 8 characters, two seconds for a wrong try, three tries. One thing differs: a user with an empty password field gets in with any password, but the client asks for one.
 - **At the first connection compare the fingerprint** that the client shows with the one on the console of `TCPIPS`. If a client warns later that the key has changed, find out why.
 - **The sessions are the same as those of Telnet.** An AP has one user at a time over both, and what you leave with one you can go on with in the other. See ["Sessions"](#sessions).
-- **Only a terminal.** Commands (`ssh host DIR`), `scp`, `sftp`, forwarding of ports, X11 and agents, and logins with a key are refused. The size of the window does not matter to TurboDOS. Without a terminal (`ssh -T`, a pipe) it works too, and the end of the input ends the connection.
+- **Only a terminal**, and [SFTP](#sftp) if that is on. Commands (`ssh host DIR`), forwarding of ports, X11 and agents, and logins with a key are refused. The size of the window does not matter to TurboDOS. Without a terminal (`ssh -T`, a pipe) it works too, and the end of the input ends the connection.
 - **Ten connections at once**, of which four may be without a login. Whoever has no keys after 20 seconds, or no login and terminal after a minute, is closed.
 - **Until the random numbers are ready** (some seconds after the start) it refuses everyone with a line of text and says so on the console.
 
@@ -206,7 +208,7 @@ It offers only these, and nothing older:
 | Cipher | `aes128-gcm@openssh.com`, `aes128-ctr` |
 | MAC | `hmac-sha2-256` |
 
-OpenSSH since 6.5 (2014) and PuTTY since 0.68 (2017) have these. The tests use OpenSSH 10.0, PuTTY's `plink` 0.83 and Dropbear's `dbclient` 2025.89. WinSCP needs SFTP or SCP, so it cannot use SSH here yet; it works over [FTP](#ftp).
+OpenSSH since 6.5 (2014) and PuTTY since 0.68 (2017) have these. The tests use OpenSSH 10.0, PuTTY's `plink` 0.83 and Dropbear's `dbclient` 2025.89.
 
 #### What it costs
 
@@ -226,6 +228,71 @@ wolfSSH computes everything with plain Pentium instructions. While it computes, 
 - A connection needs about 9 KB of memory for wolfSSH, and 4.5 KB that are always there. All of wolfSSH together gets 640 KB at most.
 - The keys of a connection are changed when the client wants it, and by us after 1 GB.
 
+### SFTP
+
+> **Everyone who logs on can read, replace and delete the files on all drives**, as with FTP: also `USERID.SYS` and the system files. Only the way there is encrypted.
+
+SFTP is a part of SSH. It is off until the config file has a line for it:
+
+```text
+SFTP                         ; port 22
+SFTP 2222                    ; port 2222
+```
+
+- SSH and SFTP have the same port. If both lines are there, the port may be in either.
+- It needs `HOSTKEY` and the file of users as `SSH` does, but no `SSH` line and **no APs**: users of SFTP never take one. Without an `SSH` line nobody gets a terminal.
+- **Four users at once**, each with four open files and two open directories. They count among the ten connections of SSH.
+
+```text
+$ sftp -P 2222 barbara@192.168.0.36
+$ scp -P 2222 letter.txt barbara@192.168.0.36:/A/LETTER.TXT
+```
+
+`scp` must be one that uses SFTP: OpenSSH's since 9.0, or with `-s` since 8.7.
+
+Drives, directories, names and what happens to files are [as with FTP](#drives-directories-and-names): `/A`, `/B`, 8 and 3 characters, only the files of user 0, the host key and the seed neither shown nor given away, read-only files left alone. The rest:
+
+- **An upload replaces the old file only when the client closes the new one.** After a lost connection, an error or a full disk the old file is still there. FTP cannot tell the end of a file from a lost connection, SFTP can.
+- The temporary names are `$FTP$10.NEW` to `$FTP$99.NEW`. If the machine stops in the middle, one can stay. A later upload deletes it when it needs the same number; you can also delete it. If there is a `$FTP$nn.OLD` with the same number, that is the old file: rename it.
+- **Files are written from the start to the end.** A client that jumps ahead gets an error. One that opens a file without emptying it (`scp`, `reput` of `sftp`) can also start in the middle: what it does not write stays as it was, and is copied into the new file.
+- A file is opened to read or to write, not both. A `RENAME` never replaces a file.
+- **Permissions and dates that a client sets are accepted, and nothing happens.** Many clients set them after each upload and would show an error otherwise. TurboDOS has no call that sets the date of a file, so a file has the date of its upload. `get -p` does get the dates.
+- Dates are given as if this machine's clock were in UTC. TurboDOS knows no time zones. If the clock has local time, clients show the files some hours off. The dates of a `tdfsd` drive are those that its server gives.
+- There are no links, no `df` and no other extensions.
+- Whoever takes no answers, or stops in the middle of a request, is closed after a minute, and a login without requests after 30.
+
+#### WinSCP
+
+Take the protocol SFTP, the port, and the user id and password. **John is to try it; until then nobody has run WinSCP with this.** What it sends was read in its source (the `master` branch of 2026-12-23), and the tests send the same requests in the same order.
+
+- **It uploads files of 100 KB and more as `NAME.EXT.filepart`**, then deletes `NAME.EXT` and renames. That is no name of 8 and 3 characters. The server takes it all the same: the file has a temporary name on the drive, and only the connection that sends it sees `NAME.EXT.filepart` in lists. There is nothing to set in WinSCP.
+- The old file, which WinSCP deletes shortly before it renames, comes back if the connection is lost between the two.
+- **A broken upload goes on only within the same connection.** With the connection the half file goes too, so after it is lost WinSCP starts from the beginning by itself.
+- After more than four large uploads that were cancelled, the oldest half file goes.
+- Permissions and dates are as above, so "Preserve timestamp" does nothing and gives no error. A comparison of directories by date does not work for files that were uploaded. Compare by size.
+- WinSCP has no terminal here, and cannot edit user rights, make links or compute checksums.
+
+#### Speed
+
+1 MB in QEMU without KVM, one user, KB/s in and out. Other tests ran on the same computer, and other runs differed by up to a third, FTP and SFTP alike:
+
+| | FAT drive | `tdfsd` drive |
+|---|---|---|
+| FTP | 207 / 380 | 280 / 314 |
+| SFTP, `aes128-gcm`, requests as WinSCP | 183 / 367 | 246 / 278 |
+| SFTP, `aes128-ctr`, requests as WinSCP | 170 / 357 | 245 / 240 |
+
+Most of the time goes into the drive, as with FTP: one call for each 128 bytes. The cipher adds a tenth here. On a real Pentium it would add more (the table above: about 8 ms for each KB at 100 MHz, so SFTP cannot be faster than about 120 KB/s there). That is an estimate.
+
+#### Why a server of our own
+
+wolfSSH has one (`wolfsftp.c`). It was not used:
+
+- It wants a whole file system of Unix kind under it: over a hundred places with open, seek, stat and directory functions, for which TurboDOS has other rules. We would have had to change much of it, or write that layer.
+- It closes files in the same way after a lost connection as after a finished upload. Then a half file would replace the old one.
+- It keeps whole requests in memory. `sftp.c` passes data on in records of 128 bytes, so four users need 122 KB, which are always there, and a client cannot make it need more.
+
+It takes one request at a time, and the next one only when there is room for its answer. Clients send many ahead: what does not fit stays in the channel's window of 4 KB, in TCP, and then in the client. A turn of the main loop moves at most 1 KB for each user, so the others go on.
 
 ### Where the two files go
 
@@ -320,6 +387,7 @@ For `TCPIP.386` alone, without anything of wolfSSL: `make fetch-lwip` and `make 
 - `lwipopts.h`, `arch/cc.h`: lwIP options and compiler settings
 - `cpu.c`, `cpu.h`: `TCPIPS.386`: the CPU check, `RDTSC`, `RDRAND` and `RDSEED`
 - `ssh.c`, `ssh.h`: the SSH server
+- `sftp.c`, `sftp.h`: the SFTP server
 - `random.c`, `random.h`: the pool, the seed file and the generator
 - `hostkey.c`, `hostkey.h`: the host key and its file
 - `wolf/user_settings.h`, `wolf/time.h`: wolfSSL and wolfSSH options
@@ -328,4 +396,4 @@ For `TCPIP.386` alone, without anything of wolfSSL: `make fetch-lwip` and `make 
 - `fetch-lwip.sh`, `lwip-source.sha256`: fetch and check the pinned lwIP sources, which are not kept in this repository
 - `lwip-source/COPYING` (after `make fetch`): lwIP's licence. Ship it with the binary.
 
-`pcsmp/tests/smptest.py --tests ping,telnet,ftp` tests it in QEMU, with `--secure` it does the same with `TCPIPS.386`, `--tests random` tests its random numbers and host key, and `--tests ssh` its SSH server. That one also uses `plink` (package `putty-tools`) and `dbclient` (`dropbear-bin`) if they are installed, or if `PLINK` and `DBCLIENT` name them.
+`pcsmp/tests/smptest.py --tests ping,telnet,ftp` tests it in QEMU, with `--secure` it does the same with `TCPIPS.386`, `--tests random` tests its random numbers and host key, `--tests ssh` its SSH server and `--tests sftp` its SFTP server. Those also use `plink` and `psftp` (package `putty-tools`) and `dbclient` (`dropbear-bin`) if they are installed, or if `PLINK`, `PSFTP` and `DBCLIENT` name them.

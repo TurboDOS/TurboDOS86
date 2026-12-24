@@ -26,7 +26,7 @@ HDRS = lwipopts.h session.h telnet.h ftp.h files.h users.h notes.h hooks.h arch/
 
 # TCPIPS.386. What runs before its CPU check must run on a 386, and only wolfSSL is
 # worth more. No unix macros: wolfSSL would believe them.
-SECURE = cpu random hostkey ssh
+SECURE = cpu random hostkey ssh sftp
 SFLAGS = $(CFLAGS) -DTCPIPS -DWOLFSSL_USER_SETTINGS -Iwolf -isystem $(WOLF)/wolfssl -isystem $(WOLF)/wolfssh
 WOLFLAGS = $(filter-out -Wall -Wextra -std=c99 -march=i386,$(CFLAGS)) -std=gnu99 -march=i586 -w -O2 \
            -U__unix__ -U__unix -Uunix -U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
@@ -40,7 +40,7 @@ SSHOBJS = $(WOLFSSH:%=build/s/wolfssh-%.o)
 # lwIP too has other options here
 LWOBJS = build/s/lw-ethernet.o $(CORE:%=build/s/lw-%.o) $(IPV4:%=build/s/lw-%.o)
 SOBJS  = $(OWN:%=build/s/%.o) $(SECURE:%=build/s/%.o) $(WOBJS) $(SSHOBJS) $(LWOBJS)
-SHDRS  = $(HDRS) cpu.h random.h hostkey.h ssh.h test.h wolf/user_settings.h wolf/time.h
+SHDRS  = $(HDRS) cpu.h random.h hostkey.h ssh.h sftp.h test.h wolf/user_settings.h wolf/time.h
 
 .PHONY: all clean fetch fetch-lwip fetch-wolf libc test
 
