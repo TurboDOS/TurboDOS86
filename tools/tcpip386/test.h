@@ -18,6 +18,7 @@ extern uint32_t test_no_flags;          /* EFLAGS bits that cannot be changed */
 extern uint32_t test_no_features;       /* EDX of CPUID 1 */
 extern int test_hardware;               /* what RDRAND and RDSEED do, 0 = what they do */
 extern uint32_t test_trace;             /* show the times of so many events, then 0 */
+extern uint32_t test_rekey;             /* SSH: new keys after so many bytes */
 extern bool test_clock;                 /* a time stamp counter with a fixed step */
 
 void test_argument(const char *word);   /* a third word of the command line */
@@ -34,6 +35,7 @@ void test_event(int source, uint64_t t);
 #define TEST_POINT(name)         test_point(name)
 #define TEST_EVENT(source, t)    test_event(source, t)
 #define TEST_WANTS_EVENTS        (test_trace != 0)
+#define TEST_REKEY(ssh)          (test_rekey ? wolfSSH_SetHighwater(ssh, test_rekey) : 0)
 
 #else
 
@@ -44,6 +46,7 @@ void test_event(int source, uint64_t t);
 #define TEST_POINT(name)         ((void)0)
 #define TEST_EVENT(source, t)    ((void)0)
 #define TEST_WANTS_EVENTS        false
+#define TEST_REKEY(ssh)          ((void)0)
 
 #endif
 #endif

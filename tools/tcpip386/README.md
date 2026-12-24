@@ -2,7 +2,7 @@
 
 `TCPIP.386` gives the whole machine one fixed IPv4 address on its virtio-net card, next to the `tdfsd` traffic on the same card. It uses [lwIP](https://github.com/lwip-tcpip/lwip) 2.2.1 without an operating system. It answers ARP and ping, and it can be a **Telnet server** for the consoles of other APs and an **FTP server** for the files of all drives. There is no UDP, DHCP or routing yet.
 
-[`TCPIPS.386`](#tcpips386), for a Pentium or later, is the same program with random numbers and a host key, for SSH and SFTP later.
+[`TCPIPS.386`](#tcpips386), for a Pentium or later, is the same program with an **SSH server** for the same consoles, which encrypts what Telnet does not. SFTP is to follow.
 
 It needs a FAT boot with a virtio-net card: `INT 0x30` functions 242-244 ([Programmer's Guide](../../pcsmp/PROGRAMMERS_GUIDE_386.md)) give it the frames, and 245-247 the consoles.
 
@@ -115,6 +115,7 @@ FTP 50021 192.0.2.7          ; and clients are told this address for data
 ```
 
 - **Two users at once.** Set a client that opens more connections (such as FileZilla) to one or two.
+- Clients that were used: `curl`, `wget` and Python's `ftplib` in the tests, and WinSCP (protocol FTP, no encryption) by hand, by John.
 - **Passive mode only** (`PASV` and `EPSV`). Each user has a port of their own for data, and it takes only one connection, from the address that the user is logged on from. `PORT` and `EPRT` are refused.
 - **The address** in the line matters only behind port forwarding, and only for clients that believe what `PASV` says. Forward port 21, and both data ports to the same numbers.
 
@@ -142,21 +143,23 @@ FTP 50021 192.0.2.7          ; and clients are told this address for data
 
 ## TCPIPS.386
 
-> **There is no SSH in it yet.** `TCPIPS.386` is `TCPIP.386` with what SSH needs first: good random numbers and a host key. Telnet and FTP are the same as above, and just as open.
+`TCPIPS.386` is `TCPIP.386` with SSH, and with what SSH needs: good random numbers and a host key. There is no SFTP yet. **Telnet and FTP are the same as above, and just as open**: whoever wants only SSH leaves out their lines.
 
 It is a program of its own because it needs a **Pentium or later**, and because it is under [another licence](#licence-of-tcpips386). It asks the CPU before it does anything else. On a 386, on most 486s and on a CPU without a time stamp counter it says so, points to `TCPIP.386` and ends.
 
-Copy `TCPIPS.386` and `TCPIPS.CFG` to `A:`, set the address, and start it like `TCPIP`. It reads `A:TCPIPS.CFG`, or the file that you name, with the lines of `TCPIP.CFG` and two more:
+Copy `TCPIPS.386` and `TCPIPS.CFG` to `A:`, set the address, and start it like `TCPIP`. It reads `A:TCPIPS.CFG`, or the file that you name, with the lines of `TCPIP.CFG` and three more:
 
 ```text
 HOSTKEY A:TCPIPS.KEY
 SEED    A:TCPIPS.SED
+SSH 2 3
+USERS A:USERID.SYS
 ```
 
 ```text
 A}TCPIPS
 TCPIP: address 192.168.0.36 mask 255.255.255.0 gateway none
-TCPIPS: this version has no SSH yet, only its random numbers and its host key
+TCPIP: SSH on port 22 for the users in A:USERID.SYS, AP 2 3
 TCPIPS: no seed file: No such file or directory
 TCPIPS: no host key A:TCPIPS.KEY yet, it is made when there are random numbers
 TCPIP: ready, Q ends it, S shows counts
@@ -167,10 +170,67 @@ TCPIPS: host key 256 SHA256:S8oXhCakhKKsC+kvBgcXvkjSYkd3ZXIrNksT6SowBt4 (ED25519
 
 `S` also shows the CPU, whether the random numbers are ready and what they come from, and the fingerprint. It shows nothing secret.
 
+### SSH
+
+SSH is off until the config file has a line with the APs that it may use, as for Telnet. A number over 11 at its start is the port, 22 if there is none; others must be from 1024 to 65534.
+
+```text
+SSH 2 3                      ; AP 2 and 3, port 22
+SSH 2222 2 3                 ; the same on port 2222
+```
+
+It needs a `HOSTKEY` line and the [file of users](#users). Without them it stays off and the console says why. `SSH` and `TELNET` do not need each other.
+
+```text
+$ ssh -p 2222 barbara@192.168.0.36
+barbara@192.168.0.36's password:
+
+  AP 2   free
+  AP 3   detached, BARBARA
+...
+```
+
+- **The client asks for user id and password**, and the menu comes at once, with no second login. The rules are those of Telnet: 8 characters, two seconds for a wrong try, three tries. One thing differs: a user with an empty password field gets in with any password, but the client asks for one.
+- **At the first connection compare the fingerprint** that the client shows with the one on the console of `TCPIPS`. If a client warns later that the key has changed, find out why.
+- **The sessions are the same as those of Telnet.** An AP has one user at a time over both, and what you leave with one you can go on with in the other. See ["Sessions"](#sessions).
+- **Only a terminal.** Commands (`ssh host DIR`), `scp`, `sftp`, forwarding of ports, X11 and agents, and logins with a key are refused. The size of the window does not matter to TurboDOS. Without a terminal (`ssh -T`, a pipe) it works too, and the end of the input ends the connection.
+- **Ten connections at once**, of which four may be without a login. Whoever has no keys after 20 seconds, or no login and terminal after a minute, is closed.
+- **Until the random numbers are ready** (some seconds after the start) it refuses everyone with a line of text and says so on the console.
+
+It offers only these, and nothing older:
+
+| | |
+|---|---|
+| Key exchange | `curve25519-sha256` (also under its old name with `@libssh.org`), with strict key exchange |
+| Host key | `ssh-ed25519` |
+| Cipher | `aes128-gcm@openssh.com`, `aes128-ctr` |
+| MAC | `hmac-sha2-256` |
+
+OpenSSH since 6.5 (2014) and PuTTY since 0.68 (2017) have these. The tests use OpenSSH 10.0, PuTTY's `plink` 0.83 and Dropbear's `dbclient` 2025.89. WinSCP needs SFTP or SCP, so it cannot use SSH here yet; it works over [FTP](#ftp).
+
+#### What it costs
+
+wolfSSH computes everything with plain Pentium instructions. While it computes, nothing else in `TCPIPS` runs: no ping, Telnet or FTP. So it does one packet at a time. Counted in QEMU:
+
+| | Instructions | Pentium 100 | Pentium 166 |
+|---|---|---|---|
+| Longest single step (the key exchange) | 6.4 million | about 105 ms | about 65 ms |
+| A whole login | 8.1 to 9.1 million | about 140 ms | about 85 ms |
+| Each KB of output, `aes128-gcm` | 0.5 million | about 8 ms | about 5 ms |
+| Each KB of output, `aes128-ctr` | 0.9 million | about 14 ms | about 9 ms |
+
+**The times are estimates**, from a model of the Pentium's pipelines and caches for the key exchange, used for the other rows too. Nobody has measured a real one.
+
+- After a key exchange the next one waits three times as long, so strangers can take about a quarter of the time of this AP and not more. They can still use up the four places for those without a login and so keep others out, as with Telnet.
+- A packet costs about as much for one byte as for 200, so after a small one the next output waits up to 20 ms for more. The rows for output are from `TYPE` of a file of 106 KB.
+- A connection needs about 9 KB of memory for wolfSSH, and 4.5 KB that are always there. All of wolfSSH together gets 640 KB at most.
+- The keys of a connection are changed when the client wants it, and by us after 1 GB.
+
+
 ### Where the two files go
 
 - **Only on a FAT drive**, in its root directory. A `tdfsd` drive would send the key over the network and share it with other machines, and on a CP/M drive a write is on the disk only seconds later, without a sign when. Without a line there is no such file.
-- **On a drive that keeps what is written to it.** Some VMs forget all writes to `A:` when they stop (`SNAPSHOT=on` of `run-serial.sh`, which is the default). There, name another FAT drive that is kept, for example `HOSTKEY B:TCPIPS.KEY`. If not, each start has another host key, and later every SSH client will warn about it.
+- **On a drive that keeps what is written to it.** Some VMs forget all writes to `A:` when they stop (`SNAPSHOT=on` of `run-serial.sh`, which is the default). There, name another FAT drive that is kept, for example `HOSTKEY B:TCPIPS.KEY`. If not, each start has another host key, and every SSH client will warn about it.
 - **Do not copy them to another machine,** also not in the image of a VM. Two machines with one host key can pass for each other. Delete both files on the copy.
 
 > **Everyone who can log on can read the host key**, with `TYPE` over Telnet, until there is a System Manager with access rights. An FTP user can also replace `TCPIPS.386` or `TCPIPS.CFG`. Whoever has the key can pretend to be this machine.
@@ -183,7 +243,7 @@ FTP does not list the two files and refuses every command on them (also on the t
 - It is made once, when the random numbers are ready and there is no such file. It is written under a temporary name, read back and only then renamed, so a power failure leaves no half of a key. (As with any file on a FAT drive it can leave a lost cluster, which `fsck.fat` or `CHKDSK` frees.)
 - **It is never replaced.** If the file is damaged, has a passphrase or has another kind of key, that is an error on the console and there is no host key. Repair it, or delete it to get a new one. To the driver, though, a directory that cannot be read looks like one without the file. We look again before writing and `RENAME` never replaces a file, but on a failing disk a second key could still be made.
 - You can also make it elsewhere: `ssh-keygen -t ed25519 -N "" -C "" -f TCPIPS.KEY`.
-- The private half is wiped from the memory of the program after use, and this version keeps no copy. We looked for it in the whole memory of the VM: only the disk drivers' own buffers still had the text of the file, until the disk was used for something else.
+- The private half is in the memory of the program only while SSH is on, because each key exchange needs it. Without an `SSH` line it is wiped at once, and at the end (`Q`) too. A test looks for it in the whole memory of the VM after `Q` and finds nothing. The disk drivers' own buffers can still have the text of the file, until the disk is used for something else. After an abort (`^S ^C`) it stays in memory until that is used again.
 
 ### The random numbers
 
@@ -200,6 +260,7 @@ They come from wolfSSL's generator (Hash_DRBG with SHA-256, NIST SP 800-90A). It
 - **The seed file is used once.** At the start a new one, made from the old one and all the rest, is written over it and read back from the disk. Only then does the old one count. If that fails, for example because the file is read-only or damaged, it is mixed in and counts for nothing. A file that is no seed at all, because the line `SEED` has a wrong name, is never written to. The seed is also written when the numbers are ready, each hour, and at `Q`.
 - **A disk that forgets** gives the same seed at each start, and the program cannot see that. The 64 bits from events of this run are for that case. The same goes for a copied image and for someone who has read the file.
 - Every 10 minutes, or up to 3 later in a quiet network, the generator gets new material: at least 128 more bits from events, and from the CPU.
+- Each SSH connection has a generator of its own, which starts from this one. Before each key exchange both get what has happened until then, without a claim of how much that is worth.
 - If wolfSSL ever returns an error, there are no more random numbers until the next start.
 
 #### Measured
@@ -222,15 +283,15 @@ Each number is how many bits the best of six simple guesses leaves open for one 
 - That nobody guesses better than these simple methods. Such a test can only show that a source is bad, never that it is good.
 - That real hardware, KVM and Proxmox are not worse than the worst case here. **None of them was measured.** The disk of a real PC, or a RAM disk or a fast cache, can answer much more regularly. If all is regular the 64-cycle rule stops it, but a pattern that only looks irregular would pass.
 - That whoever runs the VM is trusted: they can see its memory and set its clock.
-- That a snapshot *with memory* (`savevm`, a Proxmox snapshot with RAM) is not started twice: both copies would go on with the same generator until new material comes, up to 10 minutes and more. Start the program again after going back to one.
+- That a snapshot *with memory* (`savevm`, a Proxmox snapshot with RAM) is not started twice: both copies would go on with the same generator until new material comes, up to 10 minutes and more. The events before each key exchange make that less bad, but nobody has measured how much. Start the program again after going back to one.
 - That a sector is on the disk when the disk has answered. A drive with a write cache of its own, or QEMU with `cache=unsafe`, can lose it when the power fails, and then the next start sees the old seed as unused. The events of that start are for this case too.
 - That `RDRAND` is honest. If it is not, the events and the file are still in the pool.
 
 ### Licence of TCPIPS.386
 
-`TCPIPS.386` has [wolfSSL](https://github.com/wolfSSL/wolfssl) in it, which is under the **GNU General Public License, version 3**. So **the whole program is under the GPLv3 when you give it to others**: with the binary go the licence text (`wolf-source/wolfssl/COPYING`) and lwIP's, and the sources or an offer of them, all of `tools/tcpip386`, `tools/libc386` and wolfSSL as built. For your own machines there is nothing to do. wolfSSL also sells a commercial licence. [wolfSSH](https://github.com/wolfSSL/wolfssh), for the next version, is the same.
+`TCPIPS.386` has [wolfSSL](https://github.com/wolfSSL/wolfssl) and [wolfSSH](https://github.com/wolfSSL/wolfssh) in it, which are under the **GNU General Public License, version 3**. So **the whole program is under the GPLv3 when you give it to others**: with the binary go the licence text (`wolf-source/wolfssl/COPYING`) and lwIP's, and the sources or an offer of them, all of `tools/tcpip386`, `tools/libc386`, wolfSSL and wolfSSH as built. For your own machines there is nothing to do. wolfSSL also sells commercial licences for both.
 
-`TCPIP.386` has nothing of wolfSSL and stays free of this. The changes for `TCPIPS.386` in the shared files are under `#ifdef TCPIPS`.
+`TCPIP.386` has nothing of them and stays free of this. The changes for `TCPIPS.386` in the shared files are under `#ifdef TCPIPS`.
 
 ## Building it
 
@@ -244,11 +305,12 @@ For `TCPIP.386` alone, without anything of wolfSSL: `make fetch-lwip` and `make 
 
 `make fetch` needs `curl`, `tar` and `sha256sum`. `LWIP=DIR` and `WOLF=DIR` keep the sources elsewhere. `make` also builds `libc386` and `tlink86` if needed.
 
-`make test` builds two programs for the tests into `build/test/`. One of them is a `TCPIPS.386` whose random numbers can be switched off. **Never use it for anything else.** It says `TEST BUILD, NOT SAFE` at its start and in `S`, and `make` refuses a normal `TCPIPS.386` that has these words in it.
+`make test` builds two programs for the tests into `build/test/`. One of them is a `TCPIPS.386` whose random numbers can be switched off and whose SSH can be told to change keys often. **Never use it for anything else.** It says `TEST BUILD, NOT SAFE` at its start and in `S`, and `make` refuses a normal `TCPIPS.386` that has these words in it.
 
 ## Files
 
 - `tcpip.c`: the card, `TCPIP.CFG` and the main loop
+- `session.c`, `session.h`: login, menu and the consoles of the APs, for Telnet and SSH
 - `telnet.c`, `telnet.h`: the Telnet server
 - `ftp.c`, `ftp.h`: the FTP server: commands and connections
 - `files.c`, `files.h`: files and directories of all drives, without anything of FTP or TCP
@@ -257,12 +319,13 @@ For `TCPIP.386` alone, without anything of wolfSSL: `make fetch-lwip` and `make 
 - `hooks.h`: a function of `tcpip.c` that lwIP calls
 - `lwipopts.h`, `arch/cc.h`: lwIP options and compiler settings
 - `cpu.c`, `cpu.h`: `TCPIPS.386`: the CPU check, `RDTSC`, `RDRAND` and `RDSEED`
+- `ssh.c`, `ssh.h`: the SSH server
 - `random.c`, `random.h`: the pool, the seed file and the generator
 - `hostkey.c`, `hostkey.h`: the host key and its file
-- `wolf/user_settings.h`: wolfSSL options
+- `wolf/user_settings.h`, `wolf/time.h`: wolfSSL and wolfSSH options
 - `test.c`, `test.h`, `wolf/wolftest.c`, `wolf/wolftest.h`: only for `make test`
 - `fetch-wolf.sh`, `wolfssl-source.sha256`, `wolfssh-source.sha256`: the pinned wolfSSL 5.9.6 and wolfSSH 1.6.0 sources
 - `fetch-lwip.sh`, `lwip-source.sha256`: fetch and check the pinned lwIP sources, which are not kept in this repository
 - `lwip-source/COPYING` (after `make fetch`): lwIP's licence. Ship it with the binary.
 
-`pcsmp/tests/smptest.py --tests ping,telnet,ftp` tests it in QEMU, with `--secure` it does the same with `TCPIPS.386`, and `--tests random` tests what is new in that.
+`pcsmp/tests/smptest.py --tests ping,telnet,ftp` tests it in QEMU, with `--secure` it does the same with `TCPIPS.386`, `--tests random` tests its random numbers and host key, and `--tests ssh` its SSH server. That one also uses `plink` (package `putty-tools`) and `dbclient` (`dropbear-bin`) if they are installed, or if `PLINK` and `DBCLIENT` name them.

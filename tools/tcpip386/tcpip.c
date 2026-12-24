@@ -5,13 +5,13 @@
  * It claims the virtio-net card (INT 0x30 functions 242-244 of MON32) and takes
  * over its AP: it halts the CPU while there is nothing to do. It answers ARP and
  * ping. With a TELNET line in the config file it is a Telnet server for the
- * consoles of other APs (telnet.c), with an FTP line an FTP server for the files
+ * consoles of other APs (telnet.c, session.c), with an FTP line an FTP server for the files
  * of all drives (ftp.c, files.c), both for the users in A:USERID.SYS (users.c).
  * Q ends it.
  *
- * With TCPIPS defined this is TCPIPS.386, for a Pentium or later: the same and what
- * SSH will need, random numbers (random.c) and a host key (hostkey.c). SSH itself is
- * not in it yet. Its config file is A:TCPIPS.CFG.
+ * With TCPIPS defined this is TCPIPS.386, for a Pentium or later: the same and
+ * with an SSH line an SSH server for the same consoles and users as Telnet (ssh.c), with
+ * its random numbers (random.c) and host key (hostkey.c). Its config file is A:TCPIPS.CFG.
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -20,6 +20,7 @@
 
 #include "ftp.h"
 #include "hooks.h"
+#include "session.h"
 #include "tdos386.h"
 #include "telnet.h"
 #include "users.h"
@@ -35,10 +36,13 @@
 #include "files.h"
 #include "hostkey.h"
 #include "random.h"
+#include "ssh.h"
 #include "test.h"
 #define CONFIG "A:TCPIPS.CFG"
+#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, SSH, TELNET, FTP, USERS, HOSTKEY or SEED"
 #else
 #define CONFIG "A:TCPIP.CFG"
+#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, TELNET, FTP or USERS"
 #endif
 
 #define C_READ 1
@@ -114,6 +118,9 @@ static bool card_input(bool wait)
     len = (int)tdos_bdos(TDOS_NET_RECV, (uint32_t)&io);
     if (len < 0) {
         printf("TCPIP: receive failed (%d)\n", len);
+#ifdef TCPIPS
+        ssh_forget();
+#endif
         exit(1);
     }
     if (len == 0) return false;
@@ -152,6 +159,8 @@ static ip4_addr_t ftp_address;
 static char users[16] = "A:USERID.SYS";         /* USERS */
 #ifdef TCPIPS
 static char seed[16], hostkey[16];              /* SEED, HOSTKEY */
+static uint32_t ssh_aps;                        /* SSH: bit k = AP k */
+static u16_t ssh_port = 22;
 #endif
 
 static void bad_config(const char *file, int line, const char *why)
@@ -208,11 +217,11 @@ static void read_config(const char *file)
 
     if (f == NULL) bad_config(file, 0, "cannot open");
     while (fgets(buf, sizeof(buf), f)) {
-        char *word[TDOS_CON_MAX + 2] = {0}, *s = buf;
+        char *word[TDOS_CON_MAX + 3] = {0}, *s = buf;
         int n = 0;
         line++;
         *skip(s, ";\x1a", false) = '\0';           /* comment, end of a CP/M file */
-        while (n < TDOS_CON_MAX + 2) {
+        while (n < TDOS_CON_MAX + 3) {
             s = skip(s, " \t\r\n=", true);
             if (*s == '\0') break;
             word[n++] = s;
@@ -241,6 +250,18 @@ static void read_config(const char *file)
             continue;
         }
 #ifdef TCPIPS
+        if (!strcasecmp(word[0], "SSH")) {
+            u16_t port = n > 1 ? port_number(word[1]) : 0;
+            if (n > 1 && !strcmp(word[1], "22")) port = 22;
+            if (port != 0) ssh_port = port;
+            for (int i = port != 0 ? 2 : 1; i < n; i++) {
+                int ap = ap_number(word[i]);
+                if (ap == 0 || (ssh_aps & 1u << ap)) n = 0;
+                ssh_aps |= 1u << ap;
+            }
+            if (n < (port != 0 ? 3 : 2)) bad_config(file, line, "expected AP numbers like SSH 2 3, or with a port like SSH 2222 2 3");
+            continue;
+        }
         if (!strcasecmp(word[0], "SEED") || !strcasecmp(word[0], "HOSTKEY")) {
             bool key = strcasecmp(word[0], "SEED") != 0;
             char *to = key ? hostkey : seed;
@@ -260,10 +281,14 @@ static void read_config(const char *file)
         ip4_addr_t *to = !strcasecmp(word[0], "ADDRESS") ? &address
                        : !strcasecmp(word[0], "MASK") ? &mask
                        : !strcasecmp(word[0], "GATEWAY") ? &gateway : NULL;
-        if (to == NULL) bad_config(file, line, "expected ADDRESS, MASK, GATEWAY, TELNET, FTP or USERS");
+        if (to == NULL) bad_config(file, line, CONFIG_WORDS);
         if (n != 2 || !dotted(word[1], to)) bad_config(file, line, "expected one address like 192.168.0.36");
     }
     fclose(f);
+#ifdef TCPIPS
+    if (ftp && ssh_aps != 0 && (ssh_port == ftp_port || ssh_port == ftp_port + 1))
+        bad_config(file, 0, "SSH has a port of the FTP data");
+#endif
 
     a = lwip_ntohl(ip4_addr_get_u32(&address));
     m = lwip_ntohl(ip4_addr_get_u32(&mask));
@@ -287,6 +312,12 @@ static void counts(void)
            (unsigned)(lwip_stats.icmp.chkerr + lwip_stats.ip.chkerr),
            (unsigned)lwip_stats.memp[MEMP_PBUF_POOL]->err);
     telnet_counts();
+#ifdef TCPIPS
+    ssh_counts();
+    sessions_counts(telnet_aps | ssh_aps);
+#else
+    sessions_counts(telnet_aps);
+#endif
     ftp_counts();
 #ifdef TCPIPS
     random_counts();
@@ -310,26 +341,54 @@ static bool have_users(const char *server)
     return false;
 }
 
-static void start_telnet(void)
+/* Take the AP that we run on out of the list. False: there is nothing to start. */
+static bool have_aps(const char *server, uint32_t *aps)
 {
     tdos_con_t con = {0};
 
-    if (telnet_aps == 0) return;
+    if (*aps == 0) return false;
     con.ap = 1;                                 /* status: only to learn our own AP */
     tdos_bdos(TDOS_CON_CTL, (uint32_t)&con);
-    if (telnet_aps & 1u << con.self) {
-        printf("TCPIP: Telnet cannot use AP %u, TCPIP runs on it\n", con.self);
-        telnet_aps &= ~(1u << con.self);
+    if (*aps & 1u << con.self) {
+        printf("TCPIP: %s cannot use AP %u, TCPIP runs on it\n", server, con.self);
+        *aps &= ~(1u << con.self);
     }
-    if (telnet_aps == 0 || !have_users("Telnet")) return;
-    if (!telnet_start(telnet_aps)) {
-        printf("TCPIP: cannot start Telnet\n");
-        return;
-    }
-    printf("TCPIP: Telnet on port 23 for the users in %s, AP", users);
-    for (int ap = 1; ap <= TDOS_CON_MAX; ap++) if (telnet_aps & 1u << ap) printf(" %d", ap);
+    if (*aps != 0 && have_users(server)) return true;
+    *aps = 0;
+    return false;
+}
+
+static void started(const char *server, unsigned port, uint32_t aps)
+{
+    printf("TCPIP: %s on port %u for the users in %s, AP", server, port, users);
+    for (int ap = 1; ap <= TDOS_CON_MAX; ap++) if (aps & 1u << ap) printf(" %d", ap);
     printf("\n");
 }
+
+static void start_telnet(void)
+{
+    if (!have_aps("Telnet", &telnet_aps)) return;
+    if (telnet_start(telnet_aps)) started("Telnet", 23, telnet_aps);
+    else {
+        printf("TCPIP: cannot start Telnet\n");
+        telnet_aps = 0;
+    }
+}
+
+#ifdef TCPIPS
+static void start_ssh(void)
+{
+    if (!have_aps("SSH", &ssh_aps)) return;
+    if (hostkey[0] == '\0') {
+        printf("TCPIP: SSH is OFF: it needs a HOSTKEY line\n");
+        ssh_aps = 0;
+    } else if (ssh_start(ssh_port, ssh_aps)) started("SSH", ssh_port, ssh_aps);
+    else {
+        printf("TCPIP: cannot start SSH\n");
+        ssh_aps = 0;
+    }
+}
+#endif
 
 static void start_ftp(void)
 {
@@ -378,9 +437,9 @@ int main(int argc, char **argv)
     start_telnet();
     start_ftp();
 #ifdef TCPIPS
-    printf("TCPIPS: this version has no SSH yet, only its random numbers and its host key\n");
+    start_ssh();                                /* before anything else uses wolfSSL */
     random_start(seed[0] != '\0', net.mac, argc > 1 ? argv[1] : CONFIG);
-    if (hostkey[0] != '\0') hostkey_start(hostkey);
+    if (hostkey[0] != '\0') hostkey_start(hostkey, ssh_aps != 0 ? ssh_hostkey : NULL);
 #endif
     printf("TCPIP: ready, Q ends it, S shows counts\n");
 
@@ -390,6 +449,10 @@ int main(int argc, char **argv)
         u32_t now = sys_now();
         sys_check_timeouts();
         busy = telnet_poll();
+#ifdef TCPIPS
+        if (ssh_poll()) busy = true;
+#endif
+        if (sessions_poll()) busy = true;
         if (ftp_poll()) busy = true;
 #ifdef TCPIPS
         if (random_poll()) busy = true;
@@ -408,6 +471,10 @@ int main(int argc, char **argv)
     }
     counts();
     telnet_stop();
+#ifdef TCPIPS
+    ssh_stop();
+#endif
+    sessions_stop();
     ftp_stop();
 #ifdef TCPIPS
     random_stop();

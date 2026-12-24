@@ -39,7 +39,7 @@ privileged session, including the tdfsd drives.
 | 2 | IP frames through the network drivers and `MON32` | **Landed for virtio-net** (`CKTANY`, `0x140000` 128-slot RX ring, `INT 0x30` `242..244`, PR `#20`/`#22`); UNDI/`CKTUND` still open |
 | 3 | `TCPIP.386` with a fixed address answers a ping | **Landed** (`tools/tcpip386`, lwIP 2.2.1, PR `#21`) |
 | 4 | Telnet: menu, sessions, detach and reconnect | **Landed** (`INT 0x30` `245..247`, `0xFE40`/`0xFE50`, `TELNET <aps>` in `TCPIP.CFG`, PR `#24`/`#25`); AP-initiated reset & idle timeout still open |
-| 5 | Login for Telnet: **landed** (PR `#40`); FTP server for the files of all drives: **landed** (PR `#41`, section 6b); SSH and SFTP in `TCPIPS.386`: part 1 of 3 **built** (branch `ssh-random`, section 6c); then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools | PRs to `main` |
+| 5 | Login for Telnet: **landed** (PR `#40`); FTP server for the files of all drives: **landed** (PR `#41`, section 6b); SSH and SFTP in `TCPIPS.386`, section 6c: part 1 of 3 **landed** (PR `#42`), part 2 **built** (branch `ssh-telnet-menu`); then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools | PRs to `main` |
 | 6a | Virtual interrupt flag for 8086 code in `MON32` (`IOPL=0`), see section 7 | Open, own PR to `main`, before 6 |
 | 6 | Several slaves sharing one CPU (`vslave`) | long-term branch proposed |
 
@@ -333,14 +333,14 @@ for the users of Telnet. `tools/tcpip386/README.md` says how it behaves.
 John, 2026-12-23: a second program from the same source, for a Pentium or
 later. The GPL (wolfSSL, wolfSSH) is fine there. Three PRs:
 
-1. CPU check, random numbers, host key. **Built** (branch `ssh-random`).
-2. SSH to the menu of Telnet.
+1. CPU check, random numbers, host key. **Landed** (PR `#42`).
+2. SSH to the menu of Telnet. **Built** (branch `ssh-telnet-menu`).
 3. SFTP, with `files.c`.
 
 ### Part 1
 
 `tools/tcpip386/README.md` ("TCPIPS.386") says how it behaves, what was measured
-and what is assumed. `TCPIP.386` does not change by a byte.
+and what is assumed. `TCPIP.386` did not change by a byte.
 
 Read for it: 8086 Programmer's Guide, chapter 2 ("Buffer Management" and
 T-function 26, when a write is on the disk) and the User's Guide (`LOGON`). No
@@ -360,18 +360,43 @@ system file changes. What decided the design:
 - **A disk that forgets** cannot be recognised. So no source is enough alone, and
   64 bits must always be from events of this run.
 
-### For part 2
+### Part 2
 
-- `wolfSSH_Init()` sets the seed callback of wolfSSL again. Set ours after it, or
-  wolfSSH has no random numbers.
-- Ask `random_rng()` for each connection and refuse SSH while it is `NULL`. After a
-  VM snapshot with memory two copies have the same generator: mix in the last
-  events before each key exchange.
-- The private key must stay in memory then. Part 1 keeps only the fingerprint.
-- One call of wolfSSH took up to 6 to 15 million instructions in a test (60 to 150
-  ms on a 100 MHz Pentium), a whole login 7 to 16 million. ChaCha20 or AES in
-  plain C: there is no SSE.
-- Until there is a System Manager every user can read the key.
+Read for it: User's Guide, `LOGON`; 8086 Implementor's Guide, chapter 5 ("Console
+Driver"). No system file changes: SSH uses the consoles through `INT 0x30`
+245-247, as Telnet does. `README.md` says how it behaves and what it costs. What
+decided the design:
+
+- **One set of sessions for both servers.** `session.c` has the check of the login,
+  the menu and the claimed APs; `telnet.c` and `ssh.c` only have their protocols. So
+  one AP has one user over both, and a session can be left with one and taken up with
+  the other. `TCPIP.386` has other bytes than before, but does the same.
+- **wolfSSH never waits.** It gets one packet in each turn of the main loop. One key
+  exchange is one call of 6.4 million instructions and cannot be divided without
+  changing wolfSSL, so everything else waits that long. How often it may happen is
+  limited.
+- **The login waits outside wolfSSH** (`WOLFSSH_USERAUTH_WOULD_BLOCK`): the check of
+  the password takes its turn with those of Telnet, and a wrong one is answered after
+  two seconds, without stopping anybody else.
+- **Until the login, output that TCP does not take ends the connection.**
+  `wolfSSH_accept()` can lose a packet otherwise. All that is sent until then fits
+  into the send buffer.
+- **wolfSSH's own options for terminals, commands and forwarding are not compiled
+  in.** A callback sees each request of the channel and accepts three of them.
+- `wolfSSH_Init()` sets the seed callback of wolfSSL again, and wolfSSH makes a
+  generator for each connection. `random.c` sets its own callback again and seeds
+  those from its generator.
+- A listener's backlog in lwIP counts connections that are not complete yet, and
+  lwIP drops a request when it is full. 4 was too few for Telnet: the check "40 at
+  once" failed because of it.
+
+### For part 3
+
+- WinSCP sends an upload under a name that ends in `.filepart` and then sets date and
+  permissions. Neither fits 8.3 names on a FAT drive without some care.
+- The channel request `subsystem` is refused in `on_request()` of `ssh.c`.
+- Each packet of SFTP costs the disk time of FTP and the cipher.
+- Until there is a System Manager every user can read the host key.
 
 ## 7. Step 6: several slaves on one CPU
 

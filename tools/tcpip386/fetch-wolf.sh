@@ -1,7 +1,6 @@
 #!/bin/sh
 # Fetch the sources of wolfSSL 5.9.6 and wolfSSH 1.6.0 for TCPIPS.386. Both are under
 # the GNU General Public License, version 3: see README.md before you pass on a binary.
-# wolfSSH is not used yet.
 # Usage: ./fetch-wolf.sh [DEST]    (default: wolf-source next to this script)
 set -eu
 

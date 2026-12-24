@@ -9,7 +9,8 @@
  * right in every detail is an error: a new key would look to every client like
  * another machine that pretends to be this one.
  *
- * For now nobody uses the private half, so it is not kept: only the fingerprint.
+ * The private half goes to ssh.c, if SSH is on, and is not kept here: only the
+ * fingerprint is.
  */
 #include <stdio.h>
 #include <string.h>
@@ -18,6 +19,7 @@
 #include "hostkey.h"
 #include "random.h"
 
+#include <wolfssl/wolfcrypt/asn_public.h>
 #include <wolfssl/wolfcrypt/coding.h>
 #include <wolfssl/wolfcrypt/ed25519.h>
 #include <wolfssl/wolfcrypt/hash.h>
@@ -32,6 +34,7 @@
 #define PUB  ED25519_PUB_KEY_SIZE       /* 32 */
 
 static const char *file;
+static bool (*use)(const uint8_t *der, unsigned len);
 static enum { K_OFF, K_WAIT, K_THERE, K_ERROR } state;
 static char fingerprint[64];
 
@@ -41,6 +44,7 @@ static struct {
     uint8_t blob[FILE_SECRET_MAX];
     ed25519_key key;
     uint8_t seed[SEED];
+    uint8_t der[128];
 } work;
 
 static void done(void)
@@ -197,12 +201,19 @@ static unsigned format(const uint8_t pub[PUB], uint32_t check)
 
 /* ---- the key ------------------------------------------------------------- */
 
-/* As ssh-keygen -l shows it */
-static bool show(const uint8_t pub[PUB])
+/* Give the key in work.seed and pub to SSH, and show it as ssh-keygen -l does */
+static bool there(const uint8_t pub[PUB])
 {
     uint8_t blob[PUBLIC_BLOB], digest[WC_SHA256_DIGEST_SIZE];
     word32 len = sizeof(fingerprint) - 1;
 
+    if (use != NULL) {
+        int n = wc_ed25519_init(&work.key);
+        if (n == 0) n = wc_ed25519_import_private_key(work.seed, SEED, pub, PUB, &work.key);
+        if (n == 0) n = wc_Ed25519KeyToDer(&work.key, work.der, sizeof(work.der));
+        wc_ed25519_free(&work.key);
+        if (n <= 0 || !use(work.der, (unsigned)n)) return false;
+    }
     public_blob(blob, pub);
     if (wc_Sha256Hash(blob, sizeof(blob), digest) != 0
         || Base64_Encode_NoNl(digest, sizeof(digest), (byte *)fingerprint, &len) != 0) return false;
@@ -234,15 +245,16 @@ static void load(void)
     else if (r == FILE_FULL) why = "it is too long for a key";
     else if (r != FILE_OK) why = file_error(r);
     else why = parse(len, pub);
-    if (why == NULL && !show(pub)) why = "wolfSSL error";
+    if (why == NULL && !there(pub)) why = "wolfSSL error";
     done();
     if (why == NULL) return;
     failed("cannot use the host key", why);
     printf("TCPIPS: it stays as it is. Repair it, or delete it for a new key.\n");
 }
 
-void hostkey_start(const char *name)
+void hostkey_start(const char *name, bool (*user)(const uint8_t *der, unsigned len))
 {
+    use = user;
     file = name;
     load();
     if (state == K_WAIT) printf("TCPIPS: no host key %s yet, it is made when there are random numbers\n", file);
@@ -279,7 +291,7 @@ void hostkey_poll(void)
         for (volatile uint8_t *p = copy; p < copy + sizeof(copy); p++) *p = 0;
         if (r == FILE_OK) {
             printf("TCPIPS: made a new host key\n");
-            if (!show(pub)) failed("cannot show the host key", "wolfSSL error");
+            if (!there(pub)) failed("cannot use the host key", "wolfSSL error");
         } else failed("cannot write the host key", file_error(r));
     }
     done();

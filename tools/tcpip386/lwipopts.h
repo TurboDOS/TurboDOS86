@@ -15,16 +15,21 @@
 #define LWIP_UDP                0
 #define LWIP_TCP                1
 
-/* TCP is for the Telnet and FTP servers (telnet.c, ftp.c) */
+/* TCP is for the servers (telnet.c, ftp.c, ssh.c) */
 #define TCP_MSS                 1460
-#define TCP_WND                 (2 * TCP_MSS)   /* both have a buffer of this size for each connection */
+#define TCP_WND                 (2 * TCP_MSS)   /* all have a buffer of this size for each connection */
 #define TCP_SND_BUF             (4 * TCP_MSS)
 #define TCP_SND_QUEUELEN        16
 #define TCP_QUEUE_OOSEQ         0       /* so that no client can hold receive buffers */
 #define TCP_LISTEN_BACKLOG      1
 #define LWIP_TCP_KEEPALIVE      1
+#ifdef TCPIPS
+#define MEMP_NUM_TCP_PCB        50      /* SSH has 10 */
+#define MEMP_NUM_TCP_PCB_LISTEN 5
+#else
 #define MEMP_NUM_TCP_PCB        32      /* 12 of Telnet, 4 of FTP, and those that are opening or closing */
 #define MEMP_NUM_TCP_PCB_LISTEN 4       /* Telnet, FTP, and data of the two FTP users */
+#endif
 #define MEMP_NUM_TCP_SEG        (MEMP_NUM_TCP_PCB * TCP_SND_QUEUELEN)
 
 #define MEM_ALIGNMENT           4

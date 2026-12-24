@@ -53,6 +53,10 @@
 /* ---- the pool ------------------------------------------------------------ */
 
 static wc_Sha256 pool;
+/* Every event is in this one too. It gives a little new material at any time, with no
+ * claim of how much, and the bits that the first pool collects stay there: that one
+ * is for the day when somebody knows what the generator holds. */
+static wc_Sha256 quick;
 static WC_RNG rng;
 static bool ready, broken;          /* broken: wolfSSL has returned an error. For good. */
 
@@ -130,6 +134,7 @@ void random_event(int kind)
 
     TEST_EVENT(kind, t);
     mix(&what, sizeof(what));
+    check(wc_Sha256Update(&quick, (const byte *)&what, sizeof(what)));
     s->last = t;
     s->delta = delta;
     s->delta2 = delta2;
@@ -303,12 +308,20 @@ static u32_t started, refreshed, filed, looked, ready_ms;
 static unsigned refreshes;
 
 /* wolfSSL asks for its seed here: at the start, and if we never gave it new
- * material, after a million requests. Then there may be too little. */
-static bool may_take;
+ * material, after a million requests. Then there may be too little.
+ * wolfSSH has a generator for each connection. Those start from ours. */
+static bool may_take, lending;
 
 static int give(OS_Seed *os, byte *out, word32 len)
 {
     (void)os;
+    if (ready && !broken && !lending) {
+        int r;
+        lending = true;
+        r = wc_RNG_GenerateBlock(&rng, out, len);
+        lending = false;
+        return r;
+    }
     if (!may_take || broken) return RNG_FAILURE_E;
     take("rng.", out, len);
     return broken ? RNG_FAILURE_E : 0;
@@ -329,6 +342,7 @@ void random_start(bool seed, const unsigned char mac[6], const char *config)
     reread = config;
     started = looked = sys_now();
     check(wc_InitSha256(&pool));
+    check(wc_InitSha256(&quick));
     /* Not random, but it makes this machine and this start another one */
     mix("TCPIPS.386 pool 1", 17);
     mix(mac, 6);
@@ -402,6 +416,32 @@ WC_RNG *random_rng(void)
     return ready && !broken ? &rng : NULL;
 }
 
+bool random_fresh(WC_RNG *other)
+{
+    uint8_t digest[32], material[64];
+    uint32_t v[8] = {0};
+    int r;
+
+    if (!ready || broken) return false;
+    wc_SetSeed_Cb(give);                        /* wolfSSH_Init() sets another one */
+    for (int i = 0; i < 8 && cpu.rdrand && !hardware_bad; i++) cpu_rdrand(&v[i]);
+    check(wc_Sha256Update(&quick, (const byte *)v, sizeof(v)));
+    check(wc_Sha256Final(&quick, digest));      /* and starts a new hash */
+    check(wc_Sha256Update(&quick, digest, sizeof(digest)));
+    derive("soon", 0, digest, material);
+    derive("soon", 1, digest, material + 32);
+    check(wc_RNG_DRBG_Reseed(&rng, material, sizeof(material)));
+    r = 0;
+    if (other != NULL && !broken) {
+        r = wc_RNG_GenerateBlock(&rng, material, sizeof(material));
+        if (r == 0) r = wc_RNG_DRBG_Reseed(other, material, sizeof(material));
+    }
+    wipe(v, sizeof(v));
+    wipe(digest, sizeof(digest));
+    wipe(material, sizeof(material));
+    return r == 0 && !broken;
+}
+
 void random_counts(void)
 {
 #ifdef TCPIPS_TEST
@@ -429,4 +469,6 @@ void random_stop(void)
     ready = false;
     wc_Sha256Free(&pool);
     wipe(&pool, sizeof(pool));
+    wc_Sha256Free(&quick);
+    wipe(&quick, sizeof(quick));
 }

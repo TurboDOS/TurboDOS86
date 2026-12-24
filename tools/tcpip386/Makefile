@@ -20,22 +20,27 @@ CORE = init def inet_chksum ip mem memp netif pbuf stats sys tcp tcp_in tcp_out 
 IPV4 = etharp icmp ip4 ip4_addr ip4_frag
 # not warnings about the lwIP sources themselves
 LWFLAGS = $(CFLAGS) -Wno-unused-parameter
-OWN  = tcpip telnet ftp files users notes
+OWN  = tcpip session telnet ftp files users notes
 OBJS = $(OWN:%=build/%.o) build/ethernet.o $(CORE:%=build/%.o) $(IPV4:%=build/%.o)
-HDRS = lwipopts.h telnet.h ftp.h files.h users.h notes.h hooks.h arch/cc.h $(LIBC)/include/tdos386.h
+HDRS = lwipopts.h session.h telnet.h ftp.h files.h users.h notes.h hooks.h arch/cc.h $(LIBC)/include/tdos386.h
 
 # TCPIPS.386. What runs before its CPU check must run on a 386, and only wolfSSL is
 # worth more. No unix macros: wolfSSL would believe them.
-SECURE = cpu random hostkey
-SFLAGS = $(CFLAGS) -DTCPIPS -DWOLFSSL_USER_SETTINGS -Iwolf -isystem $(WOLF)/wolfssl
+SECURE = cpu random hostkey ssh
+SFLAGS = $(CFLAGS) -DTCPIPS -DWOLFSSL_USER_SETTINGS -Iwolf -isystem $(WOLF)/wolfssl -isystem $(WOLF)/wolfssh
 WOLFLAGS = $(filter-out -Wall -Wextra -std=c99 -march=i386,$(CFLAGS)) -std=gnu99 -march=i586 -w -O2 \
            -U__unix__ -U__unix -Uunix -U__linux__ -U__linux -Ulinux -U__gnu_linux__ \
-           -DWOLFSSL_USER_SETTINGS -Iwolf -I$(WOLF)/wolfssl
-CRYPT = coding ed25519 fe_operations ge_operations hash memory random sha256 sha512 wc_port
-TESTCRYPT = hmac logging
-LWOBJS = build/ethernet.o $(CORE:%=build/%.o) $(IPV4:%=build/%.o)
-SOBJS  = $(OWN:%=build/s/%.o) $(SECURE:%=build/s/%.o) $(CRYPT:%=build/s/wolf-%.o) $(LWOBJS)
-SHDRS  = $(HDRS) cpu.h random.h hostkey.h test.h wolf/user_settings.h
+           -DWOLFSSL_USER_SETTINGS -Iwolf -I$(WOLF)/wolfssl -I$(WOLF)/wolfssh
+CRYPT = aes asn coding curve25519 ed25519 fe_operations ge_operations hash hmac kdf memory \
+        random sha256 sha512 signature sp_int wc_encrypt wc_port wolfmath
+WOLFSSH = internal io log misc ossh port ssh
+TESTCRYPT = logging
+WOBJS  = $(CRYPT:%=build/s/wolf-%.o)
+SSHOBJS = $(WOLFSSH:%=build/s/wolfssh-%.o)
+# lwIP too has other options here
+LWOBJS = build/s/lw-ethernet.o $(CORE:%=build/s/lw-%.o) $(IPV4:%=build/s/lw-%.o)
+SOBJS  = $(OWN:%=build/s/%.o) $(SECURE:%=build/s/%.o) $(WOBJS) $(SSHOBJS) $(LWOBJS)
+SHDRS  = $(HDRS) cpu.h random.h hostkey.h ssh.h test.h wolf/user_settings.h wolf/time.h
 
 .PHONY: all clean fetch fetch-lwip fetch-wolf libc test
 
@@ -67,14 +72,14 @@ TCPIPS.386: $(SOBJS) libc $(TLINK)
 	cp build/s/TCPIPS.386 $@
 
 # Only for pcsmp/tests/smptest.py, see test.h
-TESTOBJS = $(OWN:%=build/test/%.o) $(SECURE:%=build/test/%.o) build/test/test.o $(CRYPT:%=build/s/wolf-%.o) $(LWOBJS)
+TESTOBJS = $(OWN:%=build/test/%.o) $(SECURE:%=build/test/%.o) build/test/test.o $(WOBJS) $(SSHOBJS) $(LWOBJS)
 test: build/test/TCPIPS.386 build/test/WOLFTEST.386
 
 build/test/TCPIPS.386: $(TESTOBJS) libc $(TLINK)
 	$(TLINK) -m 1024 -o $@ $(LIBC)/crt0_386.o $(TESTOBJS) $(LIBC)/libc386.a
 
 # wolfSSL's own tests of what we use
-build/test/WOLFTEST.386: build/test/wolftest.o build/test/wolf-test.o $(CRYPT:%=build/s/wolf-%.o) $(TESTCRYPT:%=build/s/wolf-%.o) libc $(TLINK)
+build/test/WOLFTEST.386: build/test/wolftest.o build/test/wolf-test.o $(WOBJS) $(TESTCRYPT:%=build/s/wolf-%.o) libc $(TLINK)
 	$(TLINK) -m 1024 -o $@ $(LIBC)/crt0_386.o $(filter %.o,$^) $(LIBC)/libc386.a
 
 libc:
@@ -91,12 +96,20 @@ $(IPV4:%=build/%.o): build/%.o: $(LWIP)/src/core/ipv4/%.c $(HDRS) | build
 	$(CC) $(LWFLAGS) -c $< -o $@
 build/ethernet.o: $(LWIP)/src/netif/ethernet.c $(HDRS) | build
 	$(CC) $(LWFLAGS) -c $< -o $@
+$(CORE:%=build/s/lw-%.o): build/s/lw-%.o: $(LWIP)/src/core/%.c $(HDRS) | build/s
+	$(CC) $(LWFLAGS) -DTCPIPS -c $< -o $@
+$(IPV4:%=build/s/lw-%.o): build/s/lw-%.o: $(LWIP)/src/core/ipv4/%.c $(HDRS) | build/s
+	$(CC) $(LWFLAGS) -DTCPIPS -c $< -o $@
+build/s/lw-ethernet.o: $(LWIP)/src/netif/ethernet.c $(HDRS) | build/s
+	$(CC) $(LWFLAGS) -DTCPIPS -c $< -o $@
 
 $(OWN:%=build/s/%.o) $(SECURE:%=build/s/%.o): build/s/%.o: %.c $(SHDRS) $(WOLF)/wolfssl/COPYING | build/s
 	$(CC) $(SFLAGS) -c $< -o $@
 $(OWN:%=build/test/%.o) $(SECURE:%=build/test/%.o) build/test/test.o: build/test/%.o: %.c $(SHDRS) $(WOLF)/wolfssl/COPYING | build/test
 	$(CC) $(SFLAGS) -DTCPIPS_TEST -c $< -o $@
 $(CRYPT:%=build/s/wolf-%.o) $(TESTCRYPT:%=build/s/wolf-%.o): build/s/wolf-%.o: $(WOLF)/wolfssl/wolfcrypt/src/%.c wolf/user_settings.h | build/s
+	$(CC) $(WOLFLAGS) -c $< -o $@
+$(SSHOBJS): build/s/wolfssh-%.o: $(WOLF)/wolfssh/src/%.c wolf/user_settings.h wolf/time.h | build/s
 	$(CC) $(WOLFLAGS) -c $< -o $@
 build/test/wolftest.o: wolf/wolftest.c wolf/wolftest.h wolf/user_settings.h | build/test
 	$(CC) $(WOLFLAGS) -c $< -o $@
