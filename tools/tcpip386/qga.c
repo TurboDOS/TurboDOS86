@@ -187,8 +187,8 @@ static void c_ping(struct answer *a, const char *args)
 static void c_osinfo(struct answer *a, const char *args)
 {
     (void)args;
-    add(a, "{\"return\":{\"id\":\"turbodos\",\"name\":\"TurboDOS\",\"pretty-name\":\"TurboDOS 86 1.43 PC SMP\","
-           "\"version\":\"1.43\",\"version-id\":\"1.43\",\"kernel-release\":\"1.43\",\"machine\":\"i386\"}}");
+    add(a, "{\"return\":{\"id\":\"turbodos\",\"name\":\"TurboDOS\",\"pretty-name\":\"TurboDOS 86 1.44 PC SMP\","
+           "\"version\":\"1.44\",\"version-id\":\"1.44\",\"kernel-release\":\"1.44\",\"machine\":\"i386\"}}");
 }
 
 static void c_interfaces(struct answer *a, const char *args)
