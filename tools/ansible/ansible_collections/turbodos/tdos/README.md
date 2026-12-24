@@ -69,7 +69,7 @@ ansible_password="{{ vault_tdos_password }}"
 
 `ansible_host`, `ansible_port`, `ansible_user`, `ansible_password`, `ansible_ssh_private_key_file` and the setting `host_key_checking` work as with SSH. `ansible_connection` does not matter.
 
-**With a key instead of the password:** make one with `ssh-keygen -t ed25519`, put a line with the user id and the public key into the file that [`AUTHKEYS`](../../../../tcpip386/README.md#logging-on-with-a-key) names, and set `ansible_ssh_private_key_file`. The user must be in the file of users too. Whoever has the key can do what that user can, so keep it where only the playbooks can read it.
+**With a key instead of the password:** make one with `ssh-keygen -t ed25519`, put a line with the user id and the public key into the file that [`AUTHKEYS`](../../../../tcpip386/README.md#logging-on-with-a-key) names, and set `ansible_ssh_private_key_file`, or `private_key_file` in `ansible.cfg`. The user must be in the file of users too. Whoever has the key can do what that user can, so keep it where only the playbooks can read it.
 
 ### A new version of the system
 

@@ -221,6 +221,8 @@ def main():
     got, _ = run(look, hostvars={'ansible_password': 'nope1234'}); check(fails(got, 'look', 'wrong user id, password or key'), 'a wrong password', why(got, 'look'))
     if a.key:
         got, _ = run(look, hostvars={'ansible_password': None, 'ansible_ssh_private_key_file': a.key}); check(changed(got, 'look') is False, 'a key and no password', why(got, 'look'))
+        got, _ = run(look, hostvars={'ansible_password': None}, ANSIBLE_PRIVATE_KEY_FILE=a.key); check(changed(got, 'look') is False, 'the key of ansible.cfg', why(got, 'look'))
+        got, _ = run(look, hostvars={'ansible_ssh_private_key_file': '/no/key'}); check(fails(got, 'look', 'there is no private key'), 'a key that is not there', why(got, 'look'))
         other = f'{tmp}/other'; subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', other], check=True)
         got, _ = run(look, hostvars={'ansible_password': None, 'ansible_ssh_private_key_file': other}); check(fails(got, 'look', 'wrong'), 'the key of somebody else', why(got, 'look'))
     got, _ = run(look, ANSIBLE_HOST_KEY_CHECKING='True'); check(fails(got, 'look', 'known_hosts'), 'an unknown host key is refused', why(got, 'look'))

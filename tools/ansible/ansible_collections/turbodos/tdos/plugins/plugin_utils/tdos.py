@@ -215,8 +215,17 @@ class TdosAction(ActionBase):
             raise TdosError('no user id: set ansible_user')
         return Tdos(host=str(self._var('ansible_host', 'ansible_ssh_host', 'inventory_hostname')),
                     port=int(self._var('ansible_port', 'ansible_ssh_port') or 22), user=str(user),
-                    password=self._secret(), key_file=self._var('ansible_ssh_private_key_file', 'ansible_private_key_file'),
+                    password=self._secret(), key_file=self._key(),
                     timeout=int(self._play_context.timeout or 10), check_host_key=bool(check))
+
+    def _key(self):
+        name = self._var('ansible_ssh_private_key_file', 'ansible_private_key_file') or self._play_context.private_key_file
+        if not name:
+            return None
+        name = os.path.expanduser(name)
+        if not os.path.exists(name):
+            raise TdosError(f'there is no private key {name}')
+        return name
 
     def _secret(self):
         value = self._var('ansible_password', 'ansible_ssh_pass', 'ansible_ssh_password') or self._play_context.password
