@@ -124,7 +124,23 @@ FTP 50021 192.0.2.7          ; and clients are told this address for data
 - `/` lists the drives: `/A`, `/B` and so on. Below that there are directories on FAT drives and on those of `tdfsd`. CP/M drives have none.
 - Names have 8 and 3 characters, and capitals do not matter. `*` and `?` work only in `LIST` and `NLST`, for `mget` of simple clients. `$.DIR` and `$.DSK` are not files here.
 - All files are those of user 0. The directories of users 1 to 31 on a `tdfsd` drive are not shown.
-- `LIST` looks like that of Unix, with the date but not the time. Files on FAT and `tdfsd` drives have the date of their last change, and `MDTM` gives it with the time, as the clock of this machine or of the server has it, not converted to UTC. TurboDOS writes no dates on CP/M drives: such files show 1 January 1980, and `MDTM` says that there is none.
+- `LIST` looks like that of Unix, with the date but not the time. Files on FAT and `tdfsd` drives have the date of their last change, and `MDTM` gives it with the time, in UTC if there is a [time zone](#time-zone). TurboDOS writes no dates on CP/M drives: such files show 1 January 1980, and `MDTM` says that there is none.
+
+### Time zone
+
+TurboDOS stamps files with the time of its clock and knows no time zones, but `MDTM`, and SFTP in `TCPIPS.386`, give times in UTC. If the clock has local time, tell the program how far that is from UTC, or clients show the files some hours off:
+
+```text
+TIMEZONE -5 US
+TIMEZONE +1 EU
+TIMEZONE +5:30
+```
+
+- The number is the normal time (winter), east of UTC with `+` or without a sign, west with `-`.
+- `US` or `EU` adds an hour in summer, by the rules there: since 2007 from the second Sunday in March to the first in November (`US`), since 1996 from the last Sunday in March to the last in October (`EU`). Older files get the older rules from 1980 on; in some countries of Europe those were different. Other rules, such as those of the southern half of the world, are not there.
+- Without the line the clock is taken to be in UTC. In a VM that is so unless it is started with `-rtc base=localtime`.
+- The same zone counts for the files on `tdfsd` drives, whose server gives them its local time.
+- It changes only what is told to clients: not the clock, not `DIR`, not the day that `LIST` shows.
 
 ### What happens to files
 
@@ -257,13 +273,13 @@ Drives, directories, names and what happens to files are [as with FTP](#drives-d
 - **Files are written from the start to the end.** A client that jumps ahead gets an error. One that opens a file without emptying it (`scp`, `reput` of `sftp`) can also start in the middle: what it does not write stays as it was, and is copied into the new file.
 - A file is opened to read or to write, not both. A `RENAME` never replaces a file.
 - **Permissions and dates that a client sets are accepted, and nothing happens.** Many clients set them after each upload and would show an error otherwise. TurboDOS has no call that sets the date of a file, so a file has the date of its upload. `get -p` does get the dates.
-- Dates are given as if this machine's clock were in UTC. TurboDOS knows no time zones. If the clock has local time, clients show the files some hours off. The dates of a `tdfsd` drive are those that its server gives.
+- If this machine's clock has local time, SFTP needs a [`TIMEZONE`](#time-zone) line, or clients show the files some hours off.
 - There are no links, no `df` and no other extensions.
 - Whoever takes no answers, or stops in the middle of a request, is closed after a minute, and a login without requests after 30.
 
 #### WinSCP
 
-Take the protocol SFTP, the port, and the user id and password. **John is to try it; until then nobody has run WinSCP with this.** What it sends was read in its source (the `master` branch of 2026-12-23), and the tests send the same requests in the same order.
+Take the protocol SFTP, the port, and the user id and password. John has used it by hand from Windows 11. What it sends was read in its source (the `master` branch of 2026-12-23), and the tests send the same requests in the same order.
 
 - **It uploads files of 100 KB and more as `NAME.EXT.filepart`**, then deletes `NAME.EXT` and renames. That is no name of 8 and 3 characters. The server takes it all the same: the file has a temporary name on the drive, and only the connection that sends it sees `NAME.EXT.filepart` in lists. There is nothing to set in WinSCP.
 - The old file, which WinSCP deletes shortly before it renames, comes back if the connection is lost between the two.
@@ -372,7 +388,7 @@ For `TCPIP.386` alone, without anything of wolfSSL: `make fetch-lwip` and `make 
 
 `make fetch` needs `curl`, `tar` and `sha256sum`. `LWIP=DIR` and `WOLF=DIR` keep the sources elsewhere. `make` also builds `libc386` and `tlink86` if needed.
 
-`make test` builds two programs for the tests into `build/test/`. One of them is a `TCPIPS.386` whose random numbers can be switched off and whose SSH can be told to change keys often. **Never use it for anything else.** It says `TEST BUILD, NOT SAFE` at its start and in `S`, and `make` refuses a normal `TCPIPS.386` that has these words in it.
+`make test` compares the time zones with those of Linux (`make test-zone` does only that) and builds two programs for the tests into `build/test/`. One of them is a `TCPIPS.386` whose random numbers can be switched off and whose SSH can be told to change keys often. **Never use it for anything else.** It says `TEST BUILD, NOT SAFE` at its start and in `S`, and `make` refuses a normal `TCPIPS.386` that has these words in it.
 
 ## Files
 
@@ -382,6 +398,7 @@ For `TCPIP.386` alone, without anything of wolfSSL: `make fetch-lwip` and `make 
 - `ftp.c`, `ftp.h`: the FTP server: commands and connections
 - `files.c`, `files.h`: files and directories of all drives, without anything of FTP or TCP
 - `users.c`, `users.h`: the file of users
+- `zone.c`, `zone.h`: local time and UTC; `test_zone.c` compares it with the time zones of Linux
 - `notes.c`, `notes.h`: a limit on the lines on the console
 - `hooks.h`: a function of `tcpip.c` that lwIP calls
 - `lwipopts.h`, `arch/cc.h`: lwIP options and compiler settings

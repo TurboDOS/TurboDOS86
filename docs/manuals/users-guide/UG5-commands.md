@@ -1818,6 +1818,7 @@ Each line of the file has one setting. The rest of a line after a semicolon is a
 | TELNET n ... | Turns on Telnet (port 23) for the processors with these numbers. |
 | FTP {port {a.b.c.d}} | Turns on FTP (port 21). File data uses the two ports from "port" on, 50021 and 50022 if it is omitted. The address is needed only behind port forwarding. |
 | USERS d:filename | The file of authorized users. It is A:USERID.SYS if this line is omitted. |
+| TIMEZONE n {US} | The difference between the clock of this computer and UTC, in hours, such as -5 or +5:30. US or EU adds an hour in summer. FTP and SFTP programs need it to show the right times of files. If the line is omitted, the clock is taken to be in UTC. |
 
 Telnet and FTP are off unless their lines are present. Both need the file of users, which has the format described under the LOGON command. For Telnet and FTP, only the user-id, the password and the "P" for a privileged user have a meaning. The user number, drive and command line are not used: every session is user 0.
 
@@ -1885,8 +1886,9 @@ On the console of TCPIP:
 no virtio-net card (or a PXE boot)
 AP n already uses the card
 cannot open
-expected ADDRESS, MASK, GATEWAY, TELNET, FTP or USERS
+expected ADDRESS, MASK, GATEWAY, TELNET, FTP, USERS or TIMEZONE
 expected one address like 192.168.0.36
+expected hours from UTC like TIMEZONE -5, and US or EU for summer time
 ```
 
 For the user who logs on:

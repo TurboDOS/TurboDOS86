@@ -21,6 +21,7 @@
 #include "ftp.h"
 #include "notes.h"
 #include "users.h"
+#include "zone.h"
 #include "lwip/sys.h"
 #include "lwip/tcp.h"
 
@@ -663,11 +664,14 @@ static void c_size(struct session *s, char *arg)
 static void c_mdtm(struct session *s, char *arg)
 {
     struct file_info f;
+    struct zone_time t;
+    uint32_t utc;
 
     if (!about(s, arg, &f)) return;
-    if (f.date == 0) { answer(s, "550 That file has no date"); return; }
-    answer(s, "213 %04u%02u%02u%02u%02u%02u", 1980u + (f.date >> 9), f.date >> 5 & 15u, f.date & 31u,
-           f.time >> 11 & 31u, f.time >> 5 & 63u, (f.time & 31u) * 2);
+    utc = zone_utc(f.date, f.time);
+    if (utc == 0) { answer(s, "550 That file has no date"); return; }
+    zone_split(utc, &t);
+    answer(s, "213 %04u%02u%02u%02u%02u%02u", t.year, t.month, t.day, t.hour, t.minute, t.second);
 }
 
 static void c_abor(struct session *s, char *arg)

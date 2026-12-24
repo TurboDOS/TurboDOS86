@@ -82,6 +82,8 @@ CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
 """
 import argparse, base64, ctypes, ftplib, hashlib, io, json, mmap, os, pty, random, re, select, shutil, signal, socket, struct, subprocess
 import sys, tempfile, threading, time, traceback
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import netpeer
 from netpeer import ARP, BCAST, IPV4
 
@@ -1983,8 +1985,10 @@ def test_ftp(cons):
     def cfg(name, more): open(f'{host(NET)}/{name}', 'w', newline='').write(head + more)
     for n, bad in enumerate(('FTP 80', 'FTP 65535', 'FTP X', 'FTP 50021 1.2.3', 'FTP 50021 1.2.3.4 5', 'FTP 1.2.3.4')):
         cfg(f'FTPB{n}.CFG', bad + '\r\n'); o = a.cmd(f'{PROG}TCPIP {NET}:FTPB{n}.CFG'); check('line 3: expected FTP, or like' in o, f'"{bad}" is refused', o[-200:])
+    for n, bad in enumerate(('TIMEZONE', 'TIMEZONE EST', 'TIMEZONE -13', 'TIMEZONE 15', 'TIMEZONE 5:60', 'TIMEZONE -5 UK', 'TIMEZONE -5 US 1')):
+        cfg(f'FTPZ{n}.CFG', bad + '\r\n'); o = a.cmd(f'{PROG}TCPIP {NET}:FTPZ{n}.CFG'); check('line 3: expected hours from UTC' in o, f'"{bad}" is refused', o[-200:])
     peer.arp_for = '192.168.0.10'
-    o = a.start(f'{PROG}TCPIP', 'ready'); check('FTP' not in o, 'with the TCPIP.CFG as shipped FTP is off', o[-300:]); mac = peer.who_has(TELNET_IP)[0]
+    o = a.start(f'{PROG}TCPIP', 'ready'); check('FTP' not in o and 'time zone' not in o, 'with the TCPIP.CFG as shipped FTP is off', o[-300:]); mac = peer.who_has(TELNET_IP)[0]
     check([netpeer.TCP(peer, mac, TELNET_IP, port=p).connect() for p in (21, 50021)] == ['refused'] * 2, 'its ports are closed')
     a.send('Q'); a.until(PROMPT.search, 60, 'end of TCPIP.386')
     if os.path.exists(f'{host(NET)}/USERS.TXT'): os.unlink(f'{host(NET)}/USERS.TXT')             # from the test telnet
@@ -2818,6 +2822,20 @@ def sftp_config(a, mac, base):
     r, o, e = sftp_run(['ls'], password='wrong'); check(r == 255 and not o.count('A'), 'a wrong password gets nothing', f'{r} {o} {e}')
     r, o, e, n = ssh_try('TEST', 'Secret1', '-s', command=('sftpx',)); check(r not in (0, None) and not o, 'another subsystem is refused', f'{r} {o} {e}'); p.q()
 
+def sftp_zone(a, base):
+    say('--- sftp: TIMEZONE, for the dates of SFTP and MDTM')
+    paths = f'/{LOCAL}/ZONE.DAT', f'/{NET}/ZONE.DAT'; shown = {}
+    for line in ('', '-5', '-5 US', '+5:30', '1 eu'):
+        p = Secure(a, base + f'SFTP\r\nFTP {A.ether + 9} 127.0.0.1\r\n' + (f'TIMEZONE {line}\r\n' if line else '')); p.until(READY); p.until('host key 256'); x = Sftp()
+        if not line: [x.put(f, b'zone') for f in paths]
+        f = Ftp(); shown[line] = [(x.attrs(q)[2], f.says(f'MDTM {q}')) for q in paths]; f.quit()
+        if line == '1 eu': [x.code(REMOVE, S(q.encode())) for q in paths]
+        x.quit(); p.q(); check(('TCPIP: time zone UTC' in p.out) == bool(line), f'TIMEZONE {line}: ' + next((l for l in p.out.split('\n') if 'time zone' in l), 'nothing is said'), p.out)
+    local = [datetime.fromtimestamp(t, timezone.utc).replace(tzinfo=None) for t, _ in shown['']]
+    for line, zone in (('', timezone.utc), ('-5', timezone(timedelta(hours=-5))), ('-5 US', ZoneInfo('America/New_York')), ('+5:30', timezone(timedelta(hours=5, minutes=30))), ('1 eu', ZoneInfo('Europe/Berlin'))):
+        want = [int(t.replace(tzinfo=zone).timestamp()) for t in local]
+        check(shown[line] == [(t, f'213 {datetime.fromtimestamp(t, timezone.utc):%Y%m%d%H%M%S}') for t in want], f'TIMEZONE {line}: SFTP and MDTM give the right time on {LOCAL} and {NET}', f'{shown[line]} {want}')
+
 def sftp_requests():
     say('--- sftp: requests')
     x = Sftp(); L, N, C = f'/{LOCAL}', f'/{NET}', f'/{CPM}'
@@ -3014,7 +3032,7 @@ def test_sftp(cons):
         if not shutil.which(f): raise SystemExit(f'the test sftp needs {f}')
     say(f'--- sftp: TCPIPS.386 on AP 1'); a, b = cons[1], cons[2]
     users(('Test,Secret1,0P,A:,DIR', 'JO,PW,5', 'OPEN,,0')); base = f'USERS {NET}:USERS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSEED {LOCAL}:{SED}\r\n'
-    peer.arp_for = '192.168.0.10'; p = Secure(a, ''); MAC = mac = peer.who_has(TELNET_IP)[0]; p.q(); sftp_config(a, mac, base)
+    peer.arp_for = '192.168.0.10'; p = Secure(a, ''); MAC = mac = peer.who_has(TELNET_IP)[0]; p.q(); sftp_config(a, mac, base); sftp_zone(a, base)
     def tcp(port=22): return netpeer.TCP(peer, mac, TELNET_IP, port=port)
     on = base + f'SSH 2 3\r\nSFTP\r\nTELNET 2 3\r\nFTP {A.ether + 9} 127.0.0.1\r\n'; p = Secure(a, on); check(p.until(READY), 'random numbers ready'); p.until('host key 256')
     stop, sent, bad = threading.Event(), [0], []
