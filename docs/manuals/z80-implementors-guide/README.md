@@ -156,6 +156,13 @@ You'll need the 8086 guides if you are programming or configuring a TurboDOS sys
 
 - Sample Driver Source Listings
 
+### [Appendix B: Min-eZ eZ80F91 Port and Drivers](ZIGB-min-ez-port.md)
+
+- Hardware Overview
+- Driver Modules
+- Configurations and Building
+- Booting via CP/M 2.2
+
 ---
 
 _Copyright 1984 Software 2000, Inc. All rights reserved._
