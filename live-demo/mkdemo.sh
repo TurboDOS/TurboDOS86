@@ -113,7 +113,7 @@ DEFAULT menu.c32
 PROMPT 0
 TIMEOUT 50
 
-MENU TITLE TurboDOS 86 1.43 SMP Live Demo
+MENU TITLE TurboDOS 86 1.44 SMP Live Demo
 
 LABEL turbodos
   MENU LABEL ^1. TurboDOS 86 SMP (FAT16 + Auto Network)

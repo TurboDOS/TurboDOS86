@@ -192,7 +192,9 @@ the real sources, on purpose.
 * Commit messages: a subject line, then a short body on what changed and
   why.
 * Never commit `.O`, `.CMD`, listings or build outputs (see `.gitignore`):
-  keep binaries out of the source tree.
+  keep binaries out of the source tree. The one exception is the release
+  image in `images/` (John, 2026-12-24): only the image of a release, because
+  every version of it stays in the history.
 * Record new defects and results in build/REPORT.md.
 
 ## Related repositories

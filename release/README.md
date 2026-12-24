@@ -35,3 +35,5 @@ must equal those of `pcsmp/build.sh`, or the script stops. A module added to
 The copies on the image have origin 18 and one unit number (TLINK refuses a
 mix; the sources of 1.43 have several). This does nothing once the sources
 have no `Origin` and `Unit`.
+
+The released image is [`images/turbodos-1.44-pcsmp.zip`](../images/).

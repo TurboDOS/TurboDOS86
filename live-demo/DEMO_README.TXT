@@ -1,5 +1,5 @@
 ========================================================================
-  TurboDOS 86 1.43 SMP - Standalone FAT16 & FreeDOS Live Demo
+  TurboDOS 86 1.44 SMP - Standalone FAT16 & FreeDOS Live Demo
 ========================================================================
 
 VIRTUAL CONSOLES (Row 25 status bar; '*' = new output):
