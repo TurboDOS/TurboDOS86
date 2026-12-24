@@ -24,7 +24,15 @@ Every documented OS module was checked: the 38 in STDMASTR, the other standard-p
 | `tools/zig386/` | Zig 0.13/0.14 cross-compiling SDK (`tdos386.zig`, `zig build-obj` / `zig cc`) — see [Zig386 Programmer's Guide](tools/zig386/PROGRAMMERS_GUIDE.md) |
 | `tools/ansible/` | Ansible collection `turbodos.tdos`: files, settings and users of TurboDOS machines over SFTP — see [its README](tools/ansible/ansible_collections/turbodos/tdos/README.md) |
 
-## Rebuilding
+## Building the distribution from source
+
+`build/build-dist.sh OUTDIR` assembles every OS module and builds the six standard packages, in a few seconds. It needs the `emu2-cpm86` emulator (`EMU`) and a folder with `TASM.CMD`, `TLINK.CMD` and `PACKAGE.CMD` (`TOOLS`), but none of the `.O` files of 1986. `pcsmp/build.sh` runs it by itself. For [tdfsd](https://github.com/TurboDOS/tdfsd), give OUTDIR to `scripts/sysgen.sh` as its tools directory.
+
+TLINK wants its own serial origin and a single unit number in all modules, so the script stamps every module with origin 18h and unit 45Eh. It does not build the board drivers (`BOARD_MODULE.A`), which are not verified.
+
+A system with this `FILMGR` must not have patch 1.43-01 (the lines `OPNFIL+0X4A = [PATCH]` and `PATCH = ...`) in its `.PAR` file: the correction is in the source.
+
+## Comparing with the shipped files
 
 You need the `emu2-cpm86` emulator, TurboDOS `TASM.CMD` and `PACKAGE.CMD`, and the shipped `.O` files to compare against. These are not part of this repository. Point the scripts at them with environment variables: `EMU`, `TOOLS` (the folder with TASM.CMD and PACKAGE.CMD), and `SHIP`/`SHIPDIR` (the shipped .O files).
 

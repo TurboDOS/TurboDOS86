@@ -205,7 +205,7 @@ Host dependencies (Debian/Ubuntu):
 sudo apt install syslinux syslinux-common isolinux xorriso mtools dosfstools nasm gcc-multilib fasm curl
 ```
 
-`pcsmp/build.sh` also needs `emu2` and the TurboDOS `.CMD` and `.O` files (`EMU`, `DIST86`), and `mkdemo.sh` takes FreeDOS from `FD14`. `ipxe` (optional) adds the iPXE entry to the boot menu.
+`pcsmp/build.sh` also needs `emu2` and the TurboDOS commands (`EMU`, and `TOOLS` for the folder with `TASM.CMD`, `TLINK.CMD` and `PACKAGE.CMD`); it assembles the standard modules from source. `mkdemo.sh` copies the `.CMD` files of `DIST86` to the disk and takes FreeDOS from `FD14`. `ipxe` (optional) adds the iPXE entry to the boot menu.
 
 Build everything:
 

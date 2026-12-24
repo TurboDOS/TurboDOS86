@@ -39,6 +39,8 @@ The console is chosen by the master's `.GEN`/`.PAR` set. Everything else, includ
 | PXE (`A:`–`J:` = `tdfsd`) | `OSMASTRS.GEN`/`.PAR` → `OSSLAVEP.SYS`, `bootsmp.0` | `OSMASTRC.GEN`/`.PAR` → `OSSLAVEC.SYS`, `bootsmc.0` |
 | FAT16 (`A:`–`D:` local) | `OSMASTFT.GEN`/`.PAR` → `OSSLAVEF.SYS` | `OSMASTFC.GEN`/`.PAR` → `OSSLAVFC.SYS` |
 
+`build.sh` first assembles the standard modules from the sources of this repository (`build/build-dist.sh`, into `work/dist86`). It needs `emu2` (`EMU`) and a folder with `TASM.CMD`, `TLINK.CMD` and `PACKAGE.CMD` (`TOOLS`, `~/src/turbodos86` if not set). `DIST86=DIR` takes ready-made `.O` files and the tools from `DIR` instead.
+
 With serial consoles the master is on `COM1` (115200 8N1) and AP `k` is on port `k` of a QEMU `virtio-serial-pci` device (`disable-modern=on`), so every CPU can be reached over telnet. `run-serial.sh` starts such a VM:
 
 ```bash
@@ -305,8 +307,9 @@ CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img 64
 pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
 ```
 
-- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `reset`, `dirs`, `many`, `pause`, `watch`, `load`, `frames`, `share`, `comm`, `ping`, `telnet`, `ftp` and `agent`.
+- `--boot pxe` tests the PXE build, with the same image as local disk `O:`. `--cpus` takes 3 to 12, `--tests` takes a list of `stress`, `copy`, `reset`, `dirs`, `special`, `many`, `pause`, `watch`, `load`, `frames`, `share`, `comm`, `ping`, `telnet`, `ftp` and `agent`.
 - `--tests reset` restarts APs while they hold files, in the middle of file I/O and while they hang with a full receive ring, with the other APs at work: files and locks must be free afterwards, and the others must get answers all the time. `--tests many` does 60 resets in random states. `--tests dirs` restarts an AP that is in a subdirectory of the local FAT disk and of a `tdfsd` drive: it must start, in the root of both.
+- `--tests special` opens the special files `$.DIR` and `$.DSK` on the CP/M drive with a request for their S1 byte, on the master and on AP 1. TurboDOS 1.43 needed patch 1.43-01 for that, which is in `FILMGR.A` now.
 - `--tests pause` takes the CPU time away from one AP, from the master, from all CPUs and pauses the whole machine, each while messages wait for the AP. Only an AP without CPU time for 5 seconds may be restarted, and none may go on with a message missing. Without KVM, QEMU sometimes stops all CPUs with the one that is held. The test notices that and does the case again. It stops threads of its own QEMU with `ptrace`.
 - `--tests watch` checks the watchdog: programs of all three kinds that compute for 50 seconds must not get their AP restarted. `DEADAP.CMD` ends AP 2 in four ways (interrupts off, halted, TurboDOS stuck with interrupts on, fatal error): it must be back each time, stay stopped the fourth time, and AP 1 must get its answers meanwhile. At the end a pause of the machine for 30 seconds and of the master for 15 seconds must not restart an AP.
 - `--tests load` checks how the APs get `OSSLAVES.SYS`: a new file after `PCSRESET`, no file, another version, no header, a wrong length, `tdfsd` stopped or killed and started again before and during the download, a lost answer, and a boot without the file. The AP must never start a wrong file, the watchdog must leave it alone, the master must say why in few lines, and the AP must start by itself when the file is there.
