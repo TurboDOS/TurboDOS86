@@ -1390,6 +1390,8 @@ def test_telnet(cons):
     say('--- telnet: a session')
     for x, name in ((t, 'AP 2'), (u, 'AP 3')):
         o = x.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, f'DIR on {name}', o[-200:])
+    o = t.cmd(f'DIR {PROG}CONTAK.38\x1b[D\x1b[D\x1b[DE\x1b[F6'); check('1 FILE' in o, 'a command corrected with the arrow keys and End', o[-200:])
+    o = t.cmd('\x1b[A'); check('1 FILE' in o, 'and called back with the up arrow', o[-200:])
     for end, what in (('\r\n', 'CR LF'), ('\r\0', 'CR NUL'), ('\r', 'CR')):
         t.flush(); t.write(end.encode()); time.sleep(1); o = ''.join(iter(lambda: t.read(0.3), ''))
         check(len(re.findall(r'\n\d{0,2}[A-P]}', o)) == 1, f'{what} is one Return', repr(o))

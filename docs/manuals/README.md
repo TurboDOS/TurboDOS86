@@ -2,7 +2,7 @@
 
 **Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC.**
 
-Converted from the original Software 2000 WordStar manuals and updated with the TurboDOS 1.43 release bulletin. Notes marked "Update (TurboDOS86)" describe later additions of the TurboDOS86 project, which are not part of release 1.43. This is not the original publication.
+Converted from the original Software 2000 WordStar manuals and updated with the TurboDOS 1.43 release bulletin. Notes marked "Update (TurboDOS86)" describe later additions of the TurboDOS86 project, which are not part of release 1.43. The 32-Bit Programmer's Guide is new and describes such additions only. This is not the original publication.
 
 ## Manuals
 
@@ -46,6 +46,15 @@ Converted from the original Software 2000 WordStar manuals and updated with the 
   - [Appendix F: T-Function Summary](8086-programmers-guide/IPGF-t-function-summary.md)
   - [Appendix G: Application Notes](8086-programmers-guide/IPGG-application-notes.md)
   - [Index](8086-programmers-guide/IPGH-index.md)
+- [TurboDOS 86 32-Bit Programmer's Guide](32-bit-programmers-guide/README.md) (new, TurboDOS86)
+  - [Chapter 1: Fundamentals](32-bit-programmers-guide/386G1-fundamentals.md)
+  - [Chapter 2: Making Programs](32-bit-programmers-guide/386G2-making-programs.md)
+  - [Chapter 3: CP/M Functions](32-bit-programmers-guide/386G3-cpm-functions.md)
+  - [Chapter 4: TurboDOS Functions](32-bit-programmers-guide/386G4-turbodos-functions.md)
+  - [Appendix A: TLINK86 Linker](32-bit-programmers-guide/386GA-tlink86-linker.md)
+  - [Appendix B: LIBC386 Library](32-bit-programmers-guide/386GB-libc386-library.md)
+  - [Appendix C: FASM Assembler](32-bit-programmers-guide/386GC-fasm-assembler.md)
+  - [Appendix D: TDOS386 Module for Zig](32-bit-programmers-guide/386GD-zig-module.md)
 - [TurboDOS 1.4 8086 Implementor's Guide](8086-implementors-guide/README.md)
   - [Chapter 1: Architecture](8086-implementors-guide/IIG1-architecture.md)
   - [Chapter 2: System Generation](8086-implementors-guide/IIG2-system-generation.md)
