@@ -133,7 +133,7 @@ try:
         run('DIR NODIR/X.TXT', 'A}', 'Directory not found')
         run('CD TSUB', r'A\TSUB}')
         run('DIR', r'A\TSUB}', '1 FILE ', 'Directory A:\\TSUB, 1')
-        # other drives, also with more than one "/": the system does not see the drive then
+        # other drives: with a path of more than 8 characters, the FCB of the system has no drive
         run('DIR B:/BSUB/DEEP/INSUB.TXT', r'A\TSUB}', '1 FILE ', '0B:INSUB   .TXT', 'Directory B:\\BSUB\\DEEP')
         run('DIR B:BSUB/DEEP', r'A\TSUB}', '1 FILE ', '0B:????????.???')
         run('DIR 0E:/SUB/DEEP ;D', r'A\TSUB}', '0 FILES', 'Directory E:\\SUB\\DEEP')

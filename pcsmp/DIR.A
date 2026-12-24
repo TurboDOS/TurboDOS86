@@ -258,7 +258,8 @@ __X:	RET
 
 ;------------------------------------------------------------------------------
 ;  PREFIX - user number and drive from the prefix in ARG, up to its ":". The
-;  FCB of the system does not have them if the path has more than one "/".
+;  FCB of the system does not have them if the path is longer than a file name
+;  (more than 8 characters before the "."): that is an error when it is parsed.
 ;  A number above 31 is left for SETUSR to refuse. Preserves SI.
 ;------------------------------------------------------------------------------
 PREFIX:	PUSH	SI
