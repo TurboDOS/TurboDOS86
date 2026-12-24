@@ -1785,6 +1785,201 @@ Invalid filename
 Insufficient memory
 ```
 
+### TCPIP Command
+
+The TCPIP command connects the computer to a TCP/IP network. Other machines can then test the connection with "ping", log on with Telnet and transfer files with FTP.
+
+> **Update (TurboDOS86):** This command was added by the TurboDOS86 project. It is not in release 1.43. It is the program TCPIP.386, which runs on a PC with several processors (TurboDOS86 "pcsmp") started from a FAT disk, with a virtio-net network card, such as a virtual machine under QEMU or Proxmox.
+
+**Syntax**
+
+```
+TCPIP {filename}
+```
+
+### Explanation
+
+The TCPIP command reads its settings from the text file specified by "filename". If "filename" is omitted, the file is A:TCPIP.CFG. The command then occupies its processor until you end it, so run it on a processor that nobody needs. These keys work on its console:
+
+| Key | Explanation |
+|---|---|
+| S | Shows counts of packets, connections and log-ons, and who uses which processor. |
+| Q | Ends the command. All connections are closed. |
+
+**Settings**
+
+Each line of the file has one setting. The rest of a line after a semicolon is a comment.
+
+| Setting | Explanation |
+|---|---|
+| ADDRESS a.b.c.d | The network address of this computer. No other machine may have it. TCPIP does not check that. |
+| MASK a.b.c.d | The network mask, such as 255.255.255.0. |
+| GATEWAY a.b.c.d | The router to other networks. Without this line, the computer answers only its own network. |
+| TELNET n ... | Turns on Telnet (port 23) for the processors with these numbers. |
+| FTP {port {a.b.c.d}} | Turns on FTP (port 21). File data uses the two ports from "port" on, 50021 and 50022 if it is omitted. The address is needed only behind port forwarding. |
+| USERS d:filename | The file of authorized users. It is A:USERID.SYS if this line is omitted. |
+
+Telnet and FTP are off unless their lines are present. Both need the file of users, which has the format described under the LOGON command. For Telnet and FTP, only the user-id, the password and the "P" for a privileged user have a meaning. The user number, drive and command line are not used: every session is user 0.
+
+**CAUTION:** Telnet and FTP do not encrypt anything. Whoever can listen on the network can see user-ids, passwords and files. Everyone who logs on has full privileges and can reach the files on all drives, including USERID.SYS. Use them only on a network that you trust.
+
+**Telnet**
+
+After the log-on, a menu shows the processors, which it calls AP 2, AP 3 and so on. Type the number of one to connect to its console, and press RETURN for the prompt.
+
+Closing the Telnet connection does not end the session. Its program goes on, but what it displays meanwhile is lost. To return to it, log on again and choose the same processor. Only the user who started a session, or a privileged one, can do that. Type R and the number to give the processor back to the computer's own console.
+
+**FTP**
+
+The drives appear as the directories /A, /B and so on. File names must have the usual form of up to 8 characters and a type of up to 3. Two users can be logged on at a time, so set your FTP program to use no more than two connections. It must use passive mode. A new file takes the place of the old one only when it has arrived completely.
+
+**Example**
+
+The file A:TCPIP.CFG:
+
+```
+ADDRESS 192.168.0.36
+MASK    255.255.255.0
+TELNET  2 3
+FTP
+```
+
+Starting the command, on processor 1:
+
+```
+0A}TCPIP
+TCPIP: address 192.168.0.36 mask 255.255.255.0 gateway none
+TCPIP: Telnet on port 23 for the users in A:USERID.SYS, AP 2 3
+...
+TCPIP: ready, Q ends it, S shows counts
+```
+
+Logging on from another machine:
+
+```
+System log on
+Enter user id: barbara
+Enter password:
+
+  AP 2   free
+  AP 3   detached, BARBARA
+
+Number = connect to that AP, R number = give a detached AP back to the
+machine's own console, Q = quit: 2
+
+Connected to AP 2. Closing the connection detaches it.
+```
+
+To start the command each time the computer starts, use the AUTOLOAD command and give the file the name that belongs to the processor, WARMST01.AUT for processor 1:
+
+```
+0A}AUTOLOAD_TCPIP
+0A}RENAME_AUTOLOAD.AUT_WARMST01.AUT
+```
+
+**Error Messages**
+
+On the console of TCPIP:
+
+```
+no virtio-net card (or a PXE boot)
+AP n already uses the card
+cannot open
+expected ADDRESS, MASK, GATEWAY, TELNET, FTP or USERS
+expected one address like 192.168.0.36
+```
+
+For the user who logs on:
+
+```
+Invalid user id
+Incorrect password
+Unable to log on
+All connections are in use. Try again later.
+That AP is in use.
+That session belongs to another user.
+```
+
+### TCPIPS Command
+
+The TCPIPS command does the same as the TCPIP command, and adds SSH: a log-on over the network with encryption.
+
+> **Update (TurboDOS86):** This command was added by the TurboDOS86 project. It is not in release 1.43. It is the program TCPIPS.386. It needs the same computer as the TCPIP command, and a Pentium or later processor.
+
+**Syntax**
+
+```
+TCPIPS {filename}
+```
+
+### Explanation
+
+Use either TCPIP or TCPIPS, not both at a time. If "filename" is omitted, TCPIPS reads A:TCPIPS.CFG. All settings of the TCPIP command are valid, and these are added:
+
+| Setting | Explanation |
+|---|---|
+| SSH {port} n ... | Turns on SSH for the processors with these numbers. The port is 22 if it is omitted, or else a number from 1024 to 65534. |
+| HOSTKEY d:filename | The file with the host key. SSH needs this line. |
+| SEED d:filename | A file that helps to make good random numbers soon after each start. |
+
+SSH uses the same file of users, the same menu and the same sessions as Telnet. You can leave a session with one and return to it with the other. If you want only encrypted log-ons, leave out the TELNET and FTP lines, because these are not encrypted with TCPIPS either.
+
+SSH gives you a terminal only. It does not transfer files (SFTP, SCP), run single commands, forward ports or accept a user's key instead of a password.
+
+**The Host Key**
+
+The host key proves to an SSH program that it talks to the right computer. TCPIPS makes the key at the first start and displays its fingerprint. When you connect for the first time, compare that with the fingerprint that your SSH program shows. If the program warns you later that the key has changed, find out why before you type a password.
+
+- The files for HOSTKEY and SEED must be in the root directory of a FAT drive that keeps what is written to it. If a virtual machine forgets the changes to drive A when it stops, use another drive.
+- TCPIPS never replaces a host key. If the file is damaged, it says so and SSH does not work until you repair or delete the file.
+- Do not copy the two files to another computer.
+
+**CAUTION:** Everyone who can log on can read the host key with the TYPE command.
+
+**Example**
+
+The file A:TCPIPS.CFG:
+
+```
+ADDRESS 192.168.0.36
+MASK    255.255.255.0
+HOSTKEY A:TCPIPS.KEY
+SEED    A:TCPIPS.SED
+SSH     2 3
+```
+
+Starting the command for the first time:
+
+```
+0A}TCPIPS
+TCPIP: address 192.168.0.36 mask 255.255.255.0 gateway none
+TCPIP: SSH on port 22 for the users in A:USERID.SYS, AP 2 3
+...
+TCPIP: ready, Q ends it, S shows counts
+TCPIPS: random numbers ready after 2180 ms: events 256 bits, seed file 0, CPU 0
+TCPIPS: made a new host key
+TCPIPS: host key 256 SHA256:S8oXhCakhKKsC+kvBgcXvkjSYkd3ZXIrNksT6SowBt4 (ED25519) in A:TCPIPS.KEY
+```
+
+Connecting from another machine:
+
+```
+ssh barbara@192.168.0.36
+```
+
+**Error Messages**
+
+In addition to those of the TCPIP command:
+
+```
+TCPIPS needs a Pentium or later
+SSH is OFF: it needs a HOSTKEY line
+cannot use the host key
+cannot write the host key
+cannot write the seed file
+SSH is not ready yet. Try again later.
+```
+
 ### TYPE Command
 
 The TYPE command displays the contents of a text file on the console or printer.

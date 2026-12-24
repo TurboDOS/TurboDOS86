@@ -213,6 +213,8 @@ You'll need the _Implementor's Guide_ if you are adapting TurboDOS to a new hard
 - SEND Command
 - SET Command
 - SHOW Command
+- TCPIP Command
+- TCPIPS Command
 - TYPE Command
 - VERIFY Command
 

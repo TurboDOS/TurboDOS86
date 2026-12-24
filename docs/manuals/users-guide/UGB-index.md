@@ -138,6 +138,7 @@ _Page numbers refer to the original printed manual._
 - floppy disk, 1-3, 2-11, 5-34
 - FORMAT command, 2-13, 4-8, 4-12, 5-33
 - format of disk, 2-12
+- FTP (TCPIP command), Chapter 5
 - global attribute, 2-21, 5-53
 - hard disk, 1-3, 2-11
 - hard-sectored, 2-12
@@ -231,9 +232,13 @@ _Page numbers refer to the original printed manual._
   - automatic, 3-6
   - errors, 3-11
   - manual, 3-4, 3-7
+- SSH (TCPIPS command), Chapter 5
 - strings of commands, 4-2
 - subdirectories, Chapter 2
 - SYSLOG.SYS, 5-37, 5-39
+- TCPIP command, Chapter 5
+- TCPIPS command, Chapter 5
+- Telnet (TCPIP command), Chapter 5
 - tightly-coupled network, 1-5
 - time, 1-7, 5-18, 5-39
 - time-sharing, 1-2, 1-5
