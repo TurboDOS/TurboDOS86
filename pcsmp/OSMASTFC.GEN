@@ -14,6 +14,7 @@ DLCSMP		; loader that CKTSMPM puts into each AP
 DSKBIO		; DSKDRA: BIOS INT 13h, FAT12/FAT16 (A:-D:) + RomWBW hd1k (K:-N:)
 CONBSM		; CONDRA: master console on COM1 (115200 8N1)
 VSERSMP		; virtio-serial ports 1..11 -> AP CONSMP rings
+COMPC		; COMDRV: comm channels 0-3 = COM1-COM4 (T-functions 34-40)
 NITSMU		; HDWNIT, BIOS 18.2 Hz clock tick (chained)
 RTCPC		; RTCNIT: date and time from the PC battery clock at cold start
 IDLSMU		; idle routine: HLT unless an AP sent a wake-up interrupt
