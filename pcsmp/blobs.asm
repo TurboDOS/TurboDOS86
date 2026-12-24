@@ -172,6 +172,49 @@ findap:
         ret
 
 ; -----------------------------------------------------------------------------
+; FINDPW: how to switch the power off, for PWRPC. Only on QEMU, whose ACPI
+; tables have the OEM ID "BOCHS ": there SLP_TYP is 0 for S5. On a real PC that
+; value is in the DSDT, in AML code.
+;   out: AX = I/O port of the PM1a control register, 0 = none or not QEMU
+; -----------------------------------------------------------------------------
+findpw:
+        push edx
+        push esi
+        movzx esi, word [es:0x40E]
+        shl esi, 4
+        mov edx, esi
+        add edx, 1024
+        call findap.rsdp
+        jnc .gotr
+        mov esi, 0xE0000
+        mov edx, 0x100000
+        call findap.rsdp
+        jc .none
+.gotr:  mov esi, [es:esi + 16]  ; RSDT
+        cmp dword [es:esi], 'RSDT'
+        jne .none
+        mov edx, [es:esi + 4]   ; length
+        add edx, esi            ; end
+        add esi, 36
+.rl:    cmp esi, edx
+        jae .none
+        mov eax, [es:esi]       ; table
+        add esi, 4
+        cmp dword [es:eax], 'FACP'
+        jne .rl
+        cmp dword [es:eax + 10], 'BOCH'
+        jne .none
+        cmp word [es:eax + 14], 'S '
+        jne .none
+        mov eax, [es:eax + 64]  ; PM1a_CNT_BLK
+        cmp eax, 0xFFFF
+        jbe .x
+.none:  xor ax, ax
+.x:     pop esi
+        pop edx
+        ret
+
+; -----------------------------------------------------------------------------
 ; CALIB: count Local APIC timer ticks (divide by 16) in one BIOS tick
 ; (54.925 ms) and store the initial count for a 50 Hz AP timer at IPC+0x0C.
 ; Interrupts must be on (the BIOS timer). Also enables the BSP's LAPIC.

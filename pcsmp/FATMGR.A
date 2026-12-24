@@ -596,6 +596,17 @@ UNLKF:	PUSH	AX
 	POP	AX
 	RET
 
+;  FATHLD - for PWRPC, before the power goes off: write what is open to the
+;  disk and keep FATSEM, so that nothing is half written after it.
+;  FATREL - the power is still on: go on.
+FATHLD::CALL	LOCKF
+	MOV	WPCB,SI
+	PUSH	SI
+	CALL	FLUSHAL
+	POP	SI
+	JMP	CFLUSH
+FATREL::JMP	UNLKF
+
 ;  CHKSFF / CHKFCB - acquire FATSEM, check drive; if FAT, keep lock & ZF=1!
 ;  If NOT FAT, release FATSEM & ZF=0.
 CHKSFF:	CALL	LOCKF

@@ -22,5 +22,6 @@ MSTSMU		; memory table (0x0050 - 0x6380) and sign-on
 NETFWD		; forwarding
 USRSUP		; T-function 41 dispatcher
 TPCSUP		; T-functions 44-49 (byte-exact file lengths & locks)
+PWRPC		; T-function 41 module PCPOWER: save the disks, power off or restart
 FATMGR		; FAT12/FAT16 filesystem manager (CDOS-style)
 PATCH		; patch space
