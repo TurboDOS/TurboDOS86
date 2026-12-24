@@ -11,7 +11,7 @@ The VMs run three at a time, without a network.
 """
 import os, re, shutil, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 if len(sys.argv) != 2: sys.exit(__doc__)
 IMAGE = os.path.abspath(sys.argv[1])
@@ -112,7 +112,7 @@ def fat_dates():
         m = re.search(rf'^{name} +{ext} +(\S+) +(\S+) +(\S+)', mtool('mdir', '-i', f'{disk}@@1048576', '::/'), re.M)
         return (m[1], datetime.strptime(f'{m[2]} {m[3]}', '%Y-%m-%d %H:%M')) if m else (None, datetime.min)
     f = f'{RUN.name}/f'
-    open(f, 'wb').write(b'x' * 1000); os.utime(f, (old.timestamp() - time.timezone,) * 2)
+    open(f, 'wb').write(b'x' * 1000); os.utime(f, (old.replace(tzinfo=timezone.utc).timestamp(),) * 2)
     names = [k + n for n in '01' for k in ('SRC', 'SAME', 'REN', 'READ', 'DEL')]
     for n in names: mtool('mcopy', '-m', '-i', f'{disk}@@1048576', f, f'::/{n}.TXT')
     for u in 'REWRITE', 'STAMPS': mtool('mcopy', '-i', f'{disk}@@1048576', f'{TOOLS}/{u}.CMD', '::/')

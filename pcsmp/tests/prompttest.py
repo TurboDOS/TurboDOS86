@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """prompttest.py - the command prompt, CD, DIR and user areas on the three kinds of
-drives, in QEMU with the PC-screen build (CONVC): A: FAT, K: CP/M, E: tdfsd.
+drives, in QEMU with the PC-screen build (CONVC): A: FAT, B: FAT, K: CP/M,
+E: tdfsd.
 
 usage: prompttest.py IMAGE TDFSD
 IMAGE   made by pcsmp/mkfatimg.sh or live-demo/mkdemo.sh (a copy is used)
@@ -71,6 +72,13 @@ with open(disk, 'r+b') as f:            # an empty 8 MB CP/M slice (type 2Eh) af
     start = (f.seek(0, 2) // 512 + 2047) // 2048 * 2048
     f.seek(start * 512); f.write(b'\xE5' * (16384 * 512))
     f.seek(446 + 16); f.write(struct.pack('<8BII', 0, 0xFE, 0xFF, 0xFF, 0x2E, 0xFE, 0xFF, 0xFF, start, 16384))
+    start += 16384                      # and a FAT drive of 16 MB, B:
+    f.truncate((start + 32768) * 512)
+    f.seek(446 + 32); f.write(struct.pack('<8BII', 0, 0xFE, 0xFF, 0xFF, 0x06, 0xFE, 0xFF, 0xFF, start, 32768))
+fat = f'{disk}@@{start * 512}'
+subprocess.run(['mformat', '-i', fat, '-T', '32768', '-h', '255', '-s', '63', '::'], check=True)
+subprocess.run(['mmd', '-i', fat, '::/BSUB', '::/BSUB/DEEP'], check=True)
+subprocess.run(['mcopy', '-i', fat, f'{RUN}/INSUB.TXT', '::/BSUB/DEEP/'], check=True)
 for d in ('A/SUB/DEEP', 'A/5', 'spool'): os.makedirs(f'{RUN}/{d}')
 for d, name in (('.', 'ROOT0'), ('SUB', 'NETSUB'), ('5', 'USER5')):
     open(f'{RUN}/A/{d}/{name}.TXT', 'w').write(name + '\r\n')
@@ -125,6 +133,13 @@ try:
         run('DIR NODIR/X.TXT', 'A}', 'Directory not found')
         run('CD TSUB', r'A\TSUB}')
         run('DIR', r'A\TSUB}', '1 FILE ', 'Directory A:\\TSUB, 1')
+        # other drives: with a path of more than 8 characters, the FCB of the system has no drive
+        run('DIR B:/BSUB/DEEP/INSUB.TXT', r'A\TSUB}', '1 FILE ', '0B:INSUB   .TXT', 'Directory B:\\BSUB\\DEEP')
+        run('DIR B:BSUB/DEEP', r'A\TSUB}', '1 FILE ', '0B:????????.???')
+        run('DIR 0E:/SUB/DEEP ;D', r'A\TSUB}', '0 FILES', 'Directory E:\\SUB\\DEEP')
+        run('DIR 5E:/SUB/DEEP', r'A\TSUB}', 'No directories on this drive')
+        run('DIR 40B:/BSUB/DEEP', r'A\TSUB}', 'Non-privileged user')
+        run('DIR 256B:/BSUB/DEEP', r'A\TSUB}', 'Non-privileged user')
         run('DIR DEEP', r'A\TSUB}', '0 FILES', 'Directory A:\\TSUB\\DEEP')
         run('DIR ../ONFAT.TXT', r'A\TSUB}', '1 FILE ')
         run('DIR ..', r'A\TSUB}', 'Directory A:\\, ', 'TSUB    .   <DIR>', 'ONFAT')

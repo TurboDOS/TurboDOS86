@@ -190,7 +190,7 @@ SETUSR:	MOV	DL,AL
 
 ;------------------------------------------------------------------------------
 ;  GETARG - copy the argument from the command tail to ARG in capitals, without
-;  the user and drive prefix (that is in the FCB), and read the options.
+;  the user and drive prefix, and read the options.
 ;------------------------------------------------------------------------------
 GETARG:	MOV	BL,TAIL
 	MOV	BH,=0
@@ -219,7 +219,8 @@ __CH:	MOV	AL,[SI]
 	INC	DI
 	CMP	AL,=':'
 	JNZ	__NC
-	MOV	DI,&ARG			; that was the prefix
+	CALL	PREFIX			; that was the prefix
+	MOV	DI,&ARG
 	JMPS	__CH
 __NC:	CMP	AL,='\\'
 	JZ	__SL
@@ -254,6 +255,45 @@ __D:	CMP	AL,='D'
 	MOV	DATFLG,=1
 	JMPS	__LET
 __X:	RET
+
+;------------------------------------------------------------------------------
+;  PREFIX - user number and drive from the prefix in ARG, up to its ":". The
+;  FCB of the system does not have them if the path is longer than a file name
+;  (more than 8 characters before the "."): that is an error when it is parsed.
+;  A number above 31 is left for SETUSR to refuse. Preserves SI.
+;------------------------------------------------------------------------------
+PREFIX:	PUSH	SI
+	MOV	SI,&ARG
+	MOV	BL,=0			; user number
+	MOV	CL,=0			; 1 = there is one
+__L:	MOV	AL,[SI]
+	INC	SI
+	CMP	AL,=':'
+	JZ	__END
+	SUB	AL,='0'
+	CMP	AL,=10
+	JNC	__DRV
+	MOV	CL,=1
+	MOV	BH,AL
+	MOV	AL,=10
+	MUL	BL
+	ADD	AL,BH
+	ADC	AH,=0
+	MOV	BL,AL
+	CMP	AX,=32
+	JC	__L
+	MOV	BL,=100			; too high, and stays so
+	JMPS	__L
+__DRV:	SUB	AL,='A'-'0'
+	CMP	AL,=16
+	JNC	__L
+	MOV	DRIVE,AL
+	JMPS	__L
+__END:	TEST	CL,CL
+	JZ	__X
+	MOV	USER,BL
+__X:	POP	SI
+	RET
 
 UPPER:	CMP	AL,='a'
 	JC	__X

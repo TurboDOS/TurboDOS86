@@ -306,7 +306,20 @@ tdfsd places the finished print job in its spool directory, or sends it to a Lin
 
 MS-DOS has a command named PRINT, too. Rename one of them, as explained in Chapter 2.
 
-CAUTION: Do not use direct printing (PRINT PRINTER=A) together with TURBOPRN and TURBOPC.DRV. In our test, the PC stopped responding after the first print job. If TURBOPRN is not loaded, the output goes to the local printer.
+To print without the spooler, select a printer instead:
+
+```
+A>PRINT PRINTER=A
+Printing is to PRINTER A
+A>TYPE F:README.TXT > PRN
+A>PRINT PRINTER=A
+```
+
+The print job ends when a program ends. TYPE and COPY are part of COMMAND.COM and do not end it, so give the PRINT command again after them, as shown. If the server is down while you print, that output is lost.
+
+If TURBOPRN is not loaded, the output goes to the local printer.
+
+NOTE: Direct printing needs a TURBOPC.DRV built from the tpcnet sources of December 24, 2026 or later. With an older one, the PC stops responding after the first print job.
 
 ### Sub-Directories and Mixed Networks
 
