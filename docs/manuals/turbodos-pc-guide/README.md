@@ -12,7 +12,7 @@ TurboDOS® is a registered trademark of Software 2000, Inc.
 
 ### Edition Notice
 
-This is the Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC. It is a reformatted and updated version of the original Software 2000, Inc. manual, not the original publication. It was converted from the original WordStar files, and the changes from the TurboDOS 1.43 release bulletin (May 1986) were added; those changes are marked "Update (TurboDOS 1.43 release bulletin)". Chapter 5 and the notes marked "Update (TurboDOS86)" are new. They describe the tpcnet programs, which are not part of TurboDOS/PC. The original text remains copyright Software 2000, Inc. The Second Edition formatting and additions are © 2026 Lodden Services, LLC.
+This is the Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC. It is a reformatted and updated version of the original Software 2000, Inc. manual, not the original publication. It was converted from the original WordStar files, and the changes from the TurboDOS 1.43 release bulletin (May 1986) were added; those changes are marked "Update (TurboDOS 1.43 release bulletin)". Chapters 5 and 6 and the notes marked "Update (TurboDOS86)" are new. They describe the tpcnet programs and FreeDOS on TurboDOS86, which are not part of TurboDOS/PC. The original text remains copyright Software 2000, Inc. The Second Edition formatting and additions are © 2026 Lodden Services, LLC.
 
 ### Copyright Notice
 
@@ -48,7 +48,7 @@ This guide is organized into four sections. The first section explains some of t
 
 The third section is intended for assembly- language programmers writing application programs, and explains the TurboDOS/PC program interface in detail. The fourth section is intended for OEMs and other implementors, and provides information about how to implement hardware-dependent network drivers and bootstrap ROMs.
 
-> **Update (TurboDOS86):** A fifth section describes tpcnet: the program TPCRDR, and a network driver that lets TurboDOS/PC use an Ethernet card. It is of interest to all users of a PC with an Ethernet card.
+> **Update (TurboDOS86):** A fifth section describes tpcnet: the program TPCRDR, and a network driver that lets TurboDOS/PC use an Ethernet card. It is of interest to all users of a PC with an Ethernet card. A sixth section describes how to run FreeDOS on one processor of a TurboDOS86 PC.
 
 ### Assumptions
 
@@ -137,6 +137,18 @@ In writing this guide, we've assumed that you are thoroughly familiar with the u
 - Printing with TurboDOS/PC
 - Sub-Directories and Mixed Networks
 - If the Server Does Not Answer
+- Known Limitations
+
+### [FreeDOS on a TurboDOS86 PC](PCG6-freedos-on-an-ap.md)
+
+- Overview of FreeDOS on an AP
+- Making the Files
+- Installing FreeDOS on an AP
+- Using the Drives of the Network
+- Replacing Drive A:
+- Restarting the AP
+- What Stops a Program
+- Console and Keyboard
 - Known Limitations
 
 ### Appendices

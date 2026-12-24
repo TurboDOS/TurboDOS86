@@ -119,7 +119,7 @@ If the file cannot be loaded, the AP keeps trying every 5 seconds and starts by 
 
 The watchdog leaves an AP alone that loads or waits: `DLCSMP` counts the heartbeat. If the loader itself dies, the AP is started again as after any other hang. A program that sends a request to an AP that is loading waits until its system runs.
 
-Patch points in the master's `.PAR` file: `LODMAX` (2) APs load at the same time, 1 to 11; `LDAGN` (300) seconds until an unchanged line is repeated; `SSTCSB`, 11 bytes, one per AP, the last letter of the file name (`'S'` = `OSSLAVES.SYS`), so that an AP can run another system.
+Patch points in the master's `.PAR` file: `LODMAX` (2) APs load at the same time, 1 to 11; `LDAGN` (300) seconds until an unchanged line is repeated; `SSTCSB`, 11 bytes, one per AP, the last letter of the file name (`'S'` = `OSSLAVES.SYS`), so that an AP can run another system. `'D'` = `OSSLAVED.SYS` runs FreeDOS on the AP: see [freedos-ap/README.md](freedos-ap/README.md).
 
 ## Memory Map
 
