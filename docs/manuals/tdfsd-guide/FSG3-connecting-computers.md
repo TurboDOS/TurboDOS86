@@ -116,14 +116,16 @@ VIRTIO=1 scripts/run-qemu.sh build/tdosbootW.img 7010 7011
 If you write your own QEMU command, it needs "-machine pc" and "disable-modern=on", because the driver uses the older form of virtio:
 
 ```
+LOCAL=local.type=inet,local.host=127.0.0.1,local.port=7012
+REMOTE=remote.type=inet,remote.host=127.0.0.1,remote.port=7011
 qemu-system-i386 -machine pc -cpu 486 -m 4 -display none \
     -drive file=build/tdosbootW.img,format=raw,if=floppy -boot a \
     -serial mon:stdio \
-    -netdev dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=7012,remote.type=inet,remote.host=127.0.0.1,remote.port=7011 \
+    -netdev dgram,id=n0,$LOCAL,$REMOTE \
     -device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:00:02:01
 ```
 
-Give every slave its own "mac" and its own "local.port".
+Give every slave its own "mac" and its own "local.port". The two variables only keep the command short.
 
 If a virtual machine is connected to a bridge of the Linux computer, for example under Proxmox, use "ether" with the name of the bridge, such as "ether = vmbr0".
 
