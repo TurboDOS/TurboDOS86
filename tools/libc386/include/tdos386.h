@@ -82,7 +82,7 @@ typedef struct {
 
 typedef struct {
     uint8_t  drv;        /* +0: in: drive 0..15 (0xFF = current logged drive) */
-    uint8_t  blksiz;     /* +1: out: block size code (0=1K, 1=2K, 2=4K, 3=8K, 4=16K) */
+    uint8_t  blksiz;     /* +1: out: block size code as T-19 (3=1K .. 7=16K, bit 7 = fixed disk, bit 6 = EXM=0) */
     uint8_t  dirblks;    /* +2: out: directory blocks */
     uint8_t  rsvd;       /* +3 */
     uint16_t total_blks; /* +4: out: total allocation blocks */
