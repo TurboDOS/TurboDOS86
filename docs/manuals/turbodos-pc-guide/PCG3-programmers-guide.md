@@ -106,6 +106,39 @@ The following limitations of TurboDOS/PC should be carefully noted by programmer
 
 9. MS-DOS makes use of "wildcard" directory searches much more often than TurboDOS. Such searches must be performed linearly and cannot be optimized by hashing. Consequently, TurboDOS/PC tends to perform poorly with remote disks that have very large directory areas. In the case of a large fixed disk, it may be advantageous to use multiple partitions rather than one large directory area.
 
+### Programs and TPCRDR
+
+> **Update (TurboDOS86):** This part describes TPCRDR, which is not in TurboDOS/PC 1.08. See Chapter 5.
+
+TPCRDR is a network redirector: it answers the functions of interrupt 0x2F with AH = 0x11, through which MS-DOS passes on the file operations of network drives. A program uses the normal MS-DOS functions and needs no change. The TurboDOS C-functions and T-functions of this section, called with AX = 0xFF00 or 0xFF01, are _not_ available with TPCRDR.
+
+TPCRDR turns each operation into the network messages that TurboDOS/PC 1.08 sends:
+
+| Operation | TurboDOS functions |
+|---|---|
+| Open | T-function 44, with the sharing mode |
+| Create | C-function 19, then T-function 45 |
+| Read | C-function 33, up to 128 records for each request |
+| Write | C-function 34, then T-function 48 for the exact length |
+| Close | C-function 16 |
+| Delete | C-function 19 |
+| Rename | C-function 23, in the same directory |
+| Set attributes | C-function 30 |
+| Search | C-functions 17 and 18 |
+| Free space | T-function 19 |
+
+On tdfsd drives and FAT drives, it uses the user-defined module FATDIR (T-function 41) for directories, searches, attributes, and renaming. There, DOS-function 56 hex can also move a file to a different directory of the same drive. See the _TurboDOS 1.4 8086 Programmer's Guide_ for a description of FATDIR.
+
+For programmers, these points are important:
+
+1. DOS-function 5C hex (Lock/Unlock File) returns without an error, but nothing is locked. DOS-function 68 hex (Commit File) does nothing, too: each write has already been sent to the server when it returns.
+
+2. The sharing mode of DOS-function 3D hex is observed by the server. In compatibility mode, a file that is opened for reading denies writing to others, and a file that is opened for writing denies both.
+
+3. DOS-function 57 hex returns the date 1-01-80 for an open remote file. A date that you set is not kept.
+
+4. The 25th remote file opened at the same time is refused with error 4 (too many open files).
+
 ### MS-DOS 3.1 File Sharing and Record Locks
 
 > **Update (TurboDOS 1.43 release bulletin):** TurboDOS/PC 1.08 supports the following file-sharing and record-locking extensions introduced in MS-DOS 3.1. TurboDOS/PC 1.08 must be installed together with TurboDOS 1.43; neither works correctly with earlier versions of the other. For full details of these functions, see the _Microsoft MS-DOS 3.1 Programmer's Reference Manual_. Functions marked ‡ were introduced before this release.

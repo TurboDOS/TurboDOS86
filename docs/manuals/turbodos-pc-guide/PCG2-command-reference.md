@@ -278,6 +278,95 @@ A>RESET
 A>
 ```
 
+### TPCNAME Command
+
+The TPCNAME command lets the COPY command of MS-DOS 3.31 work on the remote drives of TurboDOS/PC.
+
+> **Update (TurboDOS86):** This command is part of tpcnet. It is not in TurboDOS/PC 1.08. See Chapter 5.
+
+**Syntax**
+
+```
+TPCNAME
+```
+
+### Explanation
+
+COPY asks MS-DOS for the full names of both files to see whether they are the same file. MS-DOS does not know the remote drives of TurboDOS/PC, and COPY stops with the message "File cannot be copied onto itself". TPCNAME answers this question for the remote drives.
+
+Use the TPCNAME command after TURBOPC2. It stays in memory. Do not use it with TPCRDR, which does not need it.
+
+**Example**
+
+```
+A>TPCNAME
+TPCNAME 1.0: truenames for drives F and up
+A>
+```
+
+### TPCRDR Command
+
+The TPCRDR command connects drive letters of MS-DOS or FreeDOS to remote drives, without TurboDOS/PC.
+
+> **Update (TurboDOS86):** This command is part of tpcnet. It is not in TurboDOS/PC 1.08. See Chapter 5.
+
+**Syntax**
+
+```
+TPCRDR {/N:node} {x:={node:}y}...
+```
+
+### Explanation
+
+Each argument of the form "x:=y" connects the drive letter "x" of your PC to drive "y" of the server. "x" may be any letter that is not in use and not beyond the LASTDRIVE of CONFIG.SYS. "y" is a letter in the range A through P. Do not type a colon after "y". Separate the arguments with spaces.
+
+"node" is the network address of a server, with one to four hexadecimal digits. If you give it in an argument, it applies to that drive only.
+
+If you omit all drives, TPCRDR connects F: to M: to the drives A to H of the server.
+
+A packet driver must be loaded first. TPCRDR stays in memory until you restart the PC. It cannot be loaded twice, and not together with TurboDOS/PC.
+
+A letter that cannot be used is reported and left out. The other letters are connected. If no letter remains, TPCRDR is not installed.
+
+**Options**
+
+| Option | Explanation |
+|---|---|
+| /N:node | Use the server with this address for all drives that do not name one. Without this option, the address is 0101, which is the usual address of tdfsd. |
+
+**Examples**
+
+```
+A>TPCRDR F:=A Q:=H
+TPCRDR 1.0 tdfsd drives through the DOS network redirector
+Packet driver at INT 60h, address 52:54:00:00:02:01
+tdfsd at 02:00:54:44:46:53
+F: = A
+Q: = H
+A>
+```
+
+```
+A>TPCRDR F:=A O:=0120:O
+A>TPCRDR /N:0120 O:=O P:=P
+```
+
+**Error Messages**
+
+```
+TPCRDR: needs DOS 3.1 or later
+Usage: TPCRDR [X:=Y ...]  DOS drive X = tdfsd drive Y
+x: is past LASTDRIVE (set LASTDRIVE=Z in CONFIG.SYS)
+x: is already in use
+TPCRDR: no drives to attach, not installed
+TPCRDR: no packet driver found
+TPCRDR: packet driver refused EtherType 88B5
+TPCRDR: cannot read the Ethernet address
+TPCRDR: tdfsd is not answering yet
+```
+
+"Usage" means that an argument is wrong. "Packet driver refused EtherType 88B5" usually means that TPCRDR or TurboDOS/PC is already loaded. After "tdfsd is not answering yet", TPCRDR is installed, and the drives work as soon as the server does.
+
 ### TURBOPC Command
 
 The TURBOPC command installs TurboDOS/PC and allows you to access remote disk drives and do remote printing over the network.
@@ -297,6 +386,8 @@ This is actually a series of three commands, and which ones you should use depen
 If your PC uses MS-DOS/PC-DOS version 1.xx, then you should use the command TURBOPC1 to install TurboDOS/PC. If your PC uses MS- DOS/PC-DOS version 2.xx, then you should use the command TURBOPC2. If your PC uses MS- DOS/PC-DOS version 3.0x, then you should use two commands to install TurboDOS/PC: first TURBOPC2, then TURBOPC3.
 
 Both TURBOPC1 and TURBOPC2 allow you to give the filename of a network driver file. If none is given, they expect to find the driver under the default filename "TURBOPC.DRV".
+
+> **Update (TurboDOS86):** To use an Ethernet card with a packet driver, take the file TURBOPC.DRV of tpcnet, and load the packet driver before TURBOPC2. See Chapter 5.
 
 **Example**
 
