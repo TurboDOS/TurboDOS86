@@ -44,6 +44,7 @@ _Page numbers refer to the original printed manual._
   - strings, 1-9, 4-2
   - syntax, 1-8, 5-1
   - tail, 4-1
+- command line, calling back and editing, Chapter 1
 - commands, 1-8
 - commands
   - simple, 4-1

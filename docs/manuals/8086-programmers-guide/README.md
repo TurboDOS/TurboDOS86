@@ -69,6 +69,8 @@ You should read the _User's Guide_ before you start into this document. It intro
 
 You'll need the _8086 Implementor's Guide_ if you are adapting TurboDOS to a new hardware configuration. It explains the system generation and OEM distribution procedures, and also describes how to implement hardware- dependent driver modules.
 
+> **Update (TurboDOS86):** The [_TurboDOS 86 32-Bit Programmer's Guide_](../32-bit-programmers-guide/README.md) describes 32-bit programs (type .386) for PCs with several processors, and the tools TLINK86, LIBC386, FASM and the TDOS386 module for Zig.
+
 You'll need the Z80 guides if you are programming or configuring a TurboDOS system that uses Z80 microprocessors.
 
 ## Contents
