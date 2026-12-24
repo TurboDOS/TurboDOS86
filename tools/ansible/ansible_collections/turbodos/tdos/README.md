@@ -9,11 +9,12 @@ Files, settings and users of TurboDOS 86 machines from an Ansible playbook. Turb
 | `turbodos.tdos.fetch` | copies a file from the machine |
 | `turbodos.tdos.file` | makes directories, deletes, renames |
 | `turbodos.tdos.stat` | length, time and SHA-256 of a file |
+| `turbodos.tdos.update` | replaces files that belong together, such as a new version of the system, all or none of them |
 | `turbodos.tdos.user` | one user in `USERID.SYS` |
 
-All of them change only what is not yet as it should be, so a second run changes nothing, and work with `--check`. `copy`, `template` and `fetch` show changes with `--diff`. `ansible-doc turbodos.tdos.copy` has all options.
+All of them change only what is not yet as it should be, so a second run changes nothing, and work with `--check`. All but `file`, `stat` and `user` show changes with `--diff`. `ansible-doc turbodos.tdos.copy` has all options.
 
-They cannot run commands on TurboDOS yet, and so cannot restart `TCPIPS`.
+They cannot run commands on TurboDOS, and so cannot restart `TCPIPS` or the machine. For a virtual machine Ansible has modules that do ([below](#a-new-version-of-the-system)).
 
 ## Setup
 
@@ -67,6 +68,51 @@ ansible_password="{{ vault_tdos_password }}"
 ```
 
 `ansible_host`, `ansible_port`, `ansible_user`, `ansible_password`, `ansible_ssh_private_key_file` (`TCPIPS` does not take keys yet) and the setting `host_key_checking` work as with SSH. `ansible_connection` does not matter.
+
+### A new version of the system
+
+`OSSLAVES.SYS` must be of the same build as the master's system: with only one of the two replaced, the other processors do not start. `update` sends all files first, then puts them in place together, keeps the old ones on the controller and puts them back if anything fails. TurboDOS loads its systems only when it starts, so the machine must be restarted. **That ends what its users are doing**, and a file that a program has open for writing can lose its end.
+
+This one is for a virtual machine on Proxmox, with the collection `community.proxmox`:
+
+```yaml
+- hosts: turbodos
+  gather_facts: false
+  tasks:
+    - name: The system and TCPIPS
+      turbodos.tdos.update:
+        files:
+          - {src: OSSLAVEF.SYS, dest: 'A:OSSLAVEF.SYS'}
+          - {src: OSSLAVES.SYS, dest: 'A:OSSLAVES.SYS'}
+          - {src: TCPIPS.386, dest: 'A:TCPIPS.386'}
+        backup_dir: "backup/{{ inventory_hostname }}"
+      notify: Restart
+
+  handlers:
+    - name: Reset the virtual machine
+      community.proxmox.proxmox_kvm:
+        api_host: pve.example.com
+        api_user: ansible@pve
+        api_token_id: ansible
+        api_token_secret: "{{ vault_pve_token }}"
+        vmid: 105
+        state: restarted
+        force: true             # without a guest agent TurboDOS does not hear a shutdown
+      delegate_to: localhost
+      listen: Restart
+
+    - name: SSH answers again
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ ansible_port | default(22) }}"
+        search_regex: SSH-2.0
+        delay: 5
+        timeout: 180
+      delegate_to: localhost
+      listen: Restart
+```
+
+If the machine does not come back, its old files are in `backup_dir`: put them on its disk from outside, or from another machine that has the disk.
 
 ## Good to know
 

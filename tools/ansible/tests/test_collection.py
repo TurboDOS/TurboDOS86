@@ -73,7 +73,7 @@ def fake_server(root, password):
         def remove(self, path): return self.act(os.unlink, self.real(path))
         def mkdir(self, path, attr): return self.act(os.mkdir, self.real(path))
         def rmdir(self, path): return self.act(os.rmdir, self.real(path))
-        def rename(self, a, b): return paramiko.SFTP_FAILURE if os.path.exists(self.real(b)) else self.act(os.rename, self.real(a), self.real(b))
+        def rename(self, a, b): return paramiko.SFTP_FAILURE if b.upper().endswith('/STUCK.TXT') and not a.upper().endswith('.OLD') or os.path.exists(self.real(b)) else self.act(os.rename, self.real(a), self.real(b))
 
     class Login(paramiko.ServerInterface):
         def check_auth_password(self, user, pw): return paramiko.AUTH_SUCCESSFUL if (user.upper(), pw.upper()) == ('TEST', password.upper()) else paramiko.AUTH_FAILED
@@ -181,6 +181,26 @@ def main():
     check([changed(got, n) for n in ('password', 'same in capitals', 'on_create', 'privileged', 'delete', 'delete again')] == [True, False, False, True, True, False], 'users: only what is new changes', str([why(got, n) for n in ('password', 'same in capitals', 'on_create', 'privileged', 'delete', 'delete again')]))
     is_ = there('USERS.TXT'); check(is_ == b'Barbara,other,0P\r\n', 'the file of users', repr(is_)); check(fails(got, 'last', 'last user'), 'the last user stays', why(got, 'last'))
     check(not re.search('shazam|xyzzy|other,|third', ''.join(logs[2:4]) + re.sub(r'"play.*', '', logs[-1])) , 'no password of a user in the output of -vvv --diff', '; '.join(re.findall('.*(?:shazam|xyzzy|other,|third).*', logs[-1])[:3]))
+
+    print('--- an update of files that belong together')
+    def files(*names): return [dict(src=f'files/{n}', dest=f'{D}/{d}') for n, d in names]
+    for n in ('one', 'two', 'three', 'four'): open(f'{play}/files/{n}', 'wb').write(n.encode() * 1000)
+    keep = f'{tmp}/keep'; both, three = files(('one', 'S1.SYS'), ('two', 'SUB/S2.SYS')), files(('three', 'S1.SYS'), ('two', 'SUB/S2.SYS'), ('four', 'S3.SYS'))
+    def kept(): return {os.path.relpath(f'{d}/{f}', keep).split('/', 1)[1]: open(f'{d}/{f}', 'rb').read()[:5] for d, _, fs in os.walk(keep) for f in fs}
+    def now(*names): got, _ = run([T(n, 'fetch', src=f'{D}/{n}', dest=f'{back}/{n}', fail_on_missing=False) for n in names]); return [(there(n) or b'')[:5] if got[n][1].get('checksum') else None for n in names]
+    got, _ = run([T('check', 'update', files=both, backup_dir=keep)], '--check'); check(changed(got, 'check') and not os.path.exists(keep), 'check mode', why(got, 'check'))
+    got, _ = run([T('new', 'update', files=both, backup_dir=keep), T('again', 'update', files=both, backup_dir=keep)]); check(changed(got, 'new') and changed(got, 'again') is False and kept() == {}, 'two new files, and once more', why(got, 'new') + why(got, 'again'))
+    got, _ = run([T('more', 'update', files=three, backup_dir=f'{keep}/x')]); k = got['more'][1].get('backup') or '/'; f = got['more'][1].get('files', [{}] * 3)
+    check(changed(got, 'more') and [x.get('changed') for x in f] == [True, False, True] and open(f'{k}{D}/S1.SYS', 'rb').read() == b'one' * 1000 and not os.path.exists(f'{k}{D}/S3.SYS'), 'one changed, one the same, one new; the old one is kept here', why(got, 'more'))
+    check(now('S1.SYS', 'SUB/S2.SYS', 'S3.SYS') == [b'three', b'twotw', b'fourf'], 'they are there')
+    left = [f'{D}/{n}' for n in ('UPDATE1.NEW', 'UPDATE1.OLD', 'SUB/UPDATE2.NEW', 'UPDATE3.NEW', 'UPDATE3.OLD')]; got, _ = run([T(n, 'stat', path=n) for n in left]); check(all(got[n][1].get('stat', {}).get('exists') is False for n in left), 'and nothing else', str(got)[:300])
+    odd = {'no backup': (dict(files=both, backup_dir='/dev/null/x'), 'cannot write the backup'), 'twice': (dict(files=both + both, backup_dir=keep), 'twice'), 'no source': (dict(files=files(('five', 'S1.SYS')), backup_dir=keep), 'five'), 'empty': (dict(files=files(('empty.txt', 'S1.SYS')), backup_dir=keep), 'is empty'),
+           'no directory there': (dict(files=files(('one', 'S1.SYS'), ('two', 'NODIR/S2.SYS')), backup_dir=keep), 'cannot write', 'old files are back')}
+    if fake: odd['fails in the middle'] = (dict(files=files(('one', 'S1.SYS'), ('two', 'S4.SYS'), ('two', 'STUCK.TXT')), backup_dir=keep), 'cannot rename', 'old files are back')
+    for n, (args, *words) in odd.items():
+        got, _ = run([T(n, 'update', **args)]); check(fails(got, n, *words), f'{n}: refused', why(got, n))
+    check(now('S1.SYS', 'S3.SYS', 'S4.SYS', 'STUCK.TXT', 'UPDATE1.NEW', 'UPDATE1.OLD', 'UPDATE2.NEW') == [b'three', b'fourf'] + [None] * 5, 'after all that everything is as before', str(now('S1.SYS', 'S3.SYS', 'S4.SYS', 'STUCK.TXT', 'UPDATE1.NEW', 'UPDATE1.OLD', 'UPDATE2.NEW')))
+    got, _ = run([T(n, 'file', path=f'{D}/{n}', state='absent') for n in ('S1.SYS', 'SUB/S2.SYS', 'S3.SYS')]); check(all(changed(got, n) for n in got), 'deleted again', str(got)[:300])
 
     print('--- what must not work')
     bad = {'long name': (T('', 'copy', content='x', dest=f'{D}/LONGNAME1.TXT'), 'LONGNAME1.TXT'), 'long type': (T('', 'copy', content='x', dest=f'{D}/A.JSON'), 'A.JSON'), 'no drive': (T('', 'copy', content='x', dest='X.TXT'), 'drive'), 'drive Q': (T('', 'copy', content='x', dest='Q:X.TXT'), 'drive'),
