@@ -25,6 +25,7 @@
 
 static struct session *all;         /* of all servers */
 static uint32_t ours;               /* bit k = we have claimed the console of AP k */
+static uint32_t commands;           /* and of these: it is for a command, see exec.c */
 static char owner[TDOS_CON_MAX + 1][USER_MAX + 1];     /* whose session it is, while it is ours */
 
 /* ---- the consoles of the APs --------------------------------------------- */
@@ -58,6 +59,7 @@ static void give_back(int ap)
 {
     console(2, ap);
     ours &= ~(1u << ap);
+    commands &= ~(1u << ap);
     owner[ap][0] = '\0';
 }
 
@@ -73,6 +75,10 @@ static const char *condition(int ap)
     static char text[32];
     struct session *s = user_of(ap);
 
+    if (commands & 1u << ap) {
+        snprintf(text, sizeof(text), "runs a command of %s", owner[ap]);
+        return text;
+    }
     if (s != NULL || (ours & 1u << ap)) {
         snprintf(text, sizeof(text), "%s%s", s ? "in use by " : "detached, ", s ? s->user : owner[ap]);
         return text;
@@ -142,7 +148,7 @@ static void choose(struct session *s)
     if (c == 'Q' && t[1] == '\0') { session_close(s, "\r\nBye\r\n"); return; }
     ap = which(s, c == 'R' ? t + 1 : t);
     if (ap == 0) { to_menu(s, "\r\nNot a choice.\r\n"); return; }
-    if (user_of(ap) != NULL) { to_menu(s, "\r\nThat AP is in use.\r\n"); return; }
+    if (user_of(ap) != NULL || (commands & 1u << ap)) { to_menu(s, "\r\nThat AP is in use.\r\n"); return; }
     if (c == 'R' && !(ours & 1u << ap)) { to_menu(s, "\r\nThat AP is not detached.\r\n"); return; }
     if ((ours & 1u << ap) && !s->privileged && strcmp(owner[ap], s->user) != 0) {
         to_menu(s, "\r\nThat session belongs to another user.\r\n");
@@ -189,6 +195,16 @@ static bool menu_keys(struct session *s)
 
 /* ---- the login ----------------------------------------------------------- */
 
+void session_welcome(struct session *s)
+{
+    struct server *v = s->server;
+
+    strcpy(s->user, s->name);
+    v->n_logins++;
+    if (notes_may_print(&v->logins)) printf("TCPIP: %s: %s logged on from %s\n", v->name, s->user, ipaddr_ntoa(&s->from));
+    v->welcome(s);
+}
+
 /* Check what the connection that has waited longest has typed */
 static bool check_one(void)
 {
@@ -201,16 +217,23 @@ static bool check_one(void)
         if (t->state == S_CHECK && !t->lost && (s == NULL || now - t->since > now - s->since)) s = t;
     if (s == NULL) return false;
     v = s->server;
+#ifdef TCPIPS
+    if (s->public_key != NULL) {
+        r = s->bad ? USERS_KEY : users_login_key(s->name, s->public_key, &s->privileged);
+        if (r == USERS_LATER) return false;
+        if (r == USERS_OK) { v->prove(s); return true; }
+        v->n_wrong_key++;
+        s->result = r;
+        v->wrong(s, false);
+        return true;
+    }
+#endif
     if (s->bad) r = s->second ? USERS_PASSWORD : USERS_UNKNOWN;
     else r = users_login(s->name, s->second ? s->password : NULL, &s->privileged);
     if (r == USERS_LATER) return false;
     memset(s->password, 0, sizeof(s->password));
-    if (r == USERS_OK) {
-        strcpy(s->user, s->name);
-        v->n_logins++;
-        if (notes_may_print(&v->logins)) printf("TCPIP: %s: %s logged on from %s\n", v->name, s->user, ipaddr_ntoa(&s->from));
-        v->welcome(s);
-    } else if (r == USERS_PASSWORD && !s->second) v->password(s);
+    if (r == USERS_OK) session_welcome(s);
+    else if (r == USERS_PASSWORD && !s->second) v->password(s);
     else {
         if (r == USERS_PASSWORD) v->n_wrong_password++;
         else if (r == USERS_UNKNOWN) v->n_wrong_id++;
@@ -322,10 +345,25 @@ bool sessions_poll(void)
     bool some = check_one();
 
     for (int ap = 1; ap <= TDOS_CON_MAX; ap++)      /* detached: let their programs go on */
-        if ((ours & 1u << ap) && user_of(ap) == NULL && console_io(TDOS_CON_READ, ap, away, sizeof(away)) > 0)
+        if ((ours & ~commands & 1u << ap) && user_of(ap) == NULL && console_io(TDOS_CON_READ, ap, away, sizeof(away)) > 0)
             some = true;
     return some;
 }
+
+bool session_ap_begin(int ap, const char *user)
+{
+    if ((ours & 1u << ap) || console(1, ap) != 0) return false;
+    ours |= 1u << ap;
+    commands |= 1u << ap;
+    strcpy(owner[ap], user);
+    return true;
+}
+
+bool session_ap_ready(int ap) { return console(0, ap) == 0 && con.ready; }
+bool session_ap_up(int ap) { return console(0, ap) == 0 && con.up; }
+int session_ap_read(int ap, uint8_t *to, unsigned max) { return console_io(TDOS_CON_READ, ap, to, max); }
+int session_ap_write(int ap, const uint8_t *from, unsigned len) { return console_io(TDOS_CON_WRITE, ap, (void *)from, len); }
+void session_ap_end(int ap) { give_back(ap); }
 
 void session_counts(const struct server *v)
 {

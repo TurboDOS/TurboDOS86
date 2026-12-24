@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh,sftp,comm,agent]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh,keys,exec,sftp,ansible,comm,agent]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -65,6 +65,13 @@ after a failure (or with --keep) the directory with all logs stays.
           sessions that go from SSH to Telnet and back, new keys, clients that
           vanish or stop reading, damaged input, too many connections. The
           memory of the machine must not have the private key after the end
+  keys    logging on to that SSH server with a key (FAT boot only; make -C
+          tools/tcpip386 all test): the file of AUTHKEYS, right and wrong, keys of
+          others, keys and passwords mixed, an agent that signs with rubbish, and
+          the file changed, too long or gone meanwhile
+  exec    single commands over that SSH server (FAT boot only; make -C
+          tools/tcpip386 all test): their output and status, wrong ones, too
+          many at once, clients that go away, and programs that do not stop
   sftp    the SFTP server of TCPIPS.386 on AP 1 (FAT boot only; make -C
           tools/tcpip386 all test), with OpenSSH's sftp and scp, PuTTY's psftp
           if it is installed or PSFTP names it, and requests made here: files
@@ -72,6 +79,10 @@ after a failure (or with --keep) the directory with all logs stays.
           requests, uploads as WinSCP sends them, lost connections, too much
           sent ahead, garbage, a full disk, and two users with FTP, Telnet,
           SSH and ping at once
+  ansible the Ansible collection of tools/ansible with TCPIPS.386 on AP 1 (FAT boot
+          only; make -C tools/tcpip386 all test): its own test, on a FAT and a tdfsd
+          drive. ANSIBLE_PYTHON names a python with ansible-core and paramiko, if
+          python3 has not got them
   comm    the comm channels of the master (COMPC, T-functions 34 to 40) with
           COM2, whose other end is this script: nothing touches the port
           before a program uses it, then COMTEST on AP 1 returns every byte,
@@ -126,13 +137,13 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'sftp', 'agent'} & set(TESTS))
-TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'sftp', 'agent'} & set(TESTS))
-KEEPS = bool({'ftp', 'random', 'ssh', 'sftp', 'agent'} & set(TESTS))             # the machine writes to its disk image
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'sftp', 'comm', 'agent'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, sftp, comm, agent')
-if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh, sftp and agent need --boot fat (virtio-net)')
-if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh, sftp and agent need at least 4 CPUs')
+NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))
+TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))
+KEEPS = bool({'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))             # the machine writes to its disk image
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'comm', 'agent'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, keys, exec, sftp, ansible, comm, agent')
+if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh, keys, exec, sftp, ansible and agent need --boot fat (virtio-net)')
+if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh, keys, exec, sftp, ansible and agent need at least 4 CPUs')
 if 'random' in TESTS and TESTS != ['random']: ap.error('random starts the machine again and again: run it alone')
 if 'agent' in TESTS and TESTS != ['agent']: ap.error('agent switches the machine off: run it alone')
 if A.secure and 'random' in TESTS: ap.error('random has TCPIPS.386 anyway')
@@ -294,7 +305,7 @@ def boot():
     if 'comm' in TESTS: progs += [f'{A.programs}/{f}' for f in ('COMTEST.386', 'COMIO.CMD')]
     if 'agent' in TESTS: progs.append(f'{A.programs}/POWER.386')
     if {'ping', 'telnet', 'ftp', 'agent'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
-    if {'random', 'ssh', 'sftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
+    if {'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
     if A.secure:                                # it asks for TCPIPS.CFG if nobody names a file
         os.makedirs(f'{RUN}/secure')
         shutil.copyfile(f'{A.tcpip}/TCPIPS.386', f'{RUN}/secure/TCPIP.386')
@@ -305,7 +316,7 @@ def boot():
     for f in progs:
         shutil.copyfile(f, f'{drives["A"]}/{os.path.basename(f)}')
         subprocess.run(['mcopy', '-o', '-i', f'{image}@@1048576', f, '::/'], check=True)
-    if {'ftp', 'sftp'} & set(TESTS): ftp_image(image)
+    if {'ftp', 'sftp', 'ansible'} & set(TESTS): ftp_image(image)
     with open(f'{RUN}/tdfsd.conf', 'w') as f:
         f.write(f'node = 0x0101\nlisten = 127.0.0.1:{A.ether + 2}\nether = udp:127.0.0.1:{A.ether}\n'
                 f'sysdir = {drives["A"]}\nsysdrive = A\nspooldir = {RUN}/drives/spool\nnodefile = {RUN}/nodes\n')
@@ -313,8 +324,8 @@ def boot():
     start_tdfsd()
     time.sleep(0.5)
     if procs[0].poll() is not None: raise SystemExit(f'tdfsd did not start, see {RUN}/tdfsd.log')
-    if {'random', 'ssh', 'sftp'} & set(TESTS): random_image(image)
-    if {'ssh', 'sftp'} & set(TESTS): ssh_image(image)
+    if {'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): random_image(image)
+    if {'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): ssh_image(image)
     return power_on(image)
 
 def power_on(image, **more):
@@ -2656,6 +2667,138 @@ def test_ssh(cons):
         n0 = ssh_counts(p)[1]['keys']; t = ssh('t', 2, client=client); o = t.cmd(f'TYPE {NET}:TLINES.TXT'); n = ssh_counts(p)[1]['keys'] - n0; check(lines in o and n >= 8, f'{client}: we want new keys every 9,000 bytes: {n} key exchanges, all bytes come', f'{n} {o[-200:]}'); t.close(); wait_state(2, 'detached', 20)
     p.q()
 
+# ---- keys ----------------------------------------------------------------------
+class Agent(threading.Thread):
+    """An ssh-agent that has these public keys (the base64 of each) and signs with rubbish"""
+    def __init__(self, keys):
+        super().__init__(daemon=True); self.keys, self.path, self.signed = [base64.b64decode(k) for k in keys], f'{RUN}/agent', 0
+        if os.path.exists(self.path): os.unlink(self.path)
+        self.s = socket.socket(socket.AF_UNIX); self.s.bind(self.path); self.s.listen(); self.start()
+    def run(self):
+        while True:
+            c, _ = self.s.accept(); f = c.makefile('rwb')
+            while head := f.read(4):
+                what = f.read(struct.unpack('>I', head)[0])[0]; r = b'\5'
+                if what == 11: r = b'\x0c' + U(len(self.keys)) + b''.join(S(k) + S(b'x') for k in self.keys)
+                if what == 13: self.signed += 1; r = b'\x0e' + S(S(b'ssh-ed25519') + S(os.urandom(63) + b'\0'))
+                f.write(S(r)); f.flush()
+
+def test_keys(cons):
+    """Logging on to SSH with a key: AUTHKEYS"""
+    say('--- keys: TCPIPS.386 on AP 1'); a, b = cons[1], cons[2]
+    users(('Test,Secret1,0P,A:,DIR', 'JO,PW,5', 'OPEN,,0')); base = f'USERS {NET}:USERS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSEED {LOCAL}:{SED}\r\n'
+    for bad in ('AUTHKEYS', 'AUTHKEYS KEYS.TXT', f'AUTHKEYS {NET}:K.TXT X', f'AUTHKEYS {NET}:X/K.TXT', f'AUTHKEYS {NET}:K.TXT\r\nAUTHKEYS {NET}:L.TXT'):
+        open(f'{host(NET)}/RB.CFG', 'w', newline='').write(SETUP + bad + '\r\n'); o = a.cmd(f'{PROG}TCPIPS {NET}:RB.CFG'); check(re.search(r'line [34]: expected one file like A:AUTHKEYS.TXT', o), f'{bad!r} is refused', o[-200:])
+    pub = {}
+    for k, kind in (('one', 'ed25519'), ('two', 'ed25519'), ('stranger', 'ed25519'), ('rsa', 'rsa'), ('ecdsa', 'ecdsa')): new_key('-t', kind, '-N', ''); os.rename(f'{RUN}/new', f'{RUN}/id-{k}'); pub[k] = ' '.join(open(f'{RUN}/new.pub').read().split()[:2])
+    def ident(*names): return [x for n in names for x in ('-o', f'IdentityFile={RUN}/id-{n}')]
+    only = ('-o', 'PreferredAuthentications=publickey')
+    def keys(*lines, end='\r\n'): users(lines, 'KEYS.TXT', end)
+    all_lines = ('# who may log on without a password', '', f'test {pub["one"]} me@here, a comment', f'; JO {pub["stranger"]}', f'\tJO  {pub["two"]}', f'Jo {pub["one"]}', f'GHOST {pub["one"]}',
+                 f'OPEN {pub["rsa"]}', f'OPEN from="1.2.3.4" {pub["stranger"]}', f'OPEN {pub["stranger"][:-3]}', f'OPEN {pub["stranger"]}=', f'NINECHARS {pub["stranger"]}', 'OPEN')
+    keys(*all_lines); on = base + 'SSH 2 3\r\nSFTP\r\n'
+    p = Secure(a, on + f'AUTHKEYS {NET}:KEYS.TXT\r\n'); p.until(READY); p.until('host key 256')
+    check(f'SSH keys in {NET}:KEYS.TXT: 4, and 6 wrong lines' in p.out, 'the console says how many keys there are, and how many wrong lines', p.out[-600:])
+    def menu(r): return r[0] == 0 and b'Q = quit: ' in r[1] and b'Bye' in r[1]
+    def refused(r): return r[0] == 255 and not r[1] and 'Permission denied (publickey,password)' in r[2]
+    for user, k in (('TEST', 'one'), ('test', 'one'), ('JO', 'one'), ('jo', 'two')):
+        r = ssh_try(user, 'x', *only, *ident(k), stdin=b'q\r'); check(menu(r) and r[3] == 0, f'{user} with key {k}: the menu, without a password', str(r))
+    r = ssh_try('TEST', 'Secret1', stdin=b'q\r'); check(menu(r) and r[3] == 1, 'a user who has a key can still use the password', str(r))
+    r = ssh_try('TEST', 'Secret1', *ident('one'), '-o', 'PubkeyAuthentication=no', stdin=b'q\r'); check(menu(r) and r[3] == 1, 'also if the client is told to leave out the key', str(r))
+    for user, k, why in (('TEST', 'two', 'the key of another user'), ('TEST', 'stranger', 'a key that is not in the file'), ('JO', 'stranger', 'a key in a comment'), ('GHOST', 'one', 'a user who is not in the file of users'),
+                         ('NOBODY', 'one', 'an unknown user'), ('OPEN', 'one', 'a user without password or key'), ('OPEN', 'stranger', 'a key in wrong lines only'), ('OPEN', 'rsa', 'an RSA key'), ('OPEN', 'ecdsa', 'an ECDSA key')):
+        t0 = time.time(); r = ssh_try(user, 'x', *only, *ident(k), stdin=b'q\r'); check(refused(r) and time.time() - t0 < 5, f'{user} with key {k}: refused ({why})', f'{r} {time.time() - t0:.1f}')
+    r = ssh_try('TEST', 'Secret1', *ident('two', 'rsa', 'stranger', 'ecdsa'), stdin=b'q\r'); check(menu(r) and r[3] == 1, 'four other keys first, and then the password: the menu', str(r))
+    r = ssh_try('TEST', 'Secret1', *ident('two', 'stranger', 'one'), *only, stdin=b'q\r'); check(menu(r) and r[3] == 0, 'two other keys and then the right one: the menu', str(r))
+    r = ssh_try('TEST', 'wrong', *ident('two', 'rsa', 'stranger'), stdin=b'q\r'); check(r[0] == 255 and not r[1] and r[3] == 3, 'other keys and wrong passwords: three passwords, no more', str(r))
+    x = Sftp('TEST', 'x', *only, *ident('one')); check(LOCAL in x.ls('/'), 'SFTP with a key'); x.quit()
+    r = ssh_try('TEST', 'x', *only, *ident('one'), '-W', f'{TELNET_IP}:23'); check(r[0] == 255 and 'open failed' in r[2], 'a connection through it: refused as with a password', str(r))
+
+    say('--- keys: who only knows the public one')
+    def rubbish(*names, user='TEST', password='x', more=only): g = Agent([pub[n].split()[1] if n in pub else n for n in names]); r = ssh_try(user, password, '-o', f'IdentityAgent={g.path}', *more, stdin=b'q\r'); return r, g.signed
+    r, n = rubbish('one'); check(refused(r) and n >= 1, f'a wrong signature for a right key: refused ({n} signed)', str(r))
+    r, n = rubbish('one', password='Secret1', more=()); check(menu(r) and n >= 1 and r[3] == 1, 'and then the password: the menu', str(r))
+    r, n = rubbish('one', *[base64.b64encode(S(b'ssh-ed25519') + S(os.urandom(32))).decode() for _ in range(20)]); check(r[0] == 255 and not r[1] and n == 1 and 'Permission denied' not in r[2], 'twenty more keys: refused, and disconnected in the end', str(r))
+    r = ssh_try('TEST', 'x', *only, *ident('one'), stdin=b'q\r'); check(menu(r), 'the user with the private key gets in after that', str(r))
+    if shutil.which('puttygen') and PLINK:
+        subprocess.run(['puttygen', f'{RUN}/id-one', '-o', f'{RUN}/id-one.ppk'], check=True)
+        r = subprocess.run([PLINK, '-ssh', '-batch', '-P', str(A.ether + 11), '-l', 'TEST', '-i', f'{RUN}/id-one.ppk', '-hostkey', ssh_print, '127.0.0.1'], input=b'q\r', capture_output=True, timeout=60); check(r.returncode == 0 and b'Q = quit: ' in r.stdout, "PuTTY's plink with the key", str(r))
+    if shutil.which('dropbearconvert') and DBCLIENT:
+        subprocess.run(['dropbearconvert', 'openssh', 'dropbear', f'{RUN}/id-one', f'{RUN}/id-one.db'], check=True, capture_output=True)
+        r = subprocess.run([DBCLIENT, '-y', '-y', '-T', '-p', str(A.ether + 11), '-l', 'TEST', '-i', f'{RUN}/id-one.db', '127.0.0.1'], input=b'q\r', capture_output=True, timeout=60, env=dict(os.environ, HOME=RUN)); check(r.returncode == 0 and b'Q = quit: ' in r.stdout, "Dropbear's dbclient with the key", str(r))
+
+    say('--- keys: the file changes')
+    def one(user='TEST'): return ssh_try(user, 'x', *only, *ident('one'), stdin=b'q\r')
+    keys(f'JO {pub["one"]}'); r = one(); check(refused(r), 'a key that is taken out is refused at once', str(r)); r = one('JO'); check(menu(r), 'the others go on', str(r))
+    keys(f'TEST {pub["one"]}', end=''); r = one(); check(menu(r), 'a file without a line end', str(r)); keys(f'TEST {pub["one"]}', end='\n\x1a rubbish'); r = one(); check(menu(r), 'one that ends as in CP/M', str(r))
+    keys('# ' + 'x' * 400, 'y' * 400, *[f'JO {pub["two"]}'] * 110, f'TEST {pub["one"]}'); t0 = time.time(); r = one(); check(menu(r), f'a file with long lines and 111 keys ({time.time() - t0:.1f} s)', str(r))
+    keys(*[f'JO {pub["two"]}'] * 250, f'TEST {pub["one"]}'); r = one(); check(refused(r), 'a file of over 16 KB does not count', str(r))
+    os.unlink(f'{host(NET)}/KEYS.TXT'); r = one(); check(refused(r), 'no file: refused', str(r)); r = ssh_try('TEST', 'Secret1', *ident('one'), stdin=b'q\r'); check(menu(r) and r[3] == 1, 'and the password works', str(r))
+    keys(*all_lines); users(('Test,Secret1,0P,A:,DIR',)); r = one('JO'); check(refused(r), 'a user who is taken out is refused, whatever keys there are', str(r)); users(('Test,Secret1,0P,A:,DIR', 'JO,PW,5', 'OPEN,,0'))
+    o = p.s(); m = re.search(r'SSH logins with a key (\d+), keys refused (\d+)\n', o); check(m and int(m[1]) > 10 and int(m[2]) > 20, 'S counts them', o[-400:]); say(f'     {m and m[0].strip()}')
+    p.q(); p = Secure(a, on + f'AUTHKEYS {NET}:NOKEYS.TXT\r\n'); p.until(READY); p.until('host key 256'); check(f'SSH keys: {NET}:NOKEYS.TXT cannot be read' in p.out, 'a missing file is told', p.out[-500:])
+    r = ssh_try('TEST', 'Secret1', *ident('one'), stdin=b'q\r'); check(menu(r), 'and passwords work', str(r)); p.q()
+    p = Secure(a, on); p.until(READY); p.until('host key 256'); r = one(); check(r[0] == 255 and not r[1] and 'denied (password)' in r[2] and 'SSH keys' not in p.out, 'without AUTHKEYS nobody gets in with a key', str(r)); p.q()
+
+# ---- exec ----------------------------------------------------------------------
+def run(command, *more, user='TEST', password='Secret1', timeout=60, name='run', stdin=b''):
+    """ssh host command: (status, output, errors)"""
+    return ssh_try(user, password, *more, command=(command,), timeout=timeout, name=name, stdin=stdin)[:3]
+
+def test_exec(cons):
+    """Commands over SSH: EXEC"""
+    say('--- exec: TCPIPS.386 on AP 1'); a, b, c = cons[1:4]
+    users(('Test,Secret1,0P,A:,DIR', 'JO,PW,5')); base = f'USERS {NET}:USERS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSEED {LOCAL}:{SED}\r\n'
+    for bad in ('EXEC', 'EXEC 0', 'EXEC 12', 'EXEC 2 2', 'EXEC 2222 2', 'EXEC X'):
+        open(f'{host(NET)}/RB.CFG', 'w', newline='').write(SETUP + bad + '\r\n'); o = a.cmd(f'{PROG}TCPIPS {NET}:RB.CFG'); check('line 3: expected AP numbers like EXEC 3' in o, f'{bad!r} is refused', o[-200:])
+    p = Secure(a, base + 'SSH 2 3\r\nSFTP\r\nEXEC 3\r\n'); p.until(READY); p.until('host key 256')
+    check(f'commands over SSH on port 22 for the users in {NET}:USERS.TXT, AP 3\n' in p.out, 'the console says so', p.out[-500:])
+    r = run(f'DIR {PROG}TYPE.CMD'); check(r[0] == 0 and b'TYPE    .CMD' in r[1] and b'END' not in r[1] and b'}' not in r[1] and not r[2], 'DIR: its output and nothing else, status 0', str(r))
+    r = run('NOTTHERE X'); check(r == (127, b'NOTTHERE X <-- \aCommand not found\r\n', ''), 'a command that is not there: what TurboDOS says, status 127', str(r))
+    r = run('A?B*'); check(r[0] == 127 and b' <-- \a' in r[1], 'one that cannot be', str(r))
+    r = run(f'TYPE {PROG}NOTTHERE.TXT'); check(r[0] == 0 and b'File not found' in r[1], 'a program that finds nothing does not tell: status 0', str(r))
+    for i, text in enumerate(('one line\r\n', 'no line end', 'x\r\n0A}', '\r\n0A}\r\n', 'DIR <-- \aCommand not found\r\n', 'TCPIPS-END-00000000 <-- \aInvalid command\r\n0A}', ''.join(f'{k:5d} ' + 'abcdefghij' * 5 + '\r\n' for k in range(1700)))):
+        open(f'{host(NET)}/T{i}.TXT', 'w', newline='').write(text); t0 = time.time(); r = run(f'TYPE {NET}:T{i}.TXT'); check(r[0] == 0 and r[1].decode().strip('\r\n') == text.replace('\a', '').strip('\r\n'), f'TYPE of {text[:44]!r}: {len(text)} bytes, {time.time() - t0:.1f} s', f'{r[0]} {r[1][-200:]} {r[2]}')
+    r = run(f'{NET}:\\DIR T1.TXT\\TYPE T0.TXT'); check(r[0] == 0 and b'T1      .TXT' in r[1] and b'one line' in r[1], 'three commands in one line, on another drive', str(r))
+    r = run('TYPE T0.TXT'); check(b'File not found' in r[1], 'the next one starts on A: again', str(r)); r = run('\\\\ TYPE  E:T0.TXT'.replace('E', NET)); check(r[0] == 0 and r[1].startswith(b'one line'), 'blanks and separators before it', str(r))
+    os.makedirs(f'{host(NET)}/EXD'); open(f'{host(NET)}/EXD/IN.TXT', 'w').write('in it'); r = run(f'CD {NET}:\\EXD'); r2 = run(f'TYPE {NET}:IN.TXT'); r3 = run(f'CD {NET}:/ \\TYPE {NET}:T0.TXT'); check(r[0] == 0 and r2[1].startswith(b'in it') and r3[1].startswith(b'one line'), 'CD with a path as the last command, and as the first', f'{r} {r2} {r3}')
+    r = run(f'NOTTHERE\\TYPE {NET}:T0.TXT'); check(r[0] == 127 and b'one line' not in r[1], 'a wrong one cancels those after it', str(r))
+    long = f'TYPE {NET}:T0.TXT;' + 'X' * (120 - len(f'TYPE {NET}:T0.TXT;')); r = run(long); check(len(long) == 120 and r[0] is not None and b'END-' not in r[1], 'a command of 120 characters', str(r)); r2 = run(long + 'X'); r3 = run('DIR\x07'); r4 = run('  \\ ')
+    check(all(x[0] == 255 and not x[1] for x in (r2, r3, r4)) or all(x[0] not in (0, None) and not x[1] for x in (r2, r3, r4)), 'one of 121, one with a control character and an empty one: refused', f'{r2} {r3} {r4}')
+    r = run(f'TYPE {NET}:T0.TXT', '-tt'); check(r[0] == 0 and r[1].startswith(b'one line'), 'with a terminal', str(r)); r = run(f'TYPE {NET}:T0.TXT', user='JO', password='PW', stdin=b'DIR\r' * 5000); r2 = run(f'TYPE {NET}:T0.TXT')
+    check(r[1] == r2[1] and r2[0] == 0, 'input for it goes nowhere, not to the next command either', f'{r} {r2}')
+    c.flush(); c.send('\r'); o = c.until(PROMPT.search, 20, 'the prompt of AP 3'); check(True, 'in between the machine has its console on AP 3'); c.send('DELETE X'); time.sleep(0.5); r = run(f'TYPE {NET}:T0.TXT'); check(r[1].startswith(b'one line'), 'a line half typed there is not executed', str(r))
+    s = Sftp(); r = run(f'DIR {PROG}TYPE.CMD'); check(r[0] == 0 and LOCAL in s.ls('/'), 'while a user has SFTP'); s.quit()
+
+    say('--- exec: too much at once')
+    def later(command, name): t = threading.Thread(target=lambda: got.__setitem__(name, run(command, name=name, timeout=100)), daemon=True); t.start(); return t
+    got = {}; t = later(f'TYPE {NET}:T6.TXT', 'big'); time.sleep(0.8); u, m = ssh('look'); r = run('DATE'); t.join(); check(r[0] == 126 and 'No processor is free' in r[2] and not r[1], 'one more command than APs: status 126', str(r)); check(got['big'][0] == 0 and len(got['big'][1]) > 98000, 'the first goes on', str(got['big'][0]))
+    check('runs a command of TEST' in m, 'the menu shows it', m); u.close(); u = ssh('t', 3, 'JO', 'PW'); r = run('DATE'); check(r[0] == 126, 'a user has the AP: 126', str(r)); u.close(); time.sleep(1); r = run('DATE'); check(r[0] == 126, 'or has left it detached: 126', str(r))
+    u, m = ssh('t', None, 'JO', 'PW'); u.send('R 3\r'); u.menu(); u.close(); r = run('DATE'); check(r[0] == 0, 'given back: it works again', str(r))
+
+    say('--- exec: the client goes')
+    def gone(command, seconds):
+        q = subprocess.Popen(ssh_args('TEST', tty=None) + [command], env=ssh_env('Secret1', 'gone'), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); clients.append(q); time.sleep(seconds); alive = q.poll() is None; q.kill(); q.wait(); return alive
+    def again(seconds):
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            r = run('DATE')
+            if r[0] == 0: return time.time() - t0
+            time.sleep(0.5)
+        return None
+    x = gone(f'TYPE {NET}:T6.TXT', 1.5); t = again(30); check(x and t is not None, f'in the middle of output: stopped, the AP is free after {t and round(t, 1)} s')
+    open(f'{host(NET)}/D1.TXT', 'w').write('x'); open(f'{host(NET)}/D2.TXT', 'w').write('x'); x = gone(f'DELETE {NET}:D?.TXT', 3); t = again(30); check(x and t is not None and os.path.exists(f'{host(NET)}/D1.TXT') and os.path.exists(f'{host(NET)}/D2.TXT'), f'in a question that nobody answers: nothing is deleted, free after {t and round(t, 1)} s', f'{x} {t}')
+    x = gone(f'{PROG}SPIN386', 3); time.sleep(8); r = run('DATE'); check(x and r[0] == 126, 'a program that does not listen keeps the AP', str(r)); o = p.s(); p.out += o; check('AP 3 does not stop the command of TEST' in p.out + a.read(0.5), 'the console says so', o)
+    o = b.cmd(f'{PROG}PCSRESET 3'); t = again(60); check(t is not None, f'after PCSRESET it is free, {t and round(t, 1)} s', o)
+    got = {}; t = later(f'{PROG}SPIN386', 'spin'); time.sleep(3); b.cmd(f'{PROG}PCSRESET 3'); t.join(30); check('spin' in got and got['spin'][0] == 1 and b'SPINNING' in got['spin'][1], 'PCSRESET under a client that waits: status 1', str(got)); again(60)
+    got = {}; t = later(f'{PROG}SPIN386', 'long'); t.join(100); check(got.get('long', (None, b''))[0] == 0 and b'SPIN DONE' in got['long'][1], 'one that says nothing for 50 s ends as it should', str(got))
+    o = p.s(); say('     ' + re.search(r'TCPIP: commands .*', o)[0]); t = later(f'TYPE {NET}:T6.TXT', 'end'); time.sleep(1.5); p.q(); t.join(20); check('end' in got and got['end'][0] not in (0, None), 'Q while a command runs: the client is told', str(got.get('end'))[-300:]); gets_back(c, 'TCPIPS.386 has ended')
+
+    say('--- exec: two APs')
+    p = Secure(a, base + f'EXEC 2 3\r\nAUTHKEYS {NET}:NOKEYS.TXT\r\n'); p.until(READY); p.until('host key 256'); got = {}; ts = [later(f'TYPE {NET}:T6.TXT', 'x'), later(f'DIR {PROG}TYPE.CMD\\TYPE {NET}:T6.TXT', 'y')]; [t.join() for t in ts]
+    check(all(got[k][0] == 0 and len(got[k][1]) > 98000 for k in 'xy') and b'TYPE    .CMD' in got['y'][1] and b'TYPE    .CMD' not in got['x'][1], 'EXEC alone, two commands at once', str([(k, v[0], len(v[1])) for k, v in got.items()]))
+    r = ssh_try('TEST', 'Secret1', stdin=b'q\r'); check(r[0] not in (0, None) and not r[1], 'without an SSH line there is no menu', str(r)); r = ssh_try('TEST', 'Secret1', '-s', command=('sftp',)); check(r[0] not in (0, None) and not r[1], 'and without SFTP no files', str(r)); p.q()
+
 # ---- sftp ----------------------------------------------------------------------
 # The SFTP server of TCPIPS.386: OpenSSH's sftp and scp, PuTTY's psftp if it is there or PSFTP
 # names it, and requests made here, among them those of WinSCP in its order. What WinSCP
@@ -3069,6 +3212,20 @@ def test_sftp(cons):
     for d in (LOCAL, NET, CPM): x.code(REMOVE, S(f'/{d}/KEEP.DAT'.encode()))
     x.quit(); p.q()
 
+def test_ansible(cons):
+    say('--- ansible: tools/ansible with TCPIPS.386 on AP 1'); a = cons[1]; python = os.environ.get('ANSIBLE_PYTHON', sys.executable)
+    if subprocess.run([python, '-c', 'import ansible, paramiko'], capture_output=True).returncode: raise SystemExit('the test ansible needs ansible-core and paramiko, see ANSIBLE_PYTHON')
+    users(('Test,Secret1,0P,A:,DIR',)); key = f'{RUN}/anskey'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True); open(f'{host(NET)}/ANSKEYS.TXT', 'w').write('TEST ' + open(key + '.pub').read())
+    p = Secure(a, f'USERS {NET}:USERS.TXT\r\nAUTHKEYS {NET}:ANSKEYS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSEED {LOCAL}:{SED}\r\nSFTP\r\nEXEC 3\r\n'); check(p.until(READY), 'random numbers ready'); p.until('host key 256')
+    for drive in (LOCAL, NET):
+        r = subprocess.run([python, f'{HERE}/../../tools/ansible/tests/test_collection.py', '--host', '127.0.0.1', '--port', str(A.ether + 11), '--user', 'TEST', '--key', key, '--commands', '--drive', drive], capture_output=True, text=True, env=dict(os.environ, TDOS_PASSWORD='Secret1'), timeout=1800)
+        for line in r.stdout.splitlines():
+            if line[:5] in ('ok   ', 'FAIL '): check(line[0] == 'o', f'{drive}: {line[5:]}')
+            else: say('     ' + line)
+        check(r.returncode == 0 and 'RESULT PASS' in r.stdout, f'{drive}: the test ends well', r.stdout[-300:] + r.stderr[-500:])
+    c = sftp_counts(p); say(f'     {c}'); check(c.get('users') == 0, 'all have left', str(c)); p.q()
+
 # ---- comm: the comm channels of the master, T-functions 34 to 40 ---------------
 def host_connect():
     s = socket.socket(socket.AF_UNIX); s.connect(f'{RUN}/hostport'); return s
@@ -3385,7 +3542,7 @@ def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('comm', 'stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'sftp', 'agent'):
+        for t in ('comm', 'stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'):
             if t in TESTS: cons = globals()['test_' + t](cons) or cons
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:

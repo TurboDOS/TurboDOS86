@@ -1,9 +1,9 @@
 /* ssh.c - the SSH server of TCPIPS.386: wolfSSH on lwIP.
  *
- * A client logs in with its user id and password, both from users.c as for Telnet, and
- * gets the menu of session.c, without a second login. There is one session channel for
- * a shell, with or without a terminal, or for SFTP (sftp.c), and nothing else: no
- * commands, no forwarding, and no logins without a password request or with a key.
+ * A client logs in with its user id and password, both from users.c as for Telnet, or
+ * with a key (keys.c), and gets the menu of session.c, without a second login. There is one session channel for
+ * a shell, with or without a terminal, for SFTP (sftp.c) or for one command (exec.c), and
+ * nothing else: no forwarding, and no logins without a password request or a signature.
  *
  * wolfSSH does not wait: it takes what has come and says that it wants more. It is
  * called once in a turn, and io_receive() gives it one packet at most, so the longest
@@ -15,6 +15,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "exec.h"
+#include "keys.h"
 #include "random.h"
 #include "session.h"
 #include "sftp.h"
@@ -24,11 +26,12 @@
 #include "lwip/sys.h"
 
 #include <wolfssl/wolfcrypt/memory.h>
-#include <wolfssh/internal.h>       /* only for ssh->rng */
+#include <wolfssh/internal.h>       /* only for ssh->rng and the count of failures */
 #include <wolfssh/ssh.h>
 
 #define CONNECTIONS 10          /* at once */
 #define STRANGERS   4           /* of these not yet logged in */
+#define OFFERS      10          /* public keys that are not ours, besides the TRIES */
 #define KEY_MS      20000       /* from connecting until the keys are agreed on */
 #define SHARE       3           /* after a key exchange, wait so many times its length */
 #define HEAP        (640 * 1024)    /* for wolfSSH, all connections together */
@@ -52,11 +55,16 @@ struct ssh {
     bool keyed;                     /* the first key exchange is done */
     bool in;                        /* and the login: wolfSSH_accept() is done */
     bool over;                      /* wolfSSH cannot go on with it */
-    enum { NONE, YES, NO } answer;  /* to the password that wolfSSH is waiting with */
+    enum { NONE, YES, NO } answer;  /* to the password or key that wolfSSH is waiting with */
+    uint8_t public_key[KEY_BYTES];
+    bool proving;                   /* it is the user's, and wolfSSH may check the signature */
 
     bool channel, terminal, shell;
     bool refused;                   /* SFTP, so no shell either: WinSCP would try it with SCP */
     struct sftp *sftp;              /* the channel is for it */
+    bool command;                   /* or for a command */
+    struct job *job;                /* NULL: it is over, or there was no AP for it */
+    int status;                     /* the exit status, when it is over */
     word32 id;                      /* of the channel */
     bool eof;                       /* the client sends no more input */
     bool ended;                     /* the channel is closed */
@@ -75,7 +83,7 @@ static struct ssh connections[CONNECTIONS];
 static struct tcp_pcb *listener;
 static WOLFSSH_CTX *ctx;            /* NULL: there is no host key yet */
 static bool ending, sftp_allowed;
-static unsigned n_accepted, n_refused, n_not_ready, n_dropped, n_keys;
+static unsigned n_accepted, n_refused, n_not_ready, n_dropped, n_keys, n_by_key;
 static u32_t key_end, key_pause, key_longest;
 static struct server server;
 
@@ -178,30 +186,54 @@ static bool copy(char to[USER_MAX + 1], const byte *from, word32 len)
 
 /* wolfSSH calls this for a request, and after WOULD_BLOCK again for the same one.
  * session.c looks at it when its turn comes, and holds back a no. */
-static int on_password(byte type, WS_UserAuthData *data, void *arg)
+static int on_login(byte type, WS_UserAuthData *data, void *arg)
 {
     struct ssh *c = arg;
     int answer = c->answer;
+    bool key = type == WOLFSSH_USERAUTH_PUBLICKEY && keys_on();
 
     c->answer = NONE;
-    if (type != WOLFSSH_USERAUTH_PASSWORD) return WOLFSSH_USERAUTH_FAILURE;
+    if (type != WOLFSSH_USERAUTH_PASSWORD && !key) return WOLFSSH_USERAUTH_FAILURE;
+    /* For a key a yes is only half of it: a client that asked whether it may use the key
+     * is told so, and with a signature wolfSSH checks that next and calls on_result(). */
     if (answer == YES) return WOLFSSH_USERAUTH_SUCCESS;
     if (answer == NO || c->s.state != S_ASK) return WOLFSSH_USERAUTH_FAILURE;
     c->s.bad = !copy(c->s.name, data->username, data->usernameSz);
-    if (!copy(c->s.password, data->sf.password.password, data->sf.password.passwordSz)) c->s.bad = true;
+    c->s.public_key = key ? c->public_key : NULL;
+    c->proving = false;
+    if (key) { if (!keys_unpack(data->sf.publicKey.publicKey, data->sf.publicKey.publicKeySz, c->public_key)) c->s.bad = true; }
+    else if (!copy(c->s.password, data->sf.password.password, data->sf.password.passwordSz)) c->s.bad = true;
     c->s.second = true;
     c->s.since = sys_now();
     c->s.state = S_CHECK;
     return WOLFSSH_USERAUTH_WOULD_BLOCK;
 }
 
+/* wolfSSH has checked the signature of a key that on_login() has said yes to */
+static int on_result(byte result, WS_UserAuthData *data, void *arg)
+{
+    struct ssh *c = arg;
+    bool proving = c->proving;
+
+    if (data->type != WOLFSSH_USERAUTH_PUBLICKEY) return WS_SUCCESS;
+    c->proving = false;
+    if (result != WOLFSSH_USERAUTH_SUCCESS || !proving || !data->sf.publicKey.hasSignature) {
+        server.n_wrong_key++;
+        return WS_ERROR;
+    }
+    n_by_key++;
+    session_welcome(&c->s);
+    c->answer = NONE;                           /* wolfSSH has it */
+    return WS_SUCCESS;
+}
+
 static int on_types(WOLFSSH *ssh, void *arg)
 {
     (void)ssh; (void)arg;
-    return WOLFSSH_USERAUTH_PASSWORD;
+    return WOLFSSH_USERAUTH_PASSWORD | (keys_on() ? WOLFSSH_USERAUTH_PUBLICKEY : 0);
 }
 
-static bool ask(struct session *s) { (void)s; return false; }       /* on_password() does it */
+static bool ask(struct session *s) { (void)s; return false; }       /* on_login() does it */
 
 static void welcome(struct session *s)
 {
@@ -209,11 +241,21 @@ static void welcome(struct session *s)
     ((struct ssh *)s)->answer = YES;
 }
 
+static void prove(struct session *s)
+{
+    s->state = S_ASK;
+    ((struct ssh *)s)->answer = YES;
+    ((struct ssh *)s)->proving = true;
+}
+
+/* wolfSSH counts too, keys as well, and disconnects at its limit: this one is it */
 static void wrong(struct session *s, bool last)
 {
-    (void)last;                                 /* wolfSSH counts too, and disconnects */
+    struct ssh *c = (struct ssh *)s;
+
+    if (last) c->ssh->maxAuthAttempts = c->ssh->authFailures + 1;
     s->state = S_ASK;
-    ((struct ssh *)s)->answer = NO;
+    c->answer = NO;
 }
 
 /* ---- the channel --------------------------------------------------------- */
@@ -236,7 +278,14 @@ static int on_request(WOLFSSH_CHANNEL *channel, const byte *type, word32 len, co
     (void)channel; (void)reply;
 
 #define IS(name) (len == sizeof(name) - 1 && memcmp(type, name, len) == 0)
-    if (c->sftp != NULL) return WOLFSSH_REQ_REJECT;
+    if (c->sftp != NULL || c->command) return WOLFSSH_REQ_REJECT;
+    if (IS("exec")) {
+        if (c->shell || c->refused || !exec_on() || data_len < 4 || !exec_right(data + 4, data_len - 4)) return WOLFSSH_REQ_REJECT;
+        c->job = exec_begin(data + 4, data_len - 4, c->s.user);
+        c->status = EXEC_BUSY;
+        c->command = true;
+        return WOLFSSH_REQ_ACCEPT;
+    }
     if (IS("subsystem") && !c->shell) {
         if (sftp_allowed && data_len == sizeof(sftp) - 1 && memcmp(data, sftp, data_len) == 0) c->sftp = sftp_begin(c);
         c->refused = c->sftp == NULL;
@@ -244,7 +293,7 @@ static int on_request(WOLFSSH_CHANNEL *channel, const byte *type, word32 len, co
     }
     if (IS("shell") && !c->shell && !c->refused && server.aps != 0) c->shell = true;
     else if (IS("pty-req") && !c->shell) c->terminal = true;
-    else if (!IS("window-change")) return WOLFSSH_REQ_REJECT;       /* exec, env, X11, agent */
+    else if (!IS("window-change")) return WOLFSSH_REQ_REJECT;       /* env, X11, agent, signal */
 #undef IS
     return WOLFSSH_REQ_ACCEPT;
 }
@@ -307,11 +356,36 @@ static void flush(struct ssh *c)
 
 static struct server server = {
     .name = "SSH", .put = put, .idle = idle, .key = next_key, .ask = ask,
-    .welcome = welcome, .wrong = wrong,
+    .prove = prove, .welcome = welcome, .wrong = wrong,
     .logins = { "SSH", "logins", 0, 0, 0 },
     .failures = { "SSH", "connections without a login", 0, 0, 0 }
 };
 static struct notes refusals = { "SSH", "connections refused", 0, 0, 0 };
+
+/* ---- a command ----------------------------------------------------------- */
+
+/* S_FILES, with a command instead of SFTP. True: there was something to do. */
+static bool command(struct ssh *c)
+{
+    static const char none[] = "No processor is free for commands now. Try again later.\r\n";
+    static uint8_t away[128];
+    unsigned n = c->out_len;
+
+    while (ssh_read(c, away, sizeof(away)) != 0) ;      /* the program gets no input */
+    flush(c);
+    if (c->out_len != 0) return c->out_len != n;
+    if (c->job != NULL) {
+        c->out_len = exec_output(c->job, c->out, sizeof(c->out));
+        if (c->out_len != 0) return true;
+        if (!exec_ended(c->job, &c->status)) return false;
+        exec_leave(c->job);
+        c->job = NULL;
+        if (c->status != EXEC_BUSY) { session_close(&c->s, ""); return true; }
+    }
+    wolfSSH_extended_data_send(c->ssh, (byte *)none, sizeof(none) - 1);
+    session_close(&c->s, "");
+    return true;
+}
 
 /* ---- one connection ------------------------------------------------------ */
 
@@ -334,6 +408,7 @@ static bool prepare(struct ssh *c)
     wolfSSH_SetIOReadCtx(c->ssh, c);
     wolfSSH_SetIOWriteCtx(c->ssh, c);
     wolfSSH_SetUserAuthCtx(c->ssh, c);
+    wolfSSH_SetUserAuthResultCtx(c->ssh, c);
     wolfSSH_SetChannelOpenCtx(c->ssh, c);
     wolfSSH_SetChannelReqCtx(c->ssh, c);
     TEST_REKEY(c->ssh);
@@ -404,6 +479,7 @@ static void end(struct ssh *c)
         if (tcp_close(c->pcb) != ERR_OK) tcp_abort(c->pcb);
     }
     if (c->sftp != NULL) sftp_end(c->sftp);
+    if (c->job != NULL) exec_leave(c->job);
     wolfSSH_free(c->ssh);
     session_end(&c->s, ending);
     memset(c, 0, sizeof(*c));                   /* nothing left of what was typed */
@@ -413,12 +489,12 @@ static void end(struct ssh *c)
 static bool last_words(struct ssh *c)
 {
     if (session_close_late(&c->s)) return true;
-    if (!c->shell && c->sftp == NULL) {
+    if (!c->shell && c->sftp == NULL && !c->command) {
         wolfSSH_SendDisconnect(c->ssh, WOLFSSH_DISCONNECT_BY_APPLICATION);
         return true;
     }
     if (!c->ended && idle(&c->s) && !wolfSSH_RekeyPending(c->ssh) && tcp_sndbuf(c->pcb) >= LAST_WORDS) {
-        wolfSSH_stream_exit(c->ssh, 0);
+        wolfSSH_stream_exit(c->ssh, c->status);
         c->ended = true;
     }
     return false;                               /* until the client has closed it */
@@ -435,6 +511,8 @@ static bool serve(struct ssh *c)
         session_menu(&c->s);
     }
     if (c->s.state == S_OPEN && c->sftp != NULL) c->s.state = S_FILES;
+    if (c->s.state == S_OPEN && c->command) c->s.state = S_FILES;
+    if (c->s.state == S_FILES && c->command) return command(c) || some;
     if (c->s.state == S_FILES) {
         int r = sftp_serve(c->sftp, c->eof);
         if (r == SFTP_OVER) session_close(&c->s, "");
@@ -537,6 +615,7 @@ bool ssh_poll(void)
         struct ssh *c = &connections[(first + i) % CONNECTIONS];
         if (c->s.state != S_FREE && serve(c)) some = true;
     }
+    if (exec_poll()) some = true;
     notes_poll(&server.logins);
     notes_poll(&server.failures);
     notes_poll(&refusals);
@@ -549,13 +628,14 @@ bool ssh_hostkey(const uint8_t *der, unsigned len)
     if (ctx == NULL) return false;
     wolfSSH_SetIORecv(ctx, io_receive);
     wolfSSH_SetIOSend(ctx, io_send);
-    wolfSSH_SetUserAuth(ctx, on_password);
+    wolfSSH_SetUserAuth(ctx, on_login);
+    wolfSSH_SetUserAuthResult(ctx, on_result);
     wolfSSH_SetUserAuthTypes(ctx, on_types);
     if (wolfSSH_CTX_UsePrivateKey_buffer(ctx, der, len, WOLFSSH_FORMAT_ASN1) == WS_SUCCESS
         && wolfSSH_CTX_SetAlgoListKex(ctx, KEX) == WS_SUCCESS
         && wolfSSH_CTX_SetAlgoListCipher(ctx, CIPHER) == WS_SUCCESS
         && wolfSSH_CTX_SetAlgoListMac(ctx, MAC) == WS_SUCCESS
-        && wolfSSH_CTX_SetMaxAuthAttempts(ctx, TRIES) == WS_SUCCESS
+        && wolfSSH_CTX_SetMaxAuthAttempts(ctx, TRIES + (keys_on() ? OFFERS : 0)) == WS_SUCCESS
         && wolfSSH_CTX_SetWindowPacketSize(ctx, WINDOW, WINDOW) == WS_SUCCESS
         && wolfSSH_CTX_SetAppChannels(ctx, 1) == WS_SUCCESS
         && wolfSSH_CTX_SetChannelOpenCb(ctx, on_channel) == WS_SUCCESS
@@ -590,7 +670,9 @@ void ssh_counts(void)
     printf("TCPIP: SSH key exchanges %u, longest step %u ms, memory %u KB, at most %u KB\n", n_keys,
            (unsigned)key_longest, (unsigned)(heap + 1023) / 1024, (unsigned)(heap_most + 1023) / 1024);
     session_counts(&server);
+    if (keys_on()) printf("TCPIP: SSH logins with a key %u, keys refused %u\n", n_by_key, server.n_wrong_key);
     if (sftp_allowed) sftp_counts();
+    exec_counts();
 }
 
 void ssh_forget(void)
