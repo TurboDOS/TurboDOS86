@@ -318,7 +318,7 @@ TPCRDR {/N:node} {x:={node:}y}...
 
 ### Explanation
 
-Each argument of the form "x:=y" connects the drive letter "x" of your PC to drive "y" of the server. "x" may be any letter that is not in use and not beyond the LASTDRIVE of CONFIG.SYS. "y" is a letter in the range A through P. Do not type a colon after "y". Separate the arguments with spaces.
+Each argument of the form "x:=y" connects the drive letter "x" of your PC to drive "y" of the server. "x" may be any letter that is not in use and not beyond the LASTDRIVE of CONFIG.SYS. "y" is a letter in the range A through P. You may type a colon after "y". Separate the arguments with spaces.
 
 "node" is the network address of a server, with one to four hexadecimal digits. If you give it in an argument, it applies to that drive only.
 
