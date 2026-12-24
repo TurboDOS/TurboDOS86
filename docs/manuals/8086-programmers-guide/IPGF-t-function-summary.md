@@ -56,6 +56,8 @@
 
 > **Update (TurboDOS 1.43 release bulletin):** T-functions 44-49 support TurboDOS/PC file sharing and are not recommended for application programs.
 
+> **Update (TurboDOS86):** The functions of the FATDIR module, called through T-function 41, are listed under "FATDIR Module" in Chapter 5.
+
 ---
 
 _Copyright 1984 Software 2000, Inc. All rights reserved._

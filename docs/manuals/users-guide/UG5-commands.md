@@ -333,6 +333,58 @@ Maximum number of buffers = 255
 Invalid buffer size requested
 ```
 
+### CD Command
+
+The CD command changes or displays the current directory of a drive.
+
+> **Update (TurboDOS86):** This command was added by the TurboDOS86 project. It is not in release 1.43. It works on FAT drives and on the drives of the Linux file server tdfsd. See "Subdirectories" in Chapter 2.
+
+**Syntax**
+
+```
+CD {d:}path
+CD {d:}
+```
+
+### Explanation
+
+The first form makes the directory specified by "path" the current directory of drive "d:", or of the current drive if you omit "d:". The second form displays the current directory.
+
+CD does not select the drive. Each drive has its own current directory, and each processor has its own set of them.
+
+The names in "path" are separated by / or \\. A path that starts with a separator starts at the root. ".." is the directory above.
+
+The character \ normally separates commands. After CD, MKDIR and RMDIR it belongs to the path, up to the next space. To enter another command on the same line, type a space first.
+
+On a FAT drive, the user number makes no difference. On a tdfsd drive, only user 0 has directories.
+
+**Examples**
+
+```
+A}CD_LETTERS
+A\LETTERS}CD
+A:\LETTERS
+A\LETTERS}CD_..
+A}CD_\LETTERS\OLD
+A\LETTERS\OLD}CD_\
+A}CD_E:/JRL
+A}CD_E:
+E:\JRL
+A}CD_LETTERS_\DIR
+...(display of the files in LETTERS)...
+A\LETTERS}
+```
+
+**Error Messages**
+
+```
+Invalid directory.
+Not a FAT drive.
+Directories belong to user 0.
+```
+
+"Not a FAT drive" means that the drive has no directories.
+
 ### CHANGE Command
 
 You must use CHANGE before removing a disk from any drive on a multi-user system.
@@ -1222,6 +1274,44 @@ Remote console driver not present
 | 103H | CS+4 | "^A" | Special attention char |
 | 104H | CS+5 | "^S" | Normal attention char |
 
+### MKDIR Command
+
+The MKDIR command creates a directory.
+
+> **Update (TurboDOS86):** This command was added by the TurboDOS86 project. It is not in release 1.43. It works on FAT drives and on the drives of the Linux file server tdfsd. See "Subdirectories" in Chapter 2.
+
+**Syntax**
+
+```
+MKDIR {d:}path
+```
+
+### Explanation
+
+The last name in "path" is the new directory. The directories before it must exist already. The current directory does not change. See the CD command for the rules for "path".
+
+On a tdfsd drive, the new directory belongs to user 0, even if you give the command under another user number. Do not create directories with the names 1 to 31 in the root of a tdfsd drive. They hold the files of these user numbers.
+
+**Examples**
+
+```
+A}MKDIR_LETTERS
+A}MKDIR_\LETTERS\OLD
+A}MKDIR_E:/JRL
+A}
+```
+
+**Error Messages**
+
+```
+Usage: MKDIR [d:]path
+Path not found.
+Unable to create directory (exists or access denied).
+Directory operations not supported on this drive.
+```
+
+"Unable to create directory" also appears if a file has that name, or if the disk is full.
+
 ### PRINT Command
 
 The PRINT command lets you control routing of your print output.
@@ -1478,6 +1568,42 @@ Invalid filename 1
 Invalid filename 2
 Insufficient memory
 Network error
+```
+
+### RMDIR Command
+
+The RMDIR command removes an empty directory.
+
+> **Update (TurboDOS86):** This command was added by the TurboDOS86 project. It is not in release 1.43. It works on FAT drives and on the drives of the Linux file server tdfsd. See "Subdirectories" in Chapter 2.
+
+**Syntax**
+
+```
+RMDIR {d:}path
+```
+
+### Explanation
+
+The directory specified by "path" is removed. It must not contain any files or directories. See the CD command for the rules for "path".
+
+**CAUTION:** Do not remove a directory that is the current directory of any processor, including your own. RMDIR does not check this. On a FAT drive, files written there afterwards are lost and can damage other files. Go to another directory first, for example with "CD \\".
+
+**Examples**
+
+```
+A\LETTERS}RMDIR_OLD
+A\LETTERS}CD_\
+A}RMDIR_LETTERS
+A}
+```
+
+**Error Messages**
+
+```
+Usage: RMDIR [d:]path
+Directory not found.
+Unable to remove directory (not empty or access denied).
+Directory operations not supported on this drive.
 ```
 
 ### SEND Command

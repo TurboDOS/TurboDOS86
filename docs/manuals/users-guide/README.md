@@ -119,6 +119,7 @@ You'll need the _Implementor's Guide_ if you are adapting TurboDOS to a new hard
   - Disk Errors
 
 - User Numbers
+- Subdirectories
 - File Attributes
   - Read-Only File
   - Global File
@@ -183,6 +184,7 @@ You'll need the _Implementor's Guide_ if you are adapting TurboDOS to a new hard
 - BATCH Command
 - BOOT Command
 - BUFFERS Command
+- CD Command
 - CHANGE Command
 - COPY Command
 - DATE Command
@@ -200,11 +202,13 @@ You'll need the _Implementor's Guide_ if you are adapting TurboDOS to a new hard
 - LOGOFF Command
 - LOGON Command
 - MASTER Command
+- MKDIR Command
 - PRINT Command
 - PRINTER Command
 - QUEUE Command
 - RECEIVE Command
 - RENAME Command
+- RMDIR Command
 
 - SEND Command
 - SET Command

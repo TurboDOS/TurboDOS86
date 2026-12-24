@@ -60,6 +60,8 @@
 
 **CTRL:** A special key on most console keyboards for entering non- printing control characters. To enter the character "CTRL-X", you have to hold down the CTRL key while you press X.
 
+**current directory:** On a drive with directories, the one that is used whenever you name a file on that drive. Each drive has its own (TurboDOS86 only).
+
 **current drive:** The disk drive which is used by default whenever you don't specify any drive explicitly.
 
 **cursor:** An indicator on your console screen (usually a box or underline) which shows you where the next character you type will appear.
@@ -203,6 +205,8 @@
 **software:** Computer programs (as distinguished from the hardware they run on).
 
 **spooling:** Routing of print output to a disk file, instead of directly to a printer. (See "de-spooling", "direct printing".)
+
+**subdirectory:** A directory within another directory, on a FAT drive or a drive of the file server tdfsd (TurboDOS86 only).
 
 **syntax:** Format for entering a given command.
 

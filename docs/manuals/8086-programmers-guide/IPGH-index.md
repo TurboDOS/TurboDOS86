@@ -113,6 +113,7 @@ _Page numbers refer to the original printed manual._
 - direct BIOS call (C50), 4-48
 - direct console I/O (C6), 4-8
 - directory, 2-2
+- directories, FATDIR module (T41), Chapter 5
 - directory formats, 2-3
 - dis/enable autoload (T17), 5-19
 - disk
@@ -133,6 +134,7 @@ _Page numbers refer to the original printed manual._
 - exclusive open mode, 2-11
 - execution models, 1-2
 - extra group, 1-2, 1-5
+- FATDIR module (T41), Chapter 5
 - FCB organization, 2-7
 - FIFO file attribute, 2-9
 - FIFO files, 2-15
