@@ -1182,6 +1182,30 @@ Assemble it with "TASM SUBDIR.A -X". Then enter "TLINK SUBDIR.CMD", and answer t
 
 NOTE: FATDIR is available on FAT drives only if the modules FATMGR and USRSUP of TurboDOS86 "pcsmp" are included during TurboDOS system generation. tdfsd always has it. In any other TurboDOS, the search for the module returns AL=0.
 
+### PCPOWER Module
+
+> **Update (TurboDOS86):** PCPOWER was added by the TurboDOS86 project. It is not in release 1.43.
+
+PCPOWER is a user-defined module in the master of a PC with several processors (TurboDOS86 "pcsmp"). Programs call it through T-function 41 to switch the computer off or to restart it. Before that, it writes the disk buffers of all local drives, and the lengths of all open files on FAT drives.
+
+| Register | Value |
+|---|---|
+| CL | 41 |
+| CH | -1, so that the call goes to the master, or 0 for a program that runs on the master |
+| BL | function number, see below |
+
+Find the base number first, as with FATDIR: put the name "PCPOWER", padded with one space to 8 characters, in the record, and call with BL=0.
+
+| BL = base + | Function | AL returned |
+|---|---|---|
+| 0 | Test for power off | 0 if function 1 works on this computer, otherwise 0xFF |
+| 1 | Power off | 0xFF if the computer is still running |
+| 2 | Restart | 0xFF if the computer is still running |
+
+Power off works only on virtual machines of QEMU, such as those of Proxmox. Restart works on a real PC too. If one of them succeeds, it does not return. If it fails, nothing is lost and all programs go on.
+
+Programs on other processors are not ended first. What they have written to closed files, and to open files on FAT drives, is on the disk. After an open file on a CP/M drive, only closing it does that.
+
 ### T-Function 42
 
 **Reorganize Disk Directory**

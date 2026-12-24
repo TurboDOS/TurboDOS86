@@ -50,14 +50,14 @@ blob = open(blobs_bin, "rb").read()
 lst = open(blobs_lst).read().splitlines()
 labels = {}
 for i, line in enumerate(lst):
-    m = re.match(r"\s*\d+\s+(findap|calib|startap):", line)
+    m = re.match(r"\s*\d+\s+(findap|findpw|calib|startap):", line)
     if m:
         for nxt in lst[i + 1:]:
             mm = re.match(r"\s*\d+\s+([0-9A-F]{8})\s", nxt)
             if mm:
                 labels[int(mm.group(1), 16)] = m.group(1).upper()
                 break
-assert sorted(labels.values()) == ["CALIB", "FINDAP", "STARTAP"], labels
+assert sorted(labels.values()) == ["CALIB", "FINDAP", "FINDPW", "STARTAP"], labels
 blines = []
 off = 0
 bounds = sorted(labels) + [len(blob)]
@@ -72,7 +72,7 @@ blobtxt = "\n".join(blines) + "\n"
 HEAD = r""";==============================================================================
 ;  SMPMAIN.A - TurboDOS 86 SMP / V86 boot for a real PC booted over PXE.
 ;  100% TurboDOS TASM.CMD source (all symbols <= 6 chars); the 386 leaf
-;  routines FINDAP, CALIB and STARTAP are BYTE lines from blobs.asm.
+;  routines FINDAP, FINDPW, CALIB and STARTAP are BYTE lines from blobs.asm.
 ;
 ;  The PXE loader (bootsmp.0) downloads the boot image OSSLAVEP.SYS from
 ;  tdfsd to 0050:0000 and jumps there:
@@ -180,6 +180,14 @@ __CM:	LODS	BYTE
 	BYTE	0x67,0x26,0x88,0x07	; MOV ES:[EDI], AL
 	BYTE	0x66,0x47		; INC EDI
 	LOOP	__CM
+
+	; Port that switches the power off, for PWRPC: at IPC + 0x14
+	CALL	FINDPW
+	PUSH	ES
+	MOV	BX,=IPCSEG
+	MOV	ES,BX
+	BYTE	0x26,0xA3,0x14,0x00
+	POP	ES
 
 	; Local APIC timer: count for 50 Hz, stored at IPC + 0x0C
 	CALL	CALIB
@@ -375,7 +383,7 @@ SUP:	BYTE	"APs up: ",0
 SDON:	BYTE	"Starting the BSP master...",0x0D,0x0A,0
 
 ;------------------------------------------------------------------------------
-;  FINDAP, CALIB, STARTAP: 386 leaf routines (source: blobs.asm, NASM)
+;  FINDAP, FINDPW, CALIB, STARTAP: 386 leaf routines (source: blobs.asm, NASM)
 ;------------------------------------------------------------------------------
 """
 

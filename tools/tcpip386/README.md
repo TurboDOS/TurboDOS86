@@ -1,6 +1,6 @@
 # TCPIP.386: TCP/IP for TurboDOS 86 PC SMP
 
-`TCPIP.386` gives the whole machine one fixed IPv4 address on its virtio-net card, next to the `tdfsd` traffic on the same card. It uses [lwIP](https://github.com/lwip-tcpip/lwip) 2.2.1 without an operating system. It answers ARP and ping, and it can be a **Telnet server** for the consoles of other APs and an **FTP server** for the files of all drives. There is no UDP, DHCP or routing yet.
+`TCPIP.386` gives the whole machine one fixed IPv4 address on its virtio-net card, next to the `tdfsd` traffic on the same card. It uses [lwIP](https://github.com/lwip-tcpip/lwip) 2.2.1 without an operating system. It answers ARP and ping, and it can be a **Telnet server** for the consoles of other APs, an **FTP server** for the files of all drives and the **guest agent** that Proxmox asks for the IP address and for a clean shutdown. There is no UDP, DHCP or routing yet.
 
 [`TCPIPS.386`](#tcpips386), for a Pentium or later, is the same program with an **SSH server** for the same consoles and an **SFTP server** for the files, which encrypt what Telnet and FTP do not.
 
@@ -18,6 +18,7 @@ MASK    255.255.255.0
 ;TELNET 2 3
 ;USERS A:USERID.SYS
 ;FTP
+;AGENT COM1
 ```
 
 `GATEWAY` is optional: without it the machine answers only its own network. Then start it on a spare AP. It keeps that AP until it ends:
@@ -156,6 +157,32 @@ TIMEZONE +5:30
 - About 150 to 200 KB/s in and 160 to 325 KB/s out for one user in QEMU without KVM. The speed is mostly that of the drive: each 128 bytes are one call.
 - A transfer in which nothing moves for a minute is given up, and a login without a command is closed after five minutes.
 - There is no `REST` (to go on with a broken transfer), `APPE`, `MLSD` or TLS.
+
+## Guest agent
+
+With an `AGENT` line the program is the QEMU guest agent of the machine. Proxmox then shows the IP address on the Summary page, and its Shutdown and Reboot buttons end TurboDOS cleanly.
+
+```text
+AGENT COM1
+```
+
+The VM needs `agent: enabled=1,type=isa,freeze-fs=0`, and a full stop and start after that change. `type=isa` adds a serial port, which is `COM1`, or `COM2` if the VM has a `serial0`. A master with serial consoles needs `serial0`, because `COM1` is its console. `freeze-fs=0` is there because the agent cannot hold the file system still during a backup. A backup is then like the disk of a machine that has lost its power: files that were closed are complete.
+
+| Command | Answer |
+|---|---|
+| `guest-sync-delimited`, `guest-sync` | the number that came |
+| `guest-ping` | nothing |
+| `guest-info` | this list |
+| `guest-get-osinfo` | TurboDOS 1.43 |
+| `guest-network-get-interfaces` | `eth0` with the address of the card and the one in `TCPIP.CFG` |
+| `guest-shutdown` | none. Modes `powerdown` and `halt` switch the machine off, `reboot` restarts it |
+
+**Shutdown** ends the servers as `Q` does: users are told, and an upload that is not complete is dropped. Then the master (module `PCPOWER`, [`PWRPC.A`](../../pcsmp/PWRPC.A)) writes its disk buffers and the lengths of all open files on the FAT drives, and switches the machine off. Programs on other APs are not asked. What they have written is on the disk, but a program in the middle of its work does not get to finish it. On CP/M drives only files that were closed are complete.
+
+- **On a real PC nothing happens:** the line is ignored with a message, and no port is touched. The master says whether the machine is QEMU by its ACPI tables. So a disk can move from a VM to a PC as it is.
+- There is no agent while `TCPIP` does not run. Start it [at boot](#starting-it-at-boot).
+- Whoever may use the agent on the host can switch the machine off, and nothing else: there are no commands for files or programs.
+- 1000 pings in QEMU without KVM: 41 ms each with the sync before it, the longest 77 ms. If a host asks all the time, FTP has about a third of its speed.
 
 ## TCPIPS.386
 
@@ -444,7 +471,7 @@ For `TCPIP.386` alone, without anything of wolfSSL: `make fetch-lwip` and `make 
 
 `make fetch` needs `curl`, `tar` and `sha256sum`. `LWIP=DIR` and `WOLF=DIR` keep the sources elsewhere. `make` also builds `libc386` and `tlink86` if needed.
 
-`make test` compares the time zones with those of Linux (`make test-zone` does only that) and builds two programs for the tests into `build/test/`. One of them is a `TCPIPS.386` whose random numbers can be switched off and whose SSH can be told to change keys often. **Never use it for anything else.** It says `TEST BUILD, NOT SAFE` at its start and in `S`, and `make` refuses a normal `TCPIPS.386` that has these words in it.
+`make test` compares the time zones with those of Linux (`make test-zone` does only that), sends right, wrong and a million damaged requests to the code of the guest agent (`make test-qga`; it needs the sanitizers of `gcc`) and builds two programs for the tests into `build/test/`. One of them is a `TCPIPS.386` whose random numbers can be switched off and whose SSH can be told to change keys often. **Never use it for anything else.** It says `TEST BUILD, NOT SAFE` at its start and in `S`, and `make` refuses a normal `TCPIPS.386` that has these words in it.
 
 ## Files
 
@@ -455,6 +482,8 @@ For `TCPIP.386` alone, without anything of wolfSSL: `make fetch-lwip` and `make 
 - `files.c`, `files.h`: files and directories of all drives, without anything of FTP or TCP
 - `users.c`, `users.h`: the file of users
 - `zone.c`, `zone.h`: local time and UTC; `test_zone.c` compares it with the time zones of Linux
+- `agent.c`, `agent.h`: the guest agent: its port and the end of the machine
+- `qga.c`, `qga.h`: the commands of the guest agent, without anything of TurboDOS; `test_qga.c` tests them
 - `notes.c`, `notes.h`: a limit on the lines on the console
 - `hooks.h`: a function of `tcpip.c` that lwIP calls
 - `lwipopts.h`, `arch/cc.h`: lwIP options and compiler settings

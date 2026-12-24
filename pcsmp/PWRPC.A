@@ -1,0 +1,85 @@
+;
+;	PWRPC.A - module "PCPOWER " of T-function 41 for the master: write
+;	everything to the disks, then switch the machine off or restart it.
+;
+;	Implementor's Guide, chapter 4, "User-Defined Functions". A program
+;	on an AP calls it with CH = 0xFF (the default network address), one
+;	on the master with CH = 0. Functions, after the base number:
+;
+;	  0  AL = 0: function 1 works here, 0xFF: it does not
+;	  1  power off. Only on QEMU, where SMPMAIN has found the port
+;	  2  restart, through the keyboard controller
+;
+;	1 and 2 do not return. AL = 0xFF if the machine is still running
+;	after a second (or cannot do it): then nothing was lost, and it goes on.
+;
+;	Programs on other APs are not ended. First come the buffers of the
+;	CP/M drives, then the open files of the FAT drives. From then on a
+;	program that writes to a FAT drive waits for ever.
+;
+	MODULE	"PWRPC"
+;
+IPCSEG	==	0x7000			; the IPC block, see SMPMAIN
+PWRPRT	==	0x14			; word: PM1a control port or 0
+;
+	LOC	Data#
+;
+MODNAM:	BYTE	"PCPOWER "
+;
+	LOC	Code#
+;
+USRINB::MOV	AL,=3			; three functions
+	MOV	BX,&MODNAM
+	RET
+;
+USRFCB::
+	PUSH	ES
+	MOV	AX,=IPCSEG
+	MOV	ES,AX
+	ES MOV	DX,PWRPRT
+	POP	ES
+	CMP	BL,=2
+	JZ	__GO
+	MOV	AL,=0xFF
+	TEST	DX,DX
+	JZ	__RET
+	INC	AX			; AL = 0
+	TEST	BL,BL
+	JZ	__RET
+__GO:	PUSH	SI
+	PUSH	DI
+	PUSH	BX
+	PUSH	DX
+	MOV	DX,=0x300F		; drives P to A, no message after an error
+__FL:	MOV	BX,&DSKAST#
+	MOV	AL,DL
+	MOV	AH,=3
+	MUL	AH
+	ADD	BX,AX
+	TEST	BYTE [BX],=0x80
+	JNZ	__NX			; it is not on this machine
+	PUSH	DX
+	MOV	CL,=26			; T-function 26: write the buffers
+	CALL	XTNTRY#
+	POP	DX
+__NX:	DEC	DL
+	JNS	__FL
+	CALL	FATHLD#
+	POP	DX
+	POP	BX
+	CMP	BL,=2
+	JZ	__RS
+	MOV	AX,=0x2000		; SLP_EN, SLP_TYP 0
+	OUT	DX,AX
+	JMPS	__WT
+__RS:	MOV	AL,=0xFE		; pulse the reset line of the CPU
+	OUT	=0x64,AL
+__WT:	POP	DI
+	POP	SI
+	MOV	BX,=18			; still here?
+	CALL	DELAY#
+	CALL	FATREL#
+	MOV	AL,=0xFF
+__RET:	RET
+;
+	END

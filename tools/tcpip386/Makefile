@@ -20,9 +20,9 @@ CORE = init def inet_chksum ip mem memp netif pbuf stats sys tcp tcp_in tcp_out 
 IPV4 = etharp icmp ip4 ip4_addr ip4_frag
 # not warnings about the lwIP sources themselves
 LWFLAGS = $(CFLAGS) -Wno-unused-parameter
-OWN  = tcpip session telnet ftp files users notes zone
+OWN  = tcpip session telnet ftp files users notes zone agent qga
 OBJS = $(OWN:%=build/%.o) build/ethernet.o $(CORE:%=build/%.o) $(IPV4:%=build/%.o)
-HDRS = lwipopts.h session.h telnet.h ftp.h files.h users.h notes.h zone.h hooks.h arch/cc.h $(LIBC)/include/tdos386.h
+HDRS = lwipopts.h session.h telnet.h ftp.h files.h users.h notes.h zone.h agent.h qga.h hooks.h arch/cc.h $(LIBC)/include/tdos386.h
 
 # TCPIPS.386. What runs before its CPU check must run on a 386, and only wolfSSL is
 # worth more. No unix macros: wolfSSL would believe them.
@@ -42,7 +42,7 @@ LWOBJS = build/s/lw-ethernet.o $(CORE:%=build/s/lw-%.o) $(IPV4:%=build/s/lw-%.o)
 SOBJS  = $(OWN:%=build/s/%.o) $(SECURE:%=build/s/%.o) $(WOBJS) $(SSHOBJS) $(LWOBJS)
 SHDRS  = $(HDRS) cpu.h random.h hostkey.h keys.h exec.h ssh.h sftp.h test.h wolf/user_settings.h wolf/time.h
 
-.PHONY: all clean fetch fetch-lwip fetch-wolf libc test test-zone
+.PHONY: all clean fetch fetch-lwip fetch-wolf libc test test-zone test-qga
 
 all: TCPIP.386 TCPIPS.386
 
@@ -73,13 +73,19 @@ TCPIPS.386: $(SOBJS) libc $(TLINK)
 
 # Only for pcsmp/tests/smptest.py, see test.h
 TESTOBJS = $(OWN:%=build/test/%.o) $(SECURE:%=build/test/%.o) build/test/test.o $(WOBJS) $(SSHOBJS) $(LWOBJS)
-test: build/test/TCPIPS.386 build/test/WOLFTEST.386 test-zone
+test: build/test/TCPIPS.386 build/test/WOLFTEST.386 test-zone test-qga
 
 # This one runs here. It needs the time zones of Linux (tzdata).
 test-zone: build/test/zone
 	build/test/zone
 build/test/zone: test_zone.c zone.c zone.h | build/test
 	$(CC) -O2 -Wall -Wextra -std=gnu99 -I. -o $@ test_zone.c zone.c
+
+# and this one: requests to the guest agent, right, wrong and random
+test-qga: build/test/qga
+	build/test/qga
+build/test/qga: test_qga.c qga.c qga.h | build/test
+	$(CC) -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -std=gnu99 -I. -o $@ test_qga.c qga.c
 
 build/test/TCPIPS.386: $(TESTOBJS) libc $(TLINK)
 	$(TLINK) -m 1024 -o $@ $(LIBC)/crt0_386.o $(TESTOBJS) $(LIBC)/libc386.a
