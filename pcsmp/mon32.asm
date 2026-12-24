@@ -53,6 +53,15 @@ NET_TBUF    equ NET + 0xC40 + 10 ; frame to send, after a 10-byte virtio header
 NET_BLEN    equ 1536
 NET_MAXF    equ 1514            ; longest Ethernet frame, without its CRC
 
+; Byte channel to the host of a virtual machine for one Ring-3 program
+; (function 248): a COM port, used only in QEMU. FINDVM in SMPMAIN writes these
+; 16 bytes before any AP starts. No program can reach them.
+HC          equ 0x0010EFF0
+HC_VM       equ HC + 0          ; byte: 1 = the machine is QEMU
+HC_OWNER    equ HC + 1          ; byte: AP that has the port open, 0 = none
+HC_PORT     equ HC + 2          ; word: I/O address of that port
+HC_MAX      equ 16              ; bytes in one call: the FIFO of the UART
+
 ; Console rings of one AP for a program on another (functions 245-247). One
 ; byte per AP k in each table. CON_OWN: AP whose program has claimed console k,
 ; 0 = none; written here. CON_USE: 1 = the console driver on the BSP (CONVC or
@@ -125,6 +134,10 @@ mon_entry:
         jne     .nonet
         mov     byte [IPC_PHYS + NET_OFF + 8], 0
 .nonet:
+        cmp     [HC_OWNER], cl                  ; or the host channel
+        jne     .nohc
+        mov     byte [HC_OWNER], 0
+.nohc:
         ; and the consoles that program had claimed
         mov     eax, CON_MAX
 .ncon:  cmp     [IPC_PHYS + CON_OFF + eax], cl
@@ -668,8 +681,8 @@ int30_isr:
 .r3_live:
         mov     eax, [esp + 0x1C]
         sub     eax, 242
-        cmp     eax, 5
-        jbe     net_call                        ; 242-247 never leave Ring-0
+        cmp     eax, 6
+        jbe     net_call                        ; 242-248 never leave Ring-0
         ; Save 13 dwords (52 bytes) into R3_SAVE
         mov     esi, esp
         lea     edi, [ebp + OFF_R3SAVE]
@@ -896,8 +909,9 @@ wake_cpu:
 .wkx:   ret
 
 ; =============================================================================
-;  NET_RELEASE - free the network interface if this AP's program has it, and
-;  every console it has claimed. EBP = struct_base. All other registers kept.
+;  NET_RELEASE - free the network interface if this AP's program has it, every
+;  console it has claimed, and the host channel. EBP = struct_base. All other
+;  registers kept.
 ; =============================================================================
 net_release:
         push    eax
@@ -913,8 +927,11 @@ net_release:
         jnz     .con
         pop     ecx
         cmp     [NET_OWNER], al
-        jne     .x
+        jne     .hc
         mov     byte [NET_OWNER], 0
+.hc:    cmp     [HC_OWNER], al
+        jne     .x
+        mov     byte [HC_OWNER], 0
 .x:     pop     eax
         ret
 
@@ -938,6 +955,8 @@ net_call:
         mov     ebx, ebp
         sub     ebx, 0x00110000
         shr     ebx, 14                         ; BL = k
+        cmp     eax, 6
+        je      hc_call
         cmp     eax, 3
         jae     con_call
         test    eax, eax
@@ -1068,6 +1087,122 @@ net_call:
         mov     es, ax
         popad
         iretd
+
+; =============================================================================
+;  HC_CALL - function 248: bytes to and from the host of a virtual machine over
+;  a COM port. From net_call: EBX = our AP, ESI = the program's 32-byte block:
+;  [+0] 0 = open, 1 = close, 2 = read, 3 = write; [+4] COM port 1-4 (open);
+;  [+8] buffer, [+12] length. Results: open and close 0, read and write the
+;  number of bytes, at most HC_MAX, 0 = none now; or NET_E*. It never waits, and
+;  the UART gives no interrupts. No port is touched unless the machine is QEMU.
+; =============================================================================
+hc_call:
+        mov     eax, [esi + 0]
+        cmp     eax, 3
+        ja      net_call.eparm
+        test    eax, eax
+        jz      .open
+        cmp     [HC_OWNER], bl
+        jne     net_call.eowner
+        dec     eax
+        jz      .close
+
+        ; --- read, write: EDI = buffer, ECX = length ---
+        mov     edi, [esi + 8]
+        mov     ecx, [esi + 12]
+        cmp     edi, TPA_LEN
+        ja      net_call.eparm
+        mov     edx, TPA_LEN
+        sub     edx, edi
+        cmp     ecx, edx
+        ja      net_call.eparm
+        cmp     ecx, HC_MAX
+        jbe     .len
+        mov     ecx, HC_MAX
+.len:   add     edi, TPA_LIN
+        xor     ebx, ebx                        ; bytes done
+        movzx   edx, word [HC_PORT]
+        dec     eax
+        jnz     .write
+.rd:    cmp     ebx, ecx
+        jae     .done
+        add     dl, 5                           ; line status: a byte there?
+        in      al, dx
+        sub     dl, 5
+        test    al, 0x01
+        jz      .done
+        in      al, dx
+        mov     [edi + ebx], al
+        inc     ebx
+        jmp     .rd
+.write: add     dl, 5                           ; line status: FIFO empty?
+        in      al, dx
+        sub     dl, 5
+        test    al, 0x20
+        jz      .done
+.wr:    cmp     ebx, ecx
+        jae     .done
+        mov     al, [edi + ebx]
+        out     dx, al
+        inc     ebx
+        jmp     .wr
+.done:  mov     eax, ebx
+        jmp     net_call.ret
+
+.close: mov     byte [HC_OWNER], 0
+        jmp     net_call.ret                    ; EAX = 0
+
+.open:  mov     ecx, [esi + 4]
+        dec     ecx
+        cmp     ecx, 3
+        ja      net_call.eparm
+        cmp     byte [HC_VM], 1
+        jne     .none
+        xor     eax, eax
+        lock cmpxchg [HC_OWNER], bl
+        jz      .ours
+        cmp     al, bl
+        jne     .busy
+.ours:  movzx   edx, word [.port + ecx * 2]
+        mov     [HC_PORT], dx
+        add     dl, 7                           ; scratch register: a UART there?
+        mov     al, 0x5A
+        out     dx, al
+        in      al, dx
+        cmp     al, 0x5A
+        jne     .nouart
+        mov     al, 0xA5
+        out     dx, al
+        in      al, dx
+        cmp     al, 0xA5
+        jne     .nouart
+        mov     ecx, .setup                     ; offset, value
+.set:   movzx   edx, word [HC_PORT]
+        add     dl, [ecx]
+        mov     al, [ecx + 1]
+        out     dx, al
+        add     ecx, 2
+        cmp     ecx, .setend
+        jb      .set
+        xor     eax, eax
+        jmp     net_call.ret
+.nouart: mov    byte [HC_OWNER], 0
+.none:  mov     eax, NET_ENONE
+        jmp     net_call.ret
+.busy:  mov     eax, NET_EBUSY
+        jmp     net_call.ret
+
+.port:  dw      0x3F8, 0x2F8, 0x3E8, 0x2E8
+.setup: db      3, 0x03                         ; so that +1 is the IER
+        db      1, 0x00                         ; no interrupts
+        db      3, 0x83                         ; 115200 bits/s, 8N1
+        db      0, 0x01
+        db      1, 0x00
+        db      3, 0x03
+        db      2, 0xC7                         ; FIFOs on and empty, trigger level 14:
+                                                ; QEMU passes on so many bytes at once
+        db      4, 0x03                         ; DTR, RTS
+.setend:
 
 ; =============================================================================
 ;  CON_CALL - functions 245 (control), 246 (read) and 247 (write): the console

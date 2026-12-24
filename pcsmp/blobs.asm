@@ -172,6 +172,57 @@ findap:
         ret
 
 ; -----------------------------------------------------------------------------
+; FINDVM: is this machine QEMU? Its ACPI tables have the maker's name "BOCHS ".
+; Writes the 16 bytes at HCPHYS, which belong to MON32 (function 248): the
+; first is 1 in QEMU, all others and on any other machine 0. A search of its
+; own, so that FINDAP does not change; the table is checked before it is used.
+;   out: all registers kept
+; -----------------------------------------------------------------------------
+HCPHYS  equ 0x0010EFF0
+
+findvm:
+        pushad
+        mov edi, HCPHYS
+        xor eax, eax
+        mov [es:edi], eax
+        mov [es:edi + 4], eax
+        mov [es:edi + 8], eax
+        mov [es:edi + 12], eax
+        movzx esi, word [es:0x40E]
+        shl esi, 4
+        mov edx, esi
+        add edx, 1024
+        call findap.rsdp        ; in the same run of BYTE lines
+        jnc .got
+        mov esi, 0xE0000
+        mov edx, 0x100000
+        call findap.rsdp
+        jc .x
+.got:   mov esi, [es:esi + 16]  ; RSDT
+        cmp dword [es:esi], 'RSDT'
+        jne .x
+        mov ecx, [es:esi + 4]   ; length: a header and some pointers
+        cmp ecx, 36
+        jb .x
+        cmp ecx, 4096
+        ja .x
+        mov edx, esi
+        xor al, al
+.sum:   add al, [es:edx]
+        inc edx
+        dec ecx
+        jnz .sum
+        test al, al
+        jnz .x
+        cmp dword [es:esi + 10], 'BOCH'
+        jne .x
+        cmp word [es:esi + 14], 'S '
+        jne .x
+        inc byte [es:edi]
+.x:     popad
+        ret
+
+; -----------------------------------------------------------------------------
 ; CALIB: count Local APIC timer ticks (divide by 16) in one BIOS tick
 ; (54.925 ms) and store the initial count for a 50 Hz AP timer at IPC+0x0C.
 ; Interrupts must be on (the BIOS timer). Also enables the BSP's LAPIC.

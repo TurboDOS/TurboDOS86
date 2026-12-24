@@ -57,6 +57,14 @@
 #define TDOS_CON_WRITE   247  /* EDX = tdos_conio_t * -> bytes taken as its input, NET_E*, CON_E* */
 #define TDOS_CON_MAX     11   /* APs 1..11 */
 
+/* Bytes to and from the host of a virtual machine (QEMU only, answered by MON32) */
+#define TDOS_HOST        248  /* EDX = tdos_host_t * -> bytes read or written, 0 ok or none now, NET_E* */
+#define HOST_OPEN        0
+#define HOST_CLOSE       1
+#define HOST_READ        2
+#define HOST_WRITE       3
+#define HOST_MAX         16   /* at most so many bytes pass in one call */
+
 /* T-41 routing byte (tdos_usrfn_t.route_ch) */
 #define TDOS_ROUTE_LOCAL   0x00  /* local processor */
 #define TDOS_ROUTE_DRV(d)  ((uint8_t)(0x10u | ((d) & 0x0Fu))) /* drive 0..15 owner */
@@ -150,6 +158,14 @@ typedef struct {
     uint32_t len;        /* +8:  bytes to write, or size of the buffer; at most 255 pass at once */
     uint32_t rsvd[5];    /* +12 */
 } tdos_conio_t;
+
+typedef struct {
+    uint32_t op;         /* +0:  HOST_*; never waits */
+    uint32_t port;       /* +4:  open: COM port 1..4. NET_ENONE if there is none, or if this is not QEMU */
+    uint32_t buf;        /* +8:  read, write: Ring-3 pointer */
+    uint32_t len;        /* +12: read, write: size of the buffer, or bytes to write */
+    uint32_t rsvd[4];    /* +16 */
+} tdos_host_t;
 
 static inline uint32_t tdos_bdos(uint32_t func, uint32_t info) {
     uint32_t ret;

@@ -50,14 +50,14 @@ blob = open(blobs_bin, "rb").read()
 lst = open(blobs_lst).read().splitlines()
 labels = {}
 for i, line in enumerate(lst):
-    m = re.match(r"\s*\d+\s+(findap|calib|startap):", line)
+    m = re.match(r"\s*\d+\s+(findap|findvm|calib|startap):", line)
     if m:
         for nxt in lst[i + 1:]:
             mm = re.match(r"\s*\d+\s+([0-9A-F]{8})\s", nxt)
             if mm:
                 labels[int(mm.group(1), 16)] = m.group(1).upper()
                 break
-assert sorted(labels.values()) == ["CALIB", "FINDAP", "STARTAP"], labels
+assert sorted(labels.values()) == ["CALIB", "FINDAP", "FINDVM", "STARTAP"], labels
 blines = []
 off = 0
 bounds = sorted(labels) + [len(blob)]
@@ -72,7 +72,7 @@ blobtxt = "\n".join(blines) + "\n"
 HEAD = r""";==============================================================================
 ;  SMPMAIN.A - TurboDOS 86 SMP / V86 boot for a real PC booted over PXE.
 ;  100% TurboDOS TASM.CMD source (all symbols <= 6 chars); the 386 leaf
-;  routines FINDAP, CALIB and STARTAP are BYTE lines from blobs.asm.
+;  routines FINDAP, FINDVM, CALIB and STARTAP are BYTE lines from blobs.asm.
 ;
 ;  The PXE loader (bootsmp.0) downloads the boot image OSSLAVEP.SYS from
 ;  tdfsd to 0050:0000 and jumps there:
@@ -83,6 +83,7 @@ HEAD = r""";====================================================================
 ;    - clears the shared IPC block at 0x70000 (64 KB, APs see F000:0000),
 ;    - copies the AP trampoline to 0x6F000 and the V86 monitor to 0x100000,
 ;    - calibrates the Local APIC timer against the BIOS tick (CALIB),
+;    - tells MON32 whether the machine is QEMU (FINDVM),
 ;    - lists the enabled APs from the ACPI MADT, else the MP table (FINDAP),
 ;      at most 11 (consoles Alt-F1..Alt-F11; Alt-F12 is the BSP),
 ;    - starts each AP once with a directed INIT-SIPI-SIPI (STARTAP) and waits
@@ -180,6 +181,9 @@ __CM:	LODS	BYTE
 	BYTE	0x67,0x26,0x88,0x07	; MOV ES:[EDI], AL
 	BYTE	0x66,0x47		; INC EDI
 	LOOP	__CM
+
+	; Is this QEMU? Only then function 248 of MON32 may use a COM port
+	CALL	FINDVM
 
 	; Local APIC timer: count for 50 Hz, stored at IPC + 0x0C
 	CALL	CALIB
@@ -375,7 +379,7 @@ SUP:	BYTE	"APs up: ",0
 SDON:	BYTE	"Starting the BSP master...",0x0D,0x0A,0
 
 ;------------------------------------------------------------------------------
-;  FINDAP, CALIB, STARTAP: 386 leaf routines (source: blobs.asm, NASM)
+;  FINDAP, FINDVM, CALIB, STARTAP: 386 leaf routines (source: blobs.asm, NASM)
 ;------------------------------------------------------------------------------
 """
 

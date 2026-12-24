@@ -23,6 +23,8 @@
 #   FTP_DATA (with FTP, 50021: this port and the next are forwarded to the same
 #   ones, the FTP line of TCPIP.CFG must have them),
 #   SSH_PORT (with TELNET: TCP port on BIND that is forwarded to port 22),
+#   HOSTPORT (path of a socket for the port of a guest agent, function 248: COM2),
+#   MACHINE (more options for QEMU's -machine),
 #   SNAPSHOT (on: what the machine writes to IMG is lost when QEMU ends),
 #   QMP (path of a socket for QEMU's machine protocol), RAMFILE (path of a file
 #   that holds the memory of the machine, to look at it from outside)
@@ -36,7 +38,7 @@ NET_PORT=${NET_PORT:-$((TDFSD_ETHER + 110))}
 LINK="local.type=inet,local.host=127.0.0.1,local.port=$NET_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$TDFSD_ETHER"
 
 APS=$((CPUS - 1)); [ "$APS" -le 11 ] || APS=11
-ARGS=(-machine pc -m "$MEM" -smp "$CPUS" -display none
+ARGS=(-machine "pc${MACHINE:+,$MACHINE}" -m "$MEM" -smp "$CPUS" -display none
       -serial "telnet:$BIND:$((BASE + 1)),server=on,wait=off")
 [ -z "${CPU:-}" ] || ARGS+=(-cpu "$CPU")
 if [ "$APS" -ge 1 ]; then
@@ -47,6 +49,7 @@ if [ "$APS" -ge 1 ]; then
     done
 fi
 [ -z "${RAMFILE:-}" ] || ARGS+=(-object "memory-backend-file,id=ram0,size=${MEM}M,mem-path=$RAMFILE,share=on" -machine memory-backend=ram0)
+[ -z "${HOSTPORT:-}" ] || ARGS+=(-chardev "socket,id=qga0,path=$HOSTPORT,server=on,wait=off" -device isa-serial,chardev=qga0)
 [ -z "${QMP:-}" ] || ARGS+=(-qmp "unix:$QMP,server=on,wait=off")
 [ -z "$DISK" ] || ARGS+=(-drive "file=$DISK,format=raw,if=ide,snapshot=${SNAPSHOT:-on}")
 
