@@ -31,6 +31,7 @@
 #define F_SIZE      35
 #define REC         128
 #define MAX_RECS    128         /* 16 KB. Nothing else runs while we read. */
+#define MAX_LINE    160         /* of a user. Longer ones are wrong. */
 
 static uint8_t the_file[12];
 
@@ -172,7 +173,7 @@ static bool look_at(const char *line)
 {
     static struct entry e;
 
-    if (line != NULL && parse(line, &e)) {
+    if (line != NULL && strlen(line) < MAX_LINE && parse(line, &e)) {
         if (look.result == USERS_NONE) look.result = USERS_UNKNOWN;
         if (look.result == USERS_UNKNOWN && strcasecmp(e.user, look.user) == 0) {
             look.result = USERS_PASSWORD;
