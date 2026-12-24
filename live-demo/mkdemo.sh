@@ -234,9 +234,7 @@ mkdir -p "$TMP_STAGE/build"
 # modules that PC SMP changes (FILMGR, DOMGR, TPCSUP...) and adds in their place
 cp "$WORK"/*.O "$TMP_STAGE/build/"
 for p in STDSLAVE STDMASTR; do
-    if [ -f "$REPO/pkg/$p.PKG" ]; then
-        tr -d '\r' < "$REPO/pkg/$p.PKG" | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/;s/,CMDINT,/,CMDINT38,/;s/$/\r/' > "$TMP_STAGE/build/$p.PKG"
-    fi
+    tr -d '\r' < "$WORK/$p.PKG" | sed 's/$/\r/' > "$TMP_STAGE/build/$p.PKG"
 done
 for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$REPO/NETREQ.A"; do
     [ -f "$f" ] || continue

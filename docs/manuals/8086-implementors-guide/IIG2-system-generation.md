@@ -300,6 +300,25 @@ The following table describes various public symbols in TurboDOS which you may w
 | SUBFN | 0,"$$$ ","SUB" | SUBMIT | FCB for emulating CP/M submit files. |
 | WARMFN | 0,"WARMSTRT","AUT" | AUTLOD | File name and drive for warm-start autoload processing (in FCB format). |
 
+> **Update (TurboDOS86):** The module FANLED of TurboDOS86 takes the place of INPLN. It has the same entry point INPLN, so a system must contain only one of the two: replace INPLN by FANLED in the .PKG file and run PACKAGE. The TurboDOS86 build script for PCs does this for masters and slaves. FANLED takes 424 bytes more than INPLN, and 512 bytes of dynamic memory. These symbols define its keys:
+>
+> | Symbol | Default Value | Function of the key |
+> |---|---|---|
+> | FANAB | 0x15 ;CTRL-U | Delete the entire line. |
+> | FANBG | 0x01 ;CTRL-A | Cursor to the beginning of the line. |
+> | FANBK | 0x02 ;CTRL-B | Cursor back one character. |
+> | FANDB | 0x08 ;CTRL-H | Delete the character before the cursor. |
+> | FANDF | 0x04 ;CTRL-D | Delete the character at the cursor. |
+> | FANEL | 0x05 ;CTRL-E | Cursor to the end of the line. |
+> | FANFC | 0x06 ;CTRL-F | Cursor forward one character. |
+> | FANKB | 0x18 ;CTRL-X | Delete from the beginning of the line to the cursor. |
+> | FANKF | 0x0B ;CTRL-K | Delete from the cursor to the end of the line. |
+> | FANQU | 0x11 ;CTRL-Q | Insert the next key as it is. |
+> | FANRC | 0x12 ;CTRL-R | Call back the last command line. |
+> | FANYA | 0x19 ;CTRL-Y | Insert what was deleted last. |
+>
+> DEL (0x7F), RETURN and the cursor keys of ANSI terminals are fixed.
+
 ### Network Operation
 
 TurboDOS accomodates a wide variety of network topologies, ranging from the simplest point-to-point master/slave networks to the most complex star, ring, and hierarchical structures.
