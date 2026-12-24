@@ -79,7 +79,7 @@ Copy `HELLO.386` to `A:` (or any FAT16 / `tdfsd` drive) and run it directly from
 0A}HELLO foo bar
 TurboDOS 86 Zig .386 SDK Demo
 BDOS ver: 0x2022, OS ver: 0x2001
-Node: origin=0x0018 unit=0x045E ver=0x14 priv=0x80
+Node: origin=0x0000 unit=0x0000 ver=0x14 priv=0x80
 Args: [0]="FOO" [1]="BAR"
 TPA heap: 1990864 bytes free
 ZIG386_DEMO:PASS

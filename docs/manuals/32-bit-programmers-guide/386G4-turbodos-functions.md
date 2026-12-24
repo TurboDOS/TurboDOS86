@@ -25,12 +25,12 @@ Functions 230 through 241 use T-functions, which the _8086 Programmer's Guide_ d
 
 ### Explanation
 
-This function fills a structure of 8 bytes with the serial number and version of TurboDOS. It uses T-function 12.
+This function fills a structure of 8 bytes with the version of TurboDOS and two numbers that were the serial number up to release 1.43. It uses T-function 12.
 
 | Offset | Length | Description |
 |---|---|---|
-| 0 | 2 | Origin number |
-| 2 | 2 | Unit number |
+| 0 | 2 | Origin number, 0 since release 1.44 |
+| 2 | 2 | Unit number, 0 since release 1.44 |
 | 4 | 1 | Version, 0x14 for TurboDOS 1.4 |
 | 5 | 1 | 0x80 if the user has a privileged log-on |
 

@@ -6,6 +6,8 @@ This section explains the TurboDOS distribution procedure in detail. It covers T
 
 Although this section is of concern primarily to licensed TurboDOS distributors, we've included it here so that dealers and end- users can gain a better perspective on the overall distribution process.
 
+> **Update (TurboDOS 1.44):** This chapter describes how Software 2000 distributed TurboDOS. It is kept for its history. The modules of release 1.44 have no serial number, so serialization and the SERIAL command are no longer used.
+
 ### TurboDOS Licensing
 
 TurboDOS is a proprietary software product of Software 2000, Inc. As such, it is protected by law against unauthorized use and reproduction. Authorization to use and/or reproduce TurboDOS is granted only by written license agreement.

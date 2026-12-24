@@ -16,7 +16,7 @@
 | 9 | Set Date and Time | BX = Julian date<br>DH = hours<br>DL = minutes<br>CH = seconds | - |
 | 10 | Get Date and Time | - | BX = Julian Date<br>DH = hours<br>DL = minutes<br>CH = seconds<br>CL = tick count |
 | 11 | Rebuild Disk Map | DL = drive (A=0) | AL = 0/-1 |
-| 12 | Return Serial Nbr | - | BX = origin #<br>DX = unit #<br>CH = 0x80 (priv)<br>CL = 0x13 vers'n |
+| 12 | Return Serial Nbr | - | BX = origin # (1.44: 0)<br>DX = unit # (1.44: 0)<br>CH = 0x80 (priv)<br>CL = 0x13 vers'n |
 | 13 | Set Compatability | DL = compatflags | - |
 | 14 | Log-On/Log-Off | DX = 0FFFFH (off)<br>DH = -1/drive (on)<br>DL = user nbr (on) | AL = 0/-1 |
 | 15 | Load File | (not supported) | AL = 0 |

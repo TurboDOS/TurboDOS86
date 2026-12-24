@@ -4,7 +4,7 @@
 
 _June 1984_
 
-_Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC_
+_Second Edition, with Release 1.44 updates, 2026 by Lodden Services, LLC_
 
 TurboDOS® is a registered trademark of Software 2000, Inc.
 
@@ -12,7 +12,7 @@ TurboDOS® is a registered trademark of Software 2000, Inc.
 
 ### Edition Notice
 
-This is the Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC. It is a reformatted and updated version of the original Software 2000, Inc. manual, not the original publication. It was converted from the original WordStar files, and the changes from the TurboDOS 1.43 release bulletin (May 1986) were added; those changes are marked "Update (TurboDOS 1.43 release bulletin)". The original text remains copyright Software 2000, Inc. The Second Edition formatting and additions are © 2026 Lodden Services, LLC.
+This is the Second Edition, with Release 1.44 updates, 2026 by Lodden Services, LLC. It is a reformatted and updated version of the original Software 2000, Inc. manual, not the original publication. It was converted from the original WordStar files, and the changes from the TurboDOS 1.43 release bulletin (May 1986) were added; those changes are marked "Update (TurboDOS 1.43 release bulletin)". Changes of release 1.44 are marked "Update (TurboDOS 1.44)". The original text remains copyright Software 2000, Inc. The Second Edition formatting and additions are © 2026 Lodden Services, LLC.
 
 ### Copyright Notice
 
@@ -32,7 +32,7 @@ Software 2000, Inc., reserves the right to revise this publication from time to 
 
 ```
 First Edition: June 1984
-Second Edition: 2026, with Release 1.43 updates
+Second Edition: 2026, with Release 1.44 updates
                 (Lodden Services, LLC)
 ```
 

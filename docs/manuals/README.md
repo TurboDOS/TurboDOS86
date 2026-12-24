@@ -1,8 +1,8 @@
 # TurboDOS 1.4 Documentation
 
-**Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC.**
+**Second Edition, with Release 1.44 updates, 2026 by Lodden Services, LLC.**
 
-Converted from the original Software 2000 WordStar manuals and updated with the TurboDOS 1.43 release bulletin. Notes marked "Update (TurboDOS86)" describe later additions of the TurboDOS86 project, which are not part of release 1.43. The 32-Bit Programmer's Guide is new and describes such additions only. The TDFSD File Server Guide is new, too, and describes the Linux file server tdfsd. This is not the original publication.
+Converted from the original Software 2000 WordStar manuals and updated with the TurboDOS 1.43 release bulletin. Notes marked "Update (TurboDOS 1.44)" describe changes of release 1.44. Notes marked "Update (TurboDOS86)" describe additions of the TurboDOS86 project since release 1.43, which are part of release 1.44 for the 8086. The 32-Bit Programmer's Guide is new and describes such additions only. The TDFSD File Server Guide is new, too, and describes the Linux file server tdfsd. This is not the original publication.
 
 ## Manuals
 

@@ -85,8 +85,8 @@ typedef struct {
 } __attribute__((packed)) tdos_time_t;
 
 typedef struct {
-    uint16_t origin;     /* +0: TurboDOS origin number */
-    uint16_t unit;       /* +2: TurboDOS unit / serial number */
+    uint16_t origin;     /* +0: TurboDOS origin number, 0 since 1.44 */
+    uint16_t unit;       /* +2: TurboDOS unit number, 0 since 1.44 */
     uint8_t  version;    /* +4: OS version (e.g. 0x14 = 1.4) */
     uint8_t  priv;       /* +5: privilege flags (0x80 = privileged) */
     uint16_t rsvd;       /* +6 */
