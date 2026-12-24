@@ -1,0 +1,12 @@
+namespace: turbodos
+name: tdos
+version: 0.1.0
+readme: README.md
+authors:
+  - TurboDOS86 project
+description: Manages TurboDOS 86 machines over SFTP, without anything of Ansible on them
+license:
+  - GPL-3.0-or-later
+tags: [turbodos, sftp]
+repository: https://github.com/TurboDOS/TurboDOS86
+build_ignore: ['*.pyc', __pycache__]
