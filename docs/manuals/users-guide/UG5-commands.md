@@ -1819,6 +1819,7 @@ Each line of the file has one setting. The rest of a line after a semicolon is a
 | FTP {port {a.b.c.d}} | Turns on FTP (port 21). File data uses the two ports from "port" on, 50021 and 50022 if it is omitted. The address is needed only behind port forwarding. |
 | USERS d:filename | The file of authorized users. It is A:USERID.SYS if this line is omitted. |
 | TIMEZONE n {US} | The difference between the clock of this computer and UTC, in hours, such as -5 or +5:30. US or EU adds an hour in summer. FTP and SFTP programs need it to show the right times of files. If the line is omitted, the clock is taken to be in UTC. |
+| AGENT COMn | Turns on the guest agent for Proxmox on this serial port, COM1 to COM4. It is ignored on a computer that is not a virtual machine. |
 
 Telnet and FTP are off unless their lines are present. Both need the file of users, which has the format described under the LOGON command. For Telnet and FTP, only the user-id, the password and the "P" for a privileged user have a meaning. The user number, drive and command line are not used: every session is user 0.
 
@@ -1833,6 +1834,12 @@ Closing the Telnet connection does not end the session. Its program goes on, but
 **FTP**
 
 The drives appear as the directories /A, /B and so on. File names must have the usual form of up to 8 characters and a type of up to 3. Two users can be logged on at a time, so set your FTP program to use no more than two connections. It must use passive mode. A new file takes the place of the old one only when it has arrived completely.
+
+**Guest Agent**
+
+Proxmox can show the network address of a virtual machine and shut it down cleanly if the machine answers its questions. In Proxmox, set the option agent to "enabled=1,type=isa,freeze-fs=0", then stop the virtual machine and start it again. Use the setting AGENT COM1, or AGENT COM2 if the computer has its consoles on serial ports.
+
+When Proxmox shuts the computer down, TCPIP closes all connections, and everything that programs have written to the disks is saved. Programs that are still running are not asked to end, so finish important work first.
 
 **Example**
 
@@ -1886,9 +1893,12 @@ On the console of TCPIP:
 no virtio-net card (or a PXE boot)
 AP n already uses the card
 cannot open
-expected ADDRESS, MASK, GATEWAY, TELNET, FTP, USERS or TIMEZONE
+expected ADDRESS, MASK, GATEWAY, TELNET, FTP, USERS, TIMEZONE or AGENT
 expected one address like 192.168.0.36
 expected hours from UTC like TIMEZONE -5, and US or EU for summer time
+expected one port like AGENT COM1
+AGENT is only for virtual machines of QEMU, left off
+the agent is OFF: there is no COMn, or it is the console
 ```
 
 For the user who logs on:

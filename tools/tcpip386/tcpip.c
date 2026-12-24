@@ -7,7 +7,7 @@
  * ping. With a TELNET line in the config file it is a Telnet server for the
  * consoles of other APs (telnet.c, session.c), with an FTP line an FTP server for the files
  * of all drives (ftp.c, files.c), both for the users in A:USERID.SYS (users.c).
- * Q ends it.
+ * With an AGENT line it is the QEMU guest agent for Proxmox (agent.c, qga.c). Q ends it.
  *
  * With TCPIPS defined this is TCPIPS.386, for a Pentium or later: the same and
  * with an SSH line an SSH server for the same consoles and users as Telnet (ssh.c), with
@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "agent.h"
 #include "ftp.h"
 #include "hooks.h"
 #include "session.h"
@@ -42,10 +43,10 @@
 #include "ssh.h"
 #include "test.h"
 #define CONFIG "A:TCPIPS.CFG"
-#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, SSH, SFTP, TELNET, FTP, USERS, HOSTKEY, SEED or TIMEZONE"
+#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, SSH, SFTP, TELNET, FTP, USERS, HOSTKEY, SEED, TIMEZONE or AGENT"
 #else
 #define CONFIG "A:TCPIP.CFG"
-#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, TELNET, FTP, USERS or TIMEZONE"
+#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, TELNET, FTP, USERS, TIMEZONE or AGENT"
 #endif
 
 #define C_READ 1
@@ -271,6 +272,10 @@ static void read_config(const char *file)
             zoned = true;
             continue;
         }
+        if (!strcasecmp(word[0], "AGENT")) {
+            if (n != 2 || !agent_port(word[1])) bad_config(file, line, "expected one port like AGENT COM1");
+            continue;
+        }
 #ifdef TCPIPS
         if (!strcasecmp(word[0], "SSH")) {
             u16_t port = 0;
@@ -348,6 +353,7 @@ static void counts(void)
     sessions_counts(telnet_aps);
 #endif
     ftp_counts();
+    agent_counts();
 #ifdef TCPIPS
     random_counts();
     hostkey_counts();
@@ -435,6 +441,7 @@ int main(int argc, char **argv)
 {
     char text[3][IP4ADDR_STRLEN_MAX];
     u32_t looked;
+    bool off = false;                           /* then end the machine too */
     bool busy = false;                          /* a server has more to do: do not halt */
     int r;
 
@@ -476,6 +483,7 @@ int main(int argc, char **argv)
     random_start(seed[0] != '\0', net.mac, argc > 1 ? argv[1] : CONFIG);
     if (hostkey[0] != '\0') hostkey_start(hostkey, ssh_aps != 0 || sftp ? ssh_hostkey : NULL);
 #endif
+    agent_start(net.mac, &address, &mask);
     printf("TCPIP: ready, Q ends it, S shows counts\n");
 
     looked = sys_now();
@@ -489,6 +497,8 @@ int main(int argc, char **argv)
 #endif
         if (sessions_poll()) busy = true;
         if (ftp_poll()) busy = true;
+        if (agent_poll()) busy = true;
+        if (agent_stops_machine()) { off = true; break; }
 #ifdef TCPIPS
         if (random_poll()) busy = true;
         hostkey_poll();
@@ -515,6 +525,7 @@ int main(int argc, char **argv)
     random_stop();
 #endif
     for (looked = sys_now(); sys_now() - looked < 500; sys_check_timeouts()) card_input(true);
+    if (off) agent_stop_machine();
     control(2);
     return 0;
 }

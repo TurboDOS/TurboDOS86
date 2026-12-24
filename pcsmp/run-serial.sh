@@ -23,6 +23,8 @@
 #   FTP_DATA (with FTP, 50021: this port and the next are forwarded to the same
 #   ones, the FTP line of TCPIP.CFG must have them),
 #   SSH_PORT (with TELNET: TCP port on BIND that is forwarded to port 22),
+#   MACHINE (more options of -machine; ",x-oem-id=REALPC": the ACPI tables do not
+#   say that this is QEMU, as on a real PC),
 #   HOSTPORT (path of a socket that is the other end of COM2, comm channel 1),
 #   SNAPSHOT (on: what the machine writes to IMG is lost when QEMU ends),
 #   QMP (path of a socket for QEMU's machine protocol), RAMFILE (path of a file
@@ -37,7 +39,7 @@ NET_PORT=${NET_PORT:-$((TDFSD_ETHER + 110))}
 LINK="local.type=inet,local.host=127.0.0.1,local.port=$NET_PORT,remote.type=inet,remote.host=127.0.0.1,remote.port=$TDFSD_ETHER"
 
 APS=$((CPUS - 1)); [ "$APS" -le 11 ] || APS=11
-ARGS=(-machine pc -m "$MEM" -smp "$CPUS" -display none
+ARGS=(-machine "pc${MACHINE:-}" -m "$MEM" -smp "$CPUS" -display none
       -serial "telnet:$BIND:$((BASE + 1)),server=on,wait=off")
 [ -z "${CPU:-}" ] || ARGS+=(-cpu "$CPU")
 if [ "$APS" -ge 1 ]; then

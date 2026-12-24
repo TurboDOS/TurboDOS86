@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh,sftp,comm]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh,sftp,comm,agent]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -78,6 +78,14 @@ after a failure (or with --keep) the directory with all logs stays.
           alone and under load, the host sends more than fits, does not
           read, or goes away, and COMIO uses it as a 16-bit program on the
           master and an AP. Then the machine starts without that port
+  agent   the QEMU guest agent of TCPIP.386 on AP 1 (FAT boot only) on COM2:
+          nothing touches the port without an AGENT line, then every command
+          as Proxmox sends it, wrong and long lines, hosts that go away or do
+          not read, pings with FTP and Telnet at once. Then the host switches
+          the machine off and restarts it while an AP has a grown file open
+          and an upload runs: fsck.fat and POWER look at what is on the disk.
+          At the end a machine whose ACPI tables are not QEMU's, as on a real
+          PC, where the port must stay as it is
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
@@ -103,7 +111,7 @@ ap.add_argument('--image', default=f'{REPO}/work/pcsmp-serial.img')
 ap.add_argument('--build', default=f'{REPO}/work/pcsmpbuild', help='output directory of pcsmp/build.sh')
 ap.add_argument('--programs', default=f'{REPO}/work/tpc3test', help='output directory of pcsmp/tests/build.sh')
 ap.add_argument('--tcpip', default=f'{REPO}/tools/tcpip386', help='directory with TCPIP.386 and TCPIP.CFG')
-ap.add_argument('--secure', action='store_true', help='ping, telnet and ftp with TCPIPS.386, under the name TCPIP.386')
+ap.add_argument('--secure', action='store_true', help='ping, telnet, ftp and agent with TCPIPS.386, under the name TCPIP.386')
 ap.add_argument('--tdfsd', default=os.environ.get('TDFSD', f'{REPO}/../tdfsd/tdfsd'))
 ap.add_argument('--dist86', default=os.environ.get('DIST86', f'{HOME}/src/turbodos86'), help='TurboDOS 86 .CMD files')
 ap.add_argument('--rounds', type=int, default=2, help='copy rounds for each AP')
@@ -118,14 +126,15 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'sftp'} & set(TESTS))
-TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'sftp'} & set(TESTS))
-KEEPS = bool({'ftp', 'random', 'ssh', 'sftp'} & set(TESTS))             # the machine writes to its disk image
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'sftp', 'comm'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, sftp, comm')
-if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh and sftp need --boot fat (virtio-net)')
-if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh and sftp need at least 4 CPUs')
+NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'sftp', 'agent'} & set(TESTS))
+TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'sftp', 'agent'} & set(TESTS))
+KEEPS = bool({'ftp', 'random', 'ssh', 'sftp', 'agent'} & set(TESTS))             # the machine writes to its disk image
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'sftp', 'comm', 'agent'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, sftp, comm, agent')
+if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh, sftp and agent need --boot fat (virtio-net)')
+if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh, sftp and agent need at least 4 CPUs')
 if 'random' in TESTS and TESTS != ['random']: ap.error('random starts the machine again and again: run it alone')
+if 'agent' in TESTS and TESTS != ['agent']: ap.error('agent switches the machine off: run it alone')
 if A.secure and 'random' in TESTS: ap.error('random has TCPIPS.386 anyway')
 APS = list(range(1, A.cpus))
 IDS = '0123456789AB'
@@ -283,7 +292,8 @@ def boot():
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
     progs += [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
     if 'comm' in TESTS: progs += [f'{A.programs}/{f}' for f in ('COMTEST.386', 'COMIO.CMD')]
-    if {'ping', 'telnet', 'ftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
+    if 'agent' in TESTS: progs.append(f'{A.programs}/POWER.386')
+    if {'ping', 'telnet', 'ftp', 'agent'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
     if {'random', 'ssh', 'sftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
     if A.secure:                                # it asks for TCPIPS.CFG if nobody names a file
         os.makedirs(f'{RUN}/secure')
@@ -313,7 +323,7 @@ def power_on(image, **more):
                NET_PORT=str(A.ether + 1), NBP=f'{A.build}/bootsmc.0', TFTP=f'{RUN}/tftp',
                MAC=f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:{0x5a if FAT else 0x5b:02x}')
     env['TMPDIR'] = RUN                         # QEMU keeps what the VM writes to its disk there, not in /var/tmp
-    if {'pause', 'watch', 'load', 'ssh', 'comm'} & set(TESTS): env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
+    if {'pause', 'watch', 'load', 'ssh', 'comm', 'agent'} & set(TESTS): env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
     if NETTEST:
         global peer
         if 'peer' not in globals(): peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
@@ -322,7 +332,7 @@ def power_on(image, **more):
             env['TELNET'], env['TELNET_PEER'] = str(A.ether + 5), str(A.ether + 7)
             if len(procs) < 2: peer.bridge(A.ether + 7)
         if KEEPS: env['FTP'], env['FTP_DATA'], env['SNAPSHOT'], env['SSH_PORT'] = str(A.ether + 8), str(A.ether + 9), 'off', str(A.ether + 11)
-    if 'comm' in TESTS: env['HOSTPORT'] = f'{RUN}/hostport'
+    if {'comm', 'agent'} & set(TESTS): env['HOSTPORT'] = f'{RUN}/hostport'
     env.update(more)
     procs[1:] = [subprocess.Popen([f'{REPO}/pcsmp/run-serial.sh', A.boot, image], env=env, stdin=subprocess.DEVNULL,
                                   stdout=open(f'{RUN}/qemu.log', 'w'), stderr=subprocess.STDOUT)]
@@ -3179,11 +3189,203 @@ def test_comm(cons):
     o = cons[1].cmd(f'{PROG}COMTEST W1', 60); check('WROTE' in o, 'output to it goes nowhere', o[-200:])
     return cons
 
+# ---- agent: the QEMU guest agent of TCPIP.386 --------------------------------------
+COMMANDS = ['guest-sync-delimited', 'guest-sync', 'guest-ping', 'guest-info', 'guest-get-osinfo', 'guest-network-get-interfaces', 'guest-shutdown']
+
+class Agent:
+    """The host side, as Proxmox does it: a connection for each command"""
+    def __init__(self): self.s, self.got = host_connect(), b''
+    def __enter__(self): return self
+    def __exit__(self, *a): self.s.close()
+    def line(self, seconds=10):
+        """The next line; None: nothing came in that time"""
+        end = time.time() + seconds
+        while b'\n' not in self.got:
+            if not select.select([self.s], [], [], max(0, end - time.time()))[0]: return None
+            d = self.s.recv(65536)
+            if not d: return None
+            self.got += d
+        l, self.got = self.got.split(b'\n', 1)
+        return l
+    def sync(self, name, *arguments):
+        n = random.getrandbits(53)
+        r = {'execute': name}
+        if arguments: r['arguments'] = arguments[0]
+        self.s.sendall(json.dumps({'execute': 'guest-sync-delimited', 'arguments': {'id': n}}).encode() + b'\n' + json.dumps(r).encode() + b'\n')
+        end = time.time() + 10
+        while time.time() < end:                            # as Proxmox: what comes before 0xFF was for another host
+            l = self.line()
+            if l and b'\xff' in l and json.loads(l.split(b'\xff')[-1]) == {'return': n}: return
+        raise OSError(f'sync: {l!r}')
+
+def qga(name, *arguments):
+    """The answer to a command, or what went wrong"""
+    with Agent() as g:
+        try: g.sync(name, *arguments); l = g.line(); return json.loads(l) if l else 'no answer'
+        except (OSError, ValueError) as e: return repr(e)
+
+def off(cons, seconds=60):
+    """Wait until QEMU ends by itself, and make room for the next one"""
+    try: r = procs[1].wait(seconds)
+    except subprocess.TimeoutExpired: r = 'it still runs'
+    for c in cons: c.sock.close()
+    if procs[1].poll() is None: procs[1].terminate(); procs[1].wait(20)
+    for f in ('qmp', 'hostport'):
+        if os.path.exists(f'{RUN}/{f}'): os.unlink(f'{RUN}/{f}')
+    return r
+
+def test_agent(cons):
+    a, b, port = cons[1], cons[2], A.ether + 9
+    qmp = Qmp(); new = uart(qmp)
+    head = f'ADDRESS {TELNET_IP}\r\nMASK 255.255.255.0\r\n'
+    def cfg(name, more): open(f'{host(NET)}/{name}', 'w', newline='').write(head + more)
+    def end(): a.send('Q'); return a.until(PROMPT.search, 60, 'end of TCPIP.386')
+    say('--- agent: the AGENT line')
+    for n, bad in enumerate(('AGENT', 'AGENT COM', 'AGENT COM0', 'AGENT COM5', 'AGENT COM22', 'AGENT 2', 'AGENT VIRTIO', 'AGENT COM2 X')):
+        cfg(f'QGA{n}.CFG', bad + '\r\n'); o = a.cmd(f'{PROG}TCPIP {NET}:QGA{n}.CFG'); check('line 3: expected one port like AGENT COM1' in o, f'"{bad}" is refused', o[-200:])
+    peer.arp_for = '192.168.0.10'
+    s = host_connect(); s.sendall(b'{"execute":"guest-ping"}\n')
+    o = a.start(f'{PROG}TCPIP', 'ready'); check('agent' not in o.lower(), 'with the TCPIP.CFG as shipped there is no agent', o[-300:])
+    check(not drain(s, 3) and uart(qmp) == new, 'the port is as after a reset, and the host gets nothing', str(uart(qmp))); end()
+    for p, why in ((1, 'the console'), (3, 'a port that is not there')):
+        cfg('QGA.CFG', f'AGENT COM{p}\r\n'); o = a.start(f'{PROG}TCPIP {NET}:QGA.CFG', 'ready')
+        check(f'the agent is OFF: there is no COM{p}' in o, f'COM{p}, {why}: the agent is off and the rest works', o[-300:]); end()
+    check(uart(qmp) == new, 'COM2 is untouched', str(uart(qmp))); s.close()
+
+    users(('TEST,Secret1,0',))
+    cfg('QGA.CFG', f'TELNET 2 3\r\nFTP {port} 127.0.0.1\r\nUSERS {NET}:USERS.TXT\r\nAGENT com2\r\n'); start = f'{PROG}TCPIP {NET}:QGA.CFG'
+    o = a.start(start, 'ready'); check('QEMU guest agent on COM2' in o, 'the agent is on COM2', o[-300:])
+    say('--- agent: the commands')
+    with Agent() as g: g.sync('guest-ping'); g.line()       # what the first host sent long ago is gone now
+    o = qga('guest-ping'); check(o == {'return': {}}, 'guest-ping', str(o))
+    o = qga('guest-info'); r = o.get('return', {}) if isinstance(o, dict) else {}
+    check([c['name'] for c in r.get('supported_commands', [])] == COMMANDS and all(c['enabled'] is True for c in r['supported_commands']), 'guest-info lists what there is', str(o))
+    o = qga('guest-network-get-interfaces')
+    want = [{'name': 'eth0', 'hardware-address': f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:5a', 'ip-addresses': [{'ip-address-type': 'ipv4', 'ip-address': TELNET_IP, 'prefix': 24}]}]
+    check(o == {'return': want}, 'guest-network-get-interfaces: the address of the card and of TCPIP.386', str(o))
+    o = qga('guest-get-osinfo'); check(isinstance(o, dict) and o.get('return', {}).get('id') == 'turbodos', 'guest-get-osinfo', str(o)); say(f'     {o}')
+    for name in ('guest-exec', 'guest-file-open', 'guest-fsfreeze-freeze', 'guest-fsfreeze-status', 'guest-set-time'):
+        o = qga(name); check(isinstance(o, dict) and o.get('error', {}).get('class') == 'CommandNotFound', f'{name} does not exist', str(o))
+    o = qga('guest-shutdown', {'mode': 'sleep'}); check(isinstance(o, dict) and 'mode' in o.get('error', {}).get('desc', ''), 'a wrong mode of guest-shutdown is refused', str(o))
+    with Agent() as g:
+        for line, want in ((b'{"execute":"guest-sync","arguments":{"id":-9223372036854775808}}', {'return': -2 ** 63}), (b'{"arguments":null , "execute" : "guest-ping"}\r', {'return': {}}),
+                           (b'{"execute":"guest-ping"', 'GenericError'), (b'\x00\x00', 'GenericError'), (b'x' * 4095, 'GenericError'), (b'x' * 4096, 'GenericError'), (b'{"execute":"guest-ping"}' * 400, 'GenericError'),
+                           (b'garbage \xff{"execute":"guest-ping"}', {'return': {}}), (b'\xff\xff\n\r\n{"execute":"guest-ping"}', {'return': {}})):
+            g.s.sendall(line + b'\n'); l = g.line(30)
+            try: o = json.loads(l)
+            except (TypeError, ValueError): o = l
+            check(o == want or (isinstance(o, dict) and o.get('error', {}).get('class') == want), f'{line[:50]!r}{"..." * (len(line) > 50)}, {len(line)} bytes', repr(o))
+        check(g.line(1) is None, 'one answer for each line')
+
+    say('--- agent: hosts that go away or do not read')
+    def pinged(what):
+        t = time.time(); o = qga('guest-ping'); t = time.time() - t
+        return check(o == {'return': {}} and t < 3, what, f'{t:.1f} s {o}')
+    with Agent() as g: g.s.sendall(b'{"execute":"guest-sync-delimited","argum'); time.sleep(0.5)
+    with Agent() as g:                                      # half a line is still there: the first answer is an error
+        g.s.sendall(b'{"execute":"guest-sync-delimited","arguments":{"id":5}}\n{"execute":"guest-ping"}\n'); check([b'error' in (g.line() or b''), g.line()] == [True, b'{"return":{}}'], 'half a line, then a new host at once')
+    with Agent() as g: g.s.sendall(b'{"execute":"guest-sync-delimited","argum'); time.sleep(3)
+    pinged('half a line, and a new host 3 seconds later')
+    with Agent() as g: g.s.sendall(b'{"execute":"guest-info"}\n' * 20)
+    time.sleep(5); pinged('answers that nobody waited for')
+    with Agent() as g:
+        g.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2304); g.s.setblocking(False); sent, t0 = 0, time.time()
+        ask = b'{"execute":"guest-info"}\n' * 100
+        while time.time() < t0 + 20:
+            try: sent += g.s.send(ask[sent % len(ask):])
+            except BlockingIOError: time.sleep(0.1)
+        f = Ftp(); f.put(f'/{NET}/QGA.DAT', bytes(50000)); f.quit()
+        check(True, f'FTP works while a host reads nothing ({sent} bytes asked)')
+    time.sleep(8); pinged('and after it a new host gets its answer')
+
+    say('--- agent: 1000 pings, then FTP and Telnet at once')
+    def many(n, more=lambda i: True):
+        times, bad = [], []
+        for i in range(n):
+            if not more(i): break
+            t = time.time(); o = qga('guest-ping'); times.append(time.time() - t)
+            if o != {'return': {}}: bad.append(str(o))
+        times.sort()
+        return times, bad
+    times, bad = many(1000); say(f'     sync and ping, ms: median {times[500] * 1000:.0f}, longest {times[-1] * 1000:.0f}')
+    check(not bad and times[-1] < 3, '1000 pings, all answered in 3 s', f'{len(bad)} bad {bad[:3]} longest {times[-1]:.1f} s')
+    data = os.urandom(400000); f = Ftp()
+    def speed(): t = time.time(); f.put(f'/{NET}/QGA.DAT', data); ok = f.get(f'/{NET}/QGA.DAT') == data; return ok, 2 * len(data) / (time.time() - t) / 1000
+    ok, alone = speed(); on, res = True, []
+    def pinging(): res.append(many(100000, lambda i: on))
+    t = threading.Thread(target=pinging); t.start()
+    x = telnet('T', 3); o = x.cmd('DIR', 60); good, busy = speed()
+    ts = parallel([(b, lambda c: (stres(c, LOCAL), stres(c, NET)))]); join(ts)
+    on = False; t.join(); times, bad = res[0]
+    say(f'     FTP {alone:.0f} KB/s alone, {busy:.0f} KB/s with pings; {len(times)} pings, median {times[len(times) // 2] * 1000:.0f} ms, longest {times[-1] * 1000:.0f} ms')
+    check(ok and good, 'the files are the same'); check('TCPIP' in o, 'Telnet works meanwhile', o[-200:])
+    check(not bad and times[-1] < 3, f'{len(times)} pings meanwhile, all answered in 3 s', f'{len(bad)} bad {bad[:3]} longest {times[-1]:.1f} s')
+    a.send('S'); o = a.until(lambda t: 'answers not read' in t, 30, 'counts'); say('     ' + ' / '.join(l[7:] for l in o.split('\n') if 'agent' in l))
+
+    say('--- agent: the host switches the machine off')
+    x.close(); b.cmd(f'{LOCAL}:'); o = b.start(f'{PROG}POWER H', 'HOLDING'); check('HOLDING' in o, 'AP 2 has a file open that it has just written', o[-200:])
+    f.put(f'/{LOCAL}/KEEP.DAT', b'old' * 1000); f.put(f'/{CPM}/CPM.DAT', data[:60000])
+    s = f.data(f'STOR /{LOCAL}/KEEP.DAT'); s.sendall(b'x' * 50000); time.sleep(0.5)
+    x = telnet('T', 3); t = time.time()
+    with Agent() as g:
+        g.sync('guest-shutdown', {'mode': 'powerdown'}); l = g.line(3)
+        check(not l, 'guest-shutdown has no answer', repr(l))
+    said = ''
+    try:
+        while True: said += x.read(5)
+    except (OSError, Hang, EOFError): pass
+    r = off(cons); check(r == 0, 'the machine is off', str(r)); say(f'     {time.time() - t:.1f} s')
+    check('is ending' in said, 'a Telnet user is told', said[-200:]); s.close(); f.close()
+    fat_check()
+    size = len(disk('mtype', '::/HELD.DAT', ok=False)); check(size == 256000, 'the open file has its full length', str(size))
+
+    say('--- agent: and restarts it')
+    cons = power_on(f'{RUN}/disk.img'); a, b = cons[1], cons[2]
+    b.cmd(f'{LOCAL}:'); o = b.cmd(f'{PROG}POWER C'); check('records=2000 wrong=0' in o, 'its contents are right', o[-200:])
+    o = b.cmd(f'{PROG}POWER Q'); check('CAN 0' in o, 'an AP can ask whether the machine can be switched off', o[-200:])
+    a.start(start, 'ready'); f = Ftp()
+    check(f.get(f'/{LOCAL}/KEEP.DAT') == b'old' * 1000 and not [n for n in f.names(f'/{LOCAL}') if n[0] == '$'], 'the upload that was not complete has left the old file')
+    check(f.get(f'/{CPM}/CPM.DAT') == data[:60000], 'the file on the CP/M drive is there')
+    b.start(f'{PROG}POWER H', 'HOLDING')
+    def restarted(t):
+        """The master signs on, then every console has a prompt. They stay connected."""
+        o = cons[0].until(lambda b: 'PC SMP master' in b, 120, 'the sign-on of the master')
+        for c in cons:
+            while True:
+                c.send('\r')
+                try: c.until(PROMPT.search, 5, 'prompt'); break
+                except Hang:
+                    if time.time() > t + 240: raise
+        time.sleep(5)
+        for c in cons: c.flush(); c.send('\r'); c.until(PROMPT.search, 60, 'prompt')
+        return 'PC SMP master' in o
+    cons[0].flush()
+    with Agent() as g: g.sync('guest-shutdown', {'mode': 'reboot'})
+    r = restarted(time.time()); f.close()
+    check(r and procs[1].poll() is None, 'the machine has started again')
+    b.cmd(f'{LOCAL}:'); o = b.cmd(f'{PROG}POWER C'); check('records=2000 wrong=0' in o, 'the open file is complete', o[-200:]); b.cmd('A:')
+    a.start(start, 'ready'); pinged('the agent answers again')
+    with Agent() as g: g.sync('guest-shutdown', {'mode': 'halt'})
+    r = off(cons); check(r == 0, 'mode halt switches it off too', str(r)); fat_check()
+
+    say('--- agent: a machine that is not QEMU by its ACPI tables, as a real PC')
+    cons = power_on(f'{RUN}/disk.img', MACHINE=',x-oem-id=REALPC'); a, b = cons[1], cons[2]; qmp = Qmp()
+    s = host_connect(); s.sendall(b'{"execute":"guest-ping"}\n')
+    o = a.start(start, 'ready'); check('AGENT is only for virtual machines' in o, 'the agent stays off, the rest works', o[-300:])
+    f = Ftp(); f.put(f'/{LOCAL}/KEEP.DAT', b'new'); f.quit()
+    check(not drain(s, 3) and uart(qmp) == new, 'the port is as after a reset, and the host gets nothing', str(uart(qmp))); s.close()
+    o = b.cmd(f'{PROG}POWER Q'); check('CAN 255' in o, 'the machine cannot be switched off', o[-200:])
+    o = b.cmd(f'{PROG}POWER O'); check('RETURNED 255' in o, 'and says so', o[-200:])
+    stres(b, LOCAL); end()
+    cons[0].flush(); b.send(f'{PROG}POWER R\r'); r = restarted(time.time())
+    stres(b, LOCAL); check(r, 'a restart works')
+    return cons
+
 def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('comm', 'stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'sftp'):
+        for t in ('comm', 'stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'sftp', 'agent'):
             if t in TESTS: cons = globals()['test_' + t](cons) or cons
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:
