@@ -91,6 +91,7 @@ The source of the tools is in the directory "tools" of the TurboDOS86 repository
 - Function 245: Control Remote Console
 - Function 246: Read Remote Console
 - Function 247: Write Remote Console
+- Function 248: Exchange Bytes with Host
 
 ### Appendices
 

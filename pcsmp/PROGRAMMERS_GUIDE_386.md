@@ -16,7 +16,7 @@ The TurboDOS manuals describe the same functions and the tools for programmers w
 4. [Developing & Building `.386` Programs](#4-developing--building-386-programs)
 5. [System Call Calling Convention (`INT 0x30`)](#5-system-call-calling-convention-int-0x30)
 6. [Standard CP/M & Concurrent DOS 386 Functions (`0`–`228`)](#6-standard-cpm--concurrent-dos-386-functions-0228)
-7. [TurboDOS-386 Extended Functions (`230`–`247`)](#7-turbodos-386-extended-functions-230247)
+7. [TurboDOS-386 Extended Functions (`230`–`248`)](#7-turbodos-386-extended-functions-230248)
 8. [Worked Examples](#8-worked-examples)
 9. [Fault Handling, Testing & Diagnostics](#9-fault-handling-testing--diagnostics)
 
@@ -166,7 +166,7 @@ All 32-bit OS services are invoked via software interrupt **`INT 0x30`**:
 
 | Register | Direction | Meaning |
 |---|---|---|
-| `EAX` | Entry | Function number (`0`–`247`) |
+| `EAX` | Entry | Function number (`0`–`248`) |
 | `EDX` | Entry | Scalar parameter (8/16/32-bit value) or **flat 32-bit TPA pointer** to FCB / buffer / request structure |
 | `EAX` | Exit | Return value (zero-extended 16-bit result from BDOS/TurboDOS; `0x0000FFFF` on unsupported function or invalid pointer) |
 
@@ -301,7 +301,7 @@ Where a service matches a standard Digital Research CP/M-86, MP/M-86, CP/M 3, or
 
 ---
 
-## 7. TurboDOS-386 Extended Functions (`230`–`247`)
+## 7. TurboDOS-386 Extended Functions (`230`–`248`)
 
 All structures below are defined in [tools/tlink86/tdos386.h](../tools/tlink86/tdos386.h).
 
@@ -556,6 +556,42 @@ while (r == 0 && !con.ready) {                  /* until the driver has let go *
 ```
 
 `pcsmp/tests/contake.c` is a complete example.
+
+### Function 248 (`F8h`) — Bytes to and from the Host of a Virtual Machine (`TDOS_HOST`)
+
+One program on one AP can exchange bytes with the host that runs the machine, over a serial port of the virtual machine. It is meant for a guest agent, for example that of Proxmox (`agent: type=isa`). `MON32` answers this call itself, with the same rules for pointers as functions 242–244: `EDX = ptr` to a `tdos_host_t` of 32 bytes.
+
+| `op` | Does |
+|---|---|
+| `0` `HOST_OPEN` | Opens COM port `port` (1 to 4) with 115200 bits/s, 8N1, and empties its FIFOs. Returns 0 |
+| `1` `HOST_CLOSE` | Gives the port back. Returns 0 |
+| `2` `HOST_READ` | Moves waiting bytes to `buf`, at most `len` and at most `HOST_MAX` (16). Returns how many, 0 = nothing |
+| `3` `HOST_WRITE` | Sends up to `len` bytes from `buf`, at most `HOST_MAX`. Returns how many it took, 0 = the last ones are not sent yet: try again |
+
+| Result | Value | Meaning |
+|---|---:|---|
+| `NET_ENONE` | -1 | Open: the machine is not QEMU, or it has no such port |
+| `NET_EBUSY` | -2 | Open: another AP's program has a port open |
+| `NET_EOWNER` | -3 | This program has not opened a port |
+| `NET_EPARM` | -4 | Bad pointer, length, `op` or port number |
+
+- **Only in QEMU:** at the start `SMPMAIN` looks for QEMU's name (`BOCHS `) in the ACPI tables. Without it, on every real PC and in QEMU with `acpi=off`, every open returns `NET_ENONE` and no COM port is read or written.
+- **No waiting:** the call returns at once, and the port gives no interrupts. A program must read often enough and do something else in between, for example call function `243` with `wait` = 1.
+- **The console's port:** do not open a port that TurboDOS uses itself, such as `COM1` with the serial console. Nothing checks this.
+- **End:** the port is given back when the program closes it, exits, faults or is aborted, and when its AP is reset. Bytes that wait in it are lost at the next open.
+
+```c
+static tdos_host_t h;
+static uint8_t buf[HOST_MAX];
+
+h.op = HOST_OPEN; h.port = 2;
+if ((int)tdos_bdos(TDOS_HOST, (uint32_t)&h) == 0) {
+    h.op = HOST_READ; h.buf = (uint32_t)buf; h.len = HOST_MAX;
+    int n = (int)tdos_bdos(TDOS_HOST, (uint32_t)&h);        /* 0 = nothing yet */
+}
+```
+
+`pcsmp/tests/hostecho.c` is a complete example.
 
 ---
 

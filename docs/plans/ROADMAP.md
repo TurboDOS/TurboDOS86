@@ -94,6 +94,7 @@ Classic 184-byte `FT_DATA` messages remain **100% unchanged** for Z80, SC126, vi
 | `0x0007_0000` (base IPC) | `SMPMAIN` / `CKTSMP` | Current 11-AP IPC block (`+0x0A` CPU caps, `+0xB400` `tpa64` table, `+0xC000` `CONSMP` rings) |
 | `0x0007_EC00` – `0x0007_FE5F` | `TCPIP` / `CKTANY` / `MON32` | Ethernet IP control (`EC00`), TX staging (`F840`), console owner (`FE40+k`) & lock (`FE50+k`) tables *(landed on `main`)* |
 | `0x0010_0000` | `MON32` / `MON64` | Identity-mapped 32↔64 mode-switch trampoline and Ring-0 monitor |
+| `0x0010_EFF0` – `0x0010_EFFF` | `MON32` | Host channel of `INT 0x30` function 248: QEMU flag, owner, port |
 | `0x0011_0000 + k * 0x4000` | `MON32` (`k = 1..11`) | Current per-AP 32-bit page directory/tables, IDT, TSS (`k = 12` hits `0x140000`; `vslave` moves this to extended block) |
 | `0x0014_0000` – `0x0016_FFFF` | `CKTANY` → `MON32` | 128-slot × 1,536 B received Ethernet IP frame ring *(landed on `main`, written via BSP unreal mode)* |
 | `0x0017_0000` – `0x001D_FFFF` | `CKTSMPM` / `MON32` | *Proposed:* large-message buffers (Stage B, `PLAN_MULTITASKING_TCPIP.md` 1d): master and APs up to `0x001C_7FFF`, AP to AP above. Free today, keep it free |
@@ -115,7 +116,8 @@ The 64-bit rows are a proposal that has never been built. Check them again when 
 | `0..241` | Existing ABI | CP/M-86, Concurrent DOS 386, and TurboDOS T-functions |
 | `242..244` | `TCPIP.386` *(landed on `main`)* | `242` net control/MAC/ms clock, `243` RX (blocking + non-blocking), `244` TX |
 | `245..247` | AP Console Share *(landed on `main`)* | `245` `tdos_con_ctl` (claim/release AP console), `246` `tdos_con_read`, `247` `tdos_con_write` |
-| `248..249` | Free | Not assigned |
+| `248` | Guest agent *(`MON32`)* | `tdos_host`: bytes to and from the host of a QEMU machine over a COM port (open, close, read, write in one function) |
+| `249` | Free | Not assigned |
 | `250..255` | TurboDOS 1.5 (`.X64`) | `250` `MEM_INFO`, `251` `MALLOC_PAGES`, `252` `BULK_IO`, `253` `GET_TICKS`, `254` `SPAWN` (sync or spare-AP async), `255` `WAIT` |
 
 ### 3.4 Shared `vslave` ↔ `MON64` Runtime Contracts

@@ -4,7 +4,7 @@
 
 This section describes the functions that are unique to TurboDOS. All structures are defined in the file tdos386.h, and the name of each is given with the function. Numbers with 16 and 32 bits have their lowest byte first. Fields that are not mentioned are reserved and should be zero.
 
-Functions 230 through 241 use T-functions, which the _8086 Programmer's Guide_ describes in detail. Functions 242 through 247 are new.
+Functions 230 through 241 use T-functions, which the _8086 Programmer's Guide_ describes in detail. Functions 242 through 248 are new.
 
 ### Function 230
 
@@ -355,7 +355,7 @@ To find a module, put its name in the buffer, filled up with blanks to 8 charact
 
 Functions 242 through 244 let one program use the network card of the PC for the Internet protocol (IPv4) and ARP. TurboDOS can use the same card at the same time to reach its file server. The card must be of the type virtio-net, and the PC must not have been started from the network. The TCPIP command, which provides Telnet and FTP, uses these functions. While it runs, no other program can claim the interface.
 
-Functions 242 through 247 return numbers with 32 bits. A negative number means an error:
+Functions 242 through 248 return numbers with 32 bits. A negative number means an error:
 
 | Value | Name | Meaning |
 |---|---|---|
@@ -514,6 +514,38 @@ This function returns what the other processor has displayed. At most 255 charac
 ### Explanation
 
 This function passes characters to the other processor as if they were typed on its keyboard. The structure is that of function 246, with the number of characters at offset 8. If fewer were taken than you sent, send the rest later.
+
+### Function 248
+
+**Exchange Bytes with Host**
+
+**Entry Arguments**
+
+| Register | Value |
+|---|---|
+| EAX | 248 (TDOS_HOST) |
+| EDX | &tdos_host_t |
+
+**Returned Value**
+
+| Register | Value |
+|---|---|
+| EAX | number of bytes read or written<br>0 if the port was opened or closed, or if no byte can pass now<br>negative if there was an error (see function 242) |
+
+### Explanation
+
+This function lets one program exchange bytes with the computer that runs a virtual machine, over a serial port of the virtual machine. It is meant for programs that let the host control TurboDOS. The structure has 32 bytes:
+
+| Offset | Length | Description |
+|---|---|---|
+| 0 | 4 | Operation: 0 to open, 1 to close, 2 to read, 3 to write |
+| 4 | 4 | Port to open, 1 through 4 for COM1 through COM4 |
+| 8 | 4 | &buffer, to read or write |
+| 12 | 4 | Length of the buffer, or number of bytes to write |
+
+At most 16 bytes pass in one call. The function never waits. If it took fewer bytes than you sent, send the rest later. Do not open a port that TurboDOS uses itself, for example for a serial console.
+
+The function works only in a virtual machine of QEMU, which Proxmox uses too. On any other PC, opening a port returns -1 (NET_ENONE), and no serial port is touched. The same number is returned if the virtual machine does not have the port. Only one program can have a port open. TurboDOS closes it when the program ends.
 
 ---
 
