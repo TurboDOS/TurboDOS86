@@ -85,6 +85,7 @@ Converted from the original Software 2000 WordStar manuals and updated with the 
 ## Other documents
 
 - [Synopsis of Changes in the 1.40 Release](synopsis-of-changes.md)
+- [Release Bulletin: TurboDOS 1.44 (December 2026)](release-1.44-bulletin.md)
 - [Release Bulletin: TurboDOS 1.43 and TurboDOS/PC 1.08 (May 1986)](release-1.43-bulletin.md)
 - [TurboDOS Utilities: ATTACH, CAPTURE, RESET (1986)](turbodos-utilities-1986.md)
 
