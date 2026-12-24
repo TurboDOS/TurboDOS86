@@ -158,7 +158,7 @@ fi
 for u in TPA.CMD USER.CMD; do
     [ -f "$LAB/drives/A/$u" ] && mcopy -o -i "$TMP_PART" "$LAB/drives/A/$u" "::/$u"
 done
-for u in PCSLIST.CMD PCSRESET.CMD TDFDISK.CMD CD.CMD MKDIR.CMD RMDIR.CMD DATE.CMD CPM386.CMD TPC3.CMD; do
+for u in PCSLIST.CMD PCSRESET.CMD TDFDISK.CMD CD.CMD MKDIR.CMD RMDIR.CMD DATE.CMD DIR.CMD CPM386.CMD TPC3.CMD; do
     [ -f "$WORK/$u" ] && mcopy -o -i "$TMP_PART" "$WORK/$u" "::/$u"
 done
 # Native TLINK86 linker: TLINK86.386 (picked automatically on 386 APs by CMDINT38)
@@ -234,9 +234,7 @@ mkdir -p "$TMP_STAGE/build"
 # modules that PC SMP changes (FILMGR, DOMGR, TPCSUP...) and adds in their place
 cp "$WORK"/*.O "$TMP_STAGE/build/"
 for p in STDSLAVE STDMASTR; do
-    if [ -f "$REPO/pkg/$p.PKG" ]; then
-        tr -d '\r' < "$REPO/pkg/$p.PKG" | sed 's/NETTBL,DSPCHR,/NETTBL,DSPCHRID,/;s/,DSPCHR,/,DSPCHRID,/;s/,CMDINT,/,CMDINT38,/;s/$/\r/' > "$TMP_STAGE/build/$p.PKG"
-    fi
+    tr -d '\r' < "$WORK/$p.PKG" | sed 's/$/\r/' > "$TMP_STAGE/build/$p.PKG"
 done
 for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$REPO/NETREQ.A"; do
     [ -f "$f" ] || continue
@@ -247,11 +245,11 @@ for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$REPO/NETREQ.A"; do
     fi
 done
 # Pre-create .GEN files for rebuilding utilities natively inside TurboDOS 86
-for u in SMPMAIN CD MKDIR RMDIR DATE CPM386 SMPLIST SMPRESET TDFDISK; do
+for u in SMPMAIN CD MKDIR RMDIR DATE DIR CPM386 SMPLIST SMPRESET TDFDISK; do
     printf '%s\r\n' "$u" > "$TMP_STAGE/build/$u.GEN"
 done
 printf 'TPC3,TPC3FS,TPC3SH\r\n' > "$TMP_STAGE/build/TPC3.GEN"
-printf 'TASM CD.A -X\r\nTLINK CD.CMD\r\nTASM MKDIR.A -X\r\nTLINK MKDIR.CMD\r\nTASM RMDIR.A -X\r\nTLINK RMDIR.CMD\r\nTASM DATE.A -X\r\nTLINK DATE.CMD\r\n' > "$TMP_STAGE/build/BLDUTIL.DO"
+printf 'TASM CD.A -X\r\nTLINK CD.CMD\r\nTASM MKDIR.A -X\r\nTLINK MKDIR.CMD\r\nTASM RMDIR.A -X\r\nTLINK RMDIR.CMD\r\nTASM DATE.A -X\r\nTLINK DATE.CMD\r\nTASM DIR.A -X\r\nTLINK DIR.CMD -D\r\n' > "$TMP_STAGE/build/BLDUTIL.DO"
 cat > "$TMP_STAGE/build/README.TXT" <<'EOF'
 Self-Hosting TurboDOS 86 SMP Build Kit (A:\BUILD\)
 ==================================================
@@ -262,7 +260,7 @@ sources are included here.
 
 Examples (run right inside TurboDOS 86):
   CD /BUILD
-  DO BLDUTIL               Rebuild CD.CMD, MKDIR.CMD, RMDIR.CMD, DATE.CMD
+  DO BLDUTIL               Rebuild CD.CMD, MKDIR.CMD, RMDIR.CMD, DATE.CMD, DIR.CMD
   TASM TPC3.A -X           Assemble a TPC3 module (-X = no printer listing)
   TLINK TPC3.CMD           Link TPC3.CMD (uses TPC3.GEN)
   TLINK86 -o TPC3.CMD ...  Or link with native TLINK86 (.386 on APs, .CMD on BSP)

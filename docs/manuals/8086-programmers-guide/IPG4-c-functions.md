@@ -231,6 +231,8 @@ The first byte of the buffer must be preset to the maximum number of characters 
 
 Console input is accepted until terminated by a carriage-return. Input errors may be corrected by typing BACKSPACE or DELETE to erase one character at a time, or CTRL-U or CTRL-X to erase the entire line. Characters in excess of the maximum are not accepted, and diagnosed with a "beep". Input characters are echoed to the console screen. Unlike CP/M, this function does not expand tabs in TurboDOS.
 
+> **Update (TurboDOS86):** With the line editor FANLED of TurboDOS86, the user can also move the cursor within the line and insert or delete characters there. CTRL-X erases only what is before the cursor. The control characters and the escape sequences of the cursor keys that FANLED uses are not returned to the program, unless the user types CTRL-Q first. The function is called in the same way, and returns the same.
+
 Upon return, the second byte of the buffer contains the actual number of input characters in the buffer. The input line is returned starting at the third byte of the buffer. The terminating carriage-return is neither stored in the buffer nor included in the count. Unused buffer positions following the last input character are uninitialized.
 
 ### C-Function 11

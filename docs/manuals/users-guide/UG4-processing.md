@@ -16,6 +16,8 @@ Every TurboDOS command consists of the file name of the program to be executed, 
 
 The program name may have an explicit file type, but usually doesn't (TurboDOS assumes .COM or .CMD as appropriate). It may also have an explicit drive specification (like "B:") if the program is not on the current drive.
 
+> **Update (TurboDOS86):** On a PC with several processors, TurboDOS86 also runs 32-bit programs (type .386) and MS-DOS programs of type .EXE. If you don't type a file type, it looks for .386 first, then for .CMD and then for .EXE. The master does not run .386 programs. See the [_32-Bit Programmer's Guide_](../32-bit-programmers-guide/386G1-fundamentals.md).
+
 The format of the command tail is determined by the particular command (program) involved. TurboDOS simply passes the command tail (if any) to the program. The command tail cannot exceed 126 characters in length.
 
 ### Command Strings

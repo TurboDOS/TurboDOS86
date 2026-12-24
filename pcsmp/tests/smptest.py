@@ -261,8 +261,8 @@ def boot():
         if not port_free(socket.SOCK_DGRAM, p): raise SystemExit(f'UDP port {p} is in use')
     drives = {d: f'{RUN}/drives/{d}' for d in 'ABCDEFGHIJ'}
     for d in list(drives.values()) + [f'{RUN}/drives/spool']: os.makedirs(d)
-    for f in ('COPY', 'DIR', 'DELETE', 'TYPE') + ('AUTOLOAD', 'RENAME') * TCPTEST: shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
-    for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'OSSLAVEC.SYS', 'OSSLAVES.SYS', 'TPC3.CMD'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
+    for f in ('COPY', 'DELETE', 'TYPE') + ('AUTOLOAD', 'RENAME') * TCPTEST: shutil.copyfile(f'{A.dist86}/{f}.CMD', f'{drives["A"]}/{f}.CMD')
+    for f in ('PCSLIST.CMD', 'PCSRESET.CMD', 'DIR.CMD', 'OSSLAVEC.SYS', 'OSSLAVES.SYS', 'TPC3.CMD'): shutil.copyfile(f'{A.build}/{f}', f'{drives["A"]}/{f}')
     big = os.urandom(300 * 128)
     open(f'{RUN}/BIGFILE.DAT', 'wb').write(big)
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
@@ -1398,6 +1398,8 @@ def test_telnet(cons):
     say('--- telnet: a session')
     for x, name in ((t, 'AP 2'), (u, 'AP 3')):
         o = x.cmd(f'DIR {PROG}CONTAKE.386'); check('1 FILE' in o, f'DIR on {name}', o[-200:])
+    o = t.cmd(f'DIR {PROG}CONTAK.38\x1b[D\x1b[D\x1b[DE\x1b[F6'); check('1 FILE' in o, 'a command corrected with the arrow keys and End', o[-200:])
+    o = t.cmd('\x1b[A'); check('1 FILE' in o, 'and called back with the up arrow', o[-200:])
     for end, what in (('\r\n', 'CR LF'), ('\r\0', 'CR NUL'), ('\r', 'CR')):
         t.flush(); t.write(end.encode()); time.sleep(1); o = ''.join(iter(lambda: t.read(0.3), ''))
         check(len(re.findall(r'\n\d{0,2}[A-P]}', o)) == 1, f'{what} is one Return', repr(o))

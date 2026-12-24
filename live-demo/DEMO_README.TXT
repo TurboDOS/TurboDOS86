@@ -12,6 +12,10 @@ DRIVE MAP (Local drives first):
   K:-N:   Optional local RomWBW hd1k CP/M slices 0..3
   O:-P:   tdfsd network drives G:-H:
 
+COMMAND LINE:
+  Up or Ctrl-R calls back the last command. Left, Right, Home, End and Del edit
+  it. Ctrl-K, Ctrl-X and Ctrl-U cut text, Ctrl-Y puts it back.
+
 NATIVE EXECUTABLE SEARCH ORDER (CMDINT38):
   On 386 APs (Alt-F1..F11):  .386 -> .CMD -> .EXE (via TPC3)
   On BSP / 16-bit nodes:     .CMD -> .EXE (via TPC3)
