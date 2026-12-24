@@ -8,8 +8,9 @@
  *   \0A:\DIR B:\TCPIPS-END-0001A2B3
  *
  * The line starts with the separator, so the prompts between them are not shown. The
- * first makes A: the current drive, whatever the last command has left. The last is a name that no program can have. TurboDOS answers "TCPIPS-END-0001A2B3
- * <-- Invalid command" when it gets there, so the command before it has ended. If the
+ * first makes A: the current drive, whatever the last command has left. The last is a
+ * name that no program can have. TurboDOS answers "TCPIPS-END-0001A2B3 <-- Invalid
+ * command" when it gets there, so the command before it has ended. If the
  * command itself is wrong, or the program is stopped, the rest of the line is cancelled
  * and that does not come. Then there is a prompt; to be sure that it is one, and not
  * the output of a program, the name is typed again alone.
@@ -130,6 +131,20 @@ static void free_ap(struct job *j)
     to(j, j->left ? J_FREE : J_OVER);
 }
 
+/* Is there a command to whose path a separator belongs? Only a blank ends such a path. */
+static bool has_path(const char *s)
+{
+    static const char *const names[] = { "CD ", "MKDIR ", "RMDIR " };
+
+    while (s != NULL) {
+        while (*s == '\\' || *s == ' ') s++;
+        for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+            if (!strncasecmp(s, names[i], strlen(names[i]))) return true;
+        s = strchr(s, '\\');
+    }
+    return false;
+}
+
 /* ---- while it runs ------------------------------------------------------- */
 
 /* All that has come up to our name, which TurboDOS has just refused, is the output */
@@ -167,10 +182,10 @@ static bool look(struct job *j)
 
     case J_PROMPT:
         if (prompt(j) >= 0 && quiet(j) >= QUIET_MS) {
-            char line[COMMAND_MAX + NAME_LEN + 8];
+            char line[COMMAND_MAX + NAME_LEN + 10];
             j->len = 0;
             if (j->left) { j->status = EXEC_STOPPED; free_ap(j); return true; }
-            snprintf(line, sizeof(line), "\\0A:\\%s\\%s\r", j->command, j->name);
+            snprintf(line, sizeof(line), "\\0A:\\%s%s\\%s\r", j->command, has_path(j->command) ? " " : "", j->name);
             type(j, line);
             memset(line, 0, sizeof(line));
             to(j, J_TYPED);

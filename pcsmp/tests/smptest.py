@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh,keys,exec,sftp]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh,keys,exec,sftp,ansible]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -69,6 +69,9 @@ after a failure (or with --keep) the directory with all logs stays.
           tools/tcpip386 all test): the file of AUTHKEYS, right and wrong, keys of
           others, keys and passwords mixed, an agent that signs with rubbish, and
           the file changed, too long or gone meanwhile
+  exec    single commands over that SSH server (FAT boot only; make -C
+          tools/tcpip386 all test): their output and status, wrong ones, too
+          many at once, clients that go away, and programs that do not stop
   sftp    the SFTP server of TCPIPS.386 on AP 1 (FAT boot only; make -C
           tools/tcpip386 all test), with OpenSSH's sftp and scp, PuTTY's psftp
           if it is installed or PSFTP names it, and requests made here: files
@@ -76,6 +79,10 @@ after a failure (or with --keep) the directory with all logs stays.
           requests, uploads as WinSCP sends them, lost connections, too much
           sent ahead, garbage, a full disk, and two users with FTP, Telnet,
           SSH and ping at once
+  ansible the Ansible collection of tools/ansible with TCPIPS.386 on AP 1 (FAT boot
+          only; make -C tools/tcpip386 all test): its own test, on a FAT and a tdfsd
+          drive. ANSIBLE_PYTHON names a python with ansible-core and paramiko, if
+          python3 has not got them
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
@@ -116,13 +123,13 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp'} & set(TESTS))
-TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp'} & set(TESTS))
-KEEPS = bool({'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp'} & set(TESTS))             # the machine writes to its disk image
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, keys, exec, sftp')
-if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh, keys, exec and sftp need --boot fat (virtio-net)')
-if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh, keys, exec and sftp need at least 4 CPUs')
+NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS))
+TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS))
+KEEPS = bool({'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS))             # the machine writes to its disk image
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, keys, exec, sftp, ansible')
+if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh, keys, exec, sftp and ansible need --boot fat (virtio-net)')
+if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh, keys, exec, sftp and ansible need at least 4 CPUs')
 if 'random' in TESTS and TESTS != ['random']: ap.error('random starts the machine again and again: run it alone')
 if A.secure and 'random' in TESTS: ap.error('random has TCPIPS.386 anyway')
 APS = list(range(1, A.cpus))
@@ -281,7 +288,7 @@ def boot():
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
     progs += [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
     if {'ping', 'telnet', 'ftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
-    if {'random', 'ssh', 'keys', 'exec', 'sftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
+    if {'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
     if A.secure:                                # it asks for TCPIPS.CFG if nobody names a file
         os.makedirs(f'{RUN}/secure')
         shutil.copyfile(f'{A.tcpip}/TCPIPS.386', f'{RUN}/secure/TCPIP.386')
@@ -292,7 +299,7 @@ def boot():
     for f in progs:
         shutil.copyfile(f, f'{drives["A"]}/{os.path.basename(f)}')
         subprocess.run(['mcopy', '-o', '-i', f'{image}@@1048576', f, '::/'], check=True)
-    if {'ftp', 'sftp'} & set(TESTS): ftp_image(image)
+    if {'ftp', 'sftp', 'ansible'} & set(TESTS): ftp_image(image)
     with open(f'{RUN}/tdfsd.conf', 'w') as f:
         f.write(f'node = 0x0101\nlisten = 127.0.0.1:{A.ether + 2}\nether = udp:127.0.0.1:{A.ether}\n'
                 f'sysdir = {drives["A"]}\nsysdrive = A\nspooldir = {RUN}/drives/spool\nnodefile = {RUN}/nodes\n')
@@ -300,8 +307,8 @@ def boot():
     start_tdfsd()
     time.sleep(0.5)
     if procs[0].poll() is not None: raise SystemExit(f'tdfsd did not start, see {RUN}/tdfsd.log')
-    if {'random', 'ssh', 'keys', 'exec', 'sftp'} & set(TESTS): random_image(image)
-    if {'ssh', 'keys', 'exec', 'sftp'} & set(TESTS): ssh_image(image)
+    if {'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): random_image(image)
+    if {'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): ssh_image(image)
     return power_on(image)
 
 def power_on(image, **more):
@@ -2736,6 +2743,7 @@ def test_exec(cons):
         open(f'{host(NET)}/T{i}.TXT', 'w', newline='').write(text); t0 = time.time(); r = run(f'TYPE {NET}:T{i}.TXT'); check(r[0] == 0 and r[1].decode().strip('\r\n') == text.replace('\a', '').strip('\r\n'), f'TYPE of {text[:44]!r}: {len(text)} bytes, {time.time() - t0:.1f} s', f'{r[0]} {r[1][-200:]} {r[2]}')
     r = run(f'{NET}:\\DIR T1.TXT\\TYPE T0.TXT'); check(r[0] == 0 and b'T1      .TXT' in r[1] and b'one line' in r[1], 'three commands in one line, on another drive', str(r))
     r = run('TYPE T0.TXT'); check(b'File not found' in r[1], 'the next one starts on A: again', str(r)); r = run('\\\\ TYPE  E:T0.TXT'.replace('E', NET)); check(r[0] == 0 and r[1].startswith(b'one line'), 'blanks and separators before it', str(r))
+    os.makedirs(f'{host(NET)}/EXD'); open(f'{host(NET)}/EXD/IN.TXT', 'w').write('in it'); r = run(f'CD {NET}:\\EXD'); r2 = run(f'TYPE {NET}:IN.TXT'); r3 = run(f'CD {NET}:/ \\TYPE {NET}:T0.TXT'); check(r[0] == 0 and r2[1].startswith(b'in it') and r3[1].startswith(b'one line'), 'CD with a path as the last command, and as the first', f'{r} {r2} {r3}')
     r = run(f'NOTTHERE\\TYPE {NET}:T0.TXT'); check(r[0] == 127 and b'one line' not in r[1], 'a wrong one cancels those after it', str(r))
     long = f'TYPE {NET}:T0.TXT;' + 'X' * (120 - len(f'TYPE {NET}:T0.TXT;')); r = run(long); check(len(long) == 120 and r[0] is not None and b'END-' not in r[1], 'a command of 120 characters', str(r)); r2 = run(long + 'X'); r3 = run('DIR\x07'); r4 = run('  \\ ')
     check(all(x[0] == 255 and not x[1] for x in (r2, r3, r4)) or all(x[0] not in (0, None) and not x[1] for x in (r2, r3, r4)), 'one of 121, one with a control character and an empty one: refused', f'{r2} {r3} {r4}')
@@ -3186,11 +3194,25 @@ def test_sftp(cons):
     for d in (LOCAL, NET, CPM): x.code(REMOVE, S(f'/{d}/KEEP.DAT'.encode()))
     x.quit(); p.q()
 
+def test_ansible(cons):
+    say('--- ansible: tools/ansible with TCPIPS.386 on AP 1'); a = cons[1]; python = os.environ.get('ANSIBLE_PYTHON', sys.executable)
+    if subprocess.run([python, '-c', 'import ansible, paramiko'], capture_output=True).returncode: raise SystemExit('the test ansible needs ansible-core and paramiko, see ANSIBLE_PYTHON')
+    users(('Test,Secret1,0P,A:,DIR',)); key = f'{RUN}/anskey'
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', key], check=True); open(f'{host(NET)}/ANSKEYS.TXT', 'w').write('TEST ' + open(key + '.pub').read())
+    p = Secure(a, f'USERS {NET}:USERS.TXT\r\nAUTHKEYS {NET}:ANSKEYS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSEED {LOCAL}:{SED}\r\nSFTP\r\nEXEC 3\r\n'); check(p.until(READY), 'random numbers ready'); p.until('host key 256')
+    for drive in (LOCAL, NET):
+        r = subprocess.run([python, f'{HERE}/../../tools/ansible/tests/test_collection.py', '--host', '127.0.0.1', '--port', str(A.ether + 11), '--user', 'TEST', '--key', key, '--commands', '--drive', drive], capture_output=True, text=True, env=dict(os.environ, TDOS_PASSWORD='Secret1'), timeout=1800)
+        for line in r.stdout.splitlines():
+            if line[:5] in ('ok   ', 'FAIL '): check(line[0] == 'o', f'{drive}: {line[5:]}')
+            else: say('     ' + line)
+        check(r.returncode == 0 and 'RESULT PASS' in r.stdout, f'{drive}: the test ends well', r.stdout[-300:] + r.stderr[-500:])
+    c = sftp_counts(p); say(f'     {c}'); check(c.get('users') == 0, 'all have left', str(c)); p.q()
+
 def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp'):
+        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:

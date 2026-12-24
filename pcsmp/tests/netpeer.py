@@ -154,6 +154,7 @@ class TCP:
         self.peer, self.mac, self.ip, self.port, self.window = peer, mac, ip, port, window
         self.me, self.seq, self.ack = next(self.ports), random.getrandbits(32), 0
         self.got, self.closed, self.data = queue.Queue(), '', b''
+        self.taken = self.seq                   # what the other side has acknowledged
         peer.tcp[self.me] = self
 
     def segment(self, flags, data=b'', bad=False, options=b'', seq=None):
@@ -172,7 +173,7 @@ class TCP:
         t = f[34:]
         if t[13] & RST: return 'refused'
         if t[13] & (SYN | ACK) != SYN | ACK: return f'flags {t[13]:02x}'
-        self.seq = (self.seq + 1) & 0xFFFFFFFF
+        self.seq = self.taken = (self.seq + 1) & 0xFFFFFFFF
         self.ack = struct.unpack('>I', t[4:8])[0] + 1 & 0xFFFFFFFF
         self.segment(ACK)
         return ''
@@ -194,6 +195,7 @@ class TCP:
             t = f[34:14 + size]
             data, seq = t[(t[12] >> 4) * 4:], struct.unpack('>I', t[4:8])[0]
             if t[13] & RST: self.closed = 'reset'; break
+            if t[13] & ACK: self.taken = struct.unpack('>I', t[8:12])[0]
             if data and self.window == 0: self.segment(ACK); continue      # a window probe
             if seq == self.ack and data:
                 out += data; self.ack = (self.ack + len(data)) & 0xFFFFFFFF
@@ -202,5 +204,15 @@ class TCP:
             if data or t[13] & FIN: self.segment(ACK)
         return out
 
-    def reset(self): self.segment(RST | ACK); self.vanish()
+    def reset(self):
+        """The other side ignores a reset that is not at the next byte it expects, and what
+        we sent beyond its window did not count. So follow its acknowledgements."""
+        for i in range(10):
+            at = self.taken
+            self.segment(RST | ACK)
+            if at != self.seq: self.segment(RST | ACK, seq=at)
+            self.recv(0.02)
+            if self.closed or self.taken == at: break
+        self.vanish()
+
     def vanish(self): self.peer.tcp.pop(self.me, None)
