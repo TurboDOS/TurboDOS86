@@ -115,6 +115,7 @@ shipped system does what the manuals describe.
 | `docs/manuals/` | the TurboDOS 1.4 manuals in Markdown (User's, Programmer's and Implementor's Guides for 8086 and Z80, TurboDOS/PC Guide, 1.43 release bulletin); start at its README.md |
 | `docs/plans/` | the roadmap (`ROADMAP.md`) and its plans |
 | `pkg/STD*.PKG` | PACKAGE lists for the six standard packages, in shipped order. Slave packages use `DSKTBLS` and `LSTTBLS` |
+| `build/build-dist.sh OUTDIR` | assemble all OS modules and the six packages from source, stamped for TLINK (origin 18h, unit 45Eh): the distribution for `pcsmp/build.sh` and tdfsd's `sysgen.sh`, with no 1986 `.O` file |
 | `build/build-stdmastr.sh` | rebuild the 38 STDMASTR modules in three stages and compare |
 | `build/build-modules.sh OUTDIR "MODS"` | the same for any list of modules |
 | `build/build-packages.sh` | package all six STDxxxx and compare (needs the two above first) |
@@ -162,7 +163,12 @@ the real sources, on purpose.
 * **Serial numbers.** Modules are stamped with origin 21 / unit 1118
   (0x15 / 0x45E) to compare with the shipped set. TLINK checks the origin
   of every module against its own and says "Serial number violation" on a
-  mismatch; tdfsd's sysgen uses a set re-serialized to origin 0x18.
+  mismatch; it says the same when two modules have different unit numbers,
+  as the sources here do. `build/build-dist.sh` stamps all with origin 0x18,
+  unit 0x45E.
+* **Patch 1.43-01** is in `FILMGR.A`. A `.PAR` file for a system with this
+  module must not have the patch lines (`OPNFIL+0X4A = [PATCH]`) any more:
+  they would change the wrong bytes.
 * **TASM syntax** (the same as tdfsd's drivers):
   * Immediates take `=` (`MOV AL,=0x80`), addresses `&` (`MOV SI,&RBUF`).
   * A segment override is a prefix: `ES MOV WORD 8[DI],=x`.

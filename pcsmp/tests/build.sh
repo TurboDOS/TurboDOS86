@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build TPC3TEST.COM + TPC3CHLD.EXE, stage TPC3TEST.BAT, build FPUV86.COM
-# RINGFUL.CMD, DEADAP.CMD, REWRITE.CMD, STAMPS.CMD, READBUF.CMD, COMIO.CMD, SPIN86.CMD and SPINDOS.COM and, with gcc and
+# RINGFUL.CMD, DEADAP.CMD, SPFOPEN.CMD, REWRITE.CMD, STAMPS.CMD, READBUF.CMD, COMIO.CMD, SPIN86.CMD and SPINDOS.COM and, with gcc and
 # tlink86, STRES386.386, FPU386.386, HOLDFAT.386, BIGFAT.386, FARFAT.386,
 # HOLDDEL.386, HOLD386.386, SPIN386.386, NETECHO.386, CONTAKE.386, COMTEST.386 and POWER.386
 set -euo pipefail
@@ -15,6 +15,7 @@ cp "$DIR/TPC3TEST.BAT" "$OUT/TPC3TEST.BAT"
 "$NASM" -f bin -o "$OUT/FPUV86.COM" "$DIR/fpuv86.asm"
 "$NASM" -f bin -o "$OUT/RINGFUL.CMD" "$DIR/ringful.asm"
 "$NASM" -f bin -o "$OUT/DEADAP.CMD" "$DIR/deadap.asm"
+"$NASM" -f bin -o "$OUT/SPFOPEN.CMD" "$DIR/spfopen.asm"
 "$NASM" -f bin -o "$OUT/READBUF.CMD" "$DIR/readbuf.asm"
 "$NASM" -f bin -o "$OUT/COMIO.CMD" "$DIR/comio.asm"
 "$NASM" -f bin -o "$OUT/REWRITE.CMD" "$DIR/rewrite.asm"

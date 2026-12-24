@@ -4,6 +4,11 @@
 # TLINK.CMD under emu2 for TurboDOS code; NASM only for the PXE loader and the
 # BYTE lines of blobs.asm.
 #
+# The standard modules are assembled from the sources in this repository
+# (build/build-dist.sh, into work/dist86). TOOLS is the folder with the three
+# .CMD files. With DIST86=DIR the modules (.O) and the tools of DIR are used
+# instead, for example those of the 1986 distribution.
+#
 # Outputs (work/pcsmpbuild):
 #   OSSLAVEP.SYS  boot image fetched by bootsmp.0 from tdfsd:
 #                   SMPMAIN.SYS, whole records (relocates itself to 6000:0)
@@ -27,7 +32,7 @@ EMU=${EMU:-$(command -v emu2 2>/dev/null || echo "$LAB/emu2-cpm86-TurboDOS/emu2"
 [ -x "$EMU" ] || EMU="$LAB/emu2-cpm86-TurboDOS/emu2"
 NASM=${NASM:-$(command -v nasm 2>/dev/null || echo "$LAB/tools/bin/nasm")}
 [ -x "$NASM" ] || NASM="$LAB/tools/bin/nasm"
-DIST86=${DIST86:-$HOME/src/turbodos86}
+TOOLS=${TOOLS:-${DIST86:-$HOME/src/turbodos86}}
 PKGSLV=${PKGSLV:-$REPO/pkg/STDSLAVE.PKG}
 [ -f "$PKGSLV" ] || PKGSLV="$HOME/src/TurboDOS86/pkg/STDSLAVE.PKG"
 PKGMST=${PKGMST:-$REPO/pkg/STDMASTR.PKG}
@@ -39,6 +44,11 @@ RESERIAL=${RESERIAL:-$REPO/build/tools/reserial16.py}
 FANLED=${FANLED-STDSLAVE STDMASTR}
 WORK=$REPO/work/pcsmpbuild
 rm -rf "$WORK" && mkdir -p "$WORK"
+if [ -z "${DIST86:-}" ]; then
+    DIST86=$REPO/work/dist86
+    rm -rf "$DIST86"
+    EMU=$EMU TOOLS=$TOOLS "$REPO/build/build-dist.sh" "$DIST86"
+fi
 
 emu() { EMU2_CPM_LIST=- script -qec "$EMU $*" /dev/null < /dev/null | tr -d '\r'; }
 
@@ -51,6 +61,7 @@ CONANS_SRC="$PC/CONANS.A"
 python3 "$PC/mkconvc.py" "$CONANS_SRC" "$PC/CONVC.A" > /dev/null
 
 cp "$DIST86"/*.O "$DIST86"/TASM.CMD "$DIST86"/TLINK.CMD "$DIST86"/PACKAGE.CMD "$PKGSLV" "$PKGMST" "$WORK"/
+rm -f "$WORK"/STD*.O        # packages are made again below
 cp "$DIST86"/DSKTBLS.O "$WORK"/DSKTBL.O
 cp "$DIST86"/LSTTBLS.O "$WORK"/LSTTBL.O
 for f in DSPCHRID.A IDLEPC.A CKTUND.A CKTVIO.A NETREQ.A; do
