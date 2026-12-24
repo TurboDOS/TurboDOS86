@@ -4,6 +4,8 @@
 
 This manual describes the 32-bit flat protected-mode execution environment on TurboDOS 86 PC SMP Application Processors (`Alt-F1`–`Alt-F11`), the `.386` executable format, the open-source `tlink86` toolchain, and the complete `INT 0x30` system call interface—formatted in the style of the Software 2000 *TurboDOS Programmer's Guide*.
 
+The TurboDOS manuals describe the same functions and the tools for programmers who only want to use them: see the [32-Bit Programmer's Guide](../docs/manuals/32-bit-programmers-guide/README.md). A change to a function or a tool belongs in both.
+
 ---
 
 ## Table of Contents
@@ -657,11 +659,13 @@ msg: db "Hello from 32-bit NASM!", 13, 10, "$"
 ## 9. Fault Handling, Testing & Diagnostics
 
 ### 9.1 Hardware Exception Reports
-If a `.386` binary triggers a CPU fault (e.g., null dereference `#PF` vector `0Eh`, divide-by-zero `#DE` vector `00h`, invalid opcode `#UD` vector `06h`, or privileged/I/O instruction `#GP` vector `0Dh`), `MON32` aborts the Ring-3 task and `LOD386`/`CPM386` prints:
+If a `.386` binary triggers a CPU fault (e.g., an address outside the 2 MB TPA, `#GP` vector `0Dh`, or `#PF` vector `0Eh` under QEMU without KVM, which does not check segment limits; divide-by-zero `#DE` vector `00h`, invalid opcode `#UD` vector `06h`, or privileged/I/O instruction `#GP` vector `0Dh`), `MON32` aborts the Ring-3 task and `LOD386`/`CPM386` prints:
 
 ```text
-CP/M-386 exception 0Eh at EIP=00000142 Err=00000004 CR2=00000000
+CP/M-386 exception 0Eh at EIP=00000142 Err=00000004 CR2=00600000
 ```
+
+`CR2` is a linear address (TPA offset + `0x00400000`) and is meaningful for vector `0Eh` only. A null pointer does not fault, because TPA offset 0 is the base page.
 
 An x87 exception that a program has unmasked is reported the same way, as vector `10h` (`#MF`), at its next waiting FPU instruction; the FPU is reset, so the next program is not affected. One still pending when the program calls `BDOS 0` is discarded.
 
