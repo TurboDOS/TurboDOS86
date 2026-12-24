@@ -141,17 +141,7 @@ A}PCSRESET 2
 
 FreeDOS starts from the beginning. The files it had open are closed.
 
-CAUTION: The master and tdfsd remember the current directory of each AP, also after a restart. If FreeDOS used a sub-directory of the drive that holds OSSLAVED.SYS, the AP may look for the file in that sub-directory, and not start again. PCSLIST shows LOAD, and the master says:
-
-```
-AP 3 cannot load OSSLAVED.SYS: not found on A:, or A: is not ready. Trying again.
-```
-
-To repair this, copy OSSLAVED.SYS to that sub-directory from the master, or restart the PC. The AP then starts within a few seconds.
-
-The same happens with the drive that holds FREEDOS.IMG. The AP then says "No FREEDOS.IMG or PCIMAGE.DSK found on A:-P:. Halted."
-
-To avoid both, do not connect these two drives with CKTRDR, or use only their root directories. A drive for FREEDOS.IMG alone is the safest choice.
+The AP begins in the root directory of every drive again. The master and tdfsd forget its current directories when it is restarted.
 
 ### What Stops a Program
 
@@ -180,21 +170,19 @@ The console of the AP is used as with TurboDOS: a PC screen, a serial console, T
 
 This list is for the version of December 24, 2026.
 
-1. EDIT and other full-screen programs appear garbled, because the cursor is placed in the wrong column or row from 10 up. Programs that repeat a character with the BIOS (INT 10 hex, functions 9 and 0A hex) print wrong characters, and the wrong number of them. The files themselves are not affected.
+1. FreeDOS does not get the time from the master. It starts at midnight on January 1, 1980. Enter DATE and TIME if a program needs them. MAKE and similar programs compare the dates of files, which come from the server, and are not affected.
 
-2. FreeDOS does not get the time from the master. It starts at midnight on January 1, 1980. Enter DATE and TIME if a program needs them. MAKE and similar programs compare the dates of files, which come from the server, and are not affected.
+2. There is no printing.
 
-3. There is no printing.
+3. There is no extended memory (XMS or EMS), so programs for protected mode do not run. After loading CKTRDR, about 500K is free for a program.
 
-4. There is no extended memory (XMS or EMS), so programs for protected mode do not run. After loading CKTRDR, about 500K is free for a program.
+4. Record locks are accepted, but nothing is locked, as with TPCRDR. Do not write to the same database from several computers or APs.
 
-5. Record locks are accepted, but nothing is locked, as with TPCRDR. Do not write to the same database from several computers or APs.
+5. The image can only be read. Use a drive of the network for your files and for temporary files.
 
-6. The image can only be read. Use a drive of the network for your files and for temporary files.
+6. If the server of the image or of a drive does not answer, FreeDOS waits, or reports a disk error on A:. It goes on when the server is back. You may have to answer the question "Abort, Ignore, Retry, Fail" with R.
 
-7. If the server of the image or of a drive does not answer, FreeDOS waits, or reports a disk error on A:. It goes on when the server is back. You may have to answer the question "Abort, Ignore, Retry, Fail" with R.
-
-8. It has been tested in QEMU, with FreeDOS 1.4, on masters that start from a FAT disk and have serial consoles. It has not been tested on a real PC.
+7. It has been tested in QEMU, with FreeDOS 1.4, on masters with serial consoles that start from a FAT disk or over the network. It has not been tested on a real PC.
 
 ---
 
