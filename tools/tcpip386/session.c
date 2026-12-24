@@ -189,6 +189,16 @@ static bool menu_keys(struct session *s)
 
 /* ---- the login ----------------------------------------------------------- */
 
+void session_welcome(struct session *s)
+{
+    struct server *v = s->server;
+
+    strcpy(s->user, s->name);
+    v->n_logins++;
+    if (notes_may_print(&v->logins)) printf("TCPIP: %s: %s logged on from %s\n", v->name, s->user, ipaddr_ntoa(&s->from));
+    v->welcome(s);
+}
+
 /* Check what the connection that has waited longest has typed */
 static bool check_one(void)
 {
@@ -201,16 +211,23 @@ static bool check_one(void)
         if (t->state == S_CHECK && !t->lost && (s == NULL || now - t->since > now - s->since)) s = t;
     if (s == NULL) return false;
     v = s->server;
+#ifdef TCPIPS
+    if (s->public_key != NULL) {
+        r = s->bad ? USERS_KEY : users_login_key(s->name, s->public_key, &s->privileged);
+        if (r == USERS_LATER) return false;
+        if (r == USERS_OK) { v->prove(s); return true; }
+        v->n_wrong_key++;
+        s->result = r;
+        v->wrong(s, false);
+        return true;
+    }
+#endif
     if (s->bad) r = s->second ? USERS_PASSWORD : USERS_UNKNOWN;
     else r = users_login(s->name, s->second ? s->password : NULL, &s->privileged);
     if (r == USERS_LATER) return false;
     memset(s->password, 0, sizeof(s->password));
-    if (r == USERS_OK) {
-        strcpy(s->user, s->name);
-        v->n_logins++;
-        if (notes_may_print(&v->logins)) printf("TCPIP: %s: %s logged on from %s\n", v->name, s->user, ipaddr_ntoa(&s->from));
-        v->welcome(s);
-    } else if (r == USERS_PASSWORD && !s->second) v->password(s);
+    if (r == USERS_OK) session_welcome(s);
+    else if (r == USERS_PASSWORD && !s->second) v->password(s);
     else {
         if (r == USERS_PASSWORD) v->n_wrong_password++;
         else if (r == USERS_UNKNOWN) v->n_wrong_id++;

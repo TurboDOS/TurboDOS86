@@ -37,12 +37,13 @@
 #include "cpu.h"
 #include "files.h"
 #include "hostkey.h"
+#include "keys.h"
 #include "random.h"
 #include "sftp.h"
 #include "ssh.h"
 #include "test.h"
 #define CONFIG "A:TCPIPS.CFG"
-#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, SSH, SFTP, TELNET, FTP, USERS, HOSTKEY, SEED or TIMEZONE"
+#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, SSH, SFTP, TELNET, FTP, USERS, HOSTKEY, SEED, AUTHKEYS or TIMEZONE"
 #else
 #define CONFIG "A:TCPIP.CFG"
 #define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, TELNET, FTP, USERS or TIMEZONE"
@@ -299,6 +300,10 @@ static void read_config(const char *file)
             strcpy(to, word[1]);
             continue;
         }
+        if (!strcasecmp(word[0], "AUTHKEYS")) {
+            if (n != 2 || keys_on() || !keys_file(word[1])) bad_config(file, line, "expected one file like A:AUTHKEYS.TXT");
+            continue;
+        }
 #ifdef TCPIPS_TEST
         if (!strcasecmp(word[0], "TEST")) {
             if (n != 3 || !test_config(word[1], word[2])) bad_config(file, line, "what test?");
@@ -417,6 +422,7 @@ static void start_ssh(void)
     else {
         if (shell) started("SSH", ssh_port, ssh_aps);
         if (sftp) printf("TCPIP: SFTP on port %u for the users in %s, %u at once\n", ssh_port, users, SFTP_USERS);
+        if (keys_on()) keys_show();
         return;
     }
     ssh_aps = 0;

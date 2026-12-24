@@ -7,7 +7,7 @@ counts only when it is closed. With --host against a real TurboDOS machine; pcsm
 smptest.py --tests ansible does that in QEMU. It needs a FAT or tdfsd drive to write to
 (--drive) and works in the directory ANSTEST there, which it deletes at the end.
 
-  python3 test_collection.py [--host H --port P --user U --drive B]   password: TDOS_PASSWORD
+  python3 test_collection.py [--host H --port P --user U --drive B --key FILE]   password: TDOS_PASSWORD
 """
 import argparse, errno, hashlib, json, os, random, re, shutil, socket, subprocess, sys, tempfile, threading
 import paramiko
@@ -36,7 +36,7 @@ def check(ok, what, why=''):
     else: nfail += 1; print(f'FAIL {what}: {why}', flush=True)
 
 
-def fake_server(root, password):
+def fake_server(root, password, public):
     """Its port. LOCKED.TXT can be sent, but the CLOSE fails, as when another AP has it open"""
     from paramiko import SFTPAttributes, SFTPHandle, SFTPServer, SFTPServerInterface
     NAME = re.compile(r'^[^*?:/\\.,;<>=\[\]|"+ ]{1,8}(\.[^*?:/\\.,;<>=\[\]|"+ ]{1,3})?$')
@@ -77,7 +77,8 @@ def fake_server(root, password):
 
     class Login(paramiko.ServerInterface):
         def check_auth_password(self, user, pw): return paramiko.AUTH_SUCCESSFUL if (user.upper(), pw.upper()) == ('TEST', password.upper()) else paramiko.AUTH_FAILED
-        def get_allowed_auths(self, user): return 'password'
+        def check_auth_publickey(self, user, key): return paramiko.AUTH_SUCCESSFUL if (user.upper(), key.get_base64()) == ('TEST', public) else paramiko.AUTH_FAILED
+        def get_allowed_auths(self, user): return 'password,publickey'
         def check_channel_request(self, kind, n): return paramiko.OPEN_SUCCEEDED
 
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -99,12 +100,14 @@ def fake_server(root, password):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--host'); p.add_argument('--port', type=int, default=22); p.add_argument('--user', default='TEST'); p.add_argument('--drive', default='B')
+    p.add_argument('--host'); p.add_argument('--port', type=int, default=22); p.add_argument('--user', default='TEST'); p.add_argument('--drive', default='B'); p.add_argument('--key', help='a private key with which that user can log on too')
     a = p.parse_args(); password = os.environ.get('TDOS_PASSWORD', 'Secret1'); D = f'/{a.drive}/ANSTEST'
     tmp = tempfile.mkdtemp(prefix='anstest'); play = f'{tmp}/play'
     for d in ('play/files', 'play/templates', 'play/callback', 'home', 'drives/A', 'drives/B'): os.makedirs(f'{tmp}/{d}')
     fake = not a.host
-    if fake: a.host, a.port = '127.0.0.1', fake_server(f'{tmp}/drives', password)
+    if fake:
+        a.key = f'{tmp}/key'; subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', a.key], check=True)
+        a.host, a.port = '127.0.0.1', fake_server(f'{tmp}/drives', password, open(f'{a.key}.pub').read().split()[1])
     open(f'{play}/callback/record.py', 'w').write(CALLBACK)
     big = random.Random(1).randbytes(300001); open(f'{play}/files/big.386', 'wb').write(big)
     open(f'{play}/files/empty.txt', 'wb').close(); open(f'{play}/files/TWO.TXT', 'wb').write(b'one\ntwo\r\nthree')
@@ -215,7 +218,13 @@ def main():
     check('ninechars' not in str(got) , 'a wrong password is not repeated', '')
 
     print('--- logging on'); look = [T('look', 'stat', path=D)]
-    got, _ = run(look, hostvars={'ansible_password': 'nope1234'}); check(fails(got, 'look', 'wrong user id or password'), 'a wrong password', why(got, 'look'))
+    got, _ = run(look, hostvars={'ansible_password': 'nope1234'}); check(fails(got, 'look', 'wrong user id, password or key'), 'a wrong password', why(got, 'look'))
+    if a.key:
+        got, _ = run(look, hostvars={'ansible_password': None, 'ansible_ssh_private_key_file': a.key}); check(changed(got, 'look') is False, 'a key and no password', why(got, 'look'))
+        got, _ = run(look, hostvars={'ansible_password': None}, ANSIBLE_PRIVATE_KEY_FILE=a.key); check(changed(got, 'look') is False, 'the key of ansible.cfg', why(got, 'look'))
+        got, _ = run(look, hostvars={'ansible_ssh_private_key_file': '/no/key'}); check(fails(got, 'look', 'there is no private key'), 'a key that is not there', why(got, 'look'))
+        other = f'{tmp}/other'; subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', other], check=True)
+        got, _ = run(look, hostvars={'ansible_password': None, 'ansible_ssh_private_key_file': other}); check(fails(got, 'look', 'wrong'), 'the key of somebody else', why(got, 'look'))
     got, _ = run(look, ANSIBLE_HOST_KEY_CHECKING='True'); check(fails(got, 'look', 'known_hosts'), 'an unknown host key is refused', why(got, 'look'))
     os.makedirs(f'{tmp}/home/.ssh'); known = f'{tmp}/home/.ssh/known_hosts'; where = a.host if a.port == 22 else f'[{a.host}]:{a.port}'
     t = paramiko.Transport((a.host, a.port)); t.start_client(timeout=30); key = t.get_remote_server_key().get_base64(); t.close()

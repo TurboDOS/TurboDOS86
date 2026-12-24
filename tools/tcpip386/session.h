@@ -41,14 +41,19 @@ struct server {
     bool (*ask)(struct session *s);
     /* The user id is right and needs a password */
     void (*password)(struct session *s);
+    /* The user has this public key, and must now show that they have the private one.
+     * If so the server calls session_welcome(). */
+    void (*prove)(struct session *s);
     /* The user has logged in */
     void (*welcome)(struct session *s);
-    /* s->result was wrong, and the time for the answer has come. last: no more tries. */
+    /* s->result was wrong, and the time for the answer has come. last: no more tries.
+     * For a public key it comes at once and is no try: nobody guesses one, and clients
+     * offer all that they have. */
     void (*wrong)(struct session *s, bool last);
 
     uint32_t aps;               /* bit k = AP k may be used */
     struct notes logins, failures;
-    unsigned n_logins, n_wrong_id, n_wrong_password, n_nobody;
+    unsigned n_logins, n_wrong_id, n_wrong_password, n_wrong_key, n_nobody;
 };
 
 /* A server has this at the start of what it keeps for a connection */
@@ -67,6 +72,7 @@ struct session {
     char name[USER_MAX + 1];        /* as typed: for no one else to see */
     char password[USER_MAX + 1];
     bool second;                    /* there is a password, not only a user id */
+    const uint8_t *public_key;      /* SSH: they have this instead of a password, or NULL */
     bool bad;                       /* it cannot be right */
     int result;                     /* S_WRONG: from users.h */
     int tries;
@@ -82,6 +88,8 @@ struct session {
 void session_begin(struct session *s, struct server *server, const ip_addr_t *from);
 /* It is over. An AP that it had is detached. s is all zero after it. */
 void session_end(struct session *s, bool ending);
+/* Everything about the user is right */
+void session_welcome(struct session *s);
 void session_say(struct session *s, const char *text);
 /* The user has a terminal: show the menu */
 void session_menu(struct session *s);
