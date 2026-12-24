@@ -98,6 +98,7 @@ PEERAD::WORD	0x0101			; patch point: address of tdfsd
 HELPL:	BYTE	3,0			; HELLO payload: version 3, flags
 HELNOD::WORD	0x0100			; 0x0100 = ask tdfsd for a node
 NODEOK:	BYTE	0
+GONEN:	WORD	0			; node in our UNREACH (NODGON)
 CRASHN:	WORD	0
 MYBOOT:	WORD	0,0
 ;
@@ -905,6 +906,30 @@ __OK:	XOR	TXSEQ,=1
 	XOR	AL,AL
 	POP	DI
 	RET
+;
+;	NODGON: tell tdfsd that node DX has gone (UNREACH), so that it drops
+;	what it keeps for that node: open files, locks, current directories.
+;	For CKTSMPM, which starts an AP again. Not acknowledged. SI, DI kept.
+;
+NODGON::CMP	PEERUP,=0
+	JZ	__X
+	CMP	PEERV,=3
+	JB	__X
+	PUSH	DX
+	MOV	BX,&TXMX		; after what is being sent
+	CALL	WAIT#
+	CALL	TXGET
+	POP	GONEN
+	PUSH	SI
+	MOV	SI,&GONEN
+	MOV	CX,=2
+	MOV	AX,=F_UNRE
+	CALL	TXFRM
+	POP	SI
+	MOV	TXBUSY,=0
+	MOV	BX,&TXMX
+	JMP	SIGNAL#
+__X:	RET
 ;
 PIGGY:	CMP	ACKP,=0xFF
 	JZ	__X

@@ -1402,6 +1402,24 @@ __F:	MOV	BL,WDRV
 	MOV	AX,2[SI+BX]
 	RET
 
+;	CLRCWD: forget the current directories of node DX, which is starting
+;	again: its system is loaded from the root, and it begins there.
+;	For CKTSMPM. AX, CX, DI, ES destroyed.
+CLRCWD::MOV	DI,&CWDTAB
+	MOV	CX,=MAXND
+__L:	CMP	[DI],DX
+	JZ	__F
+	ADD	DI,=CWDSZ
+	LOOP	__L
+	RET
+__F:	PUSH	DS
+	POP	ES
+	MOV	CX,=CWDSZ/2
+	XOR	AX,AX
+	CLD
+	REP	STOS	WORD
+	RET
+
 SETCWD:	PUSH	AX
 	CALL	GETNOD
 	MOV	SI,&CWDTAB
