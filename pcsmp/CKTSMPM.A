@@ -1029,6 +1029,14 @@ RESTRT:	MOV	BYTE APST[BX],=3
 	MOV	BX,=2			; at least one whole tick after INIT
 	CALL	DELAY#
 	POP	BX
+	PUSH	BX			; the AP starts in the root of every drive:
+	MOV	DX,BX			;  OSSLAVEx.SYS is looked for in its
+	OR	DX,=0x0200		;  current directory
+	PUSH	DX
+	CALL	CLRCWD#			; the FAT drives
+	POP	DX
+	CALL	NODGON#			; the drives of tdfsd
+	POP	BX
 	PUSHF
 	CLI
 	MOV	AX,=IPCSEG

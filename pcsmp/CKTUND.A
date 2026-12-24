@@ -69,6 +69,7 @@ HELPL:	BYTE	3,0			; HELLO payload: version 3, flags
 HELNOD::WORD	0x0100			; patch point: our address in HELLO;
 					; 0x0100 = ask tdfsd for a node
 NODEOK:	BYTE	0			; 0xFF = our node is settled
+GONEN:	WORD	0			; node in our UNREACH (NODGON)
 CRASHN:	WORD	0			; node to report crashed, 0 = tdfsd
 MYBOOT:	WORD	0,0			; our boot id
 ;
@@ -571,6 +572,30 @@ __OK:	XOR	TXSEQ,=1
 	XOR	AL,AL
 	POP	DI
 	RET
+;
+;	NODGON: tell tdfsd that node DX has gone (UNREACH), so that it drops
+;	what it keeps for that node: open files, locks, current directories.
+;	For CKTSMPM, which starts an AP again. Not acknowledged. SI, DI kept.
+;
+NODGON::CMP	PEERUP,=0
+	JZ	__X
+	CMP	PEERV,=3
+	JB	__X
+	PUSH	DX
+	MOV	BX,&TXMX		; after what is being sent
+	CALL	WAIT#
+	CALL	TXGET
+	POP	GONEN
+	PUSH	SI
+	MOV	SI,&GONEN
+	MOV	CX,=2
+	MOV	AX,=F_UNRE
+	CALL	TXFRM
+	POP	SI
+	MOV	TXBUSY,=0
+	MOV	BX,&TXMX
+	JMP	SIGNAL#
+__X:	RET
 ;
 ;	PIGGY: let the DATA frame (seq byte in AH) carry a pending ACK:
 ;	bit 7 = ACK present, bit 6 = the seq acknowledged. BX destroyed.

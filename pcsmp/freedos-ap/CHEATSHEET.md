@@ -33,7 +33,7 @@ nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
 CKTRDR A:=A E:=0101:A
 ```
 - Replaces virtual boot drive `A:` with the live BSP FAT16 `A:`.
-- `A:` then needs FreeDOS's `COMMAND.COM` in its root. Stay out of its subdirectories, or the AP may not load after its next reset (see README, "Open Bugs").
+- `A:` then needs FreeDOS's `COMMAND.COM` in its root.
 - Mounts `tdfsd` drive `A`, which is `E:` on a FAT-booted master. `E:=E` works too, but without Linux directories and dates. Never mount one drive both ways.
 - No colon at the end: `E:=E:` is refused.
 - Run `CKTRDR` as the **last** line of `AUTOEXEC.BAT` if automating it (because `A:` swaps underneath FreeDOS).

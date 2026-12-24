@@ -73,7 +73,7 @@ nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
 - `CKTRDR A:=A E:=E`: replaced virtual `A:` with live FAT16 `TURBODOS` (40 files, 64.9 MB free) and mounted live `tdfsd` `E:`.
 - File I/O & cross-OS sharing: `ECHO > E:\FDTEST.TXT`, `COPY`, `REN`, `DEL`, `FC.EXE`, visible immediately on Linux host and AP 1 TurboDOS (`TYPE E:FDTEST.TXT`).
 - Memory: `640K` conventional, `509K` free before `CKTRDR`, `501K` free (`500K` / `512,416 B` largest program) after `CKTRDR`.
-- Full-screen TUI: FreeDOS `EDIT.EXE` 0.9a (DFlat+) loaded straight off `tdfsd` `E:` and rendered ANSI colors + menus + `HELLO FROM TDFSD`. A later test found cells at wrong positions, see "Open bugs".
+- Full-screen TUI: FreeDOS `EDIT.EXE` 0.9a (DFlat+) loaded straight off `tdfsd` `E:` and rendered ANSI colors + menus + `HELLO FROM TDFSD`.
 - Graphics pass-through: `GFXDEMO.COM` (not in the repository) verified 24-bit ANSI true-color half-blocks (no mid-escape line wrap) and direct `B800:0000` shadow-diff color box.
 - Compilers on `tdfsd` `E:\`:
   - **Turbo Pascal 7.0** (`TPC.EXE HELLOP.PAS` → `HELLOP.EXE`): compiled 7 lines (2,480 B code, 674 B data) and printed `Hello from Turbo Pascal 7.0 on FreeDOS AP 2! sum(1..10) = 55`.
@@ -94,8 +94,5 @@ nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
 
 Seen in QEMU on a FAT-booted master with serial consoles.
 
-- **Wrong cursor positions:** `con_putc` destroys `AX`, so `con_put_dec_al` sends every row or column from 10 up with 0 as its last digit. Full-screen programs look garbled. Saving `AX` in `con_putc` fixed `EDIT` in a test build. The same bug makes `INT 10h` `AH=09h` print wrong characters after the first.
-- **`INT 10h` `AH=09h`/`0Ah` write the wrong count:** `get_page0_offset` destroys `CX`, so the count becomes the cursor column. Saving `CX` there fixed it in a test build.
-- **An AP may not load after a reset:** `CKTRDR` changes the node's current directory in `FATMGR` or `tdfsd`, and a reset does not clear it. `OSSLAVED.SYS` or `FREEDOS.IMG` is then searched in that directory. TurboDOS APs have the same problem after `CD`.
 - **`X:=Y:` is refused:** `cktrdr.asm` is a copy of an older `tpcrdr.asm`, without the fix of tpcnet PR 8.
 - **No clock:** `INT 1Ah` `AH=02h`/`04h` fail, so DOS starts on 1980-01-01.
