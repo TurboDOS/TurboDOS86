@@ -1880,11 +1880,11 @@ def ftp_broken(cons, mac):
     o = b''
     while b'426' not in o and time.time() < t0 + 90: s.recv(0.2); o += c.recv(0.2)
     check(b'426' in o and 55 < time.time() - t0 < 75, f'after {time.time() - t0:.0f} s it is given up', repr(o)); ask(b'QUIT\r\n', b'221'); c.vanish(); s.vanish()
-    time.sleep(0.5); f = Ftp('JO', 'PW')
+    time.sleep(0.5); f = Ftp('JO', 'PW', timeout=90)      # longer than the 60 s of the server
     s = f.data(f'STOR /{LOCAL}/KEEP.DAT'); s.sendall(b'x' * 5000); t0 = time.time(); o = ''
     try: f.getresp()
     except (ftplib.Error, OSError) as e: o = str(e)
-    check(o[:3] == '426', f'one that sends no more too, after {time.time() - t0:.0f} s', o); s.close()
+    check(o[:3] == '426' and 55 < time.time() - t0 < 75, f'one that sends no more too, after {time.time() - t0:.0f} s', o); s.close()
     check(g.get(f'/{LOCAL}/KEEP.DAT') == old, 'the old file is unchanged'); g.delete(f'/{LOCAL}/SECOND.DAT'); g.delete(f'/{LOCAL}/BIG.DAT'); f.quit(); g.quit()
 
 def ftp_full(cons):
