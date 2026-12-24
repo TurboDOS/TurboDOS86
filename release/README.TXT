@@ -1,4 +1,4 @@
-TurboDOS 86 1.43 for PCs with several CPUs, standalone
+TurboDOS 86 1.44 for PCs with several CPUs, standalone
 ======================================================
 
 START

@@ -2,6 +2,21 @@
 
 This repository holds the disassembled TurboDOS 8086 operating-system modules as TASM source files (`*.A`), with the source defects found during verification fixed. It also holds the PACKAGE lists for the standard packages and the scripts that rebuild the modules and check them against the shipped distribution.
 
+## Release 1.44: ready to run
+
+[`images/turbodos-1.44-pcsmp.zip`](images/turbodos-1.44-pcsmp.zip) is a bootable disk with TurboDOS 86 1.44 for PCs with several processors. It needs no server. One processor is the master and up to 11 more each run TurboDOS for one user. All commands are on it, and all sources with command files that rebuild the system on the disk itself.
+
+```
+unzip images/turbodos-1.44-pcsmp.zip && cd turbodos-pcsmp
+qemu-system-i386 -machine pc -smp 4 -m 64 -net none -drive file=turbodos-pcsmp.img,format=raw,if=ide
+```
+
+Alt-F1 is the first user, Alt-F12 the master. `README.TXT` in the zip says what is on each drive and how to rebuild. The image has been tested in QEMU, not on a real PC. How it is made: [release/README.md](release/README.md).
+
+For Z80 computers there is a disk with the RomWBW version, which runs in the SIMH simulator, in [TurboDOS_Z80](https://github.com/TurboDOS/TurboDOS_Z80). The drivers for RomWBW boards such as the RC2014 and the SC126 are in [RomWBW](https://github.com/TurboDOS/RomWBW).
+
+The image also contains FreeDOS, SYSLINUX, the flat assembler and lwIP, which have their own licences.
+
 ## Verification status
 
 Every documented OS module was checked: the 38 in STDMASTR, the other standard-package and optional modules, and the DSKTBL and LSTTBL table variants. Each one assembles cleanly with TurboDOS `TASM.CMD`. Its code, data, symbols and fixups match the shipped `.O` file of release 1.43, except for the modules that 1.44 changes on purpose:
