@@ -33,6 +33,7 @@ _Page numbers refer to the original printed manual._
 - BOOT command, 2-14, 4-8, 4-12, 5-9
 - boot tracks, 2-14, 5-9
 - BUFFERS command, 5-11
+- CD command, Chapter 5
 - CHANGE command, 2-17, 5-13
 - cold start, 1-6, 4-7
 - COLDSTRT.AUT, 4-7
@@ -64,6 +65,7 @@ _Page numbers refer to the original printed manual._
 - CTRL-H, 1-10
 - CTRL-U, 1-10
 - CTRL-X, 1-10
+- current directory, Chapter 2
 - current drive, 2-5, 2-6
 - cursor, 1-10
 - date, 1-7, 5-18, 5-39
@@ -111,6 +113,7 @@ _Page numbers refer to the original printed manual._
   - disk read and write, 2-17
   - spooler, 3-11
 - exclusive sharing, 2-24
+- FAT drive, Chapter 2
 - FIFO
   - as batch queue, 5-7
   - attribute, 2-22, 5-53
@@ -160,6 +163,7 @@ _Page numbers refer to the original printed manual._
 - megabyte, 1-5
 - memory banks, 4-11
 - memory management, 4-9
+- MKDIR command, Chapter 5
 - MP/M, 1-2
 - multi-processor, 1-5
 - nested do-files, 4-6, 5-24
@@ -171,6 +175,7 @@ _Page numbers refer to the original printed manual._
 - organization of disk, 2-14
 - parameters in do-files, 4-5
 - password, 1-7, 5-38
+- path, Chapter 2
 - performance, 1-3
 - permissive sharing, 2-24
 - PRINT command, 3-6, 5-42
@@ -208,6 +213,7 @@ _Page numbers refer to the original printed manual._
 - remote console, 4-9, 5-40
 - RENAME command, 2-8, 5-49
 - reserved tracks, 2-14, 5-9
+- RMDIR command, Chapter 5
 - search drive, 2-23
 - searching for files, 2-23
 - SEND command, 5-51
@@ -225,6 +231,7 @@ _Page numbers refer to the original printed manual._
   - errors, 3-11
   - manual, 3-4, 3-7
 - strings of commands, 4-2
+- subdirectories, Chapter 2
 - SYSLOG.SYS, 5-37, 5-39
 - tightly-coupled network, 1-5
 - time, 1-7, 5-18, 5-39

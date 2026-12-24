@@ -960,6 +960,230 @@ The Set Modem Status function interrogates the modem status signals for the spec
 
 The User-Defined Function provides a means for adding user-defined extensions to the operating system taking full advantage of the TurboDOS networking facilities. On entry, register CH defines how the request is to be routed over the network. Registers DX and BX plus the 128-byte record at the current DMA address are all passed (over the network if necessary) to a user-defined module with the public entrypoint symbol USRFCN. Upon entry to the USRFCN routine, ES:CX contains the address of the 128-byte record that was passed. The USRFCN routine may return information to the caller in any of the registers AL-BX-CX-DX and in the 128-byte record.
 
+### FATDIR Module
+
+> **Update (TurboDOS86):** FATDIR was added by the TurboDOS86 project. It is not in release 1.43.
+
+FATDIR is a user-defined module which programs call through T-function 41. It provides directories on FAT drives (module FATMGR) and on the drives of the Linux file server tdfsd. The commands CD, MKDIR, RMDIR and DIR use it.
+
+**Calling FATDIR**
+
+| Register | Value |
+|---|---|
+| CL | 41 |
+| CH | 10 hex + drive (0 for A), so that the call goes to the processor which has the drive |
+| DL | drive (0 for A) |
+| DH | 0, except for function 6 |
+| BL | function number, see below |
+
+The 128-byte record at the current DMA address holds the arguments and results. Use a DMA buffer of 128 bytes for every call, even if a function needs less.
+
+The function numbers depend on the system generation, because other modules may be present. Find them first: put the name "FATDIR", padded with two spaces to 8 characters, in the record, and call with BL=0. Register AL returns the base number, or 0 if the processor which has the drive has no FATDIR module. Add the base number to the function numbers in this table:
+
+| BL = base + | Function | Record on entry | AL returned |
+|---|---|---|---|
+| 0 | Change directory | path | 0/-1 |
+| 1 | Get current directory | - | 0/-1 |
+| 2 | Test for directories | - | 0/-1 |
+| 3 | Make directory | path | 0/3/5 |
+| 4 | Remove directory | path | 0/3/5 |
+| 5 | Search directory | search request | 0/-1 |
+| 6 | Get/set attributes | file name | 0/2/5 |
+| 7 | Rename or move | two paths | 0/2/3/5 |
+
+The values returned in AL are:
+
+| AL | Meaning |
+|---|---|
+| 0 | successful |
+| 2 | file not found |
+| 3 | path not found |
+| 5 | access denied: see the function |
+| 0xFF | error, or the drive has no directories |
+
+Any function may return 0xFF. A processor with FATDIR can also have CP/M format drives. For these the base number is found, but functions 0 through 7 return 0xFF. Use function 2 to test for this.
+
+A path is a string of up to 127 characters, ended by a zero byte. The names are separated by \ or /. A path that starts with a separator starts at the root, any other at the current directory. "." and ".." have their usual meaning. A drive prefix such as "A:" is skipped: registers CH and DL select the drive.
+
+FATDIR does not look at the current user number. Under user numbers 1 through 31 of a tdfsd drive, it still works on the directories of user 0.
+
+**Function 0: Change Directory**
+
+Makes the directory the current one for this drive. TurboDOS keeps a current directory for each combination of processor and drive, and uses it for all C-functions that take an FCB. It remains set when the program ends, so a program that changes it should restore it. If an error is returned, the current directory is unchanged.
+
+**Function 1: Get Current Directory**
+
+Returns the path of the current directory in the record, starting with "\\" and ended by a zero byte. The root is "\\". Register DH returns 0xFA for a FAT drive, where no user numbers other than 0 exist. For a tdfsd drive, DH is returned as passed, so pass DH=0. The result has room for a path of 63 characters. A longer path is returned incompletely, so avoid deeper directories.
+
+**Function 2: Test for Directories**
+
+Returns AL=0 if the drive has directories. The record is not used.
+
+**Function 3: Make Directory**
+
+Creates the directory named last in the path. AL=5 means that the name exists already, or that the disk is full or read-only.
+
+**Function 4: Remove Directory**
+
+Removes an empty directory. AL=5 means that it is not empty, or that it or the disk is read-only.
+
+CAUTION: The function does not check whether the directory is the current directory of a processor. If it is, that processor must change to another directory before it does anything else on the drive. On a FAT drive, writing to files in the removed directory damages the disk.
+
+**Function 5: Search Directory**
+
+Returns one entry of a directory. Unlike C-functions 17 and 18 (Search for First, Search for Next), it returns directories, dates and exact lengths, and other file functions may be called between two searches.
+
+On entry, the record holds:
+
+| Offset | Description |
+|---|---|
+| 0-1 | position, 0 for the first call |
+| 2 | attributes to include |
+| 3-13 | name and type, "?" matches any character |
+| 22-23 | directory: 0xFFFF for the current one, 0 for the root, or the value returned by an earlier call |
+
+If AL=0, it returns:
+
+| Offset | Description |
+|---|---|
+| 0-1 | position for the next call |
+| 2-12 | name and type |
+| 13 | attributes |
+| 14-15 | time of the last change |
+| 16-17 | date of the last change |
+| 18-21 | length in bytes |
+| 22-23 | the directory searched |
+
+The attributes are those of PC-DOS:
+
+| Bit | Mask | Meaning |
+|---|---|---|
+| 0 | 0x01 | read-only |
+| 1 | 0x02 | hidden |
+| 2 | 0x04 | system |
+| 3 | 0x08 | volume label |
+| 4 | 0x10 | directory |
+| 5 | 0x20 | changed since the last backup |
+
+Ordinary files are always included. Hidden files, system files and directories are included only if their bits are set in byte 2. The value 0x08 returns only the volume label.
+
+The time and date have the format of PC-DOS, and are zero if the file has no date:
+
+| Word | Bits 15-11 | Bits 10-5 | Bits 4-0 |
+|---|---|---|---|
+| Time | hours | minutes | seconds / 2 |
+
+| Word | Bits 15-9 | Bits 8-5 | Bits 4-0 |
+|---|---|---|---|
+| Date | year - 1980 | month | day |
+
+The result overwrites the request. Before the next call, keep the position in bytes 0-1 and set bytes 2-13 again. In any directory except the root, the entries "." and ".." are returned, too. In the root of a tdfsd drive, the directories 1 through 31 hold the files of these user numbers.
+
+**Function 6: Get or Set Attributes**
+
+Bytes 0-10 of the record hold the name and type, padded with spaces, of a file in the current directory. "?" is not allowed.
+
+With DH=0, the function returns bytes 13-23 as function 5 does. The name may also be that of a directory.
+
+With DH=1, it sets the attributes to the value in byte 11. Only the bits of mask 0x27 are used. AL=5 means that the name is that of a directory, or that the drive is read-only.
+
+**Function 7: Rename or Move**
+
+Gives a file or directory a new name, a new place in the directories of the same drive, or both. The record holds two paths, each ended by a zero byte: the old one at offset 0 and the new one at offset 64. Each has up to 63 characters. The new path must include the name. AL=5 means that the new name exists already, or that access is denied. Do not move a directory into itself.
+
+**Example**
+
+This program displays the names of the directories in the current directory:
+
+```
+;  SUBDIR - list the subdirectories of the current directory
+        MODULE  "SUBDIR"
+
+        LOC     Data#
+
+MODNAM: BYTE    "FATDIR  "
+NOTSUP: BYTE    "No directories on this drive",13,10,"$"
+CRLF:   BYTE    13,10,"$"
+DRIVE:  BYTE    0
+BASE:   BYTE    0
+NEXT:   WORD    0
+RECORD: RES     128
+
+        LOC     Code#
+
+START:: MOV     CL,=25          ; get current drive
+        INT     0xE0
+        MOV     DRIVE,AL
+        MOV     DX,&RECORD      ; set DMA address
+        MOV     CL,=26
+        INT     0xE0
+        PUSH    DS              ; module name to the record
+        POP     ES
+        MOV     SI,&MODNAM
+        MOV     DI,&RECORD
+        MOV     CX,=8
+        CLD
+        REP     MOVS    BYTE
+        MOV     BL,=0           ; function 0: find module
+        CALL    FATDIR
+        TEST    AL,AL
+        JZ      NOMOD
+        MOV     BASE,AL
+        MOV     BL,AL           ; probe: is it such a drive?
+        ADD     BL,=2
+        CALL    FATDIR
+        TEST    AL,AL
+        JZ      SEARCH
+NOMOD:  MOV     DX,&NOTSUP
+        MOV     CL,=9
+        INT     0xE0
+        JMPS    DONE
+SEARCH: MOV     AX,NEXT         ; the whole request, each time
+        MOV     RECORD,AX
+        MOV     BYTE RECORD+2,=0x10     ; include directories
+        PUSH    DS
+        POP     ES
+        MOV     DI,&RECORD+3    ; any name
+        MOV     CX,=11
+        MOV     AL,='?'
+        CLD
+        REP     STOS    BYTE
+        MOV     WORD RECORD+22,=0xFFFF  ; current directory
+        MOV     BL,BASE
+        ADD     BL,=5
+        CALL    FATDIR
+        TEST    AL,AL
+        JNZ     DONE
+        MOV     AX,RECORD
+        MOV     NEXT,AX
+        TEST    BYTE RECORD+13,=0x10
+        JZ      SEARCH          ; an ordinary file
+        MOV     BYTE RECORD+13,='$'
+        MOV     DX,&RECORD+2
+        MOV     CL,=9
+        INT     0xE0
+        MOV     DX,&CRLF
+        MOV     CL,=9
+        INT     0xE0
+        JMPS    SEARCH
+DONE:   MOV     CL,=0
+        INT     0xE0
+
+FATDIR: MOV     CH,DRIVE        ; call the owner of the drive
+        OR      CH,=0x10
+        MOV     DL,DRIVE
+        MOV     DH,=0
+        MOV     CL,=41
+        INT     0xDF
+        RET
+
+        END
+```
+
+Assemble it with "TASM SUBDIR.A -X". Then enter "TLINK SUBDIR.CMD", and answer the first prompt * with SUBDIR and the second with RETURN.
+
+NOTE: FATDIR is available on FAT drives only if the modules FATMGR and USRSUP of TurboDOS86 "pcsmp" are included during TurboDOS system generation. tdfsd always has it. In any other TurboDOS, the search for the module returns AL=0.
+
 ### T-Function 42
 
 **Reorganize Disk Directory**

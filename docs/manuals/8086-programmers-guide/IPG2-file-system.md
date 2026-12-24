@@ -211,6 +211,8 @@ The current user number is established initially at log-on. For a non-privileged
 
 The current user number is treated as a prefix to file names, thereby allowing each disk directory to contain up to 32 libraries. Most directory functions (make, rename, delete, search, etc.) are restricted to the library corresponding to the current user number. However, files in the user 0 library which have the global file attribute may be opened from any user number. This permits commands, programs, and other common files to be shared by all users.
 
+> **Update (TurboDOS86):** On FAT drives, all files belong to user 0. An open, make, delete or rename under another user number finds no file there. FAT drives, and user 0 of the drives of the Linux file server tdfsd, have directories instead. An FCB has no room for a path: it always refers to the current directory of its drive. Programs work with directories by means of the FATDIR module, described under T-function 41 in Chapter 5.
+
 ### File Sharing
 
 In a multi-user TurboDOS system, it is possible for multiple users to access the same file at the same time. This can happen if the users are logged-on to the same user number, or accessing the same global file. TurboDOS supports interlocks to regulate such file sharing at the file or record level.

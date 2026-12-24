@@ -261,6 +261,7 @@ You'll need the Z80 guides if you are programming or configuring a TurboDOS syst
 - T-Function 39: Set Modem Controls
 - T-Function 40: Get Modem Status
 - T-Function 41: User-Defined Function
+  - FATDIR Module
 - T-Function 42: Reorg Disk Directory
 
 ### Appendices

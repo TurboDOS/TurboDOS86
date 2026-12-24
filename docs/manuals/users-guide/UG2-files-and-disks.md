@@ -476,6 +476,62 @@ Non-privileged user
 
 In most single-user TurboDOS systems, log on is not required. You are logged on automatically to user zero and privileged. From there, you can access any user number.
 
+### Subdirectories
+
+> **Update (TurboDOS86):** This section describes additions of the TurboDOS86 project. They are not in release 1.43.
+
+The systems for PCs of TurboDOS86 can use drives with directories, as PC-DOS has them. A directory holds files and more directories. The topmost one is called the root. TurboDOS now has two ways of keeping files apart, and the kind of drive decides which of them you can use:
+
+| Drive | User numbers | Directories | Prompt |
+|---|---|---|---|
+| CP/M format | 0 to 31, each with its own files | none | 0K}, 5K} |
+| FAT (PC-DOS format) | none: all files belong to user 0 | yes | A}, A\LETTERS} |
+| tdfsd (Linux file server) | 0 to 31, each with its own files | for user 0 only | 0E}, 0E\LETTERS}, 5E} |
+
+Three commands work with directories. They are described in Chapter 5:
+
+| Command | Purpose |
+|---|---|
+| CD | Changes or displays the current directory |
+| MKDIR | Creates a directory |
+| RMDIR | Removes an empty directory |
+
+For example:
+
+```
+A}MKDIR_LETTERS
+A}CD_LETTERS
+A\LETTERS}DIR
+...(display of the files in LETTERS)...
+A\LETTERS}CD_..
+A}
+```
+
+**The current directory.** Each drive has its own current directory, and so does each processor (console). It is the root at first, and stays the same when you select another drive or user number. To return to the root, use "CD \\", not "0:".
+
+**Paths.** A path is a list of directory names separated by / or \\. If it starts with a separator, it starts at the root, otherwise at the current directory. The name ".." means the directory above. A name has the form of a file name: up to 8 characters, and a type of up to 3.
+
+**Files.** Only CD, MKDIR, RMDIR and DIR take a path. All other commands of TurboDOS work in the current directory of the drive that you name. To copy a file into a directory of drive E, for example, make that the current directory first:
+
+```
+A}CD_E:/LETTERS
+A}COPY_JOHN.DOC_E:
+```
+
+**Programs.** If a program (.CMD, .386 or .EXE) is not in the current directory of drive A, TurboDOS also looks for it in the root of drive A. So you can use your commands from any directory. This does not apply to other files.
+
+**User numbers on FAT drives.** If you are a privileged user, your commands run as user 0 while a FAT drive is the current drive, whatever your user number is. TurboDOS remembers the number for the other drives:
+
+```
+A}5:
+A}K:
+5K}
+```
+
+A user number that you type in front of a file name is taken literally: 5A:JOHN.DOC is never found if A is a FAT drive. The same happens to A:JOHN.DOC while a CP/M format or tdfsd drive is current and your user number is not 0; type 0A:JOHN.DOC then. If you are not a privileged user, you keep your user number on FAT drives, too, and the prompt shows it. You can use the files there only if that number is 0.
+
+**User numbers on tdfsd drives.** The directories belong to user 0. The users 1 to 31 have one library each, as on a CP/M format disk. On the Linux machine, these are the directories named 1 to 31 in the root of the drive. Do not use these numbers as names of your own directories there: CD refuses them. Select the user number instead, with "5:" and not "CD 5".
+
 ### File Attributes
 
 File attributes may be used to control how a file can be accessed. TurboDOS defines four such attributes: Read-only, Global, Archived, and FIFO. Each of these attributes is explained in detail below.

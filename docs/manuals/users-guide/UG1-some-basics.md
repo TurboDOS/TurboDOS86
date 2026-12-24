@@ -116,6 +116,8 @@ TurboDOS 1.4x, Copyright 1984 etc.
 
 The "sign-on" message tells you which version of TurboDOS you are using. The "0A}" is the "command prompt" that tells you TurboDOS is ready to accept a command from your keyboard. It also tells you that user number zero and drive A are currently selected (more about this later).
 
+> **Update (TurboDOS86):** The systems for PCs of TurboDOS86 leave out the user number on FAT drives, and show the current directory after the drive letter if it is not the root, as in "A\LETTERS}". See "Subdirectories" in the next chapter.
+
 Multi-user systems usually require you to identify yourself before you may proceed. Let's see how this is done.
 
 ### Log On
