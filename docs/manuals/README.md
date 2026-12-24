@@ -69,6 +69,7 @@ Converted from the original Software 2000 WordStar manuals and updated with the 
   - [Chapter 3: Programmer's Guide](turbodos-pc-guide/PCG3-programmers-guide.md)
   - [Chapter 4: Implementor's Guide](turbodos-pc-guide/PCG4-implementors-guide.md)
   - [Chapter 5: Networking with tpcnet](turbodos-pc-guide/PCG5-tpcnet.md) (new, TurboDOS86)
+  - [Chapter 6: FreeDOS on a TurboDOS86 PC](turbodos-pc-guide/PCG6-freedos-on-an-ap.md) (new, TurboDOS86)
 - [TDFSD File Server Guide](tdfsd-guide/README.md) (new)
   - [Chapter 1: Introduction](tdfsd-guide/FSG1-introduction.md)
   - [Chapter 2: Getting Started](tdfsd-guide/FSG2-getting-started.md)
