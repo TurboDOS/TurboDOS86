@@ -1025,9 +1025,7 @@ Creates the directory named last in the path. AL=5 means that the name exists al
 
 **Function 4: Remove Directory**
 
-Removes an empty directory. AL=5 means that it is not empty, or that it or the disk is read-only.
-
-CAUTION: The function does not check whether the directory is the current directory of a processor. If it is, that processor must change to another directory before it does anything else on the drive. On a FAT drive, writing to files in the removed directory damages the disk.
+Removes an empty directory. AL=5 means that it is not empty, or that it or the disk is read-only. On a FAT drive, AL=5 also means that it is the current directory of a processor, which may be the calling one. On a tdfsd drive this is not checked: a processor whose current directory was removed finds no files there until it changes to another directory.
 
 **Function 5: Search Directory**
 

@@ -3376,6 +3376,7 @@ __MFX:	MOV	AL,=5
 
 ;------------------------------------------------------------------------------
 ;  DORMD - T41 BL=4: RMDIR (ES:CX = ASCIIZ path) -> AL=0 ok, 3 path, 5 denied
+;    Denied: not empty, read-only, or the current directory of a processor
 ;------------------------------------------------------------------------------
 DORMD:	MOV	SI,CX
 	CALL	SPLTPTH
@@ -3396,7 +3397,23 @@ __R3:	TEST	WATTR,=0x01
 	JZ	__R4
 	MOV	AL,=5
 	RET
-__R4:	MOV	AX,WDIRCL
+__R4:	; Refuse the current directory of any processor: its cluster would be
+	; free, and what that processor writes there would damage other files
+	MOV	BL,WDRV
+	XOR	BH,BH
+	SHL	BX,=1
+	MOV	AX,WFSTCL
+	MOV	SI,&CWDTAB
+	MOV	CX,=MAXND
+__RC:	CMP	WORD [SI],=0		; free slot
+	JZ	__RCN
+	CMP	2[SI+BX],AX
+	JNZ	__RCN
+	MOV	AL,=5
+	RET
+__RCN:	ADD	SI,=CWDSZ
+	LOOP	__RC
+	MOV	AX,WDIRCL
 	PUSH	AX
 	MOV	AX,WDIRIX
 	PUSH	AX

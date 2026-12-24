@@ -154,7 +154,7 @@ This function makes a new directory. The path has the same form as for function 
 
 ### Explanation
 
-This function removes a directory, which must be empty. The path has the same form as for function 232.
+This function removes a directory, which must be empty. On a FAT drive it must not be the current directory of any processor. The path has the same form as for function 232.
 
 ### Function 236
 

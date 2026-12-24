@@ -107,8 +107,14 @@ try:
         run('MKDIR \\TSUB\\NEW', r'A\TSUB}')
         run('CD NEW', r'A\TSUB\NEW}')
         run('0:', r'A\TSUB\NEW}')
+        # RMDIR leaves a current directory alone
+        run('RMDIR \\TSUB\\NEW', r'A\TSUB\NEW}', 'Unable to remove directory (not empty, in use')
+        run('RMDIR ../NEW', r'A\TSUB\NEW}', 'Unable to remove directory (not empty, in use')
+        run('MKDIR IN', r'A\TSUB\NEW}')
         run('CD \\', 'A}')
-        run('RMDIR \\TSUB\\NEW', 'A}')
+        run('RMDIR \\TSUB\\NEW', 'A}', 'Unable to remove')   # not empty
+        run('RMDIR \\TSUB\\NEW\\IN', 'A}', no='Unable')
+        run('RMDIR \\TSUB\\NEW', 'A}', no='Unable')
         run('CD \\TSUB\\NEW', 'A}', 'Invalid directory')
         run('DIR ONFAT.TXT\\DIR K:', 'A}', '1 FILE', '0 FILES')
         # DIR: directories, dates, other directories (the current one stays)
@@ -170,6 +176,15 @@ try:
         run('A:STAMPS ROOT0.TXT', '0E}', '00 0000 0000 41DD 2358')  # 29 Feb 2024
         run('A:STAMPS SUB', '0E}', 'FF')
         run('A:', 'A}')
+        if who == 'AP 1':               # the current directory of another processor
+            run('CD \\TSUB\\DEEP', r'A\TSUB\DEEP}')
+            monitor('sendkey alt-f12'); time.sleep(0.5); settle(10)
+            run('RMDIR \\TSUB\\DEEP', 'A}', 'Unable to remove')
+            monitor('sendkey alt-f1'); time.sleep(0.5); settle(10)
+            run('CD \\', 'A}')
+            monitor('sendkey alt-f12'); time.sleep(0.5); settle(10)
+            run('RMDIR \\TSUB\\DEEP', 'A}', no='Unable')
+            run('CD \\TSUB\\DEEP', 'A}', 'Invalid directory')
         check(open(f'{RUN}/tdfsd.log').read().count('error') == 0, 'no errors in the log of tdfsd')
 finally:
     qemu.terminate(); qemu.wait()

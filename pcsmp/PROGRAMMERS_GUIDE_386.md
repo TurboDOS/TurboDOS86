@@ -384,7 +384,7 @@ All structures below are defined in [tools/tlink86/tdos386.h](../tools/tlink86/t
 
 - **Backing call:** TurboDOS `T-41` module `"FATDIR  "`, subfunction `4` (`DORMD`)
 - **Entry:** `EAX = 235`, `EDX = ptr` to NUL-terminated ASCII path (optional `"X:"` drive prefix).
-- **Exit:** `EAX = 0` on success; `0x00FF` on error (not empty, not found, root directory, or non-FAT drive).
+- **Exit:** `EAX = 0` on success; `0x00FF` on error (not empty, the current directory of a processor, not found, root directory, or non-FAT drive).
 - **Description:** Removes an empty subdirectory on a FAT12/FAT16 or `tdfsd` drive.
 
 ---
