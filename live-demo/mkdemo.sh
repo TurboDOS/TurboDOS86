@@ -6,15 +6,19 @@
 #   A:\           SYSLINUX boot menu, TDOSBOOT.BIN, OSSLAVEF.SYS and OSSLAVFC.SYS
 #                 (master), OSSLAVES.SYS (APs: CMDINT38 + LOD386 + MPMSUP), all
 #                 stock TurboDOS 86 .CMD utilities + PCSMP tools + TLINK86
-#                 (.386 & .CMD) + FASM.386 + TCPIP.386 (TCPIP.CFG: no
-#                 Telnet, TELNET.CFG: Telnet, once there is a
-#                 USERID.SYS; the demo has none) + FreeDOS
+#                 (.386 & .CMD) + FASM.386 + TCPIP.386 and TCPIPS.386 (no
+#                 server with TCPIP.CFG and TCPIPS.CFG; TELNET.CFG: Telnet,
+#                 SSH.CFG: SSH and SFTP, once there is a USERID.SYS; the
+#                 demo has none) + FreeDOS
+#                 OSSLAVDF.SYS: a master that lets AP 3 run FreeDOS, with
+#                 OSSLAVED.SYS and the diskette image FREEDOS.IMG
 #   A:\INC\, A:\LIB\  C headers, CRT0_386.O and LIBC386.A
 #   A:\BUILD\     Full self-hosting PC SMP build kit (.O, .PKG, .A/.GEN/.PAR)
-#   A:\SRC\       All 114 core TurboDOS 86 OS .A sources (+ board subdirs & SMP)
+#   A:\SRC\       All TurboDOS 86 OS .A sources (+ board subdirs & SMP)
 #   A:\DEMO\      On-disk README.TXT, HELLO.A, TPC3 tests, STRES386 (.386/.C),
 #                 TDOS386.H, HELLO386.ASM, C library and Zig programs, and the
-#                 guides (GUIDE386, FASM386, LIBC386, TCPIP, TPC3 .TXT)
+#                 guides (GUIDE386, FASM386, LIBC386, TCPIP, TPC3, FREEDOS
+#                 .TXT) and BULLETIN.TXT, the release bulletin
 #   A:\FDOS\      FreeDOS 1.4 tools + NE2000Q.COM, TPCRDR.COM, TDFSD.BAT
 #
 # Usage:
@@ -22,8 +26,12 @@
 #   CONSOLE=serial ./live-demo/mkdemo.sh ...   make the serial-console entry the
 #                                              default (for pcsmp/tests/smptest.py)
 #
-# FASM.386, TCPIP.386 and the Zig demo are built beforehand (see README.md);
-# a program that is not there is left out, with a note.
+# FASM.386, TCPIP.386, TCPIPS.386 and the Zig demo are built beforehand (see
+# README.md); a program that is not there is left out, with a note.
+#
+# DIST86  folder with the stock .CMD files (default: TOOLS, as for pcsmp/build.sh)
+# LAB     folder with drives/A/TPA.CMD and images/fd14.img (or FD14=IMAGE)
+# TPCNET  clone of TurboDOS/tpcnet, for the FreeDOS AP
 set -euo pipefail
 
 DEMO=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -33,7 +41,8 @@ WORK="$REPO/work/pcsmpbuild"
 OUT="${1:-$REPO/work/turbodos86-demo.img}"
 SIZE_MB="${2:-64}"
 LAB="${LAB:-$HOME/src/turbodos-lab}"
-DIST86="${DIST86:-$HOME/src/turbodos86}"
+DIST86="${DIST86:-${TOOLS:-$HOME/src/turbodos86}}"
+TPCNET="${TPCNET:-$HOME/src/tpcnet}"
 FD14="${FD14:-$LAB/images/fd14.img}"
 TOOLS="$REPO/tools"
 
@@ -132,11 +141,39 @@ $SERDEF
   LINUX /TDOSBOOT.BIN
   INITRD /OSSLAVFC.SYS
 EOF
+# FreeDOS on AP 3: the master of entry 1 with "D" for AP 3 in SSTCSB, the letter of
+# the system that each AP loads, as .PAR would set it (pcsmp/freedos-ap/README.md)
+HAVE_FDAP=0
+if [ -f "$FD14" ] && [ -f "$TPCNET/src/linkdef.inc" ] && command -v nasm >/dev/null; then
+    nasm -f bin -o "$TMP_STAGE/OSSLAVED.SYS" "$PC/freedos-ap/freedos_bios.asm"
+    nasm -f bin -i "$TPCNET/src/" -i "$PC/freedos-ap/" -o "$TMP_STAGE/CKTRDR.COM" "$PC/freedos-ap/cktrdr.asm"
+    python3 - "$WORK/OSSLAVEF.SYS" "$TMP_STAGE/OSSLAVDF.SYS" <<'EOF'
+import sys
+d = open(sys.argv[1], "rb").read()
+assert d.count(b"S" * 11) == 1, "SSTCSB not found in OSSLAVEF.SYS"
+open(sys.argv[2], "wb").write(d.replace(b"S" * 11, b"SSD" + b"S" * 8))
+EOF
+    cp "$FD14" "$TMP_STAGE/FREEDOS.IMG"
+    printf '@ECHO OFF\r\nPROMPT $P$G\r\nECHO FreeDOS on a CPU of TurboDOS. To use the disk of TurboDOS as C: enter\r\nECHO CKTRDR C:=A\r\n' > "$TMP_STAGE/AUTOEXEC.BAT"
+    mdel -i "$TMP_STAGE/FREEDOS.IMG" ::/NE2000Q.COM ::/TPCRDR.COM
+    mcopy -o -i "$TMP_STAGE/FREEDOS.IMG" "$TMP_STAGE/AUTOEXEC.BAT" "$TMP_STAGE/CKTRDR.COM" ::
+    for f in OSSLAVED.SYS OSSLAVDF.SYS FREEDOS.IMG; do put "$TMP_STAGE/$f" "$f"; done
+    HAVE_FDAP=1
+cat >> "$TMP_STAGE/SYSLINUX.CFG" <<'EOF'
+
+LABEL freedosap
+  MENU LABEL ^4. TurboDOS 86 SMP with FreeDOS on CPU 3 (needs 4 CPUs)
+  LINUX /TDOSBOOT.BIN
+  INITRD /OSSLAVDF.SYS
+EOF
+else
+    echo "Note: no $FD14, $TPCNET/src/linkdef.inc or nasm, FreeDOS on CPU 3 is left out" >&2
+fi
 if [ "$HAVE_IPXE" = 1 ]; then
 cat >> "$TMP_STAGE/SYSLINUX.CFG" <<'EOF'
 
 LABEL ipxe
-  MENU LABEL ^4. iPXE Network Boot (PXE UNDI -> LAN/tdfsd)
+  MENU LABEL ^5. iPXE Network Boot (PXE UNDI -> LAN/tdfsd)
   LINUX /IPXE.KRN
 EOF
 fi
@@ -177,6 +214,15 @@ puttext "$TOOLS/tcpip386/TCPIP.CFG" TCPIP.CFG
 sed 's/^; A:\\TCPIP.CFG.*/; A:\\TELNET.CFG - TCPIP.CFG with Telnet on. Start it with: TCPIP TELNET.CFG/; s/^;TELNET/TELNET/' \
     "$TOOLS/tcpip386/TCPIP.CFG" > "$TMP_STAGE/TELNET.CFG"
 puttext "$TMP_STAGE/TELNET.CFG" TELNET.CFG
+if [ -f "$TOOLS/tcpip386/TCPIPS.386" ]; then
+    put "$TOOLS/tcpip386/TCPIPS.386" TCPIPS.386
+    puttext "$TOOLS/tcpip386/TCPIPS.CFG" TCPIPS.CFG
+    sed 's/^; A:\\TCPIPS.CFG.*/; A:\\SSH.CFG - TCPIPS.CFG with SSH and SFTP on. Start it with: TCPIPS SSH.CFG/; s/^;SSH 2 3/SSH 2 3/; s/^;SFTP/SFTP/' \
+        "$TOOLS/tcpip386/TCPIPS.CFG" > "$TMP_STAGE/SSH.CFG"
+    puttext "$TMP_STAGE/SSH.CFG" SSH.CFG
+else
+    echo "Note: $TOOLS/tcpip386/TCPIPS.386 not found, SSH and SFTP are left out" >&2
+fi
 make -C "$TOOLS/libc386" >/dev/null
 mmd -i "$TMP_PART" ::/INC ::/LIB
 for f in "$TOOLS"/libc386/include/*.h; do
@@ -223,9 +269,33 @@ puttext "$TOOLS/libc386/PROGRAMMERS_GUIDE.md" DEMO/LIBC386.TXT
 puttext "$TOOLS/fasm386/PROGRAMMERS_GUIDE.md" DEMO/FASM386.TXT
 puttext "$TOOLS/tcpip386/README.md" DEMO/TCPIP.TXT
 puttext "$PC/TPC3.md" DEMO/TPC3.TXT
+puttext "$REPO/docs/manuals/release-1.44-bulletin.md" DEMO/BULLETIN.TXT
+[ "$HAVE_FDAP" = 0 ] || puttext "$REPO/docs/manuals/turbodos-pc-guide/PCG6-freedos-on-an-ap.md" DEMO/FREEDOS.TXT
 # The licences go with the binaries
 puttext "$TOOLS/fasm386/LICENSE.TXT" DEMO/FASMLIC.TXT
 puttext "$TOOLS/tcpip386/lwip-source/COPYING" DEMO/LWIPLIC.TXT
+if [ -f "$TOOLS/tcpip386/TCPIPS.386" ]; then
+    puttext "$TOOLS/tcpip386/wolf-source/wolfssl/COPYING" DEMO/GPL3.TXT
+    # The GPL wants the way to the sources next to the program
+    ssl=$(sed -n 's/^SSL=\([0-9a-f]*\).*/\1/p' "$TOOLS/tcpip386/fetch-wolf.sh")
+    ssh=$(sed -n 's/^SSH=\([0-9a-f]*\).*/\1/p' "$TOOLS/tcpip386/fetch-wolf.sh")
+    rev=$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo main)
+    cat > "$TMP_STAGE/SOURCES.TXT" <<EOF
+TCPIPS.386 contains wolfSSL and wolfSSH. The whole program is under the GNU
+General Public License, version 3 (GPL3.TXT), and comes without any warranty.
+Its complete sources, at no charge:
+
+  https://github.com/TurboDOS/TurboDOS86/tree/$rev
+    tools/tcpip386, tools/libc386, tools/tlink86. "make" in tools/tcpip386
+    builds it. The README.md there says how.
+  https://github.com/wolfSSL/wolfssl/tree/$ssl
+  https://github.com/wolfSSL/wolfssh/tree/$ssh
+  lwIP: tools/tcpip386/fetch-lwip.sh in the first of these
+
+TCPIP.386 contains nothing of wolfSSL or wolfSSH.
+EOF
+    puttext "$TMP_STAGE/SOURCES.TXT" DEMO/SOURCES.TXT
+fi
 
 # 6. Populate A:\BUILD\ (full self-hosting TurboDOS 86 SMP build kit!)
 mmd -i "$TMP_PART" "::/BUILD"
@@ -236,7 +306,7 @@ cp "$WORK"/*.O "$TMP_STAGE/build/"
 for p in STDSLAVE STDMASTR; do
     tr -d '\r' < "$WORK/$p.PKG" | sed 's/$/\r/' > "$TMP_STAGE/build/$p.PKG"
 done
-for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$REPO/NETREQ.A"; do
+for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$REPO"/{NETREQ,DOMGR}.A "$REPO"/release/SYSJOIN.{A,GEN}; do
     [ -f "$f" ] || continue
     b=$(basename "$f")
     # Only include 8.3 filenames
@@ -249,7 +319,7 @@ for u in SMPMAIN CD MKDIR RMDIR DATE DIR CPM386 SMPLIST SMPRESET TDFDISK; do
     printf '%s\r\n' "$u" > "$TMP_STAGE/build/$u.GEN"
 done
 printf 'TPC3,TPC3FS,TPC3SH\r\n' > "$TMP_STAGE/build/TPC3.GEN"
-printf 'TASM CD.A -X\r\nTLINK CD.CMD\r\nTASM MKDIR.A -X\r\nTLINK MKDIR.CMD\r\nTASM RMDIR.A -X\r\nTLINK RMDIR.CMD\r\nTASM DATE.A -X\r\nTLINK DATE.CMD\r\nTASM DIR.A -X\r\nTLINK DIR.CMD -D\r\n' > "$TMP_STAGE/build/BLDUTIL.DO"
+printf 'TASM CD.A -X\r\nTLINK CD.CMD\r\nTASM MKDIR.A -X\r\nTLINK MKDIR.CMD\r\nTASM RMDIR.A -X\r\nTLINK RMDIR.CMD\r\nTASM DATE.A -X\r\nTLINK DATE.CMD\r\nTASM DIR.A -X\r\nTLINK DIR.CMD -D\r\nTASM SYSJOIN.A -X\r\nTLINK SYSJOIN.CMD\r\n' > "$TMP_STAGE/build/BLDUTIL.DO"
 cat > "$TMP_STAGE/build/README.TXT" <<'EOF'
 Self-Hosting TurboDOS 86 SMP Build Kit (A:\BUILD\)
 ==================================================
@@ -260,6 +330,7 @@ STDMASTR.PKG, and the PC SMP .A/.GEN/.PAR sources are included here.
 Examples (run right inside TurboDOS 86):
   CD /BUILD
   DO BLDUTIL               Rebuild CD.CMD, MKDIR.CMD, RMDIR.CMD, DATE.CMD, DIR.CMD
+                           and SYSJOIN.CMD
   TASM TPC3.A -X           Assemble a TPC3 module (-X = no printer listing)
   TLINK TPC3.CMD           Link TPC3.CMD (uses TPC3.GEN)
   TLINK86 -o TPC3.CMD ...  Or link with native TLINK86 (.386 on APs, .CMD on BSP)
@@ -267,6 +338,20 @@ Examples (run right inside TurboDOS 86):
   TLINK OSMASTFT.SYS       Link the FAT16 master, PC screen
   TLINK OSMASTFC.SYS       Link the FAT16 master, serial consoles
   TLINK OSSLAVES.SYS       Link the AP slave
+  TASM SMPMAIN.A -X, TLINK SMPMAIN.SYS   Make the start code of the PC
+
+To make the boot file of the PC screen system and use it at the next start
+(DO BLDUTIL makes SYSJOIN.CMD; COPY of TurboDOS takes no directories, that of
+the DOS shell does; the two .SYS files must come from the same build):
+  SYSJOIN SMPMAIN.SYS OSMASTFT.SYS OSSLAVEF.SYS
+  TPC3
+  COPY \OSSLAVEF.SYS \OSSLAVEF.BAK
+  COPY \OSSLAVES.SYS \OSSLAVES.BAK
+  COPY OSSLAVEF.SYS \OSSLAVEF.SYS
+  COPY OSSLAVES.SYS \OSSLAVES.SYS
+  EXIT
+If the new system does not start, choose FreeDOS in the boot menu and copy the
+.BAK files back.
 EOF
 sed -i 's/$/\r/' "$TMP_STAGE/build/README.TXT"
 for f in "$TMP_STAGE/build"/*; do
@@ -274,7 +359,7 @@ for f in "$TMP_STAGE/build"/*; do
     mcopy -o -i "$TMP_PART" "$f" "::/BUILD/$b"
 done
 
-# 6b. Populate A:\SRC\ (all 114 core TurboDOS 86 OS .A sources + board subdirs + SMP)
+# 6b. Populate A:\SRC\ (all TurboDOS 86 OS .A sources + board subdirs + SMP)
 mmd -i "$TMP_PART" "::/SRC"
 mkdir -p "$TMP_STAGE/src/SMP"
 for f in "$REPO"/*.A; do
