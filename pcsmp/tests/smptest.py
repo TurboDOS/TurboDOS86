@@ -3349,7 +3349,7 @@ def test_comm(cons):
 # ---- agent: the QEMU guest agent of TCPIP.386 --------------------------------------
 COMMANDS = ['guest-sync-delimited', 'guest-sync', 'guest-ping', 'guest-info', 'guest-get-osinfo', 'guest-network-get-interfaces', 'guest-shutdown']
 
-class Agent:
+class Guest:
     """The host side, as Proxmox does it: a connection for each command"""
     def __init__(self): self.s, self.got = host_connect(), b''
     def __enter__(self): return self
@@ -3377,7 +3377,7 @@ class Agent:
 
 def qga(name, *arguments):
     """The answer to a command, or what went wrong"""
-    with Agent() as g:
+    with Guest() as g:
         try: g.sync(name, *arguments); l = g.line(); return json.loads(l) if l else 'no answer'
         except (OSError, ValueError) as e: return repr(e)
 
@@ -3413,7 +3413,7 @@ def test_agent(cons):
     cfg('QGA.CFG', f'TELNET 2 3\r\nFTP {port} 127.0.0.1\r\nUSERS {NET}:USERS.TXT\r\nAGENT com2\r\n'); start = f'{PROG}TCPIP {NET}:QGA.CFG'
     o = a.start(start, 'ready'); check('QEMU guest agent on COM2' in o, 'the agent is on COM2', o[-300:])
     say('--- agent: the commands')
-    with Agent() as g: g.sync('guest-ping'); g.line()       # what the first host sent long ago is gone now
+    with Guest() as g: g.sync('guest-ping'); g.line()       # what the first host sent long ago is gone now
     o = qga('guest-ping'); check(o == {'return': {}}, 'guest-ping', str(o))
     o = qga('guest-info'); r = o.get('return', {}) if isinstance(o, dict) else {}
     check([c['name'] for c in r.get('supported_commands', [])] == COMMANDS and all(c['enabled'] is True for c in r['supported_commands']), 'guest-info lists what there is', str(o))
@@ -3424,7 +3424,7 @@ def test_agent(cons):
     for name in ('guest-exec', 'guest-file-open', 'guest-fsfreeze-freeze', 'guest-fsfreeze-status', 'guest-set-time'):
         o = qga(name); check(isinstance(o, dict) and o.get('error', {}).get('class') == 'CommandNotFound', f'{name} does not exist', str(o))
     o = qga('guest-shutdown', {'mode': 'sleep'}); check(isinstance(o, dict) and 'mode' in o.get('error', {}).get('desc', ''), 'a wrong mode of guest-shutdown is refused', str(o))
-    with Agent() as g:
+    with Guest() as g:
         for line, want in ((b'{"execute":"guest-sync","arguments":{"id":-9223372036854775808}}', {'return': -2 ** 63}), (b'{"arguments":null , "execute" : "guest-ping"}\r', {'return': {}}),
                            (b'{"execute":"guest-ping"', 'GenericError'), (b'\x00\x00', 'GenericError'), (b'x' * 4095, 'GenericError'), (b'x' * 4096, 'GenericError'), (b'{"execute":"guest-ping"}' * 400, 'GenericError'),
                            (b'garbage \xff{"execute":"guest-ping"}', {'return': {}}), (b'\xff\xff\n\r\n{"execute":"guest-ping"}', {'return': {}})):
@@ -3438,14 +3438,14 @@ def test_agent(cons):
     def pinged(what):
         t = time.time(); o = qga('guest-ping'); t = time.time() - t
         return check(o == {'return': {}} and t < 3, what, f'{t:.1f} s {o}')
-    with Agent() as g: g.s.sendall(b'{"execute":"guest-sync-delimited","argum'); time.sleep(0.5)
-    with Agent() as g:                                      # half a line is still there: the first answer is an error
+    with Guest() as g: g.s.sendall(b'{"execute":"guest-sync-delimited","argum'); time.sleep(0.5)
+    with Guest() as g:                                      # half a line is still there: the first answer is an error
         g.s.sendall(b'{"execute":"guest-sync-delimited","arguments":{"id":5}}\n{"execute":"guest-ping"}\n'); check([b'error' in (g.line() or b''), g.line()] == [True, b'{"return":{}}'], 'half a line, then a new host at once')
-    with Agent() as g: g.s.sendall(b'{"execute":"guest-sync-delimited","argum'); time.sleep(3)
+    with Guest() as g: g.s.sendall(b'{"execute":"guest-sync-delimited","argum'); time.sleep(3)
     pinged('half a line, and a new host 3 seconds later')
-    with Agent() as g: g.s.sendall(b'{"execute":"guest-info"}\n' * 20)
+    with Guest() as g: g.s.sendall(b'{"execute":"guest-info"}\n' * 20)
     time.sleep(5); pinged('answers that nobody waited for')
-    with Agent() as g:
+    with Guest() as g:
         g.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2304); g.s.setblocking(False); sent, t0 = 0, time.time()
         ask = b'{"execute":"guest-info"}\n' * 100
         while time.time() < t0 + 20:
@@ -3484,7 +3484,7 @@ def test_agent(cons):
     f.put(f'/{LOCAL}/KEEP.DAT', b'old' * 1000); f.put(f'/{CPM}/CPM.DAT', data[:60000])
     s = f.data(f'STOR /{LOCAL}/KEEP.DAT'); s.sendall(b'x' * 50000); time.sleep(0.5)
     x = telnet('T', 3); t = time.time()
-    with Agent() as g:
+    with Guest() as g:
         g.sync('guest-shutdown', {'mode': 'powerdown'}); l = g.line(3)
         check(not l, 'guest-shutdown has no answer', repr(l))
     said = ''
@@ -3517,12 +3517,12 @@ def test_agent(cons):
         for c in cons: c.flush(); c.send('\r'); c.until(PROMPT.search, 60, 'prompt')
         return 'PC SMP master' in o
     cons[0].flush()
-    with Agent() as g: g.sync('guest-shutdown', {'mode': 'reboot'})
+    with Guest() as g: g.sync('guest-shutdown', {'mode': 'reboot'})
     r = restarted(time.time()); f.close()
     check(r and procs[1].poll() is None, 'the machine has started again')
     b.cmd(f'{LOCAL}:'); o = b.cmd(f'{PROG}POWER C'); check('records=2000 wrong=0' in o, 'the open file is complete', o[-200:]); b.cmd('A:')
     a.start(start, 'ready'); pinged('the agent answers again')
-    with Agent() as g: g.sync('guest-shutdown', {'mode': 'halt'})
+    with Guest() as g: g.sync('guest-shutdown', {'mode': 'halt'})
     r = off(cons); check(r == 0, 'mode halt switches it off too', str(r)); fat_check()
 
     say('--- agent: a machine that is not QEMU by its ACPI tables, as a real PC')
