@@ -87,12 +87,12 @@ def fake_server(root, password):
     key = paramiko.Ed25519Key.from_private_key_file(key)
     listener = socket.create_server(('127.0.0.1', 0))
 
+    def one(c):
+        try: t = paramiko.Transport(c); t.add_server_key(key); t.set_subsystem_handler('sftp', SFTPServer, Files); t.start_server(server=Login())
+        except (paramiko.SSHException, EOFError, OSError): pass        # a client that left before the login
+
     def serve():
-        while True:
-            c = listener.accept()[0]
-            t = paramiko.Transport(c); t.add_server_key(key); t.set_subsystem_handler('sftp', SFTPServer, Files)
-            try: t.start_server(server=Login())
-            except (paramiko.SSHException, EOFError): pass
+        while True: threading.Thread(target=one, args=(listener.accept()[0],), daemon=True).start()
     threading.Thread(target=serve, daemon=True).start()
     return listener.getsockname()[1]
 
