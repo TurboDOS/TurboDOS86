@@ -25,6 +25,7 @@
 #include "tdos386.h"
 #include "telnet.h"
 #include "users.h"
+#include "zone.h"
 #include "lwip/etharp.h"
 #include "lwip/init.h"
 #include "lwip/ip4_frag.h"
@@ -41,10 +42,10 @@
 #include "ssh.h"
 #include "test.h"
 #define CONFIG "A:TCPIPS.CFG"
-#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, SSH, SFTP, TELNET, FTP, USERS, HOSTKEY or SEED"
+#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, SSH, SFTP, TELNET, FTP, USERS, HOSTKEY, SEED or TIMEZONE"
 #else
 #define CONFIG "A:TCPIP.CFG"
-#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, TELNET, FTP or USERS"
+#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, TELNET, FTP, USERS or TIMEZONE"
 #endif
 
 #define C_READ 1
@@ -159,6 +160,7 @@ static bool ftp;                /* FTP */
 static u16_t ftp_port = FTP_DATA_PORT;
 static ip4_addr_t ftp_address;
 static char users[16] = "A:USERID.SYS";         /* USERS */
+static bool zoned;                              /* TIMEZONE */
 #ifdef TCPIPS
 static char seed[16], hostkey[16];              /* SEED, HOSTKEY */
 static uint32_t ssh_aps;                        /* SSH: bit k = AP k */
@@ -262,6 +264,11 @@ static void read_config(const char *file)
         if (!strcasecmp(word[0], "USERS")) {
             if (n != 2 || !users_file(word[1])) bad_config(file, line, "expected one file like A:USERID.SYS");
             strcpy(users, word[1]);
+            continue;
+        }
+        if (!strcasecmp(word[0], "TIMEZONE")) {
+            if (n < 2 || n > 3 || !zone_set(word[1], word[2])) bad_config(file, line, "expected hours from UTC like TIMEZONE -5, and US or EU for summer time");
+            zoned = true;
             continue;
         }
 #ifdef TCPIPS
@@ -461,6 +468,7 @@ int main(int argc, char **argv)
     ip4addr_ntoa_r(&gateway, text[2], sizeof(text[2]));
     printf("TCPIP: address %s mask %s gateway %s\n", text[0], text[1],
            ip4_addr_isany_val(gateway) ? "none" : text[2]);
+    if (zoned) { printf("TCPIP: time zone "); zone_print(); printf("\n"); }
     start_telnet();
     start_ftp();
 #ifdef TCPIPS

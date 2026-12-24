@@ -39,7 +39,7 @@ privileged session, including the tdfsd drives.
 | 2 | IP frames through the network drivers and `MON32` | **Landed for virtio-net** (`CKTANY`, `0x140000` 128-slot RX ring, `INT 0x30` `242..244`, PR `#20`/`#22`); UNDI/`CKTUND` still open |
 | 3 | `TCPIP.386` with a fixed address answers a ping | **Landed** (`tools/tcpip386`, lwIP 2.2.1, PR `#21`) |
 | 4 | Telnet: menu, sessions, detach and reconnect | **Landed** (`INT 0x30` `245..247`, `0xFE40`/`0xFE50`, `TELNET <aps>` in `TCPIP.CFG`, PR `#24`/`#25`); AP-initiated reset & idle timeout still open |
-| 5 | Login for Telnet: **landed** (PR `#40`); FTP server for the files of all drives: **landed** (PR `#41`, section 6b); SSH and SFTP in `TCPIPS.386`, section 6c: part 1 of 3 **landed** (PR `#42`), part 2 **landed** (PR `#52`), part 3 **built** (branch `sftp-server`); then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools | PRs to `main` |
+| 5 | Login for Telnet: **landed** (PR `#40`); FTP server for the files of all drives: **landed** (PR `#41`, section 6b); SSH and SFTP in `TCPIPS.386`, section 6c: part 1 of 3 **landed** (PR `#42`), part 2 **landed** (PR `#52`), part 3 **landed** (PR `#58`); then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools | PRs to `main` |
 | 6a | Virtual interrupt flag for 8086 code in `MON32` (`IOPL=0`), see section 7 | Open, own PR to `main`, before 6 |
 | 6 | Several slaves sharing one CPU (`vslave`) | long-term branch proposed |
 
@@ -335,7 +335,7 @@ later. The GPL (wolfSSL, wolfSSH) is fine there. Three PRs:
 
 1. CPU check, random numbers, host key. **Landed** (PR `#42`).
 2. SSH to the menu of Telnet. **Landed** (PR `#52`).
-3. SFTP, with `files.c`. **Built** (branch `sftp-server`).
+3. SFTP, with `files.c`. **Landed** (PR `#58`).
 
 ### Part 1
 
