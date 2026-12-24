@@ -386,6 +386,7 @@ BDSTBL:
 	WORD	239,&__B_239		; TDOS_GET_LEN (T-49)
 	WORD	240,&__B_240		; TDOS_LOCK_RANGE (T-46/47)
 	WORD	241,&__B_241		; TDOS_USER_FUNC (T-41)
+	WORD	248,&__B_248		; TDOS_COMM (T-34 to T-40)
 	WORD	0xFFFF,0
 	LOC	Code#
 
@@ -1071,6 +1072,22 @@ __B240G:
 	MOV	DX,&FCBBUF
 	INT	0xDF
 	XOR	AH,AH
+	RET
+
+; Func 248: TDOS_COMM (T-34 to T-40, comm channels). Info: byte 0 = DL,
+; byte 1 = DH (channel), byte 2 = the T-function. Returns AL
+__B_248:
+	MOV	CL,BYTE RUNBLK+22
+	CMP	CL,=34
+	JB	__B248E
+	CMP	CL,=40
+	JA	__B248E
+	MOV	DX,WORD RUNBLK+20
+	INT	0xDF
+	XOR	AH,AH
+	RET
+__B248E:
+	MOV	AX,=0xFFFF
 	RET
 
 ; Func 241: TDOS_USER_FUNC (T-41 network-routable User-Defined Function)

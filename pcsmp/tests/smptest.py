@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh,keys,sftp,ansible]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh,keys,sftp,ansible,comm]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -80,6 +80,12 @@ after a failure (or with --keep) the directory with all logs stays.
           only; make -C tools/tcpip386 all test): its own test, on a FAT and a tdfsd
           drive. ANSIBLE_PYTHON names a python with ansible-core and paramiko, if
           python3 has not got them
+  comm    the comm channels of the master (COMPC, T-functions 34 to 40) with
+          COM2, whose other end is this script: nothing touches the port
+          before a program uses it, then COMTEST on AP 1 returns every byte,
+          alone and under load, the host sends more than fits, does not
+          read, or goes away, and COMIO uses it as a 16-bit program on the
+          master and an AP. Then the machine starts without that port
 
 Before: pcsmp/build.sh, make -C tools/tlink86, pcsmp/tests/build.sh and
 CONSOLE=serial pcsmp/mkfatimg.sh work/pcsmp-serial.img.
@@ -123,8 +129,8 @@ TESTS = A.tests.split(',')
 NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'sftp', 'ansible'} & set(TESTS))
 TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'keys', 'sftp', 'ansible'} & set(TESTS))
 KEEPS = bool({'ftp', 'random', 'ssh', 'keys', 'sftp', 'ansible'} & set(TESTS))             # the machine writes to its disk image
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'sftp', 'ansible'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, keys, sftp, ansible')
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'sftp', 'ansible', 'comm'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, keys, sftp, ansible, comm')
 if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh, keys, sftp and ansible need --boot fat (virtio-net)')
 if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh, keys, sftp and ansible need at least 4 CPUs')
 if 'random' in TESTS and TESTS != ['random']: ap.error('random starts the machine again and again: run it alone')
@@ -284,6 +290,7 @@ def boot():
     open(f'{RUN}/BIGFILE.DAT', 'wb').write(big)
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
     progs += [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
+    if 'comm' in TESTS: progs += [f'{A.programs}/{f}' for f in ('COMTEST.386', 'COMIO.CMD')]
     if {'ping', 'telnet', 'ftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
     if {'random', 'ssh', 'keys', 'sftp', 'ansible'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
     if A.secure:                                # it asks for TCPIPS.CFG if nobody names a file
@@ -314,7 +321,7 @@ def power_on(image, **more):
                NET_PORT=str(A.ether + 1), NBP=f'{A.build}/bootsmc.0', TFTP=f'{RUN}/tftp',
                MAC=f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:{0x5a if FAT else 0x5b:02x}')
     env['TMPDIR'] = RUN                         # QEMU keeps what the VM writes to its disk there, not in /var/tmp
-    if {'pause', 'watch', 'load', 'ssh'} & set(TESTS): env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
+    if {'pause', 'watch', 'load', 'ssh', 'comm'} & set(TESTS): env['QMP'], env['RAMFILE'] = f'{RUN}/qmp', f'{RUN}/ram'
     if NETTEST:
         global peer
         if 'peer' not in globals(): peer = netpeer.IPPeer(A.ether + 4, '192.168.0.10')
@@ -323,6 +330,7 @@ def power_on(image, **more):
             env['TELNET'], env['TELNET_PEER'] = str(A.ether + 5), str(A.ether + 7)
             if len(procs) < 2: peer.bridge(A.ether + 7)
         if KEEPS: env['FTP'], env['FTP_DATA'], env['SNAPSHOT'], env['SSH_PORT'] = str(A.ether + 8), str(A.ether + 9), 'off', str(A.ether + 11)
+    if 'comm' in TESTS: env['HOSTPORT'] = f'{RUN}/hostport'
     env.update(more)
     procs[1:] = [subprocess.Popen([f'{REPO}/pcsmp/run-serial.sh', A.boot, image], env=env, stdin=subprocess.DEVNULL,
                                   stdout=open(f'{RUN}/qemu.log', 'w'), stderr=subprocess.STDOUT)]
@@ -3146,12 +3154,132 @@ def test_ansible(cons):
         check(r.returncode == 0 and 'RESULT PASS' in r.stdout, f'{drive}: the test ends well', r.stdout[-300:] + r.stderr[-500:])
     c = sftp_counts(p); say(f'     {c}'); check(c.get('users') == 0, 'all have left', str(c)); p.q()
 
+# ---- comm: the comm channels of the master, T-functions 34 to 40 ---------------
+def host_connect():
+    s = socket.socket(socket.AF_UNIX); s.connect(f'{RUN}/hostport'); return s
+
+def drain(s, quiet=1):
+    """Read until nothing comes for some time"""
+    got = b''
+    while select.select([s], [], [], quiet)[0]:
+        d = s.recv(65536)
+        if not d: break
+        got += d
+    return got
+
+def host_echo(s, data, what, seconds=60, quiet=False):
+    """Send data and read at the same time; all of it must come back."""
+    got, sent, t, end = bytearray(), 0, time.time(), time.time() + seconds
+    while len(got) < len(data) and time.time() < end:
+        r, w, _ = select.select([s], [s] if sent < len(data) else [], [], 1)
+        if r:
+            d = s.recv(65536)
+            if not d: break
+            got += d
+        if w: sent += s.send(data[sent:sent + 4096])
+    t = time.time() - t
+    ok = bytes(got) == data and not select.select([s], [], [], 0.3)[0]
+    if ok and quiet: return True
+    if ok: say(f'     {len(data)} bytes there and back in {t:.2f} s')
+    n = next((i for i, (x, y) in enumerate(zip(got, data)) if x != y), min(len(got), len(data)))
+    return check(ok, what, f'sent {sent} of {len(data)}, got {len(got)}, first difference at {n}')
+
+def uart(qmp):
+    """Registers of COM2 that the driver sets and reading does not change"""
+    def reg(n): return int(qmp('human-monitor-command', **{'command-line': f'i/bx {0x2F8 + n:#x}'}).split('=')[1], 16)
+    return {n: reg(i) for n, i in (('IER', 1), ('LCR', 3), ('MCR', 4), ('SCR', 7))}
+
+def comm_ports(con):
+    """Rate codes of channels 0 to 3 of the master, 255 = no port"""
+    m = re.search(r'PORTS (\d+) (\d+) (\d+) (\d+)', o := con.cmd(f'{PROG}COMTEST P'))
+    return [int(x) for x in m.groups()] if m else o[-200:]
+
+def test_comm(cons):
+    a, b = cons[1], cons[2]
+    say('--- comm: nobody has used COM2 yet')
+    qmp = Qmp(); new = uart(qmp); s = host_connect(); s.sendall(b'Hello\r\n')
+    parallel_load = parallel([(c, lambda con: stres(con, LOCAL)) for c in cons[1:]]); join(parallel_load)
+    check(new == {'IER': 0, 'LCR': 0, 'MCR': 8, 'SCR': 0} and uart(qmp) == new, 'the registers of COM2 are as after a reset', f'{new} {uart(qmp)}')
+    check(not drain(s, 2), 'the host gets not one byte')
+
+    say('--- comm: COMTEST on AP 1, channel 1 of the master')
+    r = comm_ports(a); check(r == [255, 14, 255, 255], 'COM2 is there with 9600 baud; COM1 is the console, and there are no others', str(r))
+    o = a.cmd(f'{PROG}COMTEST B1'); check('ARGS bad=0' in o, 'rates, options, modem lines, wrong channels and functions', o[-300:])
+    after = uart(qmp); check(after['IER'] == 1 and after['LCR'] == 3 and after['MCR'] == 0xB, 'COM2 runs with 8N1 and its receive interrupt', str(after))
+    data = os.urandom(700); s.sendall(data); time.sleep(1)      # more than the ring holds
+    a.start(f'{PROG}COMTEST E1', 'ECHO READY')
+    got = drain(s)                              # in front of it what the UART had not taken of 'Hello' when it was opened
+    check(got.endswith(data) and b'Hello\r\n'.endswith(got[:-700]), '700 bytes that the host sent before anyone read are there', f'{len(got)} {got[:20]}')
+    host_echo(s, bytes(range(256)) * 4, 'all byte values come back')
+    ok = all([host_echo(s, os.urandom(n), f'{n} bytes', quiet=True) for n in (1, 2, 7, 8, 9, 15, 16, 17, 100, 255, 256, 257, 700)])
+    check(ok, 'blocks of 1 to 700 bytes come back')
+    times = []
+    s.settimeout(5)
+    for i in range(50): t = time.time(); s.sendall(b'x'); s.recv(1); times.append((time.time() - t) * 1000)
+    s.settimeout(None); times.sort(); say(f'     one byte there and back: median {times[25]:.1f} ms, longest {times[-1]:.1f} ms')
+    host_echo(s, os.urandom(16384), '16 KB come back')
+
+    say(f'--- comm: STRES386 and copies on {len(APS) - 1} other APs meanwhile')
+    def load(con):
+        for drive in (LOCAL, NET): stres(con, drive)
+        copies(con, 'HO')
+    ts, n, bad = parallel([(c, load) for c in cons[2:]]), 0, 0
+    while any(t.is_alive() for t in ts): n += 1; bad += not host_echo(s, os.urandom(1000), f'1000 bytes under load, round {n}', quiet=True)
+    join(ts); check(n and not bad, f'{n} blocks of 1000 bytes came back under load')
+
+    say('--- comm: a host that goes away or does not read')
+    s.sendall(os.urandom(3000)); s.close(); time.sleep(3)
+    s = host_connect(); drain(s, 2)
+    host_echo(s, os.urandom(3000), 'after a connection that was lost in the middle')
+    s.setblocking(False); data, sent, end = os.urandom(1 << 20), 0, time.time() + 15
+    while time.time() < end:
+        try: sent += s.send(data[sent:sent + 4096])
+        except BlockingIOError: time.sleep(0.1)
+    s.setblocking(True); say(f'     {sent} bytes sent, none read')
+    ts = parallel([(c, lambda con: stres(con, LOCAL)) for c in cons[2:]]); join(ts)
+    got = b''
+    while len(got) < sent and select.select([s], [], [], 10)[0]: got += s.recv(65536)
+    check(got == data[:sent], 'then the host reads and nothing is missing', f'{len(got)} of {sent}')
+    a.send(' '); o = a.until(PROMPT.search, 60, 'end of COMTEST')
+    check('ECHOED' in o, 'COMTEST ends at a key', o[-200:])
+    # T36 without asking first: the driver gives up after 10 s and drops the rest
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    t = time.time(); o = a.cmd(f'{PROG}COMTEST W1', 120); t = time.time() - t
+    check('WROTE' in o and 8 < t < 40, 'output to a host that reads nothing ends after the time limit', f'{t:.0f} s {o[-200:]}'); say(f'     {t:.1f} s')
+    drain(s, 2); a.start(f'{PROG}COMTEST E1', 'ECHO READY'); drain(s); host_echo(s, os.urandom(3000), 'then the channel works again')
+
+    say('--- comm: resets, and input that waits')
+    s.sendall(bytes(500)); o = cons[0].cmd('PCSRESET 1', 120)
+    check('reset sent' in o, 'PCSRESET 1 while COMTEST runs', o[-200:]); a.until(PROMPT.search, 120, 'prompt after the reset')
+    drain(s); b.start(f'{PROG}COMTEST E1', 'ECHO READY'); drain(s)
+    host_echo(s, os.urandom(1000), 'AP 2 uses the channel'); b.send(' '); b.until(PROMPT.search, 60, 'end of COMTEST')
+    a.start(f'{PROG}COMTEST R1', 'WAITING'); time.sleep(3)
+    stres(b, LOCAL); s.sendall(b'Q'); o = a.until(PROMPT.search, 60, 'end of COMTEST R')
+    check('GOT 81' in o, 'T35 waits for a character while others work', o[-200:])
+
+    say('--- comm: a 16-bit program')
+    for con, ch, where in ((cons[0], '1', 'the master'), (b, 'R1', 'AP 2')):
+        data = bytes(x for x in os.urandom(900) if x != 0x1A)
+        con.start(f'COMIO {ch}', 'READY'); host_echo(s, data, f'COMIO on {where} returns {len(data)} bytes')
+        s.sendall(b'\x1a'); con.until(PROMPT.search, 60, 'end of COMIO')
+    s.close()
+
+    for c in cons: c.sock.close()
+    procs[1].terminate(); procs[1].wait(20)
+    for f in ('qmp', 'hostport'):
+        if os.path.exists(f'{RUN}/{f}'): os.unlink(f'{RUN}/{f}')
+    say('--- comm: a machine without COM2')
+    cons = power_on(f'{RUN}/disk.img', HOSTPORT='')
+    r = comm_ports(cons[1]); check(r == [255] * 4, 'no channel has a port', str(r))
+    o = cons[1].cmd(f'{PROG}COMTEST W1', 60); check('WROTE' in o, 'output to it goes nowhere', o[-200:])
+    return cons
+
 def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'keys', 'sftp', 'ansible'):
-            if t in TESTS: globals()['test_' + t](cons)
+        for t in ('comm', 'stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'keys', 'sftp', 'ansible'):
+            if t in TESTS: cons = globals()['test_' + t](cons) or cons
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:
         if e.code: check(False, str(e.code))
