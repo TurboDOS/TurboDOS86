@@ -255,7 +255,7 @@ OFFCN::
 ;  and a logged-on user other than 0 is active retry as user 0 (GLOBTRY, only
 ;  files with global attribute t2 qualify) -> OMFXIT / OPNFFO (FIFO special
 ;  open) -> if the FCB's CR was 0xFF set CR from the directory entry's byte
-;  13 (exact byte count / last record (?)).
+;  13 (S1 byte; 0 for privileged pseudo-files $.DIR and $.DSK).
 ;------------------------------------------------------------------------------
 OPNFIL::
 	MOV	0x8C[SI],AL		;000D  88 84 8C 00       remember open mode
@@ -287,17 +287,21 @@ OPNDONE:
 	ES MOV	AL,[BX]			;004F  26 8A 07
 	INC	AL			;0052  FE C0             CR = 0xFF ?
 	JNE	OPNOK			;0054  75 16
-	CALL	OCECOM#			;0056  E8 00 00          look up the entry again
-	CALL	FNDDE#			;0059  E8 00 00          FILSUP: find first directory entry matching the template at 0x9C[SI]; AL=0 found
-	TEST	AL,AL			;005C  84 C0             not found
-	JNE	L0094			;005E  75 34
-	CALL	GETDEA#			;0060  E8 00 00          dir entry byte 13
-	MOV	AL,0xD[BX]		;0063  8A 47 0D
-	CALL	GETCRA#			;0066  E8 00 00          FILCOM: ES:BX = &FCB.CR
-	ES MOV	[BX],AL			;0069  26 88 07          CR := directory byte 13
+	CALL	CKSPFN#			;$.DIR / $.DSK (privileged)?
+	MOV	AL,=0			;synthetic S1 byte = 0 (preserves ZF)
+	JE	OPNS1			;skip directory lookup
+	CALL	OCECOM#			;look up the entry again
+	CALL	FNDDE#			;FILSUP: find first directory entry matching the template at 0x9C[SI]; AL=0 found
+	TEST	AL,AL			;not found
+	JNE	L0094
+	CALL	GETDEA#			;dir entry byte 13 (S1)
+	MOV	AL,0xD[BX]
+OPNS1:
+	CALL	GETCRA#			;FILCOM: ES:BX = &FCB.CR
+	ES MOV	[BX],AL			;CR := S1 byte (0 for $.DIR / $.DSK)
 OPNOK:
-	XOR	AL,AL			;006C  30 C0             AL = 0 success
-	RET				;006E  C3
+	XOR	AL,AL			;AL = 0 success
+	RET
 OPNFAIL:
 	CALL	DAFCBP#			;006F  E8 00 00          release the open-file node
 RETFF:
