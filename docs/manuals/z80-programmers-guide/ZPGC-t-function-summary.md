@@ -16,7 +16,7 @@
 | 9 | Set Date and Time | HL = Julian date<br>D = hours<br>E = minutes<br>B = seconds | - |
 | 10 | Get Date and Time | - | HL = Julian Date<br>D = hours<br>E = minutes<br>B = seconds<br>A = tick count |
 | 11 | Rebuild Disk Map | E = drive (A=0) | A = 0/-1 |
-| 12 | Return Serial Nbr | - | HL = origin #<br>DE = unit #<br>B = 80H if priv<br>C = 14H version |
+| 12 | Return Serial Nbr | - | HL = origin # (1.44: 0)<br>DE = unit # (1.44: 0)<br>B = 80H if priv<br>C = 14H version |
 | 13 | Set Compatability | E = compatflags | - |
 | 14 | Log-On/Log-Off | DE = 0FFFFH (off)<br>D = -1/drive (on)<br>E = user nbr (on) | A = 0/-1 |
 | 15 | Load File | DE = &FCB | A = 0/1/-1 |
