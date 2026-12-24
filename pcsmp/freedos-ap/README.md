@@ -4,6 +4,8 @@ Run a **real FreeDOS 1.4 kernel** (`KERNEL.SYS`, `FreeCom`, `EDIT.EXE`, Turbo Pa
 
 Zero changes are required to `tdfsd`, `OSMAST*`, or `MON32`.
 
+For users: [Chapter 6 of the TurboDOS/PC Guide](../../docs/manuals/turbodos-pc-guide/PCG6-freedos-on-an-ap.md) explains installation, drives, restarts and limits.
+
 ## How It Works
 
 ```text
@@ -33,7 +35,7 @@ Zero changes are required to `tdfsd`, `OSMAST*`, or `MON32`.
 
 | File | Purpose |
 | --- | --- |
-| `freedos_bios.asm` | FreeDOS-on-AP mini-BIOS & `CKTSMP` boot loader (`bootrom.a` port). Assembles to `OSSLAVED.SYS` (5,248 B, 41 records, zero `IN`/`OUT`). |
+| `freedos_bios.asm` | FreeDOS-on-AP mini-BIOS & `CKTSMP` boot loader (`bootrom.a` port). Assembles to `OSSLAVED.SYS` (5,376 B, 42 records, zero `IN`/`OUT`). |
 | `cktlink.inc` | Minimal `CKTSMP` shared-memory SPSC ring transport replacing `tpcnet`'s packet-driver `link.inc`. |
 | `cktrdr.asm` | `TPCRDR` adapted for AP V86 mode (`CKTSMP` transport, `MAXRD=8`, no `T0 PID=0xFF` on init, allows replacing `A:`, `INT 28h` / `INT 2Fh AX=1680h` idle hooks). Assembles to `CKTRDR.COM` (~9.7 KB, ~8 KB resident). |
 | `termgfx.h`, `termgfx.c` | Zero-dependency C terminal capability probe (`Kitty APC` + `XTVERSION` + `DA1` sentinel) and encoders (Unicode half-block 24-bit color, DEC Sixel, Kitty Graphics APC). |
@@ -62,7 +64,7 @@ nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
    - Replace `fd14.img`'s stock `AUTOEXEC.BAT` (which runs `NE2000Q.COM` and touches blocked `IN`/`OUT` ports) with a clean `AUTOEXEC.BAT`.
    - Copy `CKTRDR.COM` onto `FREEDOS.IMG` (and optionally `A:`).
 4. Boot the system. AP `k` prints `OSSLAVED FreeDOS-on-AP mini-BIOS (AP k)`, boots `FREEDOS.IMG`, and lands at `A:\>`.
-5. Run `CKTRDR A:=A E:=E` to replace virtual `A:` with live `A:` and mount live `tdfsd` drive `E:`.
+5. Run `CKTRDR E:=0101:A` to mount `tdfsd` drive `A` (`E:` on a FAT-booted master) with real directories and dates. `A:=A` replaces virtual `A:` with live `A:`, which then needs FreeDOS's `COMMAND.COM` in its root. See the limits below first.
 
 ## Verified Results (Isolated QEMU `-m 64 -smp 3` + Isolated `tdfsd`)
 
@@ -71,8 +73,8 @@ nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
 - `CKTRDR A:=A E:=E`: replaced virtual `A:` with live FAT16 `TURBODOS` (40 files, 64.9 MB free) and mounted live `tdfsd` `E:`.
 - File I/O & cross-OS sharing: `ECHO > E:\FDTEST.TXT`, `COPY`, `REN`, `DEL`, `FC.EXE`, visible immediately on Linux host and AP 1 TurboDOS (`TYPE E:FDTEST.TXT`).
 - Memory: `640K` conventional, `509K` free before `CKTRDR`, `501K` free (`500K` / `512,416 B` largest program) after `CKTRDR`.
-- Full-screen TUI: FreeDOS `EDIT.EXE` 0.9a (DFlat+) loaded straight off `tdfsd` `E:` and rendered ANSI colors + menus + `HELLO FROM TDFSD`.
-- Graphics pass-through: `GFXDEMO.COM` verified 24-bit ANSI true-color half-blocks (no mid-escape line wrap) and direct `B800:0000` shadow-diff color box.
+- Full-screen TUI: FreeDOS `EDIT.EXE` 0.9a (DFlat+) loaded straight off `tdfsd` `E:` and rendered ANSI colors + menus + `HELLO FROM TDFSD`. A later test found cells at wrong positions, see "Open bugs".
+- Graphics pass-through: `GFXDEMO.COM` (not in the repository) verified 24-bit ANSI true-color half-blocks (no mid-escape line wrap) and direct `B800:0000` shadow-diff color box.
 - Compilers on `tdfsd` `E:\`:
   - **Turbo Pascal 7.0** (`TPC.EXE HELLOP.PAS` → `HELLOP.EXE`): compiled 7 lines (2,480 B code, 674 B data) and printed `Hello from Turbo Pascal 7.0 on FreeDOS AP 2! sum(1..10) = 55`.
   - **Borland C++ 2.0** (`BCC.EXE HELLO.C` + `TLINK 4.0` → `HELLO.EXE`): compiled and linked with `278,352 B` available memory and printed `Hello from Borland C++ 2.0 on FreeDOS AP 2! sum(1..10) = 55`.
@@ -80,9 +82,20 @@ nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
 
 ## Known Limits & Quirks
 
-- **No `IN`/`OUT` ports on APs:** `MON32` blocks all I/O ports via TSS IOPB. Programs that touch hardware directly (like `NE2000Q.COM`) will fault and trigger AP reset.
-- **Bare Linux subdirectories on `tdfsd`:** `tdfsd` + `CKTRDR`/`TPCRDR` uses TurboDOS-style `f2`+`t1` subdirectory marker files, not plain host subdirs. Either create subdirs via DOS/TurboDOS or keep compiler files/headers/libs flat (e.g., `TURBOC.CFG` = `-IE:\ -LE:\`, `TPC.CFG` = `/UE:\`).
+- **No `IN`/`OUT` ports on APs:** `MON32` blocks all I/O ports via TSS IOPB. Programs that touch hardware directly (like `NE2000Q.COM`) fault, and the AP is reset. `MON32` treats every other V86 exception except `#MF` in the same way, so a divide error or an `INT3` also resets the AP instead of reaching the DOS handler.
+- **Linux subdirectories on `tdfsd`:** address `tdfsd` itself (`E:=0101:A`) and `CKTRDR` uses real Linux directories, with dates. Through the master (`E:=E`) the `FATDIR` probe is answered for the master, not for `tdfsd`, so `CKTRDR` falls back to TurboDOS-style `f2`+`t1` marker files. Don't mount one drive both ways: `tdfsd` keeps one current directory per node and drive, so a directory used under one letter shows up as the root of the other. With `E:=E`, keep compiler files/headers/libs flat (e.g., `TURBOC.CFG` = `-IE:\ -LE:\`, `TPC.CFG` = `/UE:\`).
 - **CP437 vs UTF-8:** `OSSLAVED.SYS` emits raw CP437 bytes (native on CP437 terminals; UTF-8 terminals show latin1 glyphs unless translated).
 - **Borland C++ 2.0 real-mode binaries:** `BCC.ZIP` only contains protected-mode `BCCX.EXE`; real-mode `BCC.EXE` + `TLINK.EXE` live in `CMDLINE.CA1` + `CMDLINE.CA2` (strip the 4-byte Borland header from each part before concatenating into a ZIP).
+- **`termgfx` is not used by FreeDOS yet:** it is a C module with host tests only.
 - **`FDCONFIG.SYS` idle tip:** Add `IDLEHALT=1` in addition to `CKTRDR`'s `INT 28h` / `INT 2Fh AX=1680h` hooks for lowest CPU usage.
 - **No `T0 PID=0xFF` at `CKTRDR` startup:** Deliberately skipped so `CKTRDR` does not drop `OSSLAVED.SYS`'s open `FREEDOS.IMG` handle before `A:` is swapped.
+
+## Open Bugs (found in review, 2026-12-24)
+
+Seen in QEMU on a FAT-booted master with serial consoles.
+
+- **Wrong cursor positions:** `con_putc` destroys `AX`, so `con_put_dec_al` sends every row or column from 10 up with 0 as its last digit. Full-screen programs look garbled. Saving `AX` in `con_putc` fixed `EDIT` in a test build. The same bug makes `INT 10h` `AH=09h` print wrong characters after the first.
+- **`INT 10h` `AH=09h`/`0Ah` write the wrong count:** `get_page0_offset` destroys `CX`, so the count becomes the cursor column. Saving `CX` there fixed it in a test build.
+- **An AP may not load after a reset:** `CKTRDR` changes the node's current directory in `FATMGR` or `tdfsd`, and a reset does not clear it. `OSSLAVED.SYS` or `FREEDOS.IMG` is then searched in that directory. TurboDOS APs have the same problem after `CD`.
+- **`X:=Y:` is refused:** `cktrdr.asm` is a copy of an older `tpcrdr.asm`, without the fix of tpcnet PR 8.
+- **No clock:** `INT 1Ah` `AH=02h`/`04h` fail, so DOS starts on 1980-01-01.
