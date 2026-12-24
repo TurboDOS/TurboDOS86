@@ -274,7 +274,7 @@ Take the protocol SFTP, the port, and the user id and password. **John is to try
 
 #### Speed
 
-1 MB in QEMU without KVM, one user, KB/s in and out:
+1 MB in QEMU without KVM, one user, KB/s in and out. Other tests ran on the same computer, and other runs differed by up to a third, FTP and SFTP alike:
 
 | | FAT drive | `tdfsd` drive |
 |---|---|---|
