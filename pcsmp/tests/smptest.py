@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh,keys,sftp]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,many,frames,share,ping,telnet,ftp,random,ssh,keys,exec,sftp]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -116,13 +116,13 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'sftp'} & set(TESTS))
-TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'keys', 'sftp'} & set(TESTS))
-KEEPS = bool({'ftp', 'random', 'ssh', 'keys', 'sftp'} & set(TESTS))             # the machine writes to its disk image
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'sftp'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, keys, sftp')
-if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh, keys and sftp need --boot fat (virtio-net)')
-if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh, keys and sftp need at least 4 CPUs')
+NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp'} & set(TESTS))
+TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp'} & set(TESTS))
+KEEPS = bool({'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp'} & set(TESTS))             # the machine writes to its disk image
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, keys, exec, sftp')
+if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh, keys, exec and sftp need --boot fat (virtio-net)')
+if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh, keys, exec and sftp need at least 4 CPUs')
 if 'random' in TESTS and TESTS != ['random']: ap.error('random starts the machine again and again: run it alone')
 if A.secure and 'random' in TESTS: ap.error('random has TCPIPS.386 anyway')
 APS = list(range(1, A.cpus))
@@ -281,7 +281,7 @@ def boot():
     progs = [f'{A.programs}/{f}' for f in ('STRES386.386', 'HOLD386.386', 'RINGFUL.CMD', 'DEADAP.CMD', 'SPIN386.386', 'SPIN86.CMD', 'SPINDOS.COM')] + [f'{RUN}/BIGFILE.DAT']
     progs += [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
     if {'ping', 'telnet', 'ftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
-    if {'random', 'ssh', 'keys', 'sftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
+    if {'random', 'ssh', 'keys', 'exec', 'sftp'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
     if A.secure:                                # it asks for TCPIPS.CFG if nobody names a file
         os.makedirs(f'{RUN}/secure')
         shutil.copyfile(f'{A.tcpip}/TCPIPS.386', f'{RUN}/secure/TCPIP.386')
@@ -300,8 +300,8 @@ def boot():
     start_tdfsd()
     time.sleep(0.5)
     if procs[0].poll() is not None: raise SystemExit(f'tdfsd did not start, see {RUN}/tdfsd.log')
-    if {'random', 'ssh', 'keys', 'sftp'} & set(TESTS): random_image(image)
-    if {'ssh', 'keys', 'sftp'} & set(TESTS): ssh_image(image)
+    if {'random', 'ssh', 'keys', 'exec', 'sftp'} & set(TESTS): random_image(image)
+    if {'ssh', 'keys', 'exec', 'sftp'} & set(TESTS): ssh_image(image)
     return power_on(image)
 
 def power_on(image, **more):
@@ -2715,6 +2715,64 @@ def test_keys(cons):
     r = ssh_try('TEST', 'Secret1', *ident('one'), stdin=b'q\r'); check(menu(r), 'and passwords work', str(r)); p.q()
     p = Secure(a, on); p.until(READY); p.until('host key 256'); r = one(); check(r[0] == 255 and not r[1] and 'denied (password)' in r[2] and 'SSH keys' not in p.out, 'without AUTHKEYS nobody gets in with a key', str(r)); p.q()
 
+# ---- exec ----------------------------------------------------------------------
+def run(command, *more, user='TEST', password='Secret1', timeout=60, name='run', stdin=b''):
+    """ssh host command: (status, output, errors)"""
+    return ssh_try(user, password, *more, command=(command,), timeout=timeout, name=name, stdin=stdin)[:3]
+
+def test_exec(cons):
+    """Commands over SSH: EXEC"""
+    say('--- exec: TCPIPS.386 on AP 1'); a, b, c = cons[1:4]
+    users(('Test,Secret1,0P,A:,DIR', 'JO,PW,5')); base = f'USERS {NET}:USERS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSEED {LOCAL}:{SED}\r\n'
+    for bad in ('EXEC', 'EXEC 0', 'EXEC 12', 'EXEC 2 2', 'EXEC 2222 2', 'EXEC X'):
+        open(f'{host(NET)}/RB.CFG', 'w', newline='').write(SETUP + bad + '\r\n'); o = a.cmd(f'{PROG}TCPIPS {NET}:RB.CFG'); check('line 3: expected AP numbers like EXEC 3' in o, f'{bad!r} is refused', o[-200:])
+    p = Secure(a, base + 'SSH 2 3\r\nSFTP\r\nEXEC 3\r\n'); p.until(READY); p.until('host key 256')
+    check(f'commands over SSH on port 22 for the users in {NET}:USERS.TXT, AP 3\n' in p.out, 'the console says so', p.out[-500:])
+    r = run(f'DIR {PROG}TYPE.CMD'); check(r[0] == 0 and b'TYPE    .CMD' in r[1] and b'END' not in r[1] and b'}' not in r[1] and not r[2], 'DIR: its output and nothing else, status 0', str(r))
+    r = run('NOTTHERE X'); check(r == (127, b'NOTTHERE X <-- \aCommand not found\r\n', ''), 'a command that is not there: what TurboDOS says, status 127', str(r))
+    r = run('A?B*'); check(r[0] == 127 and b' <-- \a' in r[1], 'one that cannot be', str(r))
+    r = run(f'TYPE {PROG}NOTTHERE.TXT'); check(r[0] == 0 and b'File not found' in r[1], 'a program that finds nothing does not tell: status 0', str(r))
+    for i, text in enumerate(('one line\r\n', 'no line end', 'x\r\n0A}', '\r\n0A}\r\n', 'DIR <-- \aCommand not found\r\n', 'TCPIPS-END-00000000 <-- \aInvalid command\r\n0A}', ''.join(f'{k:5d} ' + 'abcdefghij' * 5 + '\r\n' for k in range(1700)))):
+        open(f'{host(NET)}/T{i}.TXT', 'w', newline='').write(text); t0 = time.time(); r = run(f'TYPE {NET}:T{i}.TXT'); check(r[0] == 0 and r[1].decode().strip('\r\n') == text.replace('\a', '').strip('\r\n'), f'TYPE of {text[:44]!r}: {len(text)} bytes, {time.time() - t0:.1f} s', f'{r[0]} {r[1][-200:]} {r[2]}')
+    r = run(f'{NET}:\\DIR T1.TXT\\TYPE T0.TXT'); check(r[0] == 0 and b'T1      .TXT' in r[1] and b'one line' in r[1], 'three commands in one line, on another drive', str(r))
+    r = run('TYPE T0.TXT'); check(b'File not found' in r[1], 'the next one starts on A: again', str(r)); r = run('\\\\ TYPE  E:T0.TXT'.replace('E', NET)); check(r[0] == 0 and r[1].startswith(b'one line'), 'blanks and separators before it', str(r))
+    r = run(f'NOTTHERE\\TYPE {NET}:T0.TXT'); check(r[0] == 127 and b'one line' not in r[1], 'a wrong one cancels those after it', str(r))
+    long = f'TYPE {NET}:T0.TXT;' + 'X' * (120 - len(f'TYPE {NET}:T0.TXT;')); r = run(long); check(len(long) == 120 and r[0] is not None and b'END-' not in r[1], 'a command of 120 characters', str(r)); r2 = run(long + 'X'); r3 = run('DIR\x07'); r4 = run('  \\ ')
+    check(all(x[0] == 255 and not x[1] for x in (r2, r3, r4)) or all(x[0] not in (0, None) and not x[1] for x in (r2, r3, r4)), 'one of 121, one with a control character and an empty one: refused', f'{r2} {r3} {r4}')
+    r = run(f'TYPE {NET}:T0.TXT', '-tt'); check(r[0] == 0 and r[1].startswith(b'one line'), 'with a terminal', str(r)); r = run(f'TYPE {NET}:T0.TXT', user='JO', password='PW', stdin=b'DIR\r' * 5000); r2 = run(f'TYPE {NET}:T0.TXT')
+    check(r[1] == r2[1] and r2[0] == 0, 'input for it goes nowhere, not to the next command either', f'{r} {r2}')
+    c.flush(); c.send('\r'); o = c.until(PROMPT.search, 20, 'the prompt of AP 3'); check(True, 'in between the machine has its console on AP 3'); c.send('DELETE X'); time.sleep(0.5); r = run(f'TYPE {NET}:T0.TXT'); check(r[1].startswith(b'one line'), 'a line half typed there is not executed', str(r))
+    s = Sftp(); r = run(f'DIR {PROG}TYPE.CMD'); check(r[0] == 0 and LOCAL in s.ls('/'), 'while a user has SFTP'); s.quit()
+
+    say('--- exec: too much at once')
+    def later(command, name): t = threading.Thread(target=lambda: got.__setitem__(name, run(command, name=name, timeout=100)), daemon=True); t.start(); return t
+    got = {}; t = later(f'TYPE {NET}:T6.TXT', 'big'); time.sleep(0.8); u, m = ssh('look'); r = run('DATE'); t.join(); check(r[0] == 126 and 'No processor is free' in r[2] and not r[1], 'one more command than APs: status 126', str(r)); check(got['big'][0] == 0 and len(got['big'][1]) > 98000, 'the first goes on', str(got['big'][0]))
+    check('runs a command of TEST' in m, 'the menu shows it', m); u.close(); u = ssh('t', 3, 'JO', 'PW'); r = run('DATE'); check(r[0] == 126, 'a user has the AP: 126', str(r)); u.close(); time.sleep(1); r = run('DATE'); check(r[0] == 126, 'or has left it detached: 126', str(r))
+    u, m = ssh('t', None, 'JO', 'PW'); u.send('R 3\r'); u.menu(); u.close(); r = run('DATE'); check(r[0] == 0, 'given back: it works again', str(r))
+
+    say('--- exec: the client goes')
+    def gone(command, seconds):
+        q = subprocess.Popen(ssh_args('TEST', tty=None) + [command], env=ssh_env('Secret1', 'gone'), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); clients.append(q); time.sleep(seconds); alive = q.poll() is None; q.kill(); q.wait(); return alive
+    def again(seconds):
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            r = run('DATE')
+            if r[0] == 0: return time.time() - t0
+            time.sleep(0.5)
+        return None
+    x = gone(f'TYPE {NET}:T6.TXT', 1.5); t = again(30); check(x and t is not None, f'in the middle of output: stopped, the AP is free after {t and round(t, 1)} s')
+    open(f'{host(NET)}/D1.TXT', 'w').write('x'); open(f'{host(NET)}/D2.TXT', 'w').write('x'); x = gone(f'DELETE {NET}:D?.TXT', 3); t = again(30); check(x and t is not None and os.path.exists(f'{host(NET)}/D1.TXT') and os.path.exists(f'{host(NET)}/D2.TXT'), f'in a question that nobody answers: nothing is deleted, free after {t and round(t, 1)} s', f'{x} {t}')
+    x = gone(f'{PROG}SPIN386', 3); time.sleep(8); r = run('DATE'); check(x and r[0] == 126, 'a program that does not listen keeps the AP', str(r)); o = p.s(); p.out += o; check('AP 3 does not stop the command of TEST' in p.out + a.read(0.5), 'the console says so', o)
+    o = b.cmd(f'{PROG}PCSRESET 3'); t = again(60); check(t is not None, f'after PCSRESET it is free, {t and round(t, 1)} s', o)
+    got = {}; t = later(f'{PROG}SPIN386', 'spin'); time.sleep(3); b.cmd(f'{PROG}PCSRESET 3'); t.join(30); check('spin' in got and got['spin'][0] == 1 and b'SPINNING' in got['spin'][1], 'PCSRESET under a client that waits: status 1', str(got)); again(60)
+    got = {}; t = later(f'{PROG}SPIN386', 'long'); t.join(100); check(got.get('long', (None, b''))[0] == 0 and b'SPIN DONE' in got['long'][1], 'one that says nothing for 50 s ends as it should', str(got))
+    o = p.s(); say('     ' + re.search(r'TCPIP: commands .*', o)[0]); t = later(f'TYPE {NET}:T6.TXT', 'end'); time.sleep(1.5); p.q(); t.join(20); check('end' in got and got['end'][0] not in (0, None), 'Q while a command runs: the client is told', str(got.get('end'))[-300:]); gets_back(c, 'TCPIPS.386 has ended')
+
+    say('--- exec: two APs')
+    p = Secure(a, base + f'EXEC 2 3\r\nAUTHKEYS {NET}:NOKEYS.TXT\r\n'); p.until(READY); p.until('host key 256'); got = {}; ts = [later(f'TYPE {NET}:T6.TXT', 'x'), later(f'DIR {PROG}TYPE.CMD\\TYPE {NET}:T6.TXT', 'y')]; [t.join() for t in ts]
+    check(all(got[k][0] == 0 and len(got[k][1]) > 98000 for k in 'xy') and b'TYPE    .CMD' in got['y'][1] and b'TYPE    .CMD' not in got['x'][1], 'EXEC alone, two commands at once', str([(k, v[0], len(v[1])) for k, v in got.items()]))
+    r = ssh_try('TEST', 'Secret1', stdin=b'q\r'); check(r[0] not in (0, None) and not r[1], 'without an SSH line there is no menu', str(r)); r = ssh_try('TEST', 'Secret1', '-s', command=('sftp',)); check(r[0] not in (0, None) and not r[1], 'and without SFTP no files', str(r)); p.q()
+
 # ---- sftp ----------------------------------------------------------------------
 # The SFTP server of TCPIPS.386: OpenSSH's sftp and scp, PuTTY's psftp if it is there or PSFTP
 # names it, and requests made here, among them those of WinSCP in its order. What WinSCP
@@ -3132,7 +3190,7 @@ def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'keys', 'sftp'):
+        for t in ('stress', 'copy', 'reset', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp'):
             if t in TESTS: globals()['test_' + t](cons)
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:

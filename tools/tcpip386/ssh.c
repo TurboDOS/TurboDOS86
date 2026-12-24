@@ -2,8 +2,8 @@
  *
  * A client logs in with its user id and password, both from users.c as for Telnet, or
  * with a key (keys.c), and gets the menu of session.c, without a second login. There is one session channel for
- * a shell, with or without a terminal, or for SFTP (sftp.c), and nothing else: no
- * commands, no forwarding, and no logins without a password request or a signature.
+ * a shell, with or without a terminal, for SFTP (sftp.c) or for one command (exec.c), and
+ * nothing else: no forwarding, and no logins without a password request or a signature.
  *
  * wolfSSH does not wait: it takes what has come and says that it wants more. It is
  * called once in a turn, and io_receive() gives it one packet at most, so the longest
@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "exec.h"
 #include "keys.h"
 #include "random.h"
 #include "session.h"
@@ -61,6 +62,9 @@ struct ssh {
     bool channel, terminal, shell;
     bool refused;                   /* SFTP, so no shell either: WinSCP would try it with SCP */
     struct sftp *sftp;              /* the channel is for it */
+    bool command;                   /* or for a command */
+    struct job *job;                /* NULL: it is over, or there was no AP for it */
+    int status;                     /* the exit status, when it is over */
     word32 id;                      /* of the channel */
     bool eof;                       /* the client sends no more input */
     bool ended;                     /* the channel is closed */
@@ -274,7 +278,14 @@ static int on_request(WOLFSSH_CHANNEL *channel, const byte *type, word32 len, co
     (void)channel; (void)reply;
 
 #define IS(name) (len == sizeof(name) - 1 && memcmp(type, name, len) == 0)
-    if (c->sftp != NULL) return WOLFSSH_REQ_REJECT;
+    if (c->sftp != NULL || c->command) return WOLFSSH_REQ_REJECT;
+    if (IS("exec")) {
+        if (c->shell || c->refused || !exec_on() || data_len < 4 || !exec_right(data + 4, data_len - 4)) return WOLFSSH_REQ_REJECT;
+        c->job = exec_begin(data + 4, data_len - 4, c->s.user);
+        c->status = EXEC_BUSY;
+        c->command = true;
+        return WOLFSSH_REQ_ACCEPT;
+    }
     if (IS("subsystem") && !c->shell) {
         if (sftp_allowed && data_len == sizeof(sftp) - 1 && memcmp(data, sftp, data_len) == 0) c->sftp = sftp_begin(c);
         c->refused = c->sftp == NULL;
@@ -282,7 +293,7 @@ static int on_request(WOLFSSH_CHANNEL *channel, const byte *type, word32 len, co
     }
     if (IS("shell") && !c->shell && !c->refused && server.aps != 0) c->shell = true;
     else if (IS("pty-req") && !c->shell) c->terminal = true;
-    else if (!IS("window-change")) return WOLFSSH_REQ_REJECT;       /* exec, env, X11, agent */
+    else if (!IS("window-change")) return WOLFSSH_REQ_REJECT;       /* env, X11, agent, signal */
 #undef IS
     return WOLFSSH_REQ_ACCEPT;
 }
@@ -350,6 +361,31 @@ static struct server server = {
     .failures = { "SSH", "connections without a login", 0, 0, 0 }
 };
 static struct notes refusals = { "SSH", "connections refused", 0, 0, 0 };
+
+/* ---- a command ----------------------------------------------------------- */
+
+/* S_FILES, with a command instead of SFTP. True: there was something to do. */
+static bool command(struct ssh *c)
+{
+    static const char none[] = "No processor is free for commands now. Try again later.\r\n";
+    static uint8_t away[128];
+    unsigned n = c->out_len;
+
+    while (ssh_read(c, away, sizeof(away)) != 0) ;      /* the program gets no input */
+    flush(c);
+    if (c->out_len != 0) return c->out_len != n;
+    if (c->job != NULL) {
+        c->out_len = exec_output(c->job, c->out, sizeof(c->out));
+        if (c->out_len != 0) return true;
+        if (!exec_ended(c->job, &c->status)) return false;
+        exec_leave(c->job);
+        c->job = NULL;
+        if (c->status != EXEC_BUSY) { session_close(&c->s, ""); return true; }
+    }
+    wolfSSH_extended_data_send(c->ssh, (byte *)none, sizeof(none) - 1);
+    session_close(&c->s, "");
+    return true;
+}
 
 /* ---- one connection ------------------------------------------------------ */
 
@@ -443,6 +479,7 @@ static void end(struct ssh *c)
         if (tcp_close(c->pcb) != ERR_OK) tcp_abort(c->pcb);
     }
     if (c->sftp != NULL) sftp_end(c->sftp);
+    if (c->job != NULL) exec_leave(c->job);
     wolfSSH_free(c->ssh);
     session_end(&c->s, ending);
     memset(c, 0, sizeof(*c));                   /* nothing left of what was typed */
@@ -452,12 +489,12 @@ static void end(struct ssh *c)
 static bool last_words(struct ssh *c)
 {
     if (session_close_late(&c->s)) return true;
-    if (!c->shell && c->sftp == NULL) {
+    if (!c->shell && c->sftp == NULL && !c->command) {
         wolfSSH_SendDisconnect(c->ssh, WOLFSSH_DISCONNECT_BY_APPLICATION);
         return true;
     }
     if (!c->ended && idle(&c->s) && !wolfSSH_RekeyPending(c->ssh) && tcp_sndbuf(c->pcb) >= LAST_WORDS) {
-        wolfSSH_stream_exit(c->ssh, 0);
+        wolfSSH_stream_exit(c->ssh, c->status);
         c->ended = true;
     }
     return false;                               /* until the client has closed it */
@@ -474,6 +511,8 @@ static bool serve(struct ssh *c)
         session_menu(&c->s);
     }
     if (c->s.state == S_OPEN && c->sftp != NULL) c->s.state = S_FILES;
+    if (c->s.state == S_OPEN && c->command) c->s.state = S_FILES;
+    if (c->s.state == S_FILES && c->command) return command(c) || some;
     if (c->s.state == S_FILES) {
         int r = sftp_serve(c->sftp, c->eof);
         if (r == SFTP_OVER) session_close(&c->s, "");
@@ -576,6 +615,7 @@ bool ssh_poll(void)
         struct ssh *c = &connections[(first + i) % CONNECTIONS];
         if (c->s.state != S_FREE && serve(c)) some = true;
     }
+    if (exec_poll()) some = true;
     notes_poll(&server.logins);
     notes_poll(&server.failures);
     notes_poll(&refusals);
@@ -632,6 +672,7 @@ void ssh_counts(void)
     session_counts(&server);
     if (keys_on()) printf("TCPIP: SSH logins with a key %u, keys refused %u\n", n_by_key, server.n_wrong_key);
     if (sftp_allowed) sftp_counts();
+    exec_counts();
 }
 
 void ssh_forget(void)
