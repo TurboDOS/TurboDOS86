@@ -2,8 +2,8 @@
  *
  * A client logs in with its user id and password, both from users.c as for Telnet, and
  * gets the menu of session.c, without a second login. There is one session channel for
- * a shell, with or without a terminal, and nothing else: no commands, no SFTP, no
- * forwarding, and no logins without a password request or with a key.
+ * a shell, with or without a terminal, or for SFTP (sftp.c), and nothing else: no
+ * commands, no forwarding, and no logins without a password request or with a key.
  *
  * wolfSSH does not wait: it takes what has come and says that it wants more. It is
  * called once in a turn, and io_receive() gives it one packet at most, so the longest
@@ -17,6 +17,7 @@
 
 #include "random.h"
 #include "session.h"
+#include "sftp.h"
 #include "ssh.h"
 #include "test.h"
 #include "lwip/tcp.h"
@@ -54,6 +55,8 @@ struct ssh {
     enum { NONE, YES, NO } answer;  /* to the password that wolfSSH is waiting with */
 
     bool channel, terminal, shell;
+    bool refused;                   /* SFTP, so no shell either: WinSCP would try it with SCP */
+    struct sftp *sftp;              /* the channel is for it */
     word32 id;                      /* of the channel */
     bool eof;                       /* the client sends no more input */
     bool ended;                     /* the channel is closed */
@@ -71,7 +74,7 @@ struct ssh {
 static struct ssh connections[CONNECTIONS];
 static struct tcp_pcb *listener;
 static WOLFSSH_CTX *ctx;            /* NULL: there is no host key yet */
-static bool ending;
+static bool ending, sftp_allowed;
 static unsigned n_accepted, n_refused, n_not_ready, n_dropped, n_keys;
 static u32_t key_end, key_pause, key_longest;
 static struct server server;
@@ -229,12 +232,19 @@ static int on_request(WOLFSSH_CHANNEL *channel, const byte *type, word32 len, co
                       word32 data_len, int reply, void *arg)
 {
     struct ssh *c = arg;
-    (void)channel; (void)data; (void)data_len; (void)reply;
+    static const char sftp[] = "\0\0\0\4sftp";
+    (void)channel; (void)reply;
 
 #define IS(name) (len == sizeof(name) - 1 && memcmp(type, name, len) == 0)
-    if (IS("shell") && !c->shell) c->shell = true;
+    if (c->sftp != NULL) return WOLFSSH_REQ_REJECT;
+    if (IS("subsystem") && !c->shell) {
+        if (sftp_allowed && data_len == sizeof(sftp) - 1 && memcmp(data, sftp, data_len) == 0) c->sftp = sftp_begin(c);
+        c->refused = c->sftp == NULL;
+        return c->refused ? WOLFSSH_REQ_REJECT : WOLFSSH_REQ_ACCEPT;
+    }
+    if (IS("shell") && !c->shell && !c->refused && server.aps != 0) c->shell = true;
     else if (IS("pty-req") && !c->shell) c->terminal = true;
-    else if (!IS("window-change")) return WOLFSSH_REQ_REJECT;       /* exec, subsystem, env, X11, agent */
+    else if (!IS("window-change")) return WOLFSSH_REQ_REJECT;       /* exec, env, X11, agent */
 #undef IS
     return WOLFSSH_REQ_ACCEPT;
 }
@@ -259,25 +269,39 @@ static int next_key(struct session *s)
     struct ssh *c = (struct ssh *)s;
 
     if (c->key_at == c->key_len) {
-        int n = c->ended ? 0 : wolfSSH_ChannelIdRead(c->ssh, c->id, c->key, sizeof(c->key));
         c->key_at = 0;
-        c->key_len = n > 0 ? (unsigned)n : 0;
-        if (n <= 0) return -1;
+        c->key_len = ssh_read(c, c->key, sizeof(c->key));
+        if (c->key_len == 0) return -1;
     }
     return c->key[c->key_at++];
 }
 
-/* Waiting output for the channel, as much as the client's window and TCP take */
+unsigned ssh_read(struct ssh *c, uint8_t *to, unsigned len)
+{
+    int n = c->over || c->ended ? 0 : wolfSSH_ChannelIdRead(c->ssh, c->id, to, len);
+    return n > 0 ? (unsigned)n : 0;
+}
+
+/* As much as the client's window and TCP take */
+unsigned ssh_write(struct ssh *c, const uint8_t *from, unsigned len)
+{
+    int n;
+
+    if (c->over || c->ended || wolfSSH_OutputPending(c->ssh) || wolfSSH_RekeyPending(c->ssh)) return 0;
+    n = wolfSSH_ChannelIdSend(c->ssh, c->id, (byte *)from, len);
+    if (n > 0) return (unsigned)n;
+    if (n != WS_WINDOW_FULL && n != WS_REKEYING && n != WS_WANT_WRITE) c->over = true;
+    return 0;
+}
+
+/* Waiting output for the channel */
 static void flush(struct ssh *c)
 {
-    while (c->out_len != 0 && !c->over && !c->ended && !wolfSSH_OutputPending(c->ssh) && !wolfSSH_RekeyPending(c->ssh)) {
+    while (c->out_len != 0) {
         if (c->out_at == 0 && c->out_len < A_LITTLE) c->sent = sys_now();
-        int n = wolfSSH_ChannelIdSend(c->ssh, c->id, c->out + c->out_at, c->out_len - c->out_at);
-        if (n <= 0) {
-            if (n != WS_WINDOW_FULL && n != WS_REKEYING && n != WS_WANT_WRITE) c->over = true;
-            break;
-        }
-        if ((c->out_at += (unsigned)n) == c->out_len) c->out_at = c->out_len = 0;
+        unsigned n = ssh_write(c, c->out + c->out_at, c->out_len - c->out_at);
+        if (n == 0) break;
+        if ((c->out_at += n) == c->out_len) c->out_at = c->out_len = 0;
     }
 }
 
@@ -379,6 +403,7 @@ static void end(struct ssh *c)
         if (c->rx_len != 0) tcp_recved(c->pcb, (u16_t)c->rx_len);
         if (tcp_close(c->pcb) != ERR_OK) tcp_abort(c->pcb);
     }
+    if (c->sftp != NULL) sftp_end(c->sftp);
     wolfSSH_free(c->ssh);
     session_end(&c->s, ending);
     memset(c, 0, sizeof(*c));                   /* nothing left of what was typed */
@@ -388,7 +413,7 @@ static void end(struct ssh *c)
 static bool last_words(struct ssh *c)
 {
     if (session_close_late(&c->s)) return true;
-    if (!c->shell) {
+    if (!c->shell && c->sftp == NULL) {
         wolfSSH_SendDisconnect(c->ssh, WOLFSSH_DISCONNECT_BY_APPLICATION);
         return true;
     }
@@ -408,6 +433,12 @@ static bool serve(struct ssh *c)
     if (c->s.state == S_OPEN && c->shell) {
         c->s.echo = c->terminal;                /* without one the client shows it */
         session_menu(&c->s);
+    }
+    if (c->s.state == S_OPEN && c->sftp != NULL) c->s.state = S_FILES;
+    if (c->s.state == S_FILES) {
+        int r = sftp_serve(c->sftp, c->eof);
+        if (r == SFTP_OVER) session_close(&c->s, "");
+        return some || r != SFTP_NOTHING;
     }
     flush(c);
     /* A packet costs as much for one byte as for hundreds. So after a small one the next
@@ -536,7 +567,7 @@ bool ssh_hostkey(const uint8_t *der, unsigned len)
     return false;
 }
 
-bool ssh_start(uint16_t port, uint32_t aps)
+bool ssh_start(uint16_t port, uint32_t aps, bool sftp)
 {
     struct tcp_pcb *pcb;
 
@@ -544,6 +575,7 @@ bool ssh_start(uint16_t port, uint32_t aps)
     if (wolfSSL_SetAllocators(take, give, take_again) != 0 || wolfSSH_Init() != WS_SUCCESS) return false;
     pcb = tcp_new();
     server.aps = aps;
+    sftp_allowed = sftp;
     if (pcb == NULL || tcp_bind(pcb, IP_ADDR_ANY, port) != ERR_OK) return false;
     listener = tcp_listen_with_backlog(pcb, 8);
     if (listener == NULL) return false;
@@ -558,6 +590,7 @@ void ssh_counts(void)
     printf("TCPIP: SSH key exchanges %u, longest step %u ms, memory %u KB, at most %u KB\n", n_keys,
            (unsigned)key_longest, (unsigned)(heap + 1023) / 1024, (unsigned)(heap_most + 1023) / 1024);
     session_counts(&server);
+    if (sftp_allowed) sftp_counts();
 }
 
 void ssh_forget(void)
@@ -578,7 +611,7 @@ void ssh_stop(void)
         if (idle(&c->s)) session_say(&c->s, "\r\nTCPIPS.386 is ending.\r\n");
         flush(c);
         if (!c->over && !c->ended && c->pcb != NULL && idle(&c->s) && tcp_sndbuf(c->pcb) >= LAST_WORDS) {
-            if (c->shell && !wolfSSH_RekeyPending(c->ssh)) wolfSSH_stream_exit(c->ssh, 0);
+            if ((c->shell || c->sftp != NULL) && !wolfSSH_RekeyPending(c->ssh)) wolfSSH_stream_exit(c->ssh, 0);
             wolfSSH_SendDisconnect(c->ssh, WOLFSSH_DISCONNECT_BY_APPLICATION);
         }
         end(c);

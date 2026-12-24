@@ -22,6 +22,7 @@ enum {
     S_WRONG,                    /* it is wrong: the answer waits */
     S_OPEN,                     /* logged in, but there is no terminal yet (SSH) */
     S_MENU, S_CLAIM, S_JOINED,
+    S_FILES,                    /* it is no session with an AP: the server does it all (SFTP) */
     S_CLOSE                     /* only our last words are to be sent */
 };
 

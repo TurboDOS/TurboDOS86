@@ -11,6 +11,7 @@
  *
  * With TCPIPS defined this is TCPIPS.386, for a Pentium or later: the same and
  * with an SSH line an SSH server for the same consoles and users as Telnet (ssh.c), with
+ * an SFTP line for the same files as FTP too (sftp.c), with
  * its random numbers (random.c) and host key (hostkey.c). Its config file is A:TCPIPS.CFG.
  */
 #include <stdbool.h>
@@ -36,10 +37,11 @@
 #include "files.h"
 #include "hostkey.h"
 #include "random.h"
+#include "sftp.h"
 #include "ssh.h"
 #include "test.h"
 #define CONFIG "A:TCPIPS.CFG"
-#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, SSH, TELNET, FTP, USERS, HOSTKEY or SEED"
+#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, SSH, SFTP, TELNET, FTP, USERS, HOSTKEY or SEED"
 #else
 #define CONFIG "A:TCPIP.CFG"
 #define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, TELNET, FTP or USERS"
@@ -160,7 +162,8 @@ static char users[16] = "A:USERID.SYS";         /* USERS */
 #ifdef TCPIPS
 static char seed[16], hostkey[16];              /* SEED, HOSTKEY */
 static uint32_t ssh_aps;                        /* SSH: bit k = AP k */
-static u16_t ssh_port = 22;
+static bool sftp;                               /* SFTP */
+static u16_t ssh_port;                          /* of both, 0 = not told */
 #endif
 
 static void bad_config(const char *file, int line, const char *why)
@@ -200,13 +203,25 @@ static int ap_number(const char *s)
     return *s == '\0' && n <= TDOS_CON_MAX ? n : 0;
 }
 
-/* A port from 1024 to 65534 (the next one is used too), or 0 */
+/* A port from 1024 to 65534 (FTP uses the next one too), or 0 */
 static u16_t port_number(const char *s)
 {
     u32_t n = 0;
     while (*s >= '0' && *s <= '9' && n < 65535) n = n * 10 + (u32_t)(*s++ - '0');
     return *s == '\0' && n >= 1024 && n < 65535 ? (u16_t)n : 0;
 }
+
+#ifdef TCPIPS
+/* The port of SSH and SFTP, from either line. False: s is a port, but not the same. */
+static bool same_port(const char *s, u16_t *port)
+{
+    *port = strcmp(s, "22") ? port_number(s) : 22;
+    if (*port == 0) return true;
+    if (ssh_port != 0 && ssh_port != *port) return false;
+    ssh_port = *port;
+    return true;
+}
+#endif
 
 static void read_config(const char *file)
 {
@@ -251,15 +266,21 @@ static void read_config(const char *file)
         }
 #ifdef TCPIPS
         if (!strcasecmp(word[0], "SSH")) {
-            u16_t port = n > 1 ? port_number(word[1]) : 0;
-            if (n > 1 && !strcmp(word[1], "22")) port = 22;
-            if (port != 0) ssh_port = port;
+            u16_t port = 0;
+            if (n > 1 && !same_port(word[1], &port)) bad_config(file, line, "SSH and SFTP have the same port");
             for (int i = port != 0 ? 2 : 1; i < n; i++) {
                 int ap = ap_number(word[i]);
                 if (ap == 0 || (ssh_aps & 1u << ap)) n = 0;
                 ssh_aps |= 1u << ap;
             }
             if (n < (port != 0 ? 3 : 2)) bad_config(file, line, "expected AP numbers like SSH 2 3, or with a port like SSH 2222 2 3");
+            continue;
+        }
+        if (!strcasecmp(word[0], "SFTP")) {
+            u16_t port = 22;
+            sftp = true;
+            if (n > 1 && !same_port(word[1], &port)) bad_config(file, line, "SSH and SFTP have the same port");
+            if (n > 2 || port == 0) bad_config(file, line, "expected SFTP, or with a port like SFTP 2222");
             continue;
         }
         if (!strcasecmp(word[0], "SEED") || !strcasecmp(word[0], "HOSTKEY")) {
@@ -286,7 +307,8 @@ static void read_config(const char *file)
     }
     fclose(f);
 #ifdef TCPIPS
-    if (ftp && ssh_aps != 0 && (ssh_port == ftp_port || ssh_port == ftp_port + 1))
+    if (ssh_port == 0) ssh_port = 22;
+    if (ftp && (ssh_aps != 0 || sftp) && (ssh_port == ftp_port || ssh_port == ftp_port + 1))
         bad_config(file, 0, "SSH has a port of the FTP data");
 #endif
 
@@ -378,15 +400,20 @@ static void start_telnet(void)
 #ifdef TCPIPS
 static void start_ssh(void)
 {
-    if (!have_aps("SSH", &ssh_aps)) return;
-    if (hostkey[0] == '\0') {
-        printf("TCPIP: SSH is OFF: it needs a HOSTKEY line\n");
-        ssh_aps = 0;
-    } else if (ssh_start(ssh_port, ssh_aps)) started("SSH", ssh_port, ssh_aps);
+    const char *name = ssh_aps == 0 ? "SFTP" : sftp ? "SSH with SFTP" : "SSH";
+    bool shell = have_aps("SSH", &ssh_aps);
+
+    if (sftp && !shell) sftp = have_users("SFTP");
+    if (!shell && !sftp) return;
+    if (hostkey[0] == '\0') printf("TCPIP: %s is OFF: it needs a HOSTKEY line\n", name);
+    else if (!ssh_start(ssh_port, ssh_aps, sftp)) printf("TCPIP: cannot start %s\n", name);
     else {
-        printf("TCPIP: cannot start SSH\n");
-        ssh_aps = 0;
+        if (shell) started("SSH", ssh_port, ssh_aps);
+        if (sftp) printf("TCPIP: SFTP on port %u for the users in %s, %u at once\n", ssh_port, users, SFTP_USERS);
+        return;
     }
+    ssh_aps = 0;
+    sftp = false;
 }
 #endif
 
@@ -439,7 +466,7 @@ int main(int argc, char **argv)
 #ifdef TCPIPS
     start_ssh();                                /* before anything else uses wolfSSL */
     random_start(seed[0] != '\0', net.mac, argc > 1 ? argv[1] : CONFIG);
-    if (hostkey[0] != '\0') hostkey_start(hostkey, ssh_aps != 0 ? ssh_hostkey : NULL);
+    if (hostkey[0] != '\0') hostkey_start(hostkey, ssh_aps != 0 || sftp ? ssh_hostkey : NULL);
 #endif
     printf("TCPIP: ready, Q ends it, S shows counts\n");
 
