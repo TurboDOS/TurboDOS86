@@ -1,0 +1,137 @@
+;==============================================================================
+;  SYSJOIN.A - put two system files behind each other in a new one.
+;
+;    SYSJOIN SMPMAIN.SYS OSMASTFT.SYS OSSLAVEF.SYS
+;
+;  The boot image of the PC SMP master is SMPMAIN.SYS with the master behind
+;  it, both in whole records; pcsmp/build.sh does this on Linux. An old output
+;  file is replaced. COPY can't append.
+;  Assembles with TASM.CMD, links with TLINK.CMD (SYSJOIN.GEN).
+;==============================================================================
+	MODULE	"SYSJOIN"
+
+	LOC	Data#
+
+USAGE:	BYTE	"Usage: SYSJOIN first second output",13,10,"$"
+NOFILE:	BYTE	"Input file not found.",13,10,"$"
+RDERR:	BYTE	"Read error.",13,10,"$"
+WRERR:	BYTE	"Can't write the output file.",13,10,"$"
+DONE:	BYTE	"System files joined.",13,10,"$"
+PFCB:	WORD	0,0
+OUTSAV:	RES	12			; drive and name: DELETE changes the FCB
+FCB1:	RES	36
+FCB2:	RES	36
+FCB3:	RES	36
+BUFFER:	RES	128
+
+	LOC	Code#
+
+START::	CLD
+	PUSH	DS
+	POP	ES
+	MOV	BL,0x80			; the command tail ends with a zero
+	XOR	BH,BH
+	MOV	BYTE 0x81[BX],=0
+	MOV	PFCB,=0x81
+	MOV	DI,&FCB1
+	CALL	PARSE
+	MOV	DI,&FCB2
+	CALL	PARSE
+	MOV	DI,&FCB3
+	CALL	PARSE
+	MOV	CL,=26			; set the DMA address
+	MOV	DX,&BUFFER
+	INT	0xE0
+
+	MOV	DX,&FCB1		; both inputs, before the output is made
+	CALL	OPEN
+	MOV	DX,&FCB2
+	CALL	OPEN
+	MOV	SI,&FCB3
+	MOV	DI,&OUTSAV
+	MOV	CX,=12
+	REP	MOVS BYTE
+	MOV	CL,=19			; delete the old output
+	MOV	DX,&FCB3
+	INT	0xE0
+	MOV	SI,&OUTSAV
+	MOV	DI,&FCB3
+	MOV	CX,=12
+	REP	MOVS BYTE
+	MOV	CL,=22			; make the new one
+	MOV	DX,&FCB3
+	INT	0xE0
+	CMP	AL,=0xFF
+	JZ	BADWR
+
+	MOV	DX,&FCB1
+	CALL	APPEND
+	MOV	DX,&FCB2
+	CALL	APPEND
+	MOV	CL,=16
+	MOV	DX,&FCB3
+	INT	0xE0
+	CMP	AL,=0xFF
+	JZ	BADWR
+	MOV	DX,&DONE
+	JMPS	QUIT
+
+BADWR:	MOV	DX,&WRERR
+	JMPS	QUIT
+BADRD:	MOV	DX,&RDERR
+	JMPS	QUIT
+BADUSE:	MOV	DX,&USAGE
+	JMPS	QUIT
+NOTFND:	MOV	DX,&NOFILE
+QUIT:	MOV	CL,=9
+	INT	0xE0
+	XOR	CL,CL
+	XOR	DL,DL
+	INT	0xE0
+
+; PARSE: the next file name of the command line to the FCB at DI
+PARSE:	MOV	SI,PFCB
+__SKIP:	MOV	AL,[SI]
+	INC	SI
+	CMP	AL,=' '
+	JZ	__SKIP
+	DEC	SI
+	TEST	AL,AL
+	JZ	BADUSE
+	MOV	PFCB,SI
+	MOV	PFCB+2,DI
+	MOV	CL,=152
+	MOV	DX,&PFCB
+	INT	0xE0
+	CMP	BX,=0xFFFF
+	JZ	BADUSE
+	MOV	PFCB,DX			; the delimiter behind the name
+	RET
+
+; OPEN: open the file at DX
+OPEN:	MOV	CL,=15
+	INT	0xE0
+	CMP	AL,=0xFF
+	JZ	NOTFND
+	RET
+
+; APPEND: copy the records of the file at DX to the output
+APPEND:	PUSH	DX
+	MOV	CL,=20
+	INT	0xE0
+	POP	DX
+	CMP	AL,=1			; end of file
+	JZ	__X
+	TEST	AL,AL
+	JNZ	BADRD
+	PUSH	DX
+	MOV	CL,=21
+	MOV	DX,&FCB3
+	INT	0xE0
+	POP	DX
+	TEST	AL,AL
+	JNZ	BADWR
+	JMPS	APPEND
+__X:	RET
+
+	END	START
