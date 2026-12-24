@@ -32,6 +32,7 @@ Converted from the original Software 2000 WordStar manuals and updated with the 
   - [Chapter 4: Coding Conventions](z80-implementors-guide/ZIG4-coding-conventions.md)
   - [Chapter 5: Driver Interface](z80-implementors-guide/ZIG5-driver-interface.md)
   - [Appendix A: Sample Driver Source Listings](z80-implementors-guide/ZIGA-sample-driver-source-listings.md)
+  - [Appendix B: Min-eZ eZ80F91 Port and Drivers](z80-implementors-guide/ZIGB-min-ez-port.md)
 - [TurboDOS 1.4 8086 Programmer's Guide](8086-programmers-guide/README.md)
   - [Chapter 1: Fundamentals](8086-programmers-guide/IPG1-fundamentals.md)
   - [Chapter 2: File System](8086-programmers-guide/IPG2-file-system.md)
