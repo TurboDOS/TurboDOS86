@@ -680,6 +680,7 @@ con_free:
 
 ; con_putc - write AL to CONSMP OUT ring (waits with idle_beat if full)
 con_putc:
+        push    ax
         push    es
         push    bx
         push    dx
@@ -704,6 +705,7 @@ con_putc:
         pop     dx
         pop     bx
         pop     es
+        pop     ax
         ret
 
 ; con_puts_cs - write NUL-terminated string at CS:SI
@@ -1515,6 +1517,7 @@ int10_isr:
 ;  INT 10h helpers (DS = MOVSEG)
 ;------------------------------------------------------------------------------
 get_page0_offset:
+        push    cx
         mov     ax, BDASEG
         mov     es, ax
         mov     dx, [es:0x0050]         ; DH=row, DL=col
@@ -1526,6 +1529,7 @@ get_page0_offset:
         add     ax, cx
         shl     ax, 1
         mov     di, ax
+        pop     cx
         ret
 
 clamp_cx_screen:
