@@ -163,7 +163,7 @@ TIMEZONE +5:30
 
 It is a program of its own because it needs a **Pentium or later**, and because it is under [another licence](#licence-of-tcpips386). It asks the CPU before it does anything else. On a 386, on most 486s and on a CPU without a time stamp counter it says so, points to `TCPIP.386` and ends.
 
-Copy `TCPIPS.386` and `TCPIPS.CFG` to `A:`, set the address, and start it like `TCPIP`. It reads `A:TCPIPS.CFG`, or the file that you name, with the lines of `TCPIP.CFG` and four more:
+Copy `TCPIPS.386` and `TCPIPS.CFG` to `A:`, set the address, and start it like `TCPIP`. It reads `A:TCPIPS.CFG`, or the file that you name, with the lines of `TCPIP.CFG` and five more (`AUTHKEYS` is [below](#logging-on-with-a-key)):
 
 ```text
 HOSTKEY A:TCPIPS.KEY
@@ -211,7 +211,8 @@ barbara@192.168.0.36's password:
 - **The client asks for user id and password**, and the menu comes at once, with no second login. The rules are those of Telnet: 8 characters, two seconds for a wrong try, three tries. One thing differs: a user with an empty password field gets in with any password, but the client asks for one.
 - **At the first connection compare the fingerprint** that the client shows with the one on the console of `TCPIPS`. If a client warns later that the key has changed, find out why.
 - **The sessions are the same as those of Telnet.** An AP has one user at a time over both, and what you leave with one you can go on with in the other. See ["Sessions"](#sessions).
-- **Only a terminal**, and [SFTP](#sftp) if that is on. Commands (`ssh host DIR`), forwarding of ports, X11 and agents, and logins with a key are refused. The size of the window does not matter to TurboDOS. Without a terminal (`ssh -T`, a pipe) it works too, and the end of the input ends the connection.
+- **Only a terminal**, and [SFTP](#sftp) if that is on. Commands (`ssh host DIR`), forwarding of ports, X11 and agents are refused. The size of the window does not matter to TurboDOS. Without a terminal (`ssh -T`, a pipe) it works too, and the end of the input ends the connection.
+- **[A key](#logging-on-with-a-key)** instead of the password works if the config file names a file with keys.
 - **Ten connections at once**, of which four may be without a login. Whoever has no keys after 20 seconds, or no login and terminal after a minute, is closed.
 - **Until the random numbers are ready** (some seconds after the start) it refuses everyone with a line of text and says so on the console.
 
@@ -225,6 +226,30 @@ It offers only these, and nothing older:
 | MAC | `hmac-sha2-256` |
 
 OpenSSH since 6.5 (2014) and PuTTY since 0.68 (2017) have these. The tests use OpenSSH 10.0, PuTTY's `plink` 0.83 and Dropbear's `dbclient` 2025.89.
+
+#### Logging on with a key
+
+A program such as Ansible, or a script with `scp`, has nobody who types a password. For it, and for whoever prefers that, a line in the config file names a text file with public keys:
+
+```text
+AUTHKEYS A:AUTHKEYS.TXT
+```
+
+Each line has a user id and then what `ssh-keygen -t ed25519` writes into its `.pub` file:
+
+```text
+# who may log on without a password
+barbara ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMfV0bL1pyUrVXyxFLx+gLhnDyEYVdqMBYBtKSlMXlUX barbara@work
+```
+
+- **The user must also be in the [file of users](#users)**, which says who is privileged, as ever. The password there does not matter for the key, and goes on working beside it. Without the line in the file of users the key opens nothing.
+- **Only Ed25519 keys**, and no options before the key (`from=`, `command=`). A user may have several lines. Empty lines and those that start with `#` or `;` do not count. The file has at most 16 KB, about 150 keys, and lines of at most 255 characters.
+- At the start the console says how many keys there are and how many lines are wrong: `TCPIPS: SSH keys in A:AUTHKEYS.TXT: 1`. Without the `AUTHKEYS` line no key works, and clients are not told to try any.
+- The file is read at every login, so a new key works at once and a removed one no longer does. A session that is open goes on.
+- **A key that is not in the file is no wrong try**, because clients offer all that they have: up to ten are refused at once, and then there are still three tries for the password.
+- `S` shows how many logins were with a key and how many keys were refused.
+
+> Public keys are not secret, but **everyone who logs on can change this file**, as they can `USERID.SYS`. Keep the private key as you would a password: it opens all drives, without another question.
 
 #### What it costs
 
@@ -407,6 +432,7 @@ For `TCPIP.386` alone, without anything of wolfSSL: `make fetch-lwip` and `make 
 - `sftp.c`, `sftp.h`: the SFTP server
 - `random.c`, `random.h`: the pool, the seed file and the generator
 - `hostkey.c`, `hostkey.h`: the host key and its file
+- `keys.c`, `keys.h`: the file of the users' keys
 - `wolf/user_settings.h`, `wolf/time.h`: wolfSSL and wolfSSH options
 - `test.c`, `test.h`, `wolf/wolftest.c`, `wolf/wolftest.h`: only for `make test`
 - `fetch-wolf.sh`, `wolfssl-source.sha256`, `wolfssh-source.sha256`: the pinned wolfSSL 5.9.6 and wolfSSH 1.6.0 sources

@@ -1923,11 +1923,12 @@ Use either TCPIP or TCPIPS, not both at a time. If "filename" is omitted, TCPIPS
 | SSH {port} n ... | Turns on SSH for the processors with these numbers. The port is 22 if it is omitted, or else a number from 1024 to 65534. |
 | SFTP {port} | Turns on SFTP, the transfer of files, on the port of SSH. If there are SSH and SFTP lines, the port may be in either of them. |
 | HOSTKEY d:filename | The file with the host key. SSH and SFTP need this line. |
+| AUTHKEYS d:filename | A file with the keys of users who can log on without a password. If this line is omitted, everyone needs a password. |
 | SEED d:filename | A file that helps to make good random numbers soon after each start. |
 
 SSH uses the same file of users, the same menu and the same sessions as Telnet. You can leave a session with one and return to it with the other. If you want only encrypted log-ons, leave out the TELNET and FTP lines, because these are not encrypted with TCPIPS either.
 
-SSH gives you a terminal. It does not run single commands, forward ports or accept a user's key instead of a password.
+SSH gives you a terminal. It does not run single commands or forward ports.
 
 **SFTP**
 
@@ -1939,6 +1940,26 @@ SFTP gives you the files of all drives, as the FTP setting of the TCPIP command 
 - WinSCP shows a large file under the name NAME.EXT.filepart while it is sent. This is normal. After a lost connection it sends the file again from the start.
 
 **CAUTION:** Every user can read, replace and delete the files on all drives.
+
+**Logging On With a Key**
+
+An SSH program can prove who you are with a key instead of a password. This is useful for programs that work while nobody is there to type. Make a key of the type Ed25519 on your own computer:
+
+```
+ssh-keygen -t ed25519
+```
+
+Then write a line into the file of the AUTHKEYS setting: the user-id, a space, and the line from the file with the name ending in ".pub".
+
+```
+barbara ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMfV0bL1pyUrVXyxFLx+gLhnDyEYVdqMBYBtKSlMXlUX barbara@work
+```
+
+- The user must also be in the file of users. The password still works.
+- One user can have several lines. Lines that start with # or ; are comments.
+- A change of the file is valid from the next log-on.
+
+**CAUTION:** The other file that ssh-keygen makes, without ".pub", is the private key. Whoever has it can log on. Never copy it to the TurboDOS computer.
 
 **The Host Key**
 
@@ -1992,6 +2013,8 @@ In addition to those of the TCPIP command:
 TCPIPS needs a Pentium or later
 SSH is OFF: it needs a HOSTKEY line
 SSH and SFTP have the same port
+expected one file like A:AUTHKEYS.TXT
+SSH keys: A:AUTHKEYS.TXT cannot be read, so there are none
 cannot use the host key
 cannot write the host key
 cannot write the seed file
