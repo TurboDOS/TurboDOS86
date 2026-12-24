@@ -1586,7 +1586,7 @@ RMDIR {d:}path
 
 The directory specified by "path" is removed. It must not contain any files or directories. See the CD command for the rules for "path".
 
-**CAUTION:** Do not remove a directory that is the current directory of any processor, including your own. RMDIR does not check this. On a FAT drive, files written there afterwards are lost and can damage other files. Go to another directory first, for example with "CD \\".
+On a FAT drive, a directory that is the current directory of any processor, including your own, is in use, and RMDIR refuses to remove it. That processor must go to another directory first, for example with "CD \\". On a tdfsd drive RMDIR does not check this: a processor whose current directory was removed finds no files there until it goes to another directory.
 
 **Examples**
 
@@ -1602,7 +1602,7 @@ A}
 ```
 Usage: RMDIR [d:]path
 Directory not found.
-Unable to remove directory (not empty or access denied).
+Unable to remove directory (not empty, in use or access denied).
 Directory operations not supported on this drive.
 ```
 

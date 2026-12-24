@@ -12,7 +12,7 @@ TurboDOS® is a registered trademark of Software 2000, Inc.
 
 ### Edition Notice
 
-This is the Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC. It is a reformatted and updated version of the original Software 2000, Inc. manual, not the original publication. It was converted from the original WordStar files, and the changes from the TurboDOS 1.43 release bulletin (May 1986) were added; those changes are marked "Update (TurboDOS 1.43 release bulletin)". The original text remains copyright Software 2000, Inc. The Second Edition formatting and additions are © 2026 Lodden Services, LLC.
+This is the Second Edition, with Release 1.43 updates, 2026 by Lodden Services, LLC. It is a reformatted and updated version of the original Software 2000, Inc. manual, not the original publication. It was converted from the original WordStar files, and the changes from the TurboDOS 1.43 release bulletin (May 1986) were added; those changes are marked "Update (TurboDOS 1.43 release bulletin)". Chapter 5 and the notes marked "Update (TurboDOS86)" are new. They describe the tpcnet programs, which are not part of TurboDOS/PC. The original text remains copyright Software 2000, Inc. The Second Edition formatting and additions are © 2026 Lodden Services, LLC.
 
 ### Copyright Notice
 
@@ -47,6 +47,8 @@ We've designed this _Guide_ to provide the information you need to use TurboDOS/
 This guide is organized into four sections. The first section explains some of the fundamentals: what TurboDOS/PC is, what it does, how to start it running, and how to use its basic facilities. The second section describes the various TurboDOS/PC commands in detail. Both are of interest to all users.
 
 The third section is intended for assembly- language programmers writing application programs, and explains the TurboDOS/PC program interface in detail. The fourth section is intended for OEMs and other implementors, and provides information about how to implement hardware-dependent network drivers and bootstrap ROMs.
+
+> **Update (TurboDOS86):** A fifth section describes tpcnet: the program TPCRDR, and a network driver that lets TurboDOS/PC use an Ethernet card. It is of interest to all users of a PC with an Ethernet card.
 
 ### Assumptions
 
@@ -92,6 +94,8 @@ In writing this guide, we've assumed that you are thoroughly familiar with the u
 - PRINTER Command
 - REASSIGN Command
 - RESET Command
+- TPCNAME Command
+- TPCRDR Command
 - TURBOPC Command
 - TURBOPRN Command
 
@@ -102,6 +106,8 @@ In writing this guide, we've assumed that you are thoroughly familiar with the u
   - T-Function Summary
 - Implementation of Sub-Directories
 - Known Limitations
+- Programs and TPCRDR
+- MS-DOS 3.1 File Sharing and Record Locks
 
 ### [Implementor's Guide](PCG4-implementors-guide.md)
 
@@ -109,9 +115,29 @@ In writing this guide, we've assumed that you are thoroughly familiar with the u
   - Driver Calling Conventions
   - Network Parameter Block
   - Message Structure
+  - The tpcnet Network Driver
 - Print Filter
 - Bootstrap ROM
 - Distribution Disks
+
+### [Networking with tpcnet](PCG5-tpcnet.md)
+
+- Overview of tpcnet
+- Which One to Use
+- What Is New in TPCRDR
+- Hardware Required
+- Preparing the File Server
+- Making the Programs
+- Loading the Packet Driver
+- Starting TPCRDR
+- Loading TPCRDR Automatically
+- Working with Remote Drives
+- Drives on Several Servers
+- Starting TurboDOS/PC
+- Printing with TurboDOS/PC
+- Sub-Directories and Mixed Networks
+- If the Server Does Not Answer
+- Known Limitations
 
 ### Appendices
 
