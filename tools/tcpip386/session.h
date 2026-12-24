@@ -22,7 +22,7 @@ enum {
     S_WRONG,                    /* it is wrong: the answer waits */
     S_OPEN,                     /* logged in, but there is no terminal yet (SSH) */
     S_MENU, S_CLAIM, S_JOINED,
-    S_FILES,                    /* it is no session with an AP: the server does it all (SFTP) */
+    S_FILES,                    /* the server does it all: SFTP, or a command (SSH) */
     S_CLOSE                     /* only our last words are to be sent */
 };
 
@@ -98,6 +98,14 @@ void session_close(struct session *s, const char *why);
 bool session_close_late(const struct session *s);
 /* Once per turn of the main loop for each session. True: there was something to do. */
 bool session_serve(struct session *s);
+
+/* For commands (exec.c): an AP that nobody uses, for this user. False: it cannot be had. */
+bool session_ap_begin(int ap, const char *user);
+bool session_ap_ready(int ap);      /* the machine's console has let go of it */
+bool session_ap_up(int ap);
+int session_ap_read(int ap, uint8_t *to, unsigned max);
+int session_ap_write(int ap, const uint8_t *from, unsigned len);
+void session_ap_end(int ap);        /* give it back */
 
 /* Once per turn, after all the servers: look at one login, and let the detached APs go on */
 bool sessions_poll(void);

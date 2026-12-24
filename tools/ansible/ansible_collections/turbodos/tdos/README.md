@@ -1,6 +1,6 @@
 # turbodos.tdos: TurboDOS 86 with Ansible
 
-Files, settings and users of TurboDOS 86 machines from an Ansible playbook. TurboDOS has no Python and no Unix shell, so the modules of Ansible itself (`copy`, `template`, `command`, `setup` ...) cannot work there. These do everything on the computer where Ansible runs, and need only the SFTP server of [`TCPIPS.386`](../../../../tcpip386/README.md#sftp) on the machine.
+Files, settings and users of TurboDOS 86 machines from an Ansible playbook. TurboDOS has no Python and no Unix shell, so the modules of Ansible itself (`copy`, `template`, `command`, `setup` ...) cannot work there. These do everything on the computer where Ansible runs, and need only the SFTP server of [`TCPIPS.386`](../../../../tcpip386/README.md#sftp) on the machine. `command` needs its [`EXEC` line](../../../../tcpip386/README.md#single-commands) too.
 
 | Module | What it does |
 |---|---|
@@ -10,11 +10,12 @@ Files, settings and users of TurboDOS 86 machines from an Ansible playbook. Turb
 | `turbodos.tdos.file` | makes directories, deletes, renames |
 | `turbodos.tdos.stat` | length, time and SHA-256 of a file |
 | `turbodos.tdos.update` | replaces files that belong together, such as a new version of the system, all or none of them |
+| `turbodos.tdos.command` | runs a command |
 | `turbodos.tdos.user` | one user in `USERID.SYS` |
 
-All of them change only what is not yet as it should be, so a second run changes nothing, and work with `--check`. All but `file`, `stat` and `user` show changes with `--diff`. `ansible-doc turbodos.tdos.copy` has all options.
+All but `command` change only what is not yet as it should be, so a second run changes nothing, and work with `--check`. `copy`, `template`, `fetch` and `update` show changes with `--diff`. `ansible-doc turbodos.tdos.copy` has all options.
 
-They cannot run commands on TurboDOS, and so cannot restart `TCPIPS` or the machine. For a virtual machine Ansible has modules that do ([below](#a-new-version-of-the-system)).
+They cannot restart `TCPIPS` or the machine. For a virtual machine Ansible has modules that do ([below](#a-new-version-of-the-system)).
 
 ## Setup
 
@@ -65,6 +66,11 @@ ansible_password="{{ vault_tdos_password }}"
       turbodos.tdos.user:
         name: barbara
         password: "{{ vault_barbara_password }}"
+
+    - name: Who is there
+      turbodos.tdos.command:
+        cmd: USERS
+      changed_when: false
 ```
 
 `ansible_host`, `ansible_port`, `ansible_user`, `ansible_password`, `ansible_ssh_private_key_file` and the setting `host_key_checking` work as with SSH. `ansible_connection` does not matter.
@@ -123,6 +129,7 @@ If the machine does not come back, its old files are in `backup_dir`: put them o
 - **The old file stays until the new one is complete**, also if the connection is lost. After each upload the file is read back and compared.
 - To see whether a file is right it is read completely if the length is the same. That is quick for files of up to some megabytes.
 - **Each task logs on once.** That costs a slow CPU a key exchange each time (about 0.1 s on a Pentium 100, estimated). `TCPIPS` has four places for SFTP, so more than four playbooks at once for one machine fail.
+- **`command`** cannot tell whether a program succeeded, because TurboDOS programs do not say. It fails if TurboDOS does not know the command. A program that asks something waits until `timeout`, and is stopped then.
 - `TCPIPS` reads its settings only at its start. `USERID.SYS` counts at once.
 - **Passwords:** `user` never shows them. But they are in `USERID.SYS` as they are, and every user can read that file. `--diff` of `copy`, `template` and `fetch` shows what is in a file: give a task with a secret `no_log: true`. If the `user` task changes the password of the user with whom Ansible logs on, the next task needs the new one.
 - The host key and the seed of `TCPIPS` cannot be read or replaced.

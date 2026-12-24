@@ -8,6 +8,7 @@ import hashlib
 import os
 import socket
 import stat
+import time
 
 from ansible import constants as C
 from ansible.errors import AnsibleActionFail
@@ -93,15 +94,13 @@ class Tdos:
     def __init__(self, host, port, user, password, key_file, timeout, check_host_key):
         if paramiko is None:
             raise TdosError(f'This needs the Python package paramiko where Ansible runs: {NO_PARAMIKO}')
+        self.where, self.timeout, self._sftp = f'{user}@{host}:{port}', timeout, None
         self.client = paramiko.SSHClient()
         self.client.load_system_host_keys()
         self.client.set_missing_host_key_policy(paramiko.RejectPolicy() if check_host_key else paramiko.WarningPolicy())
         try:
             self.client.connect(host, port=port, username=user, password=password, key_filename=key_file, timeout=timeout,
                                 banner_timeout=timeout, auth_timeout=timeout, allow_agent=False, look_for_keys=False)
-            self.sftp = self.client.open_sftp()
-            # A TurboDOS that stands still must not hold up the play for ever
-            self.sftp.get_channel().settimeout(max(timeout, 60))
         except paramiko.AuthenticationException as e:
             self.close()
             raise TdosError(f'{user}@{host}:{port}: wrong user id, password or key') from e
@@ -110,7 +109,19 @@ class Tdos:
             raise TdosError(f'{host}:{port} has ANOTHER HOST KEY than known_hosts: {e}') from e
         except (paramiko.SSHException, OSError, EOFError) as e:
             self.close()
-            raise TdosError(f'{user}@{host}:{port}: no SFTP: {to_native(e) or type(e).__name__}') from e
+            raise TdosError(f'{self.where}: no connection: {to_native(e) or type(e).__name__}') from e
+
+    @property
+    def sftp(self):
+        """Opened when it is needed: a connection to TCPIPS is for files or for a command"""
+        if self._sftp is None:
+            try:
+                self._sftp = self.client.open_sftp()
+                # A TurboDOS that stands still must not hold up the play for ever
+                self._sftp.get_channel().settimeout(max(self.timeout, 60))
+            except (paramiko.SSHException, OSError, EOFError) as e:
+                raise TdosError(f'{self.where}: no SFTP: {to_native(e) or type(e).__name__}') from e
+        return self._sftp
 
     def close(self):
         self.client.close()
@@ -131,6 +142,35 @@ class Tdos:
             raise TdosError(f'cannot look at {path}: {to_native(e.strerror or e)}') from e
         except (EOFError, paramiko.SSHException) as e:
             raise TdosError(f'cannot look at {path}: {to_native(e) or type(e).__name__}') from e
+
+    def command(self, line, timeout):
+        """Run it: status, output, errors. Closing the connection stops it."""
+        end, out, err = time.monotonic() + timeout, [], []
+        try:
+            channel = self.client.get_transport().open_session(timeout=60)
+            channel.exec_command(line)
+            while True:
+                more = False
+                while channel.recv_ready():
+                    out.append(channel.recv(BLOCK))
+                    more = True
+                while channel.recv_stderr_ready():
+                    err.append(channel.recv_stderr(BLOCK))
+                    more = True
+                if not more and channel.closed or channel.exit_status_ready() and channel.eof_received and not more:
+                    break
+                if time.monotonic() > end:
+                    self.client.close()
+                    raise TdosError(f"'{line}' has not ended after {timeout} s and was stopped. It showed: "
+                                    f"{b''.join(out).decode('cp437')[-300:].strip()!r}")
+                if not more:
+                    time.sleep(0.02)
+            status = channel.recv_exit_status() if channel.exit_status_ready() else -1
+        except (OSError, EOFError, paramiko.SSHException) as e:
+            raise TdosError(f"cannot run '{line}': {to_native(e) or type(e).__name__}. Is there an EXEC line in the settings of TCPIPS?") from e
+        if status < 0:
+            raise TdosError(f"'{line}': the connection was lost, it is not known whether it ended")
+        return status, b''.join(out), b''.join(err)
 
     def is_dir(self, info):
         return info is not None and stat.S_ISDIR(info.st_mode)

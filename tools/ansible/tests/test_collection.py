@@ -7,9 +7,9 @@ counts only when it is closed. With --host against a real TurboDOS machine; pcsm
 smptest.py --tests ansible does that in QEMU. It needs a FAT or tdfsd drive to write to
 (--drive) and works in the directory ANSTEST there, which it deletes at the end.
 
-  python3 test_collection.py [--host H --port P --user U --drive B --key FILE]   password: TDOS_PASSWORD
+  python3 test_collection.py [--host H --port P --user U --drive B --key FILE --commands]   password: TDOS_PASSWORD
 """
-import argparse, errno, hashlib, json, os, random, re, shutil, socket, subprocess, sys, tempfile, threading
+import argparse, errno, hashlib, json, os, random, re, shutil, socket, subprocess, sys, tempfile, threading, time
 import paramiko
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,6 +22,7 @@ class CallbackModule(CallbackBase):
         with open(os.environ['RECORD'], 'a') as f: f.write(json.dumps([r.task_name, kind, r.result if hasattr(r, 'result') else r._result], default=str) + '\\n')
     def v2_runner_on_ok(self, r): self.note('ok', r)
     def v2_runner_on_failed(self, r, ignore_errors=False): self.note('failed', r)
+    def v2_runner_on_skipped(self, r): self.note('skipped', r)
     def v2_runner_on_unreachable(self, r): self.note('unreachable', r)
     def v2_on_file_diff(self, r):
         d = (r.result if hasattr(r, 'result') else r._result).get('diff')
@@ -79,7 +80,23 @@ def fake_server(root, password, public):
         def check_auth_password(self, user, pw): return paramiko.AUTH_SUCCESSFUL if (user.upper(), pw.upper()) == ('TEST', password.upper()) else paramiko.AUTH_FAILED
         def check_auth_publickey(self, user, key): return paramiko.AUTH_SUCCESSFUL if (user.upper(), key.get_base64()) == ('TEST', public) else paramiko.AUTH_FAILED
         def get_allowed_auths(self, user): return 'password,publickey'
-        def check_channel_request(self, kind, n): return paramiko.OPEN_SUCCEEDED
+        used = False
+        def check_channel_request(self, kind, n):           # one for each connection, as TCPIPS does it
+            if self.used: return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+            self.used = True
+            return paramiko.OPEN_SUCCEEDED
+        def check_channel_exec_request(self, channel, command):
+            threading.Thread(target=self.command, args=(channel, command.decode()), daemon=True).start()
+            return True
+        def command(self, channel, line):
+            where, _, rest = line.rpartition(' \\') if ' \\' in line else ('', '', line); word, _, rest = rest.split('\\')[0].partition(' '); time.sleep(0.1)
+            try:
+                if word == 'TYPE': channel.sendall(open(f'{root}/{where[3:].replace(":", "")}/{rest[2:]}', 'rb').read())
+                elif word in ('DATE', 'CD'): channel.sendall(b'Thursday, December 24, 2026\r\n')
+                elif word == 'DELETE': channel.sendall(b'Ok to delete (y/n)? '); time.sleep(30)
+                else: channel.sendall(f'{word} <-- \aCommand not found\r\n'.encode())
+                channel.send_exit_status(0 if word in ('TYPE', 'DATE', 'CD') else 127); channel.close()
+            except OSError: pass                            # the client has gone
 
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives import serialization as s
@@ -100,13 +117,13 @@ def fake_server(root, password, public):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--host'); p.add_argument('--port', type=int, default=22); p.add_argument('--user', default='TEST'); p.add_argument('--drive', default='B'); p.add_argument('--key', help='a private key with which that user can log on too')
+    p.add_argument('--host'); p.add_argument('--port', type=int, default=22); p.add_argument('--user', default='TEST'); p.add_argument('--drive', default='B'); p.add_argument('--commands', action='store_true', help='there is an EXEC line'); p.add_argument('--key', help='a private key with which that user can log on too')
     a = p.parse_args(); password = os.environ.get('TDOS_PASSWORD', 'Secret1'); D = f'/{a.drive}/ANSTEST'
     tmp = tempfile.mkdtemp(prefix='anstest'); play = f'{tmp}/play'
     for d in ('play/files', 'play/templates', 'play/callback', 'home', 'drives/A', 'drives/B'): os.makedirs(f'{tmp}/{d}')
     fake = not a.host
     if fake:
-        a.key = f'{tmp}/key'; subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', a.key], check=True)
+        a.commands, a.key = True, f'{tmp}/key'; subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', a.key], check=True)
         a.host, a.port = '127.0.0.1', fake_server(f'{tmp}/drives', password, open(f'{a.key}.pub').read().split()[1])
     open(f'{play}/callback/record.py', 'w').write(CALLBACK)
     big = random.Random(1).randbytes(300001); open(f'{play}/files/big.386', 'wb').write(big)
@@ -217,6 +234,18 @@ def main():
     for n, (_, *words) in bad.items(): check(fails(got, n, *words), f'{n}: refused', why(got, n))
     check('ninechars' not in str(got) , 'a wrong password is not repeated', '')
 
+    if a.commands:
+        print('--- commands'); mark = f'{D}/SUB/TWO.TXT'; SUB, ROOT = f'CD {a.drive}:/ANSTEST/SUB \\', f'\\CD {a.drive}:/'
+        def C(name, cmd, **more): return T(name, 'command', cmd=cmd, **more)
+        got, _ = run([C('none', 'NOTTHERE X'), C('show', SUB + f'TYPE {a.drive}:TWO.TXT' + ROOT), C('there', 'DATE', creates=mark), C('gone', 'DATE', removes=f'{D}/NO.TXT'), C('is there', 'DATE', removes=mark), C('long', 'X' * 121), C('empty', ' '), C('odd', 'DIR\a')])
+        check(got['none'][0] == 'failed' and got['none'][1].get('rc') == 127 and 'does not know' in got['none'][1].get('msg', ''), 'an unknown command fails, rc 127', why(got, 'none'))
+        check(changed(got, 'show') and got['show'][1]['rc'] == 0 and got['show'][1]['stdout_lines'] == ['one', 'two', 'three'], 'the output of TYPE', why(got, 'show'))
+        check(changed(got, 'there') is False and changed(got, 'gone') is False and changed(got, 'is there') and got['is there'][1]['stdout'], 'creates and removes', why(got, 'is there'))
+        for n in ('long', 'empty', 'odd'): check(fails(got, n, 'printable'), f'{n}: refused', why(got, n))
+        got, _ = run([C('c', 'DATE')], '--check'); check(got['c'][1].get('rc') is None and not got['c'][1].get('changed') and 'check mode' in got['c'][1].get('msg', ''), 'nothing runs in check mode', why(got, 'c'))
+        got, _ = run([C('asks', SUB + f'DELETE {a.drive}:TW?.TXT' + ROOT, timeout=5), T('still', 'stat', path=mark), dict(C('next', 'DATE'), register='r', until='r.rc != 126', retries=5, delay=2), C('back', ROOT[1:])])
+        check(fails(got, 'asks', 'has not ended after 5 s') and got['still'][1].get('stat', {}).get('exists') is True, 'one that asks is stopped, and nothing is deleted', why(got, 'asks')); check(got['next'][1].get('rc') == 0 and got['back'][1].get('rc') == 0, 'the next one runs', why(got, 'next'))
+
     print('--- logging on'); look = [T('look', 'stat', path=D)]
     got, _ = run(look, hostvars={'ansible_password': 'nope1234'}); check(fails(got, 'look', 'wrong user id, password or key'), 'a wrong password', why(got, 'look'))
     if a.key:
@@ -231,7 +260,7 @@ def main():
     open(known, 'w').write(f'{where} ssh-ed25519 {key}\n'); got, _ = run(look, ANSIBLE_HOST_KEY_CHECKING='True'); check(changed(got, 'look') is False, 'a known one is taken', why(got, 'look'))
     open(known, 'w').write(f'{where} ssh-ed25519 {key[:-6]}{"AAAAAA" if key[-6:] != "AAAAAA" else "AAAAAB"}\n')
     got, _ = run(look); check(fails(got, 'look', 'ANOTHER HOST KEY'), 'another key than the known one is refused, also without the check', why(got, 'look')); os.unlink(known)
-    got, _ = run(look, hostvars={'ansible_port': 1}); check(fails(got, 'look', 'no SFTP'), 'nobody there', why(got, 'look'))
+    got, _ = run(look, hostvars={'ansible_port': 1}); check(fails(got, 'look', 'no connection'), 'nobody there', why(got, 'look'))
 
     print('--- the end')
     ends = ['SUB/DEEP/HELLO.TXT', 'SUB/DEEP', 'SUB/TWO.TXT', 'SUB/E2.TXT', 'SUB', 'BIG.386', 'NET.CFG', 'NET.BAK', 'USERS.TXT', '']
