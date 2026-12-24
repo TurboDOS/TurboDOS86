@@ -231,7 +231,7 @@ puttext "$TOOLS/tcpip386/lwip-source/COPYING" DEMO/LWIPLIC.TXT
 mmd -i "$TMP_PART" "::/BUILD"
 mkdir -p "$TMP_STAGE/build"
 # The objects of pcsmp/build.sh: the distribution set, with the
-# modules that PC SMP changes (FILMGR, DOMGR, TPCSUP...) and adds in their place
+# modules that PC SMP changes (FILMGR, TPCSUP...) and adds in their place
 cp "$WORK"/*.O "$TMP_STAGE/build/"
 for p in STDSLAVE STDMASTR; do
     tr -d '\r' < "$WORK/$p.PKG" | sed 's/$/\r/' > "$TMP_STAGE/build/$p.PKG"

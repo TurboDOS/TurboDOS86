@@ -8,6 +8,7 @@ Every documented OS module was checked: the 38 in STDMASTR, the other standard-p
 
 | Module | Change in 1.44 |
 |---|---|
+| `DOMGR` | Do-files skip NUL characters, so that every job of a `DO BATCH` queue runs, not only the first |
 | `FILMGR` | Opening `$.DIR` or `$.DSK` with CR = 0xFF returns 0 for the S1 byte (the Software 2000 patch 1.43-01, now in the source) |
 | `LCLUSR` | New sign-on line, `TurboDOS 1.44, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC`, without the serial number |
 | `NETREQ` | T-function 41 goes to the machine that owns the drive |
@@ -38,7 +39,7 @@ The device-driver sources are included as they are and have not been verified ye
 
 ## Building the distribution from source
 
-`build/build-dist.sh OUTDIR` assembles every OS module and builds the six standard packages, in a few seconds. It needs the `emu2-cpm86` emulator (`EMU`) and a folder with `TASM.CMD`, `TLINK.CMD` and `PACKAGE.CMD` (`TOOLS`), but none of the `.O` files of 1986. `pcsmp/build.sh` runs it by itself. For [tdfsd](https://github.com/TurboDOS/tdfsd), give OUTDIR to `scripts/sysgen.sh` as its tools directory.
+`build/build-dist.sh OUTDIR` assembles every OS module and builds the six standard packages, in a few seconds. It needs the `emu2-cpm86` emulator (`EMU`) and a folder with `TASM.CMD`, `TLINK.CMD` and `PACKAGE.CMD` (`TOOLS`), but none of the `.O` files of 1986. It also builds `DATE.CMD` and `DIR.CMD` from `pcsmp/DATE.A` and `pcsmp/DIR.A`, which show and accept years after 1999. They replace the 1.43 commands on every 8086 system. `pcsmp/build.sh` runs it by itself. For [tdfsd](https://github.com/TurboDOS/tdfsd), give OUTDIR to `scripts/sysgen.sh` as its tools directory.
 
 The modules have no serial number, and TLINK accepts them like that. An old driver that you only have as a `.O` file must have origin 18h and the same unit number as other old files: `build/tools/reserial16.py 18 45E FILE.O` sets both. The script does not build the board drivers (`BOARD_MODULE.A`), which are not verified.
 

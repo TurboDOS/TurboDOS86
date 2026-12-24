@@ -1,3 +1,4 @@
+DOMGR   do-files skip NUL characters, so that every job of a DO BATCH queue runs
 FILMGR  opening $.DIR or $.DSK with CR = 0xFF returns S1 = 0 (Software 2000 patch 1.43-01)
 LCLUSR  new sign-on line for 1.44, and the serial number after it is gone
 NETREQ  T-function 41 goes to the machine that owns the drive

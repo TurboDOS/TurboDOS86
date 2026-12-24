@@ -126,8 +126,9 @@ Re-running all three build scripts on the updated sources gives these results:
 
 The `Origin::` and `Unit::` lines are gone from all sources. Parts 1 to 3 describe the 1.43 state, which has the tag `v1.43-last`.
 
-Compared with the shipped objects, five modules now differ on purpose. They are listed in `changed-1.44.txt`, and `compare.py` reports them as `CHANGED IN 1.44`:
+Compared with the shipped objects, six modules now differ on purpose. They are listed in `changed-1.44.txt`, and `compare.py` reports them as `CHANGED IN 1.44`:
 
+- **DOMGR:** do-files skip NUL characters (it was the PC system's own copy until 1.44).
 - **FILMGR:** the S1 byte of `$.DIR` and `$.DSK` (patch 1.43-01).
 - **LCLUSR:** new sign-on line for 1.44, without the serial number. `PRNUM`, which printed it, is gone.
 - **NETREQ:** T-function 41 goes to the machine that owns the drive.
@@ -136,4 +137,4 @@ Compared with the shipped objects, five modules now differ on purpose. They are 
 
 The packages that contain these modules can't be byte-identical to the shipped files any more, so `build-packages.sh` is useful only at `v1.43-last`.
 
-`build-modules.sh` was run with the 54 modules for which the published 1.43 set has an object: in the `exact` stage 48 match, 5 are changed in 1.44, and NETTBL differs because that set has the variant with 16 circuits. DRVLOK, FFOMGR, FILLOK, FLUSHR, CMDHDR and the tables DSKTBLML and LSTTBLM are not in it. They were compared with a build of the sources before this change.
+`build-modules.sh` was run with the 54 modules for which the published 1.43 set has an object: in the `exact` stage 47 match, 6 are changed in 1.44, and NETTBL differs because that set has the variant with 16 circuits. DRVLOK, FFOMGR, FILLOK, FLUSHR, CMDHDR and the tables DSKTBLML and LSTTBLM are not in it. They were compared with a build of the sources before this change.

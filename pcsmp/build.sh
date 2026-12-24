@@ -66,7 +66,7 @@ cp "$DIST86"/*.O "$DIST86"/TASM.CMD "$DIST86"/TLINK.CMD "$DIST86"/PACKAGE.CMD "$
 rm -f "$WORK"/STD*.O        # packages are made again below
 cp "$DIST86"/DSKTBLS.O "$WORK"/DSKTBL.O
 cp "$DIST86"/LSTTBLS.O "$WORK"/LSTTBL.O
-for f in DSPCHRID.A IDLEPC.A CKTUND.A CKTVIO.A NETREQ.A; do
+for f in DSPCHRID.A IDLEPC.A CKTUND.A CKTVIO.A NETREQ.A DOMGR.A; do
     if [ -f "$PC/$f" ]; then cp "$PC/$f" "$WORK/"
     elif [ -f "$REPO/$f" ]; then cp "$REPO/$f" "$WORK/"
     elif [ -f "$HOME/src/TurboDOS86/$f" ]; then cp "$HOME/src/TurboDOS86/$f" "$WORK/"

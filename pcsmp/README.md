@@ -293,7 +293,7 @@ Restart AP 3 with `PCSRESET 3` on the BSP, or reboot. Then queue jobs from any A
 - Jobs run one at a time. A job sent with `SEND` runs on the worker's current drive and user, at first user 0 on `A:`. With `SEND`, name the drive in the job and send one command at a time: `SEND` does not convert `|`, although the User's Guide says so.
 - A job that reads the keyboard takes its input from the queue, so it swallows the next jobs. Output appears only on the worker's console.
 - `COMPAT = 0x80` in the `.PAR` files makes files open in permissive mode by default instead of exclusive (Programmer's Guide, "File Sharing"). Without it, nobody can open a queue on a CP/M slice while the worker is reading it. It applies to every program: several programs may read a file at once, and the first one that writes to it locks the others out of writing.
-- `DOMGR.A` differs from the stock module in one place: do-files skip NUL characters. `SEND` fills its records with NULs, and without the change only the first job ran.
+- Do-files skip NUL characters (`DOMGR.A` of the base system, since 1.44). `SEND` fills its records with NULs, and without the change only the first job ran.
 
 `tests/batch_worker.py CMDDIR TDFSD [K|A]` checks this in QEMU, with the queue on `K:` or on tdfsd's `A:`.
 
