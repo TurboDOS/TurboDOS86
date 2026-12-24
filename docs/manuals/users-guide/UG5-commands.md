@@ -1902,7 +1902,7 @@ That session belongs to another user.
 
 ### TCPIPS Command
 
-The TCPIPS command does the same as the TCPIP command, and adds SSH: a log-on over the network with encryption.
+The TCPIPS command does the same as the TCPIP command, and adds SSH and SFTP: a log-on and file transfer over the network with encryption.
 
 > **Update (TurboDOS86):** This command was added by the TurboDOS86 project. It is not in release 1.43. It is the program TCPIPS.386. It needs the same computer as the TCPIP command, and a Pentium or later processor.
 
@@ -1919,12 +1919,24 @@ Use either TCPIP or TCPIPS, not both at a time. If "filename" is omitted, TCPIPS
 | Setting | Explanation |
 |---|---|
 | SSH {port} n ... | Turns on SSH for the processors with these numbers. The port is 22 if it is omitted, or else a number from 1024 to 65534. |
-| HOSTKEY d:filename | The file with the host key. SSH needs this line. |
+| SFTP {port} | Turns on SFTP, the transfer of files, on the port of SSH. If there are SSH and SFTP lines, the port may be in either of them. |
+| HOSTKEY d:filename | The file with the host key. SSH and SFTP need this line. |
 | SEED d:filename | A file that helps to make good random numbers soon after each start. |
 
 SSH uses the same file of users, the same menu and the same sessions as Telnet. You can leave a session with one and return to it with the other. If you want only encrypted log-ons, leave out the TELNET and FTP lines, because these are not encrypted with TCPIPS either.
 
-SSH gives you a terminal only. It does not transfer files (SFTP, SCP), run single commands, forward ports or accept a user's key instead of a password.
+SSH gives you a terminal. It does not run single commands, forward ports or accept a user's key instead of a password.
+
+**SFTP**
+
+SFTP gives you the files of all drives, as the FTP setting of the TCPIP command does, but with encryption. Use it with programs such as WinSCP, sftp or scp. It needs no SSH line and uses no processor of its own. Four users can be connected at the same time.
+
+- The drives are the directories /A, /B and so on. File names have 8 and 3 characters.
+- A new file takes the place of the old one only when all of it has arrived. If the connection is lost, the old file remains.
+- The date of a file is that of the transfer. If a program sets another date, or permissions, TCPIPS accepts this but does nothing.
+- WinSCP shows a large file under the name NAME.EXT.filepart while it is sent. This is normal. After a lost connection it sends the file again from the start.
+
+**CAUTION:** Every user can read, replace and delete the files on all drives.
 
 **The Host Key**
 
@@ -1946,6 +1958,7 @@ MASK    255.255.255.0
 HOSTKEY A:TCPIPS.KEY
 SEED    A:TCPIPS.SED
 SSH     2 3
+SFTP
 ```
 
 Starting the command for the first time:
@@ -1954,6 +1967,7 @@ Starting the command for the first time:
 0A}TCPIPS
 TCPIP: address 192.168.0.36 mask 255.255.255.0 gateway none
 TCPIP: SSH on port 22 for the users in A:USERID.SYS, AP 2 3
+TCPIP: SFTP on port 22 for the users in A:USERID.SYS, 4 at once
 ...
 TCPIP: ready, Q ends it, S shows counts
 TCPIPS: random numbers ready after 2180 ms: events 256 bits, seed file 0, CPU 0
@@ -1965,6 +1979,7 @@ Connecting from another machine:
 
 ```
 ssh barbara@192.168.0.36
+sftp barbara@192.168.0.36
 ```
 
 **Error Messages**
@@ -1974,6 +1989,7 @@ In addition to those of the TCPIP command:
 ```
 TCPIPS needs a Pentium or later
 SSH is OFF: it needs a HOSTKEY line
+SSH and SFTP have the same port
 cannot use the host key
 cannot write the host key
 cannot write the seed file

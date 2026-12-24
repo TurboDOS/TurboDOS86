@@ -39,7 +39,7 @@ privileged session, including the tdfsd drives.
 | 2 | IP frames through the network drivers and `MON32` | **Landed for virtio-net** (`CKTANY`, `0x140000` 128-slot RX ring, `INT 0x30` `242..244`, PR `#20`/`#22`); UNDI/`CKTUND` still open |
 | 3 | `TCPIP.386` with a fixed address answers a ping | **Landed** (`tools/tcpip386`, lwIP 2.2.1, PR `#21`) |
 | 4 | Telnet: menu, sessions, detach and reconnect | **Landed** (`INT 0x30` `245..247`, `0xFE40`/`0xFE50`, `TELNET <aps>` in `TCPIP.CFG`, PR `#24`/`#25`); AP-initiated reset & idle timeout still open |
-| 5 | Login for Telnet: **landed** (PR `#40`); FTP server for the files of all drives: **landed** (PR `#41`, section 6b); SSH and SFTP in `TCPIPS.386`, section 6c: part 1 of 3 **landed** (PR `#42`), part 2 **built** (branch `ssh-telnet-menu`); then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools | PRs to `main` |
+| 5 | Login for Telnet: **landed** (PR `#40`); FTP server for the files of all drives: **landed** (PR `#41`, section 6b); SSH and SFTP in `TCPIPS.386`, section 6c: part 1 of 3 **landed** (PR `#42`), part 2 **landed** (PR `#52`), part 3 **built** (branch `sftp-server`); then DHCP; socket API (riding on unified `FT_MSG2` Big Message v2 `0x03xx` up to 1,408 B/pkt; needs a big-message path between APs first, see `ROADMAP.md` 3.1) and tools | PRs to `main` |
 | 6a | Virtual interrupt flag for 8086 code in `MON32` (`IOPL=0`), see section 7 | Open, own PR to `main`, before 6 |
 | 6 | Several slaves sharing one CPU (`vslave`) | long-term branch proposed |
 
@@ -334,8 +334,8 @@ John, 2026-12-23: a second program from the same source, for a Pentium or
 later. The GPL (wolfSSL, wolfSSH) is fine there. Three PRs:
 
 1. CPU check, random numbers, host key. **Landed** (PR `#42`).
-2. SSH to the menu of Telnet. **Built** (branch `ssh-telnet-menu`).
-3. SFTP, with `files.c`.
+2. SSH to the menu of Telnet. **Landed** (PR `#52`).
+3. SFTP, with `files.c`. **Built** (branch `sftp-server`).
 
 ### Part 1
 
@@ -390,13 +390,30 @@ decided the design:
   lwIP drops a request when it is full. 4 was too few for Telnet: the check "40 at
   once" failed because of it.
 
-### For part 3
+### Part 3
 
-- WinSCP sends an upload under a name that ends in `.filepart` and then sets date and
-  permissions. Neither fits 8.3 names on a FAT drive without some care.
-- The channel request `subsystem` is refused in `on_request()` of `ssh.c`.
-- Each packet of SFTP costs the disk time of FTP and the cipher.
-- Until there is a System Manager every user can read the host key.
+Read for it: 8086 Programmer's Guide, chapter 2 (file and directory functions, C-102)
+and the sources `FATMGR` and `FILDAT` for dates; `draft-ietf-secsh-filexfer-02`; WinSCP's source for what it sends. No
+system file changes. `README.md` of `tcpip386` says how it behaves and what was measured.
+What decided the design:
+
+- **A small server of our own** (`sftp.c`), not that of wolfSSH. Theirs wants a file
+  system of Unix kind under it, keeps whole requests in memory, and closes a file in the
+  same way after a lost connection as after a finished upload.
+- **Only the client's `CLOSE` finishes an upload.** Everything else that ends it leaves
+  the old file.
+- **`NAME.EXT.filepart` of WinSCP is no file but a state:** an upload that keeps its
+  temporary 8.3 name until it is renamed. It belongs to the connection. That is why a
+  resume works only within one, and why WinSCP starts over by itself after a lost one.
+  When WinSCP deletes the old file before the rename, that is only moved aside.
+- **One request at a time**, taken when there is room for its answer. The window of the
+  channel (4 KB) holds up a client that sends ahead, so nothing is ever queued here.
+- **Dates cannot be set.** `FATMGR` stamps files from the clock and has no call for a
+  given date. `SETSTAT` is accepted without doing anything. A call for it would be a
+  small change in `FATMGR` (and `tdfsd`), worth it if John wants to compare directories
+  by date in WinSCP.
+- Until there is a System Manager every user can read the host key over a console, and
+  all users see all files.
 
 ## 7. Step 6: several slaves on one CPU
 
