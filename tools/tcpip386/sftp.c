@@ -23,6 +23,7 @@
 #include "files.h"
 #include "sftp.h"
 #include "ssh.h"
+#include "zone.h"
 #include "lwip/sys.h"
 
 #define RECORDS     8           /* 128 bytes each, in one turn */
@@ -161,21 +162,6 @@ static int code_of(int error)
 
 static void result(struct sftp *s, int error) { status(s, code_of(error), file_error(error)); }
 
-/* Seconds since 1970. A file has the time of the machine's clock, and that is taken to
- * be UTC: TurboDOS knows no zones. */
-static uint32_t unix_time(uint16_t date, uint16_t time)
-{
-    static const uint16_t before[12] = { 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334 };
-    unsigned y = date >> 9, m = date >> 5 & 15, d = date & 31;
-    uint32_t days;
-
-    if (m < 1 || m > 12 || d == 0) return 0;
-    /* 1980 was a leap year; the DOS format ends before 2100 is not one, or in 2107 */
-    days = y * 365 + (y + 3) / 4 + before[m - 1] + (d - 1) + (y % 4 == 0 && m > 2) + 3652;
-    if (y > 120 || (y == 120 && m > 2)) days--;
-    return days * 86400 + (time >> 11) * 3600u + (time >> 5 & 63u) * 60 + (time & 31u) * 2;
-}
-
 static unsigned mode_of(const struct file_info *i)
 {
     return i->dir ? 040755 : i->readonly ? 0100444 : 0100644;
@@ -183,7 +169,7 @@ static unsigned mode_of(const struct file_info *i)
 
 static void put_attributes(struct sftp *s, const struct file_info *i)
 {
-    uint32_t t = unix_time(i->date, i->time);
+    uint32_t t = zone_utc(i->date, i->time);
 
     put32(s, t ? A_SIZE | A_MODE | A_TIMES : A_SIZE | A_MODE);
     put32(s, 0);
