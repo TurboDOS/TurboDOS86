@@ -328,7 +328,7 @@ pcsmp/tests/smptest.py --boot fat --cpus 4 --tdfsd ../tdfsd/tdfsd
   - `BL=1`: `GETCWD` (ASCIIZ path). `FATMGR` returns `DH=0xFA`, `tdfsd` does not change `DH`: this is how `CMDINT38` and `CD` tell a FAT drive from a `tdfsd` drive
   - `BL=2`: probe FAT drive (`AL=0` if FAT12/FAT16)
   - `BL=3`: `MKDIR` (`DOMKD`)
-  - `BL=4`: `RMDIR` (`DORMD`)
+  - `BL=4`: `RMDIR` (`DORMD`); refuses a directory that is the current directory of any node in `CWDTAB`, also of one that is idle
   - `BL=5`: `FINDFIRST`/`FINDNEXT` (`DOFIND`, stateless via `dir_cl` in `M_REC+22..23`)
   - `BL=6`: `GETATTR`/`SETATTR` (`DOATTR`, raw FAT attributes + DOS time/date/size)
   - `BL=7`: cross-directory `RENAME` (`DOMVRN`)

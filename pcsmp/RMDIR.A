@@ -19,7 +19,7 @@ MODNAM:	BYTE	"FATDIR  "
 USAGE:	BYTE	"Usage: RMDIR [d:]path",13,10,"$"
 NOFAT:	BYTE	"Directory operations not supported on this drive.",13,10,"$"
 ERRPTH:	BYTE	"Directory not found.",13,10,"$"
-ERRDEN:	BYTE	"Unable to remove directory (not empty or access denied).",13,10,"$"
+ERRDEN:	BYTE	"Unable to remove directory (not empty, in use or access denied).",13,10,"$"
 DRV:	BYTE	0
 BASEFN:	BYTE	0
 ARG:	WORD	0
