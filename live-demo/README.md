@@ -1,10 +1,12 @@
-# TurboDOS 86 1.43 SMP Live Demo (Bootable HD/USB Image & Live ISO)
+# TurboDOS 86 1.44 SMP Live Demo (Bootable HD/USB Image & Live ISO)
 
-A self-contained, self-hosting **TurboDOS 86 1.43 SMP** demo system that boots directly from a FAT16 hard-disk/USB image or a bootable Live ISO—no PXE server or `tdfsd` required—and automatically connects to **`tdfsd`** if a supported network interface is present.
+A self-contained, self-hosting **TurboDOS 86 1.44 SMP** demo system that boots directly from a FAT16 hard-disk/USB image or a bootable Live ISO—no PXE server or `tdfsd` required—and automatically connects to **`tdfsd`** if a supported network interface is present. The [release bulletin](../docs/manuals/release-1.44-bulletin.md) says what is new in 1.44.
+
+There is also a ready-made image of the release, [`images/turbodos-1.44-pcsmp.zip`](../images/) ([release/README.md](../release/README.md)). It is this demo with all sources, also those of the Z80 version, in CP/M user areas instead of `A:\BUILD` and `A:\SRC`.
 
 ## What's Included
 
-- **Multi-CPU TurboDOS 86 1.43 SMP** (BSP master + up to 11 AP Virtual-8086 slaves with ~958 KB private real-mode RAM + 2 MB flat 32-bit Ring-3 RAM each, switched via `Alt-F1..F11` and `Alt-F12`).
+- **Multi-CPU TurboDOS 86 1.44 SMP** (BSP master + up to 11 AP Virtual-8086 slaves with ~958 KB private real-mode RAM + 2 MB flat 32-bit Ring-3 RAM each, switched via `Alt-F1..F11` and `Alt-F12`).
 - **Native 32-Bit `.386` Mode & Unified CLI (`CMDINT38` + `LOD386` + `MPMSUP`)**:
   - Each AP runs flat 32-bit protected-mode `.386` programs natively from the `A}` prompt without invoking `CPM386.CMD`, with Concurrent DOS 386–aligned `INT 30h` BDOS extensions, record locking (`MPMSUP`), and TurboDOS T-function bridge (`230..241`, including network-routable `T-41` RPC).
   - `CMDINT38` searches **`.386` → `.CMD` → `.EXE`** on 386 APs and **`.CMD` → `.EXE`** on BSP/16-bit nodes, launching MS-DOS `.EXE` files transparently via `TPC3.CMD` while keeping `.COM` unambiguous for Z80/`TZ80`.
@@ -12,7 +14,11 @@ A self-contained, self-hosting **TurboDOS 86 1.43 SMP** demo system that boots d
 - **32-Bit Tools and C Library** (APs only):
   - **`FASM.386`**: the flat assembler ([tools/fasm386](../tools/fasm386/README.md)). It makes `.386` programs and `.O` files for `TLINK86`.
   - **`A:\LIB\`** (`CRT0_386.O`, `LIBC386.A`) and **`A:\INC\`** (headers): the C library [libc386](../tools/libc386/README.md). C and Zig programs are compiled on another machine and can be linked here.
-- **TCP/IP (`TCPIP.386`)**: ping, and a Telnet server for the consoles of other APs, over a VirtIO-Net card. It does not start by itself, and Telnet is off unless you make a file of users and start it with `TELNET.CFG`. See [TCP/IP and Telnet](#tcpip-and-telnet).
+- **FAT directories, file dates and command recall**: the prompt shows the directory, `DIR ;D` the date and time of each file, and the up-arrow key or `Ctrl-R` calls back the last command to edit it.
+- **TCP/IP** over a VirtIO-Net card. It does not start by itself, and every server is off until you make a file of users and start it with a config file that turns it on. See [TCP/IP, Telnet and SSH](#tcpip-telnet-and-ssh).
+  - **`TCPIP.386`**: ping, Telnet for the consoles of other APs, FTP, and the guest agent for Proxmox.
+  - **`TCPIPS.386`**: the same with SSH and SFTP, for a Pentium or later.
+- **FreeDOS 1.4 on a CPU**: entry 4 of the boot menu runs a real FreeDOS on AP 3 while the other CPUs run TurboDOS. See [FreeDOS on CPU 3](#freedos-on-cpu-3).
 - **Background jobs**: an AP can work as a batch worker, with its queue on a `tdfsd` drive or a CP/M slice (not on `A:`, which is FAT). See [Batch Worker](../pcsmp/README.md#batch-worker).
 - **Auto-detecting Network Driver (`CKTANY`)**:
   1. Probes **PXE UNDI** first (`0040:00F0` / `INT 1Ah AX=5650h`) — works with any NIC when PXE/iPXE booted.
@@ -22,12 +28,13 @@ A self-contained, self-hosting **TurboDOS 86 1.43 SMP** demo system that boots d
   - All 44 stock TurboDOS 86 `.CMD` utilities (`TASM`, `TLINK`, `PACKAGE`, `TBUG`, `OTOASM`, `TZ80`, `TPC2`, `DIR`, `COPY`, `TYPE`, `DELETE`, `RENAME`, `SET`, `SHOW`, `DATE`, `DRIVE`, `DUMP`, `BACKUP`, `PRINT`, `QUEUE`, etc.).
   - PC SMP, 32-bit & FAT16 utilities: **`TLINK86.386`** / **`TLINK86.CMD`** (native TurboDOS linker for `.CMD`/`.SYS`/`.386`), **`CPM386`**, **`PCSLIST`**, **`PCSRESET`**, **`TDFDISK`**, **`CD`**, **`MKDIR`**, **`RMDIR`**, **`TPC3`** (MS-DOS 3.30 emulator + `COMMAND.COM`-like shell), and **`TPA`**.
 - **Self-Hosting Build Kit (`A:\BUILD\`) & Full OS Source Tree (`A:\SRC\`)**:
-  - `A:\BUILD\`: all `.O` files, with the PC SMP modules as `pcsmp/build.sh` assembled them, `STDMASTR.PKG`, `STDSLAVE.PKG` (configured with `CMDINT38` + `DSPCHRID`), and PC SMP `.A`/`.GEN`/`.PAR` sources (`LOD386`, `CMDINT38`, `MPMSUP`, `FATMGR`, `CKTANY`, etc.) so you can assemble and link TurboDOS 86 utilities or OS images natively inside TurboDOS 86. `OSMASTFT.SYS` and `OSSLAVES.SYS` linked there are byte for byte those of `pcsmp/build.sh`.
-  - `A:\SRC\`: all 114 reconstructed core TurboDOS 86 1.43 OS `.A` source files (`CMDINT.A`, `FILMGR.A`, `FILCOM.A`, `LCLUSR.A`, `NETSVC.A`, `NETFWD.A`, `OSLOAD.A`, `SYSNIT.A`, etc.), organized with board subdirectories (`CPS16X`, `CPS186`, `CPZ186`, `CPZ186B`, `CTVI925`, `MCDCPS`, `MTVI925`) and `SMP/`.
+  - `A:\BUILD\`: all `.O` files, with the PC SMP modules as `pcsmp/build.sh` assembled them, `STDMASTR.PKG`, `STDSLAVE.PKG` (configured with `CMDINT38` + `DSPCHRID`), and PC SMP `.A`/`.GEN`/`.PAR` sources (`LOD386`, `CMDINT38`, `MPMSUP`, `FATMGR`, `CKTANY`, `SYSJOIN`, etc.) so you can assemble and link TurboDOS 86 utilities or OS images natively inside TurboDOS 86. `OSSLAVEF.SYS` and `OSSLAVES.SYS`, the two systems that the demo starts, are byte for byte those of `pcsmp/build.sh` when made there. `README.TXT` there says how, and how to install them.
+  - `A:\SRC\`: all TurboDOS 86 1.44 `.A` source files (`CMDINT.A`, `FILMGR.A`, `FILCOM.A`, `LCLUSR.A`, `NETSVC.A`, `NETFWD.A`, `OSLOAD.A`, `SYSNIT.A`, etc.), organized with board subdirectories (`CPS16X`, `CPS186`, `CPZ186`, `CPZ186B`, `CTVI925`, `MCDCPS`, `MTVI925`) and `SMP/`.
 - **On-Disk Demos (`A:\DEMO\`)**:
   - `README.TXT`, `HELLO.A` (native 8086 assembly example), the 32-bit `.386` Ring-3 stress test suite (`STRES386.386`, `STRES386.C`, `TDOS386.H`), `HELLO386.ASM` for `FASM`, the C library test (`TSTLIBC.386`, `.C`), a Zig program (`ZIGHELLO.386`, `.ZIG`), and the `TPC3` DOS compatibility test suite (`TPC3TEST.COM`, `TPC3CHLD.EXE`, `TPC3TEST.BAT`).
-  - Guides: `GUIDE386.TXT`, `LIBC386.TXT`, `FASM386.TXT`, `TCPIP.TXT`, `TPC3.TXT`. Licences of the flat assembler and lwIP: `FASMLIC.TXT`, `LWIPLIC.TXT`.
-- **Boot menu**: TurboDOS on the PC screen (default), FreeDOS, TurboDOS with [serial consoles](../pcsmp/README.md#console-choice), and iPXE if the image was built with it.
+  - `BULLETIN.TXT`, the release bulletin of 1.44, and guides: `GUIDE386.TXT`, `LIBC386.TXT`, `FASM386.TXT`, `TCPIP.TXT`, `TPC3.TXT`, `FREEDOS.TXT`.
+  - Licences of the flat assembler and lwIP: `FASMLIC.TXT`, `LWIPLIC.TXT`. `TCPIPS.386` contains wolfSSL and wolfSSH and is under the GNU General Public License, version 3: `GPL3.TXT`, and `SOURCES.TXT` with the way to its sources. **Whoever passes the image on passes these on with it.**
+- **Boot menu**: 1. TurboDOS on the PC screen (default), 2. FreeDOS, 3. TurboDOS with [serial consoles](../pcsmp/README.md#console-choice), 4. TurboDOS with FreeDOS on CPU 3, and 5. iPXE if the image was built with it.
 - **Dual-Boot FreeDOS 1.4 (`A:\FDOS\`)**:
   - Shares the exact same FAT16 partition (`C:` in FreeDOS = `A:` in TurboDOS) and includes `EDIT`, `MEM`, `MORE`, `ATTRIB`, `FC`, `XCOPY`, `DELTREE`, plus `NE2000Q.COM` / `TPCRDR.COM` (`TDFSD.BAT`).
 
@@ -54,8 +61,9 @@ A self-contained, self-hosting **TurboDOS 86 1.43 SMP** demo system that boots d
 # Boot with tdfsd connected on UDP port 7011:
 ./live-demo/run-qemu.sh img --tdfsd 7011
 
-# Boot with 127.0.0.1:2323 passed on to the Telnet server (see "TCP/IP and Telnet"):
-./live-demo/run-qemu.sh img --telnet 2323
+# Boot with 127.0.0.1:2323 passed on to the Telnet server (see "TCP/IP, Telnet and SSH"),
+# and the same for SSH and SFTP on port 2222:
+./live-demo/run-qemu.sh img --telnet 2323 --ssh 2222
 ```
 
 Manual QEMU command (standalone):
@@ -95,6 +103,9 @@ qemu-system-i386 -machine pc -smp 4 -m 64 \
    ```text
    PCSLIST              ; view running AP CPUs and IPC ring counters
    TPA                  ; view node ID and free TPA (~948 KB on APs)
+   DATE                 ; date and time, set from the clock of the PC
+   DIR ;D               ; files with the date and time of their last change
+                        ; (up-arrow or Ctrl-R: the last command again)
    CD DEMO
    TYPE README.TXT      ; read the on-disk cheat sheet (TYPE takes no directory names)
    CD /
@@ -132,6 +143,7 @@ qemu-system-i386 -machine pc -smp 4 -m 64 \
    CD /BUILD
    DO BLDUTIL
    ```
+   `A:\BUILD\README.TXT` says how to make the whole system there and start it.
 6. Launch MS-DOS `.EXE` files directly or use the **MS-DOS 3.30 shell (`TPC3`)**:
    ```text
    CD DEMO
@@ -142,18 +154,19 @@ qemu-system-i386 -machine pc -smp 4 -m 64 \
    A:\DEMO>EXIT
    ```
 
-## TCP/IP and Telnet
+## TCP/IP, Telnet and SSH
 
-> **Telnet asks for a user id and a password, but nothing is encrypted**, and whoever logs on has full privileges on the APs in `TELNET.CFG`. Use it only in a network that you trust.
+> **Telnet asks for a user id and a password, but nothing is encrypted.** SSH and SFTP are encrypted. Whoever logs on with any of them has full privileges and can read and change the files on all drives. Use them only in a network that you trust.
 
-It needs a VirtIO-Net card. The address in both files is `192.168.0.36`, with mask `255.255.255.0`. On a real network, change it to a free address first, for example with `EDIT` under FreeDOS. Then in the root directory on `Alt-F1` (the `.CFG` files are there):
+It needs a VirtIO-Net card. The address in all four `.CFG` files is `192.168.0.36`, with mask `255.255.255.0`. On a real network, change it to a free address first, for example with `EDIT` under FreeDOS. Then in the root directory on `Alt-F1` (the `.CFG` files are there):
 
 ```text
 TCPIP                ; answers ping; Q ends it
 TCPIP TELNET.CFG     ; the same, and Telnet to APs 2 and 3
+TCPIPS SSH.CFG       ; SSH to APs 2 and 3, and SFTP for the files (Pentium or later)
 ```
 
-The demo has no users, so Telnet stays off until you make `A:\USERID.SYS`, with a line for each user: user id, password (up to 8 characters each) and a user number. The DOS shell can write it. Choose your own user id and password:
+The demo has no users, so all of these stay off until you make `A:\USERID.SYS`, with a line for each user: user id, password (up to 8 characters each) and a user number. The DOS shell can write it. Choose your own user id and password:
 
 ```text
 TPC3
@@ -163,7 +176,29 @@ EXIT
 
 `>>` adds another user. On the ISO, `A:` is in memory, so the file is gone after a restart.
 
-`TCPIP` keeps its AP until it ends. In QEMU, `run-qemu.sh img --telnet 2323` needs no change of address: `telnet 127.0.0.1 2323` reaches the server. Only this machine can connect to that port. `A:\DEMO\TCPIP.TXT` ([README](../tools/tcpip386/README.md)) has the rest.
+`TCPIP` and `TCPIPS` keep their AP until `Q` ends them, and only one of them can run at a time. In QEMU no change of address is needed: with `run-qemu.sh img --telnet 2323 --ssh 2222` these reach the servers, from this machine only:
+
+```bash
+telnet 127.0.0.1 2323
+ssh -p 2222 myname@127.0.0.1
+sftp -P 2222 myname@127.0.0.1
+```
+
+`TCPIPS` makes a host key, `A:\TCPIPS.KEY`, at its first start and shows its fingerprint. If you copy a disk on which it has run, delete `TCPIPS.KEY` and `TCPIPS.SED` on the copy. On the ISO, and with `--snapshot`, each start has another key, and `ssh` will warn about it.
+
+FTP, logging on with a key, single commands (`EXEC`) and the guest agent for Proxmox are lines in the same files. `A:\DEMO\TCPIP.TXT` ([README](../tools/tcpip386/README.md)) has the rest.
+
+## FreeDOS on CPU 3
+
+Entry 4 of the boot menu starts the same system, but AP 3 (`Alt-F3`) runs FreeDOS 1.4 from the diskette image `A:\FREEDOS.IMG`, at the same time as TurboDOS on the other CPUs. The machine needs four CPUs. At its prompt, this gives FreeDOS the disk of TurboDOS as `C:`:
+
+```text
+CKTRDR C:=A
+```
+
+With `tdfsd`, `CKTRDR C:=A E:=0101:A` adds its drive `A:`. A program that uses an I/O port or divides by zero restarts this AP. `A:\DEMO\FREEDOS.TXT` ([Chapter 6 of the TurboDOS/PC Guide](../docs/manuals/turbodos-pc-guide/PCG6-freedos-on-an-ap.md)) has the rest.
+
+Its master is `A:\OSSLAVDF.SYS`, which is `OSSLAVEF.SYS` with another letter for AP 3 in the patch point `SSTCSB`. If you install a system of your own, that file stays as it was.
 
 ## Connecting the Demo to `tdfsd`
 
@@ -205,7 +240,16 @@ Host dependencies (Debian/Ubuntu):
 sudo apt install syslinux syslinux-common isolinux xorriso mtools dosfstools nasm gcc-multilib fasm curl
 ```
 
-`pcsmp/build.sh` also needs `emu2` and the TurboDOS commands (`EMU`, and `TOOLS` for the folder with `TASM.CMD`, `TLINK.CMD` and `PACKAGE.CMD`); it assembles the standard modules from source. `mkdemo.sh` copies the `.CMD` files of `DIST86` to the disk and takes FreeDOS from `FD14`. `ipxe` (optional) adds the iPXE entry to the boot menu.
+These variables name what is not in this repository:
+
+| Variable | What it is |
+|---|---|
+| `EMU` | the emulator `emu2` |
+| `TOOLS` | folder with the stock TurboDOS commands. `pcsmp/build.sh` uses `TASM.CMD`, `TLINK.CMD` and `PACKAGE.CMD` of it, and `mkdemo.sh` copies all its `.CMD` files to the disk |
+| `FD14` | FreeDOS 1.4 diskette image (default: `images/fd14.img` in `LAB`). Without it the demo has no FreeDOS |
+| `TPCNET` | clone of [tpcnet](https://github.com/TurboDOS/tpcnet), for FreeDOS on CPU 3 (default: `~/src/tpcnet`) |
+
+**Leave `DIST86` unset for `pcsmp/build.sh`.** It then assembles all modules from source. With `DIST86` it takes the old objects of that folder instead. `ipxe` (optional) adds the iPXE entry to the boot menu.
 
 Build everything:
 
@@ -217,10 +261,11 @@ bash pcsmp/build.sh
 make -C tools/tlink86
 bash pcsmp/tests/build.sh
 
-# 3. Build the flat assembler, TCP/IP and the Zig demo (fetches fasm and lwIP once;
+# 3. Build the flat assembler, TCP/IP and the Zig demo (fetches fasm, lwIP, wolfSSL
+#    and wolfSSH once;
 #    mkdemo.sh leaves out, with a note, what is not built)
 make -C tools/fasm386 fetch && make -C tools/fasm386
-make -C tools/tcpip386 fetch-lwip && make -C tools/tcpip386 TCPIP.386
+make -C tools/tcpip386 fetch && make -C tools/tcpip386
 ZIG=zig bash tools/zig386/build.sh      # Zig 0.13 or 0.14, see tools/zig386/README.md
 
 # 4. Build 64 MB HD/USB FAT16 image -> work/turbodos86-demo.img
@@ -230,11 +275,11 @@ bash live-demo/mkdemo.sh
 bash live-demo/mkiso.sh
 ```
 
-Test them in QEMU. The first two go through the walkthrough above, and the last runs the load, console and network tests of `pcsmp` on the demo disk:
+Test them in QEMU. The first two go through the walkthrough above, the first also through the build kit and the other entries of the boot menu, and the last runs the load, console and network tests of `pcsmp` on the demo disk:
 
 ```bash
 live-demo/demotest.py img --tdfsd ../tdfsd/tdfsd
 live-demo/demotest.py iso
 CONSOLE=serial bash live-demo/mkdemo.sh work/demo-serial.img
-pcsmp/tests/smptest.py --image work/demo-serial.img --tests stress,copy,frames,share,ping,telnet
+pcsmp/tests/smptest.py --image work/demo-serial.img --tests stress,copy,special,serialno,frames,share,ping,telnet,ftp --dist86 "$TOOLS"
 ```

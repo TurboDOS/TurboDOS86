@@ -44,7 +44,7 @@ PROMPT 0
 TIMEOUT 10
 
 LABEL tdoslive
-  MENU LABEL TurboDOS 86 1.43 SMP Live Demo (RAM-backed FAT16)
+  MENU LABEL TurboDOS 86 1.44 SMP Live Demo (RAM-backed FAT16)
   KERNEL /isolinux/memdisk
   INITRD /isolinux/tdosdemo.img
   APPEND harddisk raw

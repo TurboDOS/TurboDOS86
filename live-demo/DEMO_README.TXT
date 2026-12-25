@@ -24,7 +24,9 @@ NATIVE EXECUTABLE SEARCH ORDER (CMDINT38):
 QUICK THINGS TO TRY:
   PCSLIST                  Show live SMP AP status table
   TPA                      Show CPU node and free TPA memory
+  DATE                     Show the date and time (set from the PC clock)
   DIR                      List files in current directory
+  DIR ;D                   The same with the date and time of each file
   CD / MKDIR / RMDIR       Navigate & manage directories, with '/' or '\' in paths
                            Example: CD DEMO   or   MKDIR TEST   or   CD \
   TLINK86                  Linker for .386, .CMD and .SYS files
@@ -38,7 +40,8 @@ NATIVE 32-BIT .386 PROTECTED MODE (switch to Alt-F1..Alt-F11):
   ZIGHELLO                 A program written in Zig (source: ZIGHELLO.ZIG)
   STRES386 0 FAT           Run 12-test 32-bit Ring-3 API & file stress suite
                            (it ends in the root directory: CD DEMO again)
-  Other guides: LIBC386.TXT, FASM386.TXT, TCPIP.TXT, TPC3.TXT
+  Other guides: LIBC386.TXT, FASM386.TXT, TCPIP.TXT, TPC3.TXT, FREEDOS.TXT
+  What is new in 1.44: BULLETIN.TXT
 
 32-BIT TOOLS (APs only):
   CD /DEMO
@@ -49,8 +52,8 @@ NATIVE 32-BIT .386 PROTECTED MODE (switch to Alt-F1..Alt-F11):
   TSTLIBC                  (headers for C programs are in A:\INC)
 
 TCP/IP (VirtIO-Net only; it keeps the AP it runs on until you press Q):
-  Set a free address of your network in A:\TCPIP.CFG and A:\TELNET.CFG first,
-  with EDIT under FreeDOS. The address in them is 192.168.0.36.
+  Set a free address of your network in the .CFG file first, with EDIT under
+  FreeDOS. The address in TCPIP, TELNET, TCPIPS and SSH.CFG is 192.168.0.36.
   TCPIP                    Answer ping
   TCPIP TELNET.CFG         The same, and Telnet to APs 2 and 3. It stays off
                            until A:\USERID.SYS has a user. Choose your own user
@@ -60,6 +63,14 @@ TCP/IP (VirtIO-Net only; it keeps the AP it runs on until you press Q):
                              EXIT
                            WARNING: nothing is encrypted, and whoever logs on
                            has full privileges on those APs.
+  TCPIPS SSH.CFG           SSH to APs 2 and 3, SFTP for the files, encrypted.
+                           Pentium or later. It needs the same USERID.SYS, and
+                           whoever logs on can change all files. It is under
+                           the GPL: see GPL3.TXT and SOURCES.TXT here.
+
+FREEDOS ON CPU 3 (4 CPUs; entry 4 of the boot menu):
+  Alt-F3 is a real FreeDOS, the other consoles are TurboDOS. There enter:
+  CKTRDR C:=A              Use the disk of TurboDOS as C:
 
 BUILD A PROGRAM NATIVELY INSIDE TURBODOS 86:
   CD DEMO
@@ -72,8 +83,9 @@ FULL SELF-HOSTING SOURCE & OBJECT KIT:
                            .PKG files and PC SMP .A/.GEN/.PAR sources.
                            Example: TASM CD.A -X, then TLINK CD.CMD
                            Link a system: PACKAGE STDMASTR, then
-                           TLINK OSMASTFT.SYS (see README.TXT there)
-  CD /SRC                  All 114 core TurboDOS 86 OS .A source files
+                           TLINK OSMASTFT.SYS. README.TXT there also says how
+                           to start it.
+  CD /SRC                  All TurboDOS 86 OS .A source files
                            (plus board subdirs CPS16X..MTVI925 and SMP/)
 
 MS-DOS 3.30 EMULATOR & DIRECT .EXE LAUNCH (TPC3):

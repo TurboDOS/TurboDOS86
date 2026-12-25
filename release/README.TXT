@@ -54,7 +54,8 @@ NOT BUILT ON THIS DISK
   SMPMAIN.A holds 32-bit code as BYTE lines: made on Linux with NASM from
   BLOBS.ASM and MON32.ASM. CONVC.A is CONANS.A, changed by a script.
   TDOSBOOT.BIN is NASM too (TDOSBOOT.ASM).
-  FASM.386, TLINK86, TCPIP.386 and the C library are built on Linux.
+  FASM.386, TLINK86, TCPIP.386, TCPIPS.386 and the C library are built on
+  Linux.
   The commands of 1986 (COPY, TASM, TLINK...) have no source.
   The board drivers (users 7 to 13, and DSKCPZ1, DST58I, LANCPZ and others in
   user 1) are there to read: BUILDOS leaves them out, and many don't
