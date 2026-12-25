@@ -36,8 +36,9 @@ For users: [Chapter 6 of the TurboDOS/PC Guide](../../docs/manuals/turbodos-pc-g
 | File | Purpose |
 | --- | --- |
 | `freedos_bios.asm` | FreeDOS-on-AP mini-BIOS & `CKTSMP` boot loader (`bootrom.a` port). Assembles to `OSSLAVED.SYS` (5,376 B, 42 records, zero `IN`/`OUT`). |
-| `cktlink.inc` | Minimal `CKTSMP` shared-memory SPSC ring transport replacing `tpcnet`'s packet-driver `link.inc`. |
-| `cktrdr.asm` | `TPCRDR` adapted for AP V86 mode (`CKTSMP` transport, `MAXRD=8`, no `T0 PID=0xFF` on init, allows replacing `A:`, `INT 28h` / `INT 2Fh AX=1680h` idle hooks). Assembles to `CKTRDR.COM` (~9.7 KB, ~8 KB resident). |
+| `cktrdr.asm` | Assembles to `CKTRDR.COM` (12.4 KB, about 11 KB resident). It only defines `CKTSMP` and includes `tpcrdr.asm` of `tpcnet`: there is one redirector, for PCs and for APs. |
+| `cktlink.inc` | The resident link of `CKTRDR` in place of `tpcnet`'s packet-driver `link.inc`: the `CKTSMP` shared-memory rings, detection of a lost server, `INT 28h` / `INT 2Fh AX=1680h` idle hooks. |
+| `cktinst.inc` | The installation part of that link. |
 | `termgfx.h`, `termgfx.c` | Zero-dependency C terminal capability probe (`Kitty APC` + `XTVERSION` + `DA1` sentinel) and encoders (Unicode half-block 24-bit color, DEC Sixel, Kitty Graphics APC). |
 | `test_termgfx.c` | Host unit tests for `termgfx`. |
 | `Makefile` | Builds `OSSLAVED.SYS` and `test_termgfx`; `make test` runs `test_termgfx`. |
@@ -50,11 +51,13 @@ cd pcsmp/freedos-ap
 make NASM=/path/to/nasm clean all test
 ```
 
-To build `CKTRDR.COM` (requires a checkout of `TurboDOS/tpcnet` for `linkdef.inc`):
+To build `CKTRDR.COM` (requires a checkout of `TurboDOS/tpcnet` whose `src/tpcrdr.asm` knows `CKTSMP`):
 
 ```sh
 nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
 ```
+
+`../tests/fdaptest.py` tests it with FreeDOS on two APs in QEMU: files, a restart of `tdfsd` in the middle of a copy, the question after a lost server, record locks, TurboDOS functions, and printing. Its header says what it needs.
 
 ## Setup
 
@@ -72,7 +75,7 @@ nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
 - Boot from `tdfsd` (`E:FREEDOS.IMG`): automatic `A:`–`P:` scan, `C-15` (`F6` shared RO) + `C-33` random reads.
 - `CKTRDR A:=A E:=E`: replaced virtual `A:` with live FAT16 `TURBODOS` (40 files, 64.9 MB free) and mounted live `tdfsd` `E:`.
 - File I/O & cross-OS sharing: `ECHO > E:\FDTEST.TXT`, `COPY`, `REN`, `DEL`, `FC.EXE`, visible immediately on Linux host and AP 1 TurboDOS (`TYPE E:FDTEST.TXT`).
-- Memory: `640K` conventional, `509K` free before `CKTRDR`, `501K` free (`500K` / `512,416 B` largest program) after `CKTRDR`.
+- Memory: `640K` conventional, `509K` free before `CKTRDR`, `498K` (`510,000 B`) after `CKTRDR`.
 - Full-screen TUI: FreeDOS `EDIT.EXE` 0.9a (DFlat+) loaded straight off `tdfsd` `E:` and rendered ANSI colors + menus + `HELLO FROM TDFSD`.
 - Graphics pass-through: `GFXDEMO.COM` (not in the repository) verified 24-bit ANSI true-color half-blocks (no mid-escape line wrap) and direct `B800:0000` shadow-diff color box.
 - Compilers on `tdfsd` `E:\`:
@@ -88,11 +91,11 @@ nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
 - **Borland C++ 2.0 real-mode binaries:** `BCC.ZIP` only contains protected-mode `BCCX.EXE`; real-mode `BCC.EXE` + `TLINK.EXE` live in `CMDLINE.CA1` + `CMDLINE.CA2` (strip the 4-byte Borland header from each part before concatenating into a ZIP).
 - **`termgfx` is not used by FreeDOS yet:** it is a C module with host tests only.
 - **`FDCONFIG.SYS` idle tip:** Add `IDLEHALT=1` in addition to `CKTRDR`'s `INT 28h` / `INT 2Fh AX=1680h` hooks for lowest CPU usage.
+- **Lost server:** `NETFWD` of the master returns result `FFh` for a request that `tdfsd` doesn't answer, and `CKTRDR` has to tell that from "not found" by the time it took (see `receive` in `cktlink.inc`). After that, or after 10 seconds without any reply, DOS asks `Abort, Retry, Fail`. There is no time limit for the drives of the master itself and for a record lock with C-function 42.
 - **No `T0 PID=0xFF` at `CKTRDR` startup:** Deliberately skipped so `CKTRDR` does not drop `OSSLAVED.SYS`'s open `FREEDOS.IMG` handle before `A:` is swapped.
 
 ## Open Bugs (found in review, 2026-12-24)
 
 Seen in QEMU on a FAT-booted master with serial consoles.
 
-- **`X:=Y:` is refused:** `cktrdr.asm` is a copy of an older `tpcrdr.asm`, without the fix of tpcnet PR 8.
-- **No clock:** `INT 1Ah` `AH=02h`/`04h` fail, so DOS starts on 1980-01-01.
+- **No clock:** `INT 1Ah` `AH=02h`/`04h` fail, so DOS starts on 1980-01-01. `DATETIME.COM` of TurboDOS/PC sets the clock from the server.

@@ -14,7 +14,7 @@ This is a real FreeDOS kernel, with its own COMMAND.COM and 640K of memory. It i
 |---|---|
 | OSSLAVED.SYS | The system file of the AP. It takes the place of the ROM BIOS that a PC has, and starts FreeDOS from a diskette image. |
 | FREEDOS.IMG | An image of a bootable FreeDOS diskette. FreeDOS sees it as drive A:, and cannot write to it. |
-| CKTRDR.COM | A version of TPCRDR (see Chapter 5) for this AP. It gives FreeDOS access to the drives of the master and of tdfsd. It needs no packet driver. |
+| CKTRDR.COM | TPCRDR (see Chapter 5) for this AP. It gives FreeDOS access to the drives of the master and of tdfsd. It reaches them through the memory it shares with the master, and needs no packet driver. |
 
 Nothing changes in the master, in tdfsd or on the other APs, except for one letter in the parameter file of the master.
 
@@ -29,7 +29,7 @@ make OSSLAVED.SYS
 nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
 ```
 
-The slash after "src" is necessary.
+The slash after "src" is necessary. CKTRDR is made from the same source file as TPCRDR, so "tpcnet" must be the version of December 25, 2026 or later.
 
 FREEDOS.IMG is not in the repository. Make it from any bootable FreeDOS 1.4 diskette image of 1.44 megabytes:
 
@@ -103,8 +103,6 @@ You should know these facts:
 
 CAUTION: Never give FreeDOS the same tdfsd drive in both forms. After a directory was used under one letter, the other letter showed the files of that directory as if they were in the root. You could change or delete the wrong files.
 
-**Do not put a colon at the end.** CKTRDR E:=E: is not understood. Nothing is connected, and only the usage text appears.
-
 **There is no way to remove or change the drives** after loading CKTRDR, except restarting the AP.
 
 Files that you write to these drives get the date and time of the master or of tdfsd, not those of FreeDOS.
@@ -129,6 +127,24 @@ A:\>CKTRDR C:=A E:=0101:A
 ```
 
 The second point applies here, too.
+
+### Printing and Other TurboDOS/PC Programs
+
+As with TPCRDR, these programs of TurboDOS/PC work after CKTRDR. Copy them to the image or to a drive of the network, and enter for example:
+
+```
+A:\>TURBOPRN
+A:\>PRINT PRINTER=A
+A:\>DATETIME
+```
+
+TURBOPRN is loaded once. PRINT then sends the output of LPT1 to a printer or to a queue, and DATETIME sets the clock of FreeDOS from the server. Printers and queues are those of the master. To use those of tdfsd, make it the default server: with /N:0101 every drive without a number in front is one of tdfsd, and a drive of the master needs 0200:
+
+```
+A:\>CKTRDR /N:0101 E:=A C:=0200:B
+```
+
+A print job ends when a program ends, not after TYPE or COPY.
 
 ### Restarting the AP
 
@@ -167,21 +183,19 @@ The console of the AP is used as with TurboDOS: a PC screen, a serial console, T
 
 ### Known Limitations
 
-This list is for the version of December 24, 2026.
+This list is for the version of December 25, 2026.
 
-1. FreeDOS does not get the time from the master. It starts at midnight on January 1, 1980. Enter DATE and TIME if a program needs them. MAKE and similar programs compare the dates of files, which come from the server, and are not affected.
+1. FreeDOS does not get the time from the master. It starts at midnight on January 1, 1980. Enter DATE and TIME if a program needs them, or run DATETIME (see above). MAKE and similar programs compare the dates of files, which come from the server, and are not affected.
 
-2. There is no printing.
+2. There is no extended memory (XMS or EMS), so programs for protected mode do not run. After loading CKTRDR, about 498K is free for a program.
 
-3. There is no extended memory (XMS or EMS), so programs for protected mode do not run. After loading CKTRDR, about 500K is free for a program.
+3. Record locks work as with TPCRDR: they keep out other locks, but not a program that reads or writes without locking first. A restart of tdfsd drops the locks on its drives.
 
-4. Record locks are accepted, but nothing is locked, as with TPCRDR. Do not write to the same database from several computers or APs.
+4. The image can only be read. Use a drive of the network for your files and for temporary files.
 
-5. The image can only be read. Use a drive of the network for your files and for temporary files.
+5. If tdfsd does not answer, DOS asks "Abort, Retry, Fail" after a few seconds, as TPCRDR does. Start tdfsd and press R. If FREEDOS.IMG is on tdfsd, a disk error on A: can appear too.
 
-6. If the server of the image or of a drive does not answer, FreeDOS waits, or reports a disk error on A:. It goes on when the server is back. You may have to answer the question "Abort, Ignore, Retry, Fail" with R.
-
-7. It has been tested in QEMU, with FreeDOS 1.4, on masters with serial consoles that start from a FAT disk or over the network. It has not been tested on a real PC.
+6. It has been tested in QEMU, with FreeDOS 1.4, on masters with serial consoles that start from a FAT disk or over the network. It has not been tested on a real PC.
 
 ---
 

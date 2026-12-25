@@ -604,6 +604,8 @@ cktsmp_recv:
         add     ax, bx
         add     ax, 4
         mov     si, ax                  ; ES:SI = RX slot
+        test    byte [es:si + 3], 0x1C  ; MSGPID: a late reply for CKTRDR
+        jnz     .take                   ; (cktlink.inc): drop it
 
         movzx   cx, byte [es:si]
         test    cx, cx
@@ -623,16 +625,20 @@ cktsmp_recv:
         cld
         rep     movsb
         pop     ds                      ; DS = MOVSEG
-
         mov     ax, IPCSEG
         mov     es, ax
+        xor     si, si                  ; it is ours
+
+.take:
         mov     ax, [es:bx + 2]
         inc     ax
         and     ax, RING_MASK
         mov     [es:bx + 2], ax
 
-        mov     bx, [st_off]
-        inc     word [es:bx + 8]        ; rx_cnt++
+        mov     di, [st_off]
+        inc     word [es:di + 8]        ; rx_cnt++
+        test    si, si
+        jnz     .wait_rx
         mov     ax, MOVSEG
         mov     es, ax                  ; restore ES = MOVSEG
         ret
