@@ -3459,7 +3459,7 @@ def test_agent(cons):
     o = qga('guest-network-get-interfaces')
     want = [{'name': 'eth0', 'hardware-address': f'52:54:00:{A.ether >> 8:02x}:{A.ether & 255:02x}:5a', 'ip-addresses': [{'ip-address-type': 'ipv4', 'ip-address': TELNET_IP, 'prefix': 24}]}]
     check(o == {'return': want}, 'guest-network-get-interfaces: the address of the card and of TCPIP.386', str(o))
-    o = qga('guest-get-osinfo'); check(isinstance(o, dict) and o.get('return', {}).get('id') == 'turbodos', 'guest-get-osinfo', str(o)); say(f'     {o}')
+    o = qga('guest-get-osinfo'); check(isinstance(o, dict) and [o.get('return', {}).get(x) for x in ('id', 'version-id')] == ['turbodos', '1.44'], 'guest-get-osinfo: TurboDOS 1.44', str(o)); say(f'     {o}')
     for name in ('guest-exec', 'guest-file-open', 'guest-fsfreeze-freeze', 'guest-fsfreeze-status', 'guest-set-time'):
         o = qga(name); check(isinstance(o, dict) and o.get('error', {}).get('class') == 'CommandNotFound', f'{name} does not exist', str(o))
     o = qga('guest-shutdown', {'mode': 'sleep'}); check(isinstance(o, dict) and 'mode' in o.get('error', {}).get('desc', ''), 'a wrong mode of guest-shutdown is refused', str(o))

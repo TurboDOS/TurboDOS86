@@ -173,7 +173,7 @@ The VM needs `agent: enabled=1,type=isa,freeze-fs=0`, and a full stop and start 
 | `guest-sync-delimited`, `guest-sync` | the number that came |
 | `guest-ping` | nothing |
 | `guest-info` | this list |
-| `guest-get-osinfo` | TurboDOS 1.43 |
+| `guest-get-osinfo` | TurboDOS 1.44 |
 | `guest-network-get-interfaces` | `eth0` with the address of the card and the one in `TCPIP.CFG` |
 | `guest-shutdown` | none. Modes `powerdown` and `halt` switch the machine off, `reboot` restarts it |
 
