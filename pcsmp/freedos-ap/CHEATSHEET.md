@@ -7,7 +7,7 @@ cd pcsmp/freedos-ap
 # Build OSSLAVED.SYS (from freedos_bios.asm) and run termgfx unit tests
 make NASM=/path/to/nasm clean all test
 
-# Build CKTRDR.COM (needs tpcnet/src/linkdef.inc)
+# Build CKTRDR.COM (needs tpcnet/src/tpcrdr.asm with CKTSMP)
 nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
 ```
 
@@ -35,9 +35,20 @@ CKTRDR A:=A E:=0101:A
 - Replaces virtual boot drive `A:` with the live BSP FAT16 `A:`.
 - `A:` then needs FreeDOS's `COMMAND.COM` in its root.
 - Mounts `tdfsd` drive `A`, which is `E:` on a FAT-booted master. `E:=E` works too, but without Linux directories and dates. Never mount one drive both ways.
-- No colon at the end: `E:=E:` is refused.
 - Run `CKTRDR` as the **last** line of `AUTOEXEC.BAT` if automating it (because `A:` swaps underneath FreeDOS).
-- Uses ~8 KB RAM (`~500K` largest executable remains free).
+- Uses ~11 KB RAM (`498K` largest executable remains free).
+
+## Print and Set the Clock
+
+With the TurboDOS/PC programs, after `CKTRDR`:
+
+```bat
+TURBOPRN
+PRINT PRINTER=A
+DATETIME
+```
+
+The printers are those of the default server, the master, or `tdfsd` after `CKTRDR /N:0101 ...`.
 
 ## Run Compilers on `tdfsd` `E:\`
 
