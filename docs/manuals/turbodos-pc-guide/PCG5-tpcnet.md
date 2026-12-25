@@ -24,22 +24,22 @@ You use either TPCRDR, or TurboDOS/PC with TURBOPC.DRV and TPCNAME. You cannot l
 
 ### Which One to Use
 
-We recommend TPCRDR, unless you need remote printing or the TurboDOS/PC commands.
+We recommend TPCRDR, unless you need the sub-directories of TurboDOS/PC or its commands CHANGE, MASTER and REASSIGN.
 
 | | TPCRDR | TurboDOS/PC and TURBOPC.DRV |
 |---|---|---|
 | Operating system | MS-DOS or PC-DOS 3.1 and later, FreeDOS | MS-DOS or PC-DOS 3.x |
-| Programs to load | TPCRDR | TURBOPC2, TURBOPC3, TPCNAME, and TURBOPRN for printing |
-| Memory used, without the packet driver | about 12K | about 45K |
+| Programs to load | TPCRDR, and TURBOPRN for printing | TURBOPC2, TURBOPC3, TPCNAME, and TURBOPRN for printing |
+| Memory used, without the packet driver | about 15K | about 45K |
 | Drive letters | any free letters you choose | the letters after the last local drive |
-| Drives on several servers | yes, chosen when you load it | yes, by changing the driver file |
+| Drives on several servers | yes, chosen when you load it | no: every drive leads to tdfsd, whatever address the driver file gives |
 | Sub-directories on tdfsd | real Linux directories, any number | up to 31 for each drive |
 | Date and time of files on tdfsd | shown | blank |
 | Volume label of tdfsd drives | TDFSD and the drive letter | name of the Linux directory |
-| Remote printing | no | yes |
-| Record locking (DOS-function 5C hex) | accepted, but nothing is locked | supported by TurboDOS/PC 1.08, not tested with tdfsd |
-| CHANGE, PRINT, PRINTER and other TurboDOS/PC commands | no | yes |
-| C-functions and T-functions for programs | no | yes, see Chapter 3 |
+| Remote printing | yes, with TURBOPRN | yes, with TURBOPRN |
+| Record locking (DOS-function 5C hex) | yes | yes |
+| TurboDOS/PC commands | PRINT, PRINTER, DATETIME and TURBOPRN; others not tested | yes, but MASTER does not work with tdfsd |
+| C-functions and T-functions for programs | yes, see Chapter 3 | yes, see Chapter 3 |
 
 ### What Is New in TPCRDR
 
@@ -292,7 +292,9 @@ F: leads to drive A of the server, G: to drive B, and so on, for 8 drives. You n
 
 TURBOPC.DRV has no settings in its command line. To use other drives, printers or addresses, change the network parameter block in the file. See "The tpcnet Network Driver" in Chapter 4.
 
-### Printing with TurboDOS/PC
+### Printing
+
+This works in the same way with TurboDOS/PC and with TPCRDR. Load TURBOPRN after either of them.
 
 Load TURBOPRN, then select spooled printing on a remote drive:
 
@@ -319,7 +321,7 @@ The print job ends when a program ends. TYPE and COPY are part of COMMAND.COM an
 
 If TURBOPRN is not loaded, the output goes to the local printer.
 
-NOTE: Direct printing needs a TURBOPC.DRV built from the tpcnet sources of December 24, 2026 or later. With an older one, the PC stops responding after the first print job.
+NOTE: With TurboDOS/PC, direct printing needs a TURBOPC.DRV built from the tpcnet sources of December 24, 2026 or later. With an older one, the PC stops responding after the first print job.
 
 ### Sub-Directories and Mixed Networks
 
@@ -345,7 +347,16 @@ F: = A
 
 TPCRDR is installed nevertheless. The drives begin to work as soon as the server does.
 
-If the server stops later, commands on the remote drives fail after a short wait. MS-DOS does not say that the network is at fault. You may see "File not found" or "Invalid path or file name" for a file that exists. When the server runs again, the drives work again, without restarting the PC. Programs that had files open should be started again.
+If the server stops later, TPCRDR waits for it a short time. Then MS-DOS asks, as for a drive that is not ready:
+
+```
+Not ready error reading drive F
+Abort, Retry, Fail?
+```
+
+Start the server and type R. The command goes on where it stopped, also with a file it had open. Locks and print jobs are lost when the server restarts.
+
+WARNING: TurboDOS/PC does not ask. If the server stops while COPY reads a remote file, the copy is too short, but COPY says "1 File(s) copied".
 
 If the server never answers, check that:
 
@@ -356,17 +367,15 @@ If the server never answers, check that:
 
 ### Known Limitations
 
-1. TPCRDR has no remote printing.
+1. A lock (DOS-function 5C hex) keeps out the locks of other PCs, but not their reads and writes. Every program that uses the file must lock what it uses. TPCRDR and TurboDOS/PC lock whole records of 128 bytes, and observe each other's locks.
 
-2. TPCRDR accepts requests to lock a record (DOS-function 5C hex), but does not lock anything. Do not let several PCs write to the same database through TPCRDR. The sharing modes of DOS-function 3D hex are passed to the server.
+2. TPCRDR allows 24 remote files to be open at the same time in each PC.
 
-3. TPCRDR allows 24 remote files to be open at the same time in each PC.
+3. TPCRDR has no long file names, and it is not meant to run under Windows.
 
-4. TPCRDR has no long file names, and it is not meant to run under Windows.
+4. Each request is answered before the next one is sent, and files are transferred in records of 128 bytes. Large files take time: in the tests of tpcnet, copying 80K took about 3 seconds.
 
-5. Each request is answered before the next one is sent, and files are transferred in records of 128 bytes. Large files take time: in the tests of tpcnet, copying 80K took about 3 seconds.
-
-6. LOADHIGH has not been tested.
+5. LOADHIGH has not been tested.
 
 ---
 

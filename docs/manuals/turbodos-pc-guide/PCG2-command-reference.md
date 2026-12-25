@@ -421,6 +421,8 @@ You should use the TURBOPRN command immediately after you install TurboDOS/PC if
 
 For PC's other than IBM, this command may have a different name.
 
+> **Update (TurboDOS86):** TURBOPRN, PRINT, PRINTER and DATETIME also work after TPCRDR. See Chapter 5.
+
 **Example**
 
 ```

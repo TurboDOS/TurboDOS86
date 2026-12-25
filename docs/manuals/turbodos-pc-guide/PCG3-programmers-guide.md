@@ -110,7 +110,7 @@ The following limitations of TurboDOS/PC should be carefully noted by programmer
 
 > **Update (TurboDOS86):** This part describes TPCRDR, which is not in TurboDOS/PC 1.08. See Chapter 5.
 
-TPCRDR is a network redirector: it answers the functions of interrupt 0x2F with AH = 0x11, through which MS-DOS passes on the file operations of network drives. A program uses the normal MS-DOS functions and needs no change. The TurboDOS C-functions and T-functions of this section, called with AX = 0xFF00 or 0xFF01, are _not_ available with TPCRDR.
+TPCRDR is a network redirector: it answers the functions of interrupt 0x2F with AH = 0x11, through which MS-DOS passes on the file operations of network drives. A program uses the normal MS-DOS functions and needs no change. The TurboDOS C-functions and T-functions of this section, called with AX = 0xFF00 or 0xFF01, are available with TPCRDR, too. They work in the root directory of the drives that TPCRDR connected.
 
 TPCRDR turns each operation into the network messages that TurboDOS/PC 1.08 sends:
 
@@ -126,12 +126,13 @@ TPCRDR turns each operation into the network messages that TurboDOS/PC 1.08 send
 | Set attributes | C-function 30 |
 | Search | C-functions 17 and 18 |
 | Free space | T-function 19 |
+| Lock, unlock | T-functions 46 and 47 |
 
 On tdfsd drives and FAT drives, it uses the user-defined module FATDIR (T-function 41) for directories, searches, attributes, and renaming. There, DOS-function 56 hex can also move a file to a different directory of the same drive. See the _TurboDOS 1.4 8086 Programmer's Guide_ for a description of FATDIR.
 
 For programmers, these points are important:
 
-1. DOS-function 5C hex (Lock/Unlock File) returns without an error, but nothing is locked. DOS-function 68 hex (Commit File) does nothing, too: each write has already been sent to the server when it returns.
+1. DOS-function 5C hex (Lock/Unlock File) returns error 21 hex if another PC has locked any part of the region. The region is extended to whole records of 128 bytes. DOS-function 68 hex (Commit File) does nothing, too: each write has already been sent to the server when it returns.
 
 2. The sharing mode of DOS-function 3D hex is observed by the server. In compatibility mode, a file that is opened for reading denies writing to others, and a file that is opened for writing denies both.
 
