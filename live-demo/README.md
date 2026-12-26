@@ -196,7 +196,7 @@ Entry 4 of the boot menu starts the same system, but AP 3 (`Alt-F3`) runs FreeDO
 CKTRDR C:=A
 ```
 
-With `tdfsd`, `CKTRDR C:=A E:=0101:A` adds its drive `A:`. A program that uses an I/O port or divides by zero restarts this AP. `A:\DEMO\FREEDOS.TXT` ([Chapter 6 of the TurboDOS/PC Guide](../docs/manuals/turbodos-pc-guide/PCG6-freedos-on-an-ap.md)) has the rest.
+With `tdfsd`, `CKTRDR C:=A E:=0101:A` adds its drive `A:`. `NET USE` changes the drives afterwards, `NET TIME` sets the clock of FreeDOS. A program that uses an I/O port or divides by zero restarts this AP. `A:\DEMO\FREEDOS.TXT` ([Chapter 6 of the TurboDOS/PC Guide](../docs/manuals/turbodos-pc-guide/PCG6-freedos-on-an-ap.md)) has the rest.
 
 Its master is `A:\OSSLAVDF.SYS`, which is `OSSLAVEF.SYS` with another letter for AP 3 in the patch point `SSTCSB`. If you install a system of your own, that file stays as it was.
 

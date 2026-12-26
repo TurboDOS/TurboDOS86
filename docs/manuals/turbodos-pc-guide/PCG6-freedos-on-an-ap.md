@@ -27,9 +27,10 @@ You need the assembler NASM, and the repositories "TurboDOS86" and "tpcnet" of t
 ```
 make OSSLAVED.SYS
 nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
+nasm -f bin -i /path/to/tpcnet/src/ -o NET.COM /path/to/tpcnet/src/net.asm
 ```
 
-The slash after "src" is necessary. CKTRDR is made from the same source file as TPCRDR, so "tpcnet" must be the version of December 25, 2026 or later.
+The slash after "src" is necessary. CKTRDR is made from the same source file as TPCRDR, so "tpcnet" must be the version of December 25, 2026 or later. NET.COM needs a later version, which has the file "net.asm".
 
 FREEDOS.IMG is not in the repository. Make it from any bootable FreeDOS 1.4 diskette image of 1.44 megabytes:
 
@@ -103,7 +104,7 @@ You should know these facts:
 
 CAUTION: Never give FreeDOS the same tdfsd drive in both forms. After a directory was used under one letter, the other letter showed the files of that directory as if they were in the root. You could change or delete the wrong files.
 
-**There is no way to remove or change the drives** after loading CKTRDR, except restarting the AP.
+**The NET command changes the drives** after loading CKTRDR (see Chapter 2). Copy NET.COM to the image first. For example, NET USE H: 0101:B connects drive B of tdfsd, and NET USE H: /D disconnects it. CKTRDR itself cannot be removed, except by restarting the AP.
 
 Files that you write to these drives get the date and time of the master or of tdfsd, not those of FreeDOS.
 
@@ -185,7 +186,7 @@ The console of the AP is used as with TurboDOS: a PC screen, a serial console, T
 
 This list is for the version of December 25, 2026.
 
-1. FreeDOS does not get the time from the master. It starts at midnight on January 1, 1980. Enter DATE and TIME if a program needs them, or run DATETIME (see above). MAKE and similar programs compare the dates of files, which come from the server, and are not affected.
+1. FreeDOS does not get the time from the master. It starts at midnight on January 1, 1980. Enter DATE and TIME if a program needs them, or run NET TIME or DATETIME (see above). MAKE and similar programs compare the dates of files, which come from the server, and are not affected.
 
 2. There is no extended memory (XMS or EMS), so programs for protected mode do not run. After loading CKTRDR, about 498K is free for a program.
 

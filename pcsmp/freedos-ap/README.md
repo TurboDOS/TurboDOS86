@@ -57,7 +57,7 @@ To build `CKTRDR.COM` (requires a checkout of `TurboDOS/tpcnet` whose `src/tpcrd
 nasm -f bin -i /path/to/tpcnet/src/ -i . -o CKTRDR.COM cktrdr.asm
 ```
 
-`../tests/fdaptest.py` tests it with FreeDOS on two APs in QEMU: files, a restart of `tdfsd` in the middle of a copy, the question after a lost server, record locks, TurboDOS functions, and printing. Its header says what it needs.
+`../tests/fdaptest.py` tests it with FreeDOS on two APs in QEMU: files, the `NET` command, a restart of `tdfsd` in the middle of a copy, the question after a lost server, record locks, TurboDOS functions, and printing. Its header says what it needs.
 
 ## Setup
 

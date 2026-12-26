@@ -90,6 +90,7 @@ In writing this guide, we've assumed that you are thoroughly familiar with the u
 - Presentation
 - CHANGE Command
 - MASTER Command
+- NET Command
 - PRINT Command
 - PRINTER Command
 - REASSIGN Command
@@ -131,6 +132,7 @@ In writing this guide, we've assumed that you are thoroughly familiar with the u
 - Loading the Packet Driver
 - Starting TPCRDR
 - Loading TPCRDR Automatically
+- Changing the Drives Later
 - Working with Remote Drives
 - Drives on Several Servers
 - Starting TurboDOS/PC
