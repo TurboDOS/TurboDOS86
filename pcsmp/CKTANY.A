@@ -97,10 +97,11 @@ PEERAD::WORD	0x0101			; patch point: address of tdfsd
 ;
 HELPL:	BYTE	3,0			; HELLO payload: version 3, flags
 HELNOD::WORD	0x0100			; 0x0100 = ask tdfsd for a node
+MYBOOT:	WORD	0,0			; our boot id; HELLO sends the 8 bytes
+					; from HELPL: keep them together
 NODEOK:	BYTE	0
 GONEN:	WORD	0			; node in our UNREACH (NODGON)
 CRASHN:	WORD	0
-MYBOOT:	WORD	0,0
 ;
 RXSPH:	WORD	0
 	WORD	RXSPH+2
