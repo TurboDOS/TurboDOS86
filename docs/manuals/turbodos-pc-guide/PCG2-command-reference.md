@@ -118,6 +118,93 @@ Console already attached to master
 Remote console driver not present
 ```
 
+### NET Command
+
+The NET command shows and changes the drives and the printer that TPCRDR connects, sets the clock of the PC, and removes TPCRDR from memory.
+
+> **Update (TurboDOS86):** This command is part of tpcnet. It is not in TurboDOS/PC 1.08. See Chapter 5.
+
+**Syntax**
+
+```
+NET
+NET USE x: {node:}y
+NET USE x: /D
+NET USE LPT1: {QUEUE=}p
+NET USE LPT1: /D
+NET TIME
+NET STOP
+```
+
+### Explanation
+
+NET works only with TPCRDR or CKTRDR, which must be loaded first. NET itself does not stay in memory.
+
+| Command | Function |
+|---|---|
+| NET | Shows the default server and whether it answers, the network address of the PC, the drives and the printer. NET USE does the same. |
+| NET USE x: y | Connects the drive letter "x" of your PC to drive "y" of the default server. "x" is a free letter, or one that TPCRDR has already. "y" is a letter in the range A through P. |
+| NET USE x: node:y | The same for the server with this network address, which has one to four hexadecimal digits. |
+| NET USE x: /D | Disconnects the drive. The letter is free again. |
+| NET USE LPT1: p | Print output goes directly to printer "p" of the default server, a letter in the range A through P. |
+| NET USE LPT1: QUEUE=q | Print output is spooled to disk, and then queued on queue "q". You may type Q= for QUEUE=. |
+| NET USE LPT1: /D | Print output goes to the local printer of the PC. |
+| NET TIME | Sets the date and time of the PC from the default server. |
+| NET STOP | Disconnects all drives, removes TPCRDR and frees its memory. |
+
+NET does not change or disconnect the current drive, a drive on which a file is open, or the drive to which print output is spooled.
+
+NET USE LPT1: selects the same print routing as the PRINT command, and also needs TURBOPRN. To choose the drive for spooling, use PRINT DRIVE=d.
+
+NET STOP is refused while a file is open on a remote drive, while the current drive is remote, or if TURBOPRN is loaded. It is also refused if a program that was loaded after TPCRDR has taken over one of its interrupts, as SHARE does. CKTRDR cannot be removed.
+
+If a command is refused, NET ends with ERRORLEVEL 1.
+
+**Examples**
+
+```
+A>NET_USE_H:_B
+H: = B
+A>NET_USE_O:_0120:O
+O: = 0120:O
+A>NET
+Server 0101 answers, address 02:00:54:44:46:53
+This PC is node 0106
+F: = A
+H: = B
+O: = 0120:O
+LPT1: = local printer
+A>NET_USE_H:_/D
+H: is disconnected
+A>NET_TIME
+The clock is set to 2026-12-26 14:05:33
+A>NET_STOP
+TPCRDR is removed
+A>
+```
+
+**Error Messages**
+
+```
+NET: wrong command
+NET: TPCRDR is not loaded, or it is older than NET
+NET: TPCRDR is of another version
+NET: the letter is past LASTDRIVE (set LASTDRIVE=Z in CONFIG.SYS)
+NET: the letter is already in use
+NET: this is not a drive of TPCRDR
+NET: this is the current drive. Change to another one first
+NET: a file is open on this drive
+NET: printing is spooled to this drive. First enter NET USE LPT1: /D
+NET: TURBOPRN is loaded and needs TPCRDR
+NET: another resident program was loaded after TPCRDR
+Warning: the server has no such drive, or it is not ready
+Warning: the server does not answer
+```
+
+After a warning, the drive is connected nevertheless. It works as soon as the server does.
+
+NOTE: Microsoft and other companies also have programs named NET. If your PC has one of them, rename one of the two.
+
 ### PRINT Command
 
 The PRINT command lets you control routing of your print output.
@@ -324,7 +411,7 @@ Each argument of the form "x:=y" connects the drive letter "x" of your PC to dri
 
 If you omit all drives, TPCRDR connects F: to M: to the drives A to H of the server.
 
-A packet driver must be loaded first. TPCRDR stays in memory until you restart the PC. It cannot be loaded twice, and not together with TurboDOS/PC.
+A packet driver must be loaded first. TPCRDR stays in memory until you enter NET STOP or restart the PC. The NET command also changes the drives afterwards. TPCRDR cannot be loaded twice, and not together with TurboDOS/PC.
 
 A letter that cannot be used is reported and left out. The other letters are connected. If no letter remains, TPCRDR is not installed.
 

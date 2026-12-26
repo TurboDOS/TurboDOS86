@@ -12,11 +12,12 @@ TurboDOS/PC needs a network driver written for the network hardware in your PC. 
 
 At the other end of the cable is tdfsd, the TurboDOS file server for Linux. Its manual is the _TDFSD File Server Guide_.
 
-There are three programs:
+There are four programs:
 
 | Name | Description |
 |---|---|
 | TPCRDR.COM | A new program that gives MS-DOS or FreeDOS access to remote drives. It does not need TurboDOS/PC. |
+| NET.COM | Changes the drives and the printer of TPCRDR while it is loaded, sets the clock, and removes TPCRDR. |
 | TURBOPC.DRV | A network driver for the original TurboDOS/PC 1.08 (TURBOPC2 and TURBOPC3). |
 | TPCNAME.COM | A helper for TurboDOS/PC. It makes the COPY command of MS-DOS 3.31 work on remote drives. |
 
@@ -24,7 +25,7 @@ You use either TPCRDR, or TurboDOS/PC with TURBOPC.DRV and TPCNAME. You cannot l
 
 ### Which One to Use
 
-We recommend TPCRDR, unless you need the sub-directories of TurboDOS/PC or its commands CHANGE, MASTER and REASSIGN.
+We recommend TPCRDR, unless you need the sub-directories of TurboDOS/PC or its commands CHANGE, MASTER and REASSIGN. (NET USE can give a remote drive another letter, but it does not change the letters of local drives.)
 
 | | TPCRDR | TurboDOS/PC and TURBOPC.DRV |
 |---|---|---|
@@ -32,7 +33,9 @@ We recommend TPCRDR, unless you need the sub-directories of TurboDOS/PC or its c
 | Programs to load | TPCRDR, and TURBOPRN for printing | TURBOPC2, TURBOPC3, TPCNAME, and TURBOPRN for printing |
 | Memory used, without the packet driver | about 15K | about 45K |
 | Drive letters | any free letters you choose | the letters after the last local drive |
-| Drives on several servers | yes, chosen when you load it | no: every drive leads to tdfsd, whatever address the driver file gives |
+| Changing the drives after loading | yes, with NET | REASSIGN |
+| Removing it from memory | yes, with NET STOP | no |
+| Drives on several servers | yes | no: every drive leads to tdfsd, whatever address the driver file gives |
 | Sub-directories on tdfsd | real Linux directories, any number | up to 31 for each drive |
 | Date and time of files on tdfsd | shown | blank |
 | Volume label of tdfsd drives | TDFSD and the drive letter | name of the Linux directory |
@@ -172,7 +175,22 @@ PATH A:\;F:\BIN
 
 FreeDOS uses the same commands. Its configuration file is FDCONFIG.SYS or CONFIG.SYS.
 
-There is no command to remove TPCRDR from memory, or to change the drives after loading it. Restart the PC to do so.
+### Changing the Drives Later
+
+The NET command connects and disconnects drives while TPCRDR is loaded. You need not restart the PC. For example:
+
+```
+A>NET USE P: B
+P: = B
+A>COPY P:SMITH.DOC
+        1 File(s) copied
+A>NET USE P: /D
+P: is disconnected
+```
+
+NET without anything else shows what is connected. The lines in AUTOEXEC.BAT may also use it, after TPCRDR.
+
+NET TIME sets the clock of the PC from the server. NET STOP removes TPCRDR from memory, if no file is open and no program that needs it was loaded later. For more details, see the NET command in Chapter 2.
 
 ### Working with Remote Drives
 
@@ -318,6 +336,15 @@ A>PRINT PRINTER=A
 ```
 
 The print job ends when a program ends. TYPE and COPY are part of COMMAND.COM and do not end it, so give the PRINT command again after them, as shown. If the server is down while you print, that output is lost.
+
+With TPCRDR, NET USE LPT1: does the same as PRINT, and NET shows where the output goes:
+
+```
+A>NET USE LPT1: QUEUE=A
+LPT1: = spooled on F: for queue A
+A>NET USE LPT1: /D
+LPT1: = local printer
+```
 
 If TURBOPRN is not loaded, the output goes to the local printer.
 

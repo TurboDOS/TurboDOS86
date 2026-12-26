@@ -144,9 +144,10 @@ EOF
 # FreeDOS on AP 3: the master of entry 1 with "D" for AP 3 in SSTCSB, the letter of
 # the system that each AP loads, as .PAR would set it (pcsmp/freedos-ap/README.md)
 HAVE_FDAP=0
-if [ -f "$FD14" ] && [ -f "$TPCNET/src/linkdef.inc" ] && command -v nasm >/dev/null; then
+if [ -f "$FD14" ] && [ -f "$TPCNET/src/net.asm" ] && command -v nasm >/dev/null; then
     nasm -f bin -o "$TMP_STAGE/OSSLAVED.SYS" "$PC/freedos-ap/freedos_bios.asm"
     nasm -f bin -i "$TPCNET/src/" -i "$PC/freedos-ap/" -o "$TMP_STAGE/CKTRDR.COM" "$PC/freedos-ap/cktrdr.asm"
+    nasm -f bin -i "$TPCNET/src/" -o "$TMP_STAGE/NET.COM" "$TPCNET/src/net.asm"
     python3 - "$WORK/OSSLAVEF.SYS" "$TMP_STAGE/OSSLAVDF.SYS" <<'EOF'
 import sys
 d = open(sys.argv[1], "rb").read()
@@ -156,7 +157,7 @@ EOF
     cp "$FD14" "$TMP_STAGE/FREEDOS.IMG"
     printf '@ECHO OFF\r\nPROMPT $P$G\r\nECHO FreeDOS on a CPU of TurboDOS. To use the disk of TurboDOS as C: enter\r\nECHO CKTRDR C:=A\r\n' > "$TMP_STAGE/AUTOEXEC.BAT"
     mdel -i "$TMP_STAGE/FREEDOS.IMG" ::/NE2000Q.COM ::/TPCRDR.COM
-    mcopy -o -i "$TMP_STAGE/FREEDOS.IMG" "$TMP_STAGE/AUTOEXEC.BAT" "$TMP_STAGE/CKTRDR.COM" ::
+    mcopy -o -i "$TMP_STAGE/FREEDOS.IMG" "$TMP_STAGE/AUTOEXEC.BAT" "$TMP_STAGE/CKTRDR.COM" "$TMP_STAGE/NET.COM" ::
     for f in OSSLAVED.SYS OSSLAVDF.SYS FREEDOS.IMG; do put "$TMP_STAGE/$f" "$f"; done
     HAVE_FDAP=1
 cat >> "$TMP_STAGE/SYSLINUX.CFG" <<'EOF'
@@ -167,7 +168,7 @@ LABEL freedosap
   INITRD /OSSLAVDF.SYS
 EOF
 else
-    echo "Note: no $FD14, $TPCNET/src/linkdef.inc or nasm, FreeDOS on CPU 3 is left out" >&2
+    echo "Note: no $FD14, $TPCNET/src/net.asm or nasm, FreeDOS on CPU 3 is left out" >&2
 fi
 if [ "$HAVE_IPXE" = 1 ]; then
 cat >> "$TMP_STAGE/SYSLINUX.CFG" <<'EOF'

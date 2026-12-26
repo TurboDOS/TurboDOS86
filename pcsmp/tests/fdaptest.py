@@ -2,7 +2,7 @@
 """fdaptest.py - test CKTRDR with FreeDOS on two APs, in QEMU against a private tdfsd.
 
 usage: fdaptest.py --image IMG --tdfsd PROGRAM --tpcnet CLONE [--tpcfiles DIR] [-k] [TEST ...]
-TEST = drives, restart, prompt, locks, functions, print (default: all; print needs --tpcfiles)
+TEST = drives, net, restart, prompt, locks, functions, print (default: all; print needs --tpcfiles)
 
 IMG is the live demo (live-demo/mkdemo.sh) with FreeDOS on CPU 3. A copy of it
 is used: AP 2 gets FreeDOS too, and FREEDOS.IMG the CKTRDR.COM assembled from
@@ -190,6 +190,39 @@ def test_drives(d):
         r.close()
 
 
+def test_net(d):
+    """NET of tpcnet changes the drives of CKTRDR."""
+    assemble(opt.tpcnet + '/src/net.asm', d + '/NET.COM', opt.tpcnet + '/src')
+    r = Rig(d, [d + '/NET.COM'])
+    try:
+        for x in 'AB':
+            os.mkdir(f'{d}/{x}/SUB')
+            put(f'{d}/{x}/SUB/X.TXT', b'on drive %s\r\n' % x.encode())
+
+        def net(k, cmd, *want):
+            s = r.run(k, 'a:' + cmd)
+            check(f'AP {k}: {cmd}', all(w in s for w in want) and 'timeout' not in s, s)
+
+        for k in (2, 3):
+            net(k, 'net', 'Server 0200 answers', f'This PC is node 020{k}', 'C: = A\n', 'F: = 0101:A\n', 'G: = 0101:B\n', 'LPT1: = local')
+            net(k, 'net use h: 0101:b', 'H: = 0101:B\n')
+            s = r.run(k, 'type h:\\sub\\x.txt')
+            check(f'AP {k}: H: is drive B of tdfsd', 'on drive B' in s, s)
+            net(k, 'net use h: 0101:a', 'H: = 0101:A\n')
+            s = r.run(k, 'type h:\\sub\\x.txt')
+            check(f'AP {k}: H: is drive A of tdfsd', 'on drive A' in s, s)
+            net(k, 'net use h: a', 'H: = A\n')
+            s = r.run(k, 'dir h:\\inc')
+            check(f'AP {k}: H: is drive A of the master', 'TDOS386' in s, s)
+            net(k, 'net use h: /d', 'H: is disconnected')
+            net(k, 'net time', time.strftime('set to %Y-'))
+            net(k, 'net stop', 'CKTRDR cannot be removed')
+            s = r.run(k, 'dir c:\\inc')
+            check(f'AP {k}: C: still works', 'TDOS386' in s, s)
+    finally:
+        r.close()
+
+
 def test_restart(d):
     """tdfsd restarts, idle and in the middle of COPY."""
     r = Rig(d)
@@ -370,7 +403,7 @@ def test_print(d):
         r.close()
 
 
-names = opt.tests or [n for n in 'drives restart prompt locks functions print'.split() if n != 'print' or opt.tpcfiles]
+names = opt.tests or [n for n in 'drives net restart prompt locks functions print'.split() if n != 'print' or opt.tpcfiles]
 if any('test_' + n not in globals() for n in names):
     raise SystemExit(__doc__)
 for name in names:

@@ -104,6 +104,9 @@ Turns `tdfsd` into an office/lab print + file server and eliminates rebooting to
   - Also hook `INT 2Fh AX=1125h` (redirector printer mode) if needed by DOS `PRINT` / `NET` utilities.
 
 #### 2.2 Multiplex Control API & `TPCNET.COM` Management Utility
+
+> **Done, 2026-12-26, as `NET.COM`** (John's choice of name; `tpcnet/src/net.asm`): `NET`, `NET USE`, `NET TIME` and `NET STOP` stand for `STATUS`, `USE`, `TIME` and `UNLOAD`. The call is `INT 2Fh AX=11FEh, BX=4E45h` and returns a table of offsets (`src/netapi.inc`). Not made: link counters, and `FLUSH` (a print job already ends with the next program, NET included). Printing stays with TURBOPRN, so there is no `prtmap`.
+
 - Add a clean private `INT 2Fh` multiplex subfunction in `TPCRDR` (e.g. `AX=11FFh` with signature `BX='TP', CX='CR'` → returns `ES:BX` pointing to a versioned resident control block: `drvmap[26]`, `drvnod[26]`, `prtmap[3]`, link stats `tx/rx/retries/drops`, server node, assigned local node, resident segment).
 - Build **`TPCNET.COM`** (tiny non-resident utility, ~2–3 KB):
   - `TPCNET STATUS` — lists mapped drives, target nodes, FAT/CP/M mode, printer mappings, and link counters.
