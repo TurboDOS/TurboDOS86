@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,dirs,special,serialno,many,frames,share,ping,telnet,ftp,random,ssh,keys,exec,sftp,ansible,comm,agent]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,dirs,special,serialno,print,many,frames,share,ping,telnet,ftp,random,ssh,keys,exec,sftp,ansible,comm,agent]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -23,6 +23,8 @@ after a failure (or with --keep) the directory with all logs stays.
   special $.DIR and $.DSK on the CP/M slice, opened with a request for the S1
           byte (patch 1.43-01, now in FILMGR.A), on the master and on an AP
   serialno  T-function 12 returns 0 for the serial number, and version 1.4
+  print   PRINT shows the spool drive and queue A of tdfsd, and what a program
+          prints on the master and on an AP becomes a print job of tdfsd
   bootid  tdfsd stands still for 8 seconds: the master must not look restarted
   many    --many resets of random APs that hold files, are in the middle of
           file I/O or hang with a full receive ring, asked for on the master
@@ -147,8 +149,8 @@ TESTS = A.tests.split(',')
 NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))
 TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))
 KEEPS = bool({'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))             # the machine writes to its disk image
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'dirs', 'special', 'serialno', 'bootid', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'comm', 'agent'}:
-    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, dirs, special, serialno, bootid, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, keys, exec, sftp, ansible, comm, agent')
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'dirs', 'special', 'serialno', 'print', 'bootid', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'comm', 'agent'}:
+    ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, dirs, special, serialno, print, bootid, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, keys, exec, sftp, ansible, comm, agent')
 if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh, keys, exec, sftp, ansible and agent need --boot fat (virtio-net)')
 if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh, keys, exec, sftp, ansible and agent need at least 4 CPUs')
 if 'random' in TESTS and TESTS != ['random']: ap.error('random starts the machine again and again: run it alone')
@@ -311,6 +313,7 @@ def boot():
     progs += [f'{A.programs}/{f}.386' for f in ('NETECHO', 'CONTAKE') if NETTEST]
     if 'special' in TESTS: progs.append(f'{A.programs}/SPFOPEN.CMD')
     if 'serialno' in TESTS: progs.append(f'{A.programs}/TFN12.CMD')
+    if 'print' in TESTS: progs.append(f'{A.dist86}/PRINT.CMD')
     if 'comm' in TESTS: progs += [f'{A.programs}/{f}' for f in ('COMTEST.386', 'COMIO.CMD')]
     if 'agent' in TESTS: progs.append(f'{A.programs}/POWER.386')
     if {'ping', 'telnet', 'ftp', 'agent'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
@@ -564,6 +567,23 @@ def test_serialno(cons):
     for con in cons[:2]:
         o = con.cmd(f'{PROG}TFN12')
         check('ORIGIN=0000 UNIT=0000 VERSION=14' in o, f'{con.name}: origin and unit are 0, version 1.4', o[-200:])
+
+def test_print(cons):
+    """Queue A is tdfsd's, so the spool drive must be one of tdfsd's drives"""
+    say('--- print: a spooled job gets to tdfsd')
+    spool = f'{RUN}/drives/spool'
+    for con in cons[:2]:
+        drive = 'F' if FAT else 'BA'[con.k]     # OSSLAVES has no SPLDRV: the system disk
+        o = con.cmd(f'{PROG}PRINT')
+        check(f'SPOOLER on DRIVE {drive} to QUEUE A' in ' '.join(o.split()), f'{con.name}: PRINT shows drive {drive} and queue A', o[-200:])
+        old = set(os.listdir(spool))
+        o = con.cmd('DIR A:PCSLIST.CMD ;L')
+        end = time.time() + 10
+        while not (new := [f for f in set(os.listdir(spool)) - old if f.endswith('.prn')]) and time.time() < end: time.sleep(0.2)
+        text = open(f'{spool}/{new[0]}', 'rb').read() if new else b''
+        check(len(new) == 1 and b'PCSLIST' in text, f'{con.name}: DIR ;L is one job of printer A with the listing in it', f'{new} {text[:80]!r} {o[-200:]!r}')
+    left = [f'{d}:{f}' for d in 'ABCDEFGHIJ' for f in os.listdir(f'{RUN}/drives/{d}') if f.startswith('-PRINT')]
+    check(not left, 'tdfsd has deleted the spool files', str(left))
 
 def test_bootid(cons):
     """The circuit driver's HELLO has a random boot id, and it stays the same"""
@@ -3597,7 +3617,7 @@ def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('comm', 'stress', 'copy', 'reset', 'dirs', 'special', 'serialno', 'bootid', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'):
+        for t in ('comm', 'stress', 'copy', 'reset', 'dirs', 'special', 'serialno', 'print', 'bootid', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'):
             if t in TESTS: cons = globals()['test_' + t](cons) or cons
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:

@@ -184,7 +184,7 @@ try:
     if opt.mode == 'img':
         run('CD /BUILD')
         run('PACKAGE STDMASTR', seconds=120)
-        for system in ('OSMASTFT', 'OSSLAVES'):
+        for system in ('OSMASTFT', 'OSSLAVSF'):
             run(f'TLINK {system}.SYS', 'Writing', seconds=180)
         typed('DO BLDUTIL\r')
         wait(lambda s: prompt(s) and any('TLINK SYSJOIN.CMD' in x for x in s) and any('Writing' in x for x in s[-4:]),
@@ -194,8 +194,8 @@ try:
         run('SYSJOIN SMPMAIN.SYS OSMASTFT.SYS OSSLAVEF.SYS', 'joined', seconds=60)
         typed('TPC3\r')
         wait(lambda s: s[-1].strip().endswith('BUILD>'), 'the DOS shell in A:\\BUILD')
-        for system in ('OSSLAVEF', 'OSSLAVES'):
-            for line in (f'COPY \\{system}.SYS \\{system}.BAK', f'COPY {system}.SYS \\{system}.SYS'):
+        for system, made in (('OSSLAVEF', 'OSSLAVEF'), ('OSSLAVES', 'OSSLAVSF')):
+            for line in (f'COPY \\{system}.SYS \\{system}.BAK', f'COPY {made}.SYS \\{system}.SYS'):
                 typed(line + '\r')
                 wait(lambda s: s[-1].strip().endswith('BUILD>') and s[-3].endswith(line) and 'copied' in s[-2], line)
         typed('EXIT\r')
@@ -270,7 +270,7 @@ try:
     if opt.mode == 'img':
         time.sleep(3)
         stop()
-        built = [f'{x}.SYS' for x in ('OSMASTFT', 'OSSLAVES', 'SMPMAIN', 'OSSLAVEF')]
+        built = [f'{x}.SYS' for x in ('OSMASTFT', 'OSSLAVSF', 'SMPMAIN', 'OSSLAVEF')]
         built += [f'{x}.CMD' for x in ('CD', 'MKDIR', 'RMDIR', 'DATE', 'DIR')]
         for x in built:
             subprocess.run(['mcopy', '-i', f'{RUN}/{name}@@1048576', f'::/BUILD/{x}', RUN], check=True)

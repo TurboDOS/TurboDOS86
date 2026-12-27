@@ -23,6 +23,7 @@ Outputs:
   - `SMPMAIN.SYS`, whole 128-byte records (relocates itself to `6000:0000`; ≤ 56 KB, because the start code of the APs is at `0x6F000`)
   - after it `OSMASTRS.SYS` (≤ 64 KB, moved to `0050:0000` for the BSP)
 - `drives/A/OSSLAVES.SYS` — the system of the APs. **It must be on `A:` of the master**: every AP loads it from there, at boot and after each reset. It is not part of the boot image
+- `work/pcsmpbuild/OSSLAVSF.SYS` — the same for the FAT16 systems, with `F:` as spool drive. `mkfatimg.sh` puts it on the disk as `OSSLAVES.SYS`
 - `work/pcsmpbuild/OSSLAVEC.SYS`, `OSSLAVFC.SYS`, `bootsmc.0` — the same boot images and PXE NBP with serial consoles
 - `images/bootsmp.0` — PXE NBP (`tdfsd/boot/bootser.asm -DUNDI -DSUFX="'P'"`)
 - `work/OSSLAVEF.SYS` & `work/TDOSBOOT.BIN` — standalone FAT16 SMP image (`OSMASTFT.SYS` + `SMPMAIN.SYS`) and SYSLINUX real-mode bzImage loader
@@ -32,7 +33,7 @@ On a real PC (needs ≥ 16 MB RAM for 11 APs), press **F8** at `pxe01`'s PXE pro
 
 ## Console Choice
 
-The console is chosen by the master's `.GEN`/`.PAR` set. Everything else, including `OSSLAVES` on the APs, is the same.
+The console is chosen by the master's `.GEN`/`.PAR` set. Everything else is the same. The APs run `OSSLAVES` with the PXE systems and `OSSLAVSF` (`OSSLAVES` with another spool drive) with the FAT16 ones.
 
 | Boot | PC screen (`CONVC`) | Serial (`CONBSM` + `VSERSMP`) |
 |---|---|---|
@@ -79,9 +80,10 @@ Host requirements: `syslinux`, `syslinux-common`, `mtools`, `dosfstools`, `sfdis
 3. **`SMPMAIN.SYS`** counts the AP cores (`1..N`) and starts **`OSMASTFT.SYS`** (`OSMASTFT.GEN` / `OSMASTFT.PAR`) on the BSP:
    - `NMBCKT = 2`, `CKTAST = (0x0100),(CKTDRA)` (`CKTVIO` virtio-net -> `tdfsd`) and `(0x0200),(CKTDRB)` (`CKTSMPM` -> AP slaves), `DEFDID = (0x0200)` (no boot stall when standalone without virtio-net or `tdfsd`).
    - **Local drives first**: `A:`–`D:` map to BIOS disk FAT12/FAT16 partitions `0..3` (`0x10..0x13,(DSKDRA)`), so the shared FAT16 boot partition is `A:` on both the BSP and every AP slave. `E:`–`J:` map to `tdfsd` drives `A:`–`F:` (`0x80..0x85,(0x0101)`), `K:`–`N:` map to optional local RomWBW hd1k CP/M slices `0..3`, and `O:`–`P:` map to `tdfsd` drives `G:`–`H:`.
+   - **Printing needs `tdfsd`**: printer and queue `A:` are those of `tdfsd`, and it can only print a spool file on one of its own drives. So the spool drive of the master and the APs is `F:` (`tdfsd`'s `B:`), `SPLDRV = 0x05`. Without `tdfsd`, `PRINT DRIVE=A FILE` keeps print output in files on the local `A:`.
    - Under FreeDOS (Entry 2), `C:` is the local FAT16 partition; running `TDFSD` loads `NE2000Q` + `TPCRDR` to mount `tdfsd` drives when an NE2000 NIC is attached.
 
-4. The master starts the APs, and they load `OSSLAVES.SYS` from `A:`, the FAT16 partition. `mkfatimg.sh` puts it there.
+4. The master starts the APs, and they load `OSSLAVES.SYS` from `A:`, the FAT16 partition. `mkfatimg.sh` puts `OSSLAVSF.SYS` of `build.sh` there under that name.
 
 ### Testing in QEMU
 

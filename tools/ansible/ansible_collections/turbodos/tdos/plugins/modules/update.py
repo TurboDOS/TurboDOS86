@@ -50,7 +50,7 @@ EXAMPLES = r'''
   turbodos.tdos.update:
     files:
       - {src: work/pcsmpbuild/OSSLAVEF.SYS, dest: 'A:OSSLAVEF.SYS'}
-      - {src: work/pcsmpbuild/OSSLAVES.SYS, dest: 'A:OSSLAVES.SYS'}
+      - {src: work/pcsmpbuild/OSSLAVSF.SYS, dest: 'A:OSSLAVES.SYS'}
       - {src: tools/tcpip386/TCPIPS.386, dest: 'A:TCPIPS.386'}
     backup_dir: "backup/{{ inventory_hostname }}"
   notify: restart the machine
