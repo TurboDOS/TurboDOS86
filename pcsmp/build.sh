@@ -16,6 +16,8 @@
 #                   OSMASTRS.SYS (<= 64 KB, moved to 0050:0 for the BSP)
 #   OSSLAVES.SYS  system of the APs: install it on A: of the master, from where
 #                   every AP loads it (CKTSMPM, DLCSMP)
+#   OSSLAVSF.SYS  the same for the FAT16 systems (spools to F:): mkfatimg.sh puts
+#                   it on the disk as OSSLAVES.SYS
 #   OSSLAVEF.SYS  the same for booting from FAT16 (OSMASTFT, see mkfatimg.sh)
 #   OSSLAVEC.SYS, OSSLAVFC.SYS  the same two with serial consoles (OSMASTRC,
 #                   OSMASTFC): master on COM1, APs on virtio-serial ports
@@ -95,7 +97,7 @@ for p in STDSLAVE STDMASTR; do
 done
 
 echo "SMPMAIN" > SMPMAIN.GEN
-for s in SMPMAIN OSSLAVES OSMASTRS OSMASTFT OSMASTRC OSMASTFC; do
+for s in SMPMAIN OSSLAVES OSSLAVSF OSMASTRS OSMASTFT OSMASTRC OSMASTFC; do
     tout=$(emu TLINK.CMD $s.SYS)
     if echo "$tout" | grep -qiE "rror|undefined|violation"; then echo "$tout" | grep -iE "rror|undefined|violation|\^"; fi
     sf=$(ls | grep -i "^${s}\.sys$" | head -n 1)
@@ -121,6 +123,7 @@ cp SMPRESET.CMD PCSRESET.CMD
 
 chk() { local n; n=$(stat -c %s "$1"); [ "$n" -le "$2" ] || { echo "$1 is $n bytes, limit $2"; exit 1; }; echo "$1: $n bytes (limit $2)"; }
 chk SMPMAIN.SYS 57344          # runs at 0x60000: its stack, then the AP start code at 0x6F000
+chk OSSLAVSF.SYS 131072
 chk OSSLAVES.SYS 131072         # DLCSMP: 64 KB code and 64 KB data
 chk OSMASTRS.SYS 65536
 chk OSMASTFT.SYS 65536

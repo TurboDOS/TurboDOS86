@@ -79,7 +79,7 @@ ansible_password="{{ vault_tdos_password }}"
 
 ### A new version of the system
 
-`OSSLAVES.SYS` must be of the same build as the master's system: with only one of the two replaced, the other processors do not start. `update` sends all files first, then puts them in place together, keeps the old ones on the controller and puts them back if anything fails. TurboDOS loads its systems only when it starts, so the machine must be restarted. **That ends what its users are doing**, and a file that a program has open for writing can lose its end.
+`OSSLAVES.SYS` must be of the same build as the master's system. For a machine that starts from its own FAT16 disk it is `OSSLAVSF.SYS` of `pcsmp/build.sh`, under that name. Why the same build: with only one of the two replaced, the other processors do not start. `update` sends all files first, then puts them in place together, keeps the old ones on the controller and puts them back if anything fails. TurboDOS loads its systems only when it starts, so the machine must be restarted. **That ends what its users are doing**, and a file that a program has open for writing can lose its end.
 
 This one is for a virtual machine on Proxmox, with the collection `community.proxmox`:
 
@@ -91,7 +91,7 @@ This one is for a virtual machine on Proxmox, with the collection `community.pro
       turbodos.tdos.update:
         files:
           - {src: OSSLAVEF.SYS, dest: 'A:OSSLAVEF.SYS'}
-          - {src: OSSLAVES.SYS, dest: 'A:OSSLAVES.SYS'}
+          - {src: OSSLAVSF.SYS, dest: 'A:OSSLAVES.SYS'}
           - {src: TCPIPS.386, dest: 'A:TCPIPS.386'}
         backup_dir: "backup/{{ inventory_hostname }}"
       notify: Restart

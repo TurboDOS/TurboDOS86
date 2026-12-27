@@ -61,7 +61,7 @@ for bin in syslinux mcopy mmd mattrib; do
 done
 MKFS_VFAT=$(command -v mkfs.vfat 2>/dev/null || echo /sbin/mkfs.vfat)
 [ -x "$MKFS_VFAT" ] || { echo "Missing mkfs.vfat (apt install dosfstools)" >&2; exit 1; }
-[ -f "$WORK/OSSLAVES.SYS" ] && [ -f "$WORK/OSSLAVEF.SYS" ] && [ -f "$WORK/OSSLAVFC.SYS" ] && [ -f "$WORK/TDOSBOOT.BIN" ] || { echo "Run pcsmp/build.sh first" >&2; exit 1; }
+[ -f "$WORK/OSSLAVSF.SYS" ] && [ -f "$WORK/OSSLAVEF.SYS" ] && [ -f "$WORK/OSSLAVFC.SYS" ] && [ -f "$WORK/TDOSBOOT.BIN" ] || { echo "Run pcsmp/build.sh first" >&2; exit 1; }
 [ -f "$SYSLINUX_MBR" ] || { echo "Missing $SYSLINUX_MBR" >&2; exit 1; }
 
 PART_START=2048
@@ -184,7 +184,7 @@ mcopy -i "$TMP_PART" "$TMP_STAGE/SYSLINUX.CFG" "::/SYSLINUX.CFG"
 mcopy -i "$TMP_PART" "$WORK/TDOSBOOT.BIN" "::/TDOSBOOT.BIN"
 mcopy -i "$TMP_PART" "$WORK/OSSLAVEF.SYS" "::/OSSLAVEF.SYS"
 mcopy -i "$TMP_PART" "$WORK/OSSLAVFC.SYS" "::/OSSLAVFC.SYS"
-mcopy -i "$TMP_PART" "$WORK/OSSLAVES.SYS" "::/OSSLAVES.SYS"   # every AP loads it from here
+mcopy -i "$TMP_PART" "$WORK/OSSLAVSF.SYS" "::/OSSLAVES.SYS"   # every AP loads it from here
 
 if [ -d "$DIST86" ]; then
     for f in "$DIST86"/*.CMD; do
@@ -338,7 +338,7 @@ Examples (run right inside TurboDOS 86):
   PACKAGE STDMASTR         Build STDMASTR.O (includes CMDINT38 + DSPCHRID)
   TLINK OSMASTFT.SYS       Link the FAT16 master, PC screen
   TLINK OSMASTFC.SYS       Link the FAT16 master, serial consoles
-  TLINK OSSLAVES.SYS       Link the AP slave
+  TLINK OSSLAVSF.SYS       Link the AP slave, A:\OSSLAVES.SYS
   TASM SMPMAIN.A -X, TLINK SMPMAIN.SYS   Make the start code of the PC
 
 To make the boot file of the PC screen system and use it at the next start
@@ -349,7 +349,7 @@ the DOS shell does; the two .SYS files must come from the same build):
   COPY \OSSLAVEF.SYS \OSSLAVEF.BAK
   COPY \OSSLAVES.SYS \OSSLAVES.BAK
   COPY OSSLAVEF.SYS \OSSLAVEF.SYS
-  COPY OSSLAVES.SYS \OSSLAVES.SYS
+  COPY OSSLAVSF.SYS \OSSLAVES.SYS
   EXIT
 If the new system does not start, choose FreeDOS in the boot menu and copy the
 .BAK files back.

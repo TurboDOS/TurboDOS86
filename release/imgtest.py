@@ -126,9 +126,9 @@ for number, user in (('0', '1'), ('0', '2'), ('1', '3'), ('1', '4')):
             diff.append(f)
     bad += len(diff)
     print(f'user {user}: {len(a)} files, different: {" ".join(diff) or "none"}')
-for f in ('OSSLAVEF.SYS', 'OSSLAVFC.SYS', 'OSSLAVES.SYS'):
+for f, made in (('OSSLAVEF.SYS',) * 2, ('OSSLAVFC.SYS',) * 2, ('OSSLAVES.SYS', 'OSSLAVSF.SYS')):
     data = subprocess.run(['mtype', '-i', f'{copy}@@1M', f'::/{f}'], check=True, stdout=subprocess.PIPE).stdout
-    same = data == open(f'{tmp}/old2/{f}', 'rb').read()
+    same = data == open(f'{tmp}/old2/{made}', 'rb').read()
     bad += not same
     print(f'A:{f}:', 'same' if same else 'DIFFERENT')
 print('PASS' if not bad else 'FAIL', tmp)

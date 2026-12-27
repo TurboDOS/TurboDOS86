@@ -103,7 +103,7 @@ run() {         # run USER DOFILE: the commands of a DO file, under emu2
 run 1 BUILDOS.DO
 run 2 BUILDSMP.DO
 echo "8086 kit: $(ls "$W"/1/*.O | wc -l) objects in user 1, $(ls "$W"/2/*.SYS | wc -l) systems in user 2"
-for f in OSSLAVE{F,P,C,S} OSSLAVFC; do cmp "$W/2/$f.SYS" "$BUILT/$f.SYS"; done
+for f in OSSLAVE{F,P,C,S} OSSLAVFC OSSLAVSF; do cmp "$W/2/$f.SYS" "$BUILT/$f.SYS"; done
 for f in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE DIR CPM386 TPC3; do cmp "$W/2/$f.CMD" "$BUILT/$f.CMD"; done
 
 # User 6: the files of 1986 that are not commands

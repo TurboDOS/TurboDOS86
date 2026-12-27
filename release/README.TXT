@@ -46,9 +46,10 @@ REBUILD TURBODOS Z80 FROM SOURCE
 
 SYSTEMS IN USER 2
   OSSLAVEF  this disk, PC screens     OSSLAVFC  this disk, serial consoles
-  OSSLAVES  the system of every AP    OSSLAVEP, OSSLAVEC  started over the
-                                      network from tdfsd
-  Each is SMPMAIN.SYS with a master (OSMAST..) behind it; SYSJOIN does that.
+  OSSLAVSF  every AP of this disk,    OSSLAVEP, OSSLAVEC, OSSLAVES
+            on A: as OSSLAVES.SYS     started over the network from tdfsd
+  Those of the PC itself are SMPMAIN.SYS with a master (OSMAST..) behind it;
+  SYSJOIN does that.
 
 NOT BUILT ON THIS DISK
   SMPMAIN.A holds 32-bit code as BYTE lines: made on Linux with NASM from
