@@ -2,7 +2,7 @@
 
 A self-contained, self-hosting **TurboDOS 86 1.45 SMP** demo system that boots directly from a FAT16 hard-disk/USB image or a bootable Live ISO—no PXE server or `tdfsd` required—and automatically connects to **`tdfsd`** if a supported network interface is present. The [release bulletin](../docs/manuals/release-1.45-bulletin.md) says what is new in 1.45.
 
-There is also a ready-made image of the release, [`images/turbodos-1.44-pcsmp.zip`](../images/) ([release/README.md](../release/README.md)). It is this demo with all sources, also those of the Z80 version, in CP/M user areas instead of `A:\BUILD` and `A:\SRC`.
+There is also a ready-made image of the release, [`images/turbodos-1.45-pcsmp.zip`](../images/) ([release/README.md](../release/README.md)). It is this demo with all sources, also those of the Z80 version, in CP/M user areas instead of `A:\BUILD` and `A:\SRC`.
 
 ## What's Included
 

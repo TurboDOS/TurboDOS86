@@ -159,7 +159,7 @@ A test build of the PC system, still with version 1.43, ran on a ThinkPad laptop
 
 ## Where to Get It
 
-The sources, manuals and this bulletin are at [github.com/TurboDOS](https://github.com/TurboDOS). Ready-made bootable disks, with all sources on them, are there for the [PC system](../../images/turbodos-1.44-pcsmp.zip) and for [RomWBW in SIMH](https://github.com/TurboDOS/TurboDOS_Z80/blob/main/images/turbodos-1.44-z80-simh.zip).
+The sources, manuals and this bulletin are at [github.com/TurboDOS](https://github.com/TurboDOS). Ready-made bootable disks, with all sources on them, are there for the [PC system](https://github.com/TurboDOS/TurboDOS86/releases/download/v1.44/turbodos-1.44-pcsmp.zip) and for [RomWBW in SIMH](https://github.com/TurboDOS/TurboDOS_Z80/releases/download/v1.44/turbodos-1.44-z80-simh.zip).
 
 ---
 

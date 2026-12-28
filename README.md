@@ -2,12 +2,12 @@
 
 This repository holds the disassembled TurboDOS 8086 operating-system modules as TASM source files (`*.A`), with the source defects found during verification fixed. It also holds the PACKAGE lists for the standard packages and the scripts that rebuild the modules and check them against the shipped distribution.
 
-## Release 1.44: ready to run
+## Release 1.45: ready to run
 
-[`images/turbodos-1.44-pcsmp.zip`](images/turbodos-1.44-pcsmp.zip) is a bootable disk with TurboDOS 86 1.44 for PCs with several processors. It needs no server. One processor is the master and up to 11 more each run TurboDOS for one user. All commands are on it, and all sources with command files that rebuild the system on the disk itself.
+[`images/turbodos-1.45-pcsmp.zip`](images/turbodos-1.45-pcsmp.zip) is a bootable disk with TurboDOS 86 1.45 for PCs with several processors. It needs no server. One processor is the master and up to 11 more each run TurboDOS for one user. All commands are on it, and all sources with command files that rebuild the system on the disk itself.
 
 ```
-unzip images/turbodos-1.44-pcsmp.zip && cd turbodos-pcsmp
+unzip images/turbodos-1.45-pcsmp.zip && cd turbodos-pcsmp
 qemu-system-i386 -machine pc -smp 4 -m 64 -net none -drive file=turbodos-pcsmp.img,format=raw,if=ide
 ```
 
