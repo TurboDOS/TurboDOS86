@@ -1,12 +1,12 @@
-# TurboDOS 86 1.44 SMP Live Demo (Bootable HD/USB Image & Live ISO)
+# TurboDOS 86 1.45 SMP Live Demo (Bootable HD/USB Image & Live ISO)
 
-A self-contained, self-hosting **TurboDOS 86 1.44 SMP** demo system that boots directly from a FAT16 hard-disk/USB image or a bootable Live ISO—no PXE server or `tdfsd` required—and automatically connects to **`tdfsd`** if a supported network interface is present. The [release bulletin](../docs/manuals/release-1.44-bulletin.md) says what is new in 1.44.
+A self-contained, self-hosting **TurboDOS 86 1.45 SMP** demo system that boots directly from a FAT16 hard-disk/USB image or a bootable Live ISO—no PXE server or `tdfsd` required—and automatically connects to **`tdfsd`** if a supported network interface is present. The [release bulletin](../docs/manuals/release-1.45-bulletin.md) says what is new in 1.45.
 
 There is also a ready-made image of the release, [`images/turbodos-1.44-pcsmp.zip`](../images/) ([release/README.md](../release/README.md)). It is this demo with all sources, also those of the Z80 version, in CP/M user areas instead of `A:\BUILD` and `A:\SRC`.
 
 ## What's Included
 
-- **Multi-CPU TurboDOS 86 1.44 SMP** (BSP master + up to 11 AP Virtual-8086 slaves with ~958 KB private real-mode RAM + 2 MB flat 32-bit Ring-3 RAM each, switched via `Alt-F1..F11` and `Alt-F12`).
+- **Multi-CPU TurboDOS 86 1.45 SMP** (BSP master + up to 11 AP Virtual-8086 slaves with ~958 KB private real-mode RAM + 2 MB flat 32-bit Ring-3 RAM each, switched via `Alt-F1..F11` and `Alt-F12`).
 - **Native 32-Bit `.386` Mode & Unified CLI (`CMDINT38` + `LOD386` + `MPMSUP`)**:
   - Each AP runs flat 32-bit protected-mode `.386` programs natively from the `A}` prompt without invoking `CPM386.CMD`, with Concurrent DOS 386–aligned `INT 30h` BDOS extensions, record locking (`MPMSUP`), and TurboDOS T-function bridge (`230..241`, including network-routable `T-41` RPC).
   - `CMDINT38` searches **`.386` → `.CMD` → `.EXE`** on 386 APs and **`.CMD` → `.EXE`** on BSP/16-bit nodes, launching MS-DOS `.EXE` files transparently via `TPC3.CMD` while keeping `.COM` unambiguous for Z80/`TZ80`.
@@ -29,10 +29,10 @@ There is also a ready-made image of the release, [`images/turbodos-1.44-pcsmp.zi
   - PC SMP, 32-bit & FAT16 utilities: **`TLINK86.386`** / **`TLINK86.CMD`** (native TurboDOS linker for `.CMD`/`.SYS`/`.386`), **`CPM386`**, **`PCSLIST`**, **`PCSRESET`**, **`TDFDISK`**, **`CD`**, **`MKDIR`**, **`RMDIR`**, **`TPC3`** (MS-DOS 3.30 emulator + `COMMAND.COM`-like shell), and **`TPA`**.
 - **Self-Hosting Build Kit (`A:\BUILD\`) & Full OS Source Tree (`A:\SRC\`)**:
   - `A:\BUILD\`: all `.O` files, with the PC SMP modules as `pcsmp/build.sh` assembled them, `STDMASTR.PKG`, `STDSLAVE.PKG` (configured with `CMDINT38` + `DSPCHRID`), and PC SMP `.A`/`.GEN`/`.PAR` sources (`LOD386`, `CMDINT38`, `MPMSUP`, `FATMGR`, `CKTANY`, `SYSJOIN`, etc.) so you can assemble and link TurboDOS 86 utilities or OS images natively inside TurboDOS 86. The two systems that the demo starts, `OSSLAVEF.SYS` and `OSSLAVES.SYS` (made as `OSSLAVSF.SYS`), are byte for byte those of `pcsmp/build.sh` when made there. `README.TXT` there says how, and how to install them.
-  - `A:\SRC\`: all TurboDOS 86 1.44 `.A` source files (`CMDINT.A`, `FILMGR.A`, `FILCOM.A`, `LCLUSR.A`, `NETSVC.A`, `NETFWD.A`, `OSLOAD.A`, `SYSNIT.A`, etc.), organized with board subdirectories (`CPS16X`, `CPS186`, `CPZ186`, `CPZ186B`, `CTVI925`, `MCDCPS`, `MTVI925`) and `SMP/`.
+  - `A:\SRC\`: all TurboDOS 86 1.45 `.A` source files (`CMDINT.A`, `FILMGR.A`, `FILCOM.A`, `LCLUSR.A`, `NETSVC.A`, `NETFWD.A`, `OSLOAD.A`, `SYSNIT.A`, etc.), organized with board subdirectories (`CPS16X`, `CPS186`, `CPZ186`, `CPZ186B`, `CTVI925`, `MCDCPS`, `MTVI925`) and `SMP/`.
 - **On-Disk Demos (`A:\DEMO\`)**:
   - `README.TXT`, `HELLO.A` (native 8086 assembly example), the 32-bit `.386` Ring-3 stress test suite (`STRES386.386`, `STRES386.C`, `TDOS386.H`), `HELLO386.ASM` for `FASM`, the C library test (`TSTLIBC.386`, `.C`), a Zig program (`ZIGHELLO.386`, `.ZIG`), and the `TPC3` DOS compatibility test suite (`TPC3TEST.COM`, `TPC3CHLD.EXE`, `TPC3TEST.BAT`).
-  - `BULLETIN.TXT`, the release bulletin of 1.44, and guides: `GUIDE386.TXT`, `LIBC386.TXT`, `FASM386.TXT`, `TCPIP.TXT`, `TPC3.TXT`, `FREEDOS.TXT`.
+  - `BULLETIN.TXT`, the release bulletin of 1.45, and guides: `GUIDE386.TXT`, `LIBC386.TXT`, `FASM386.TXT`, `TCPIP.TXT`, `TPC3.TXT`, `FREEDOS.TXT`.
   - Licences of the flat assembler and lwIP: `FASMLIC.TXT`, `LWIPLIC.TXT`. `TCPIPS.386` contains wolfSSL and wolfSSH and is under the GNU General Public License, version 3: `GPL3.TXT`, and `SOURCES.TXT` with the way to its sources. **Whoever passes the image on passes these on with it.**
 - **Boot menu**: 1. TurboDOS on the PC screen (default), 2. FreeDOS, 3. TurboDOS with [serial consoles](../pcsmp/README.md#console-choice), 4. TurboDOS with FreeDOS on CPU 3, and 5. iPXE if the image was built with it.
 - **Dual-Boot FreeDOS 1.4 (`A:\FDOS\`)**:

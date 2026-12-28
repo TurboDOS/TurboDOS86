@@ -116,7 +116,7 @@ TurboDOS 1.4x, Copyright 1984 etc.
 
 The "sign-on" message tells you which version of TurboDOS you are using. The "0A}" is the "command prompt" that tells you TurboDOS is ready to accept a command from your keyboard. It also tells you that user number zero and drive A are currently selected (more about this later).
 
-> **Update (TurboDOS 1.44):** Release 1.44 signs on with "TurboDOS 1.44, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC".
+> **Update (TurboDOS 1.44):** Release 1.44 and later sign on without a serial number: "TurboDOS 1.45, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC".
 
 > **Update (TurboDOS86):** The systems for PCs of TurboDOS86 leave out the user number on FAT drives, and show the current directory after the drive letter if it is not the root, as in "A\LETTERS}". See "Subdirectories" in the next chapter.
 
@@ -201,7 +201,7 @@ If your keyboard doesn't have a BACKSPACE or DEL key, you can accomplish the sam
 
 If you want to delete the entire line you've typed, you could keep typing BACKSPACE until it's all gone. An easier way is to type CTRL-X or CTRL-U (hold down CTRL while typing X or U), which accomplishes the same thing.
 
-> **Update (TurboDOS86):** TurboDOS86 systems for PCs have a better line editor. You can call back your last command, move the cursor within the line and change any part of it. The cursor keys work on the PC's own screen and on ANSI terminals, also over Telnet.
+> **Update (TurboDOS86):** TurboDOS86 systems for PCs, and since release 1.45 also Z80 systems, have a better line editor. You can call back your last command, move the cursor within the line and change any part of it. The cursor keys work on the PC's own screen and on ANSI terminals, also over Telnet.
 >
 > | Key | What it does |
 > |---|---|

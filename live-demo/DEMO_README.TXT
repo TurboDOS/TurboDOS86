@@ -1,5 +1,5 @@
 ========================================================================
-  TurboDOS 86 1.44 SMP - Standalone FAT16 & FreeDOS Live Demo
+  TurboDOS 86 1.45 SMP - Standalone FAT16 & FreeDOS Live Demo
 ========================================================================
 
 VIRTUAL CONSOLES (Row 25 status bar; '*' = new output):
@@ -41,7 +41,7 @@ NATIVE 32-BIT .386 PROTECTED MODE (switch to Alt-F1..Alt-F11):
   STRES386 0 FAT           Run 12-test 32-bit Ring-3 API & file stress suite
                            (it ends in the root directory: CD DEMO again)
   Other guides: LIBC386.TXT, FASM386.TXT, TCPIP.TXT, TPC3.TXT, FREEDOS.TXT
-  What is new in 1.44: BULLETIN.TXT
+  What is new in 1.45: BULLETIN.TXT
 
 32-BIT TOOLS (APs only):
   CD /DEMO

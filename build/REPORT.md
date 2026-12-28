@@ -138,3 +138,9 @@ Compared with the shipped objects, six modules now differ on purpose. They are l
 The packages that contain these modules can't be byte-identical to the shipped files any more, so `build-packages.sh` is useful only at `v1.43-last`.
 
 `build-modules.sh` was run with the 54 modules for which the published 1.43 set has an object: in the `exact` stage 47 match, 6 are changed in 1.44, and NETTBL differs because that set has the variant with 16 circuits. DRVLOK, FFOMGR, FILLOK, FLUSHR, CMDHDR and the tables DSKTBLML and LSTTBLM are not in it. They were compared with a build of the sources before this change.
+
+---
+
+# Part 5: release 1.45 (2026-12-28)
+
+The operating-system modules are those of 1.44. Only the sign-on line in `LCLUSR` names the new release; the list `changed-1.44.txt` keeps its name.

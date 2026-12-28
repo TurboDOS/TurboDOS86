@@ -1,6 +1,6 @@
 # TurboDOS 1.4 Documentation
 
-**Second Edition, with Release 1.44 updates, 2026 by Lodden Services, LLC.**
+**Second Edition, with Release 1.45 updates, 2026 by Lodden Services, LLC.**
 
 Converted from the original Software 2000 WordStar manuals and updated with the TurboDOS 1.43 release bulletin. Notes marked "Update (TurboDOS 1.44)" describe changes of release 1.44. Notes marked "Update (TurboDOS86)" describe additions of the TurboDOS86 project since release 1.43, which are part of release 1.44 for the 8086. The 32-Bit Programmer's Guide is new and describes such additions only. The TDFSD File Server Guide is new, too, and describes the Linux file server tdfsd. This is not the original publication.
 
@@ -86,6 +86,7 @@ Converted from the original Software 2000 WordStar manuals and updated with the 
 ## Other documents
 
 - [Synopsis of Changes in the 1.40 Release](synopsis-of-changes.md)
+- [Release Bulletin: TurboDOS 1.45 (December 2026)](release-1.45-bulletin.md)
 - [Release Bulletin: TurboDOS 1.44 (December 2026)](release-1.44-bulletin.md)
 - [Release Bulletin: TurboDOS 1.43 and TurboDOS/PC 1.08 (May 1986)](release-1.43-bulletin.md)
 - [TurboDOS Utilities: ATTACH, CAPTURE, RESET (1986)](turbodos-utilities-1986.md)

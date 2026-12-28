@@ -122,7 +122,7 @@ DEFAULT menu.c32
 PROMPT 0
 TIMEOUT 50
 
-MENU TITLE TurboDOS 86 1.44 SMP Live Demo
+MENU TITLE TurboDOS 86 1.45 SMP Live Demo
 
 LABEL turbodos
   MENU LABEL ^1. TurboDOS 86 SMP (FAT16 + Auto Network)
@@ -270,7 +270,7 @@ puttext "$TOOLS/libc386/PROGRAMMERS_GUIDE.md" DEMO/LIBC386.TXT
 puttext "$TOOLS/fasm386/PROGRAMMERS_GUIDE.md" DEMO/FASM386.TXT
 puttext "$TOOLS/tcpip386/README.md" DEMO/TCPIP.TXT
 puttext "$PC/TPC3.md" DEMO/TPC3.TXT
-puttext "$REPO/docs/manuals/release-1.44-bulletin.md" DEMO/BULLETIN.TXT
+puttext "$REPO/docs/manuals/release-1.45-bulletin.md" DEMO/BULLETIN.TXT
 [ "$HAVE_FDAP" = 0 ] || puttext "$REPO/docs/manuals/turbodos-pc-guide/PCG6-freedos-on-an-ap.md" DEMO/FREEDOS.TXT
 # The licences go with the binaries
 puttext "$TOOLS/fasm386/LICENSE.TXT" DEMO/FASMLIC.TXT

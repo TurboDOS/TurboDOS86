@@ -141,6 +141,7 @@ The TurboDOS loader OSLOAD.COM is a program containing an abbreviated version of
 | CONTBL | Links CONMGR to console driver. |
 | DOMGR | Responsible for do-files. |
 | INPLN | Console input line editor used by CMDINT and C-function 10. |
+| FANLED | Console input line editor with command recall, used instead of INPLN (since 1.45). |
 | LSTMGR | Responsible for printer output. |
 | LSTTBL | Table defining printers A-P and queues A-P as local or remote. |
 | SPOOLR | Print spooler which diverts print output to a spool file when spooling is activated.<br>Also handles direct printing to remote printers. |

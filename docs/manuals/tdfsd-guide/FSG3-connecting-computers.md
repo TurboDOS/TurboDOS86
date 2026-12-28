@@ -158,7 +158,7 @@ ether = eth0
 Then select "network" or "PXE" in the boot menu of the PC. The PC must start in the traditional way (BIOS, also called legacy or CSM), not with UEFI.
 
 ```
-TurboDOS 1.44, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC
+TurboDOS 1.45, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC
 PC slave over PXE UNDI, drives served by tdfsd
 0A}
 ```
