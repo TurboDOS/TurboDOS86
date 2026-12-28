@@ -139,7 +139,7 @@ qemu = None
 try:
     start(args)
     wait(lambda s: prompt(s) and any('virtio-net active' in x for x in s), 'the master boots, virtio-net active', 120)
-    check(any('TurboDOS 1.44' in x for x in screen()), 'its version is 1.44', screen())
+    check(any('TurboDOS 1.45' in x for x in screen()), 'its version is 1.45', screen())
     show(2)
     wait(prompt, 'AP 2 has a prompt', 60)
     show(1)

@@ -1,4 +1,4 @@
-# TurboDOS 8086 (1.44) source
+# TurboDOS 8086 (1.45) source
 
 This repository holds the disassembled TurboDOS 8086 operating-system modules as TASM source files (`*.A`), with the source defects found during verification fixed. It also holds the PACKAGE lists for the standard packages and the scripts that rebuild the modules and check them against the shipped distribution.
 
@@ -19,13 +19,13 @@ The image also contains FreeDOS, SYSLINUX, the flat assembler and lwIP, which ha
 
 ## Verification status
 
-Every documented OS module was checked: the 38 in STDMASTR, the other standard-package and optional modules, and the DSKTBL and LSTTBL table variants. Each one assembles cleanly with TurboDOS `TASM.CMD`. Its code, data, symbols and fixups match the shipped `.O` file of release 1.43, except for the modules that 1.44 changes on purpose:
+Every documented OS module was checked: the 38 in STDMASTR, the other standard-package and optional modules, and the DSKTBL and LSTTBL table variants. Each one assembles cleanly with TurboDOS `TASM.CMD`. Its code, data, symbols and fixups match the shipped `.O` file of release 1.43, except for the modules that changed since on purpose:
 
-| Module | Change in 1.44 |
+| Module | Change since 1.43 |
 |---|---|
 | `DOMGR` | Do-files skip NUL characters, so that every job of a `DO BATCH` queue runs, not only the first |
 | `FILMGR` | Opening `$.DIR` or `$.DSK` with CR = 0xFF returns 0 for the S1 byte (the Software 2000 patch 1.43-01, now in the source) |
-| `LCLUSR` | New sign-on line, `TurboDOS 1.44, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC`, without the serial number |
+| `LCLUSR` | New sign-on line, `TurboDOS 1.45, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC`, without the serial number |
 | `NETREQ` | T-function 41 goes to the machine that owns the drive |
 | `NONFIL` | T-function 12 returns 0 for the origin and the unit number. The version byte stays 0x14 |
 | `OSLOAD` | The copyright line of the loader no longer ends with the serial number |

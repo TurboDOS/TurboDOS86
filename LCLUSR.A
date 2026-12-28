@@ -127,7 +127,7 @@ GSX86::
 	BYTE	0			;0002
 	RES	0x60			;0003
 BANNER:
-	BYTE	"TurboDOS 1.44, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC$"	;0063
+	BYTE	"TurboDOS 1.45, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC$"	;0063
 
 	LOC	Code#
 
