@@ -179,6 +179,8 @@ disagree, tell John before you pick one.
 | `*.A` | module sources. Lines changed by the verification fixes are tagged `[fixed]` |
 | `CPS16X_*.A`, `CPS186_*.A`, `CPZ186*_*.A`, `CTVI925_*`, ... | board and device drivers, named `BOARD_MODULE.A`. Included as found, **not verified** |
 | `docs/manuals/` | the TurboDOS 1.4 manuals in Markdown (User's, Programmer's and Implementor's Guides for 8086 and Z80, TurboDOS/PC Guide, 1.43 release bulletin); start at its README.md |
+| `docs/pdf/` | a PDF of each manual, made from `docs/manuals/`. Never edit them (see "Manuals and PDFs") |
+| `docs/tools/` | the scripts that make the PDFs, the Word files and the wiki pages. See its README.md |
 | `docs/plans/` | the roadmap (`ROADMAP.md`) and its plans |
 | `pkg/STD*.PKG` | PACKAGE lists for the six standard packages, in shipped order. Slave packages use `DSKTBLS` and `LSTTBLS` |
 | `build/build-dist.sh OUTDIR` | assemble all OS modules and the six packages from source: the distribution for `pcsmp/build.sh` and tdfsd's `sysgen.sh`, with no 1986 `.O` file |
@@ -260,10 +262,11 @@ the real sources, on purpose.
 * Commit messages: a subject line, then a short body on what changed and
   why.
 * Never commit `.O`, `.CMD`, listings or build outputs (see `.gitignore`):
-  keep binaries out of the source tree. The one exception is the release
+  keep binaries out of the source tree. One exception is the release
   image in `images/` (John, 2026-12-24), which is rebuilt only at a
   release (see "Nightly and stable systems"). Every version of it stays
-  in the history, so commit it only then.
+  in the history, so commit it only then. The other is the PDFs in
+  `docs/pdf/` (see "Manuals and PDFs").
 * Record new defects and results in build/REPORT.md.
 
 ## Nightly and stable systems (required)
@@ -277,8 +280,9 @@ builds.
   `./lab test`.
 * **Stable: everything else.** The live demo, the board zips, the release
   images, pxe01's images and floppies, turbodos01, `tdfsd-member` on the
-  Pi, the boards themselves and the published manuals change only at a
-  release that John tags (`v1.44`, `v1.45` and so on).
+  Pi and the boards themselves change only at a release that John tags
+  (`v1.44`, `v1.45` and so on). The published manuals are the exception: see
+  "Manuals and PDFs".
 
 **Nightly**
 
@@ -317,11 +321,33 @@ builds.
 | tdfsd `turbodos/`, `boot/` | x86-1 to x86-3, the pcsmp machines | the live demo, the pcsmp image (`pcsmp/build.sh` takes `CONANS.A`), pxe01's images, turbodos01 |
 | RomWBW | z80-1 to z80-3, sc126-1 (`./lab build z80`, `sc126`) | `turbodos-VERSION-z80-simh.zip` in TurboDOS_Z80 `images/` (`release/mkz80.sh`) |
 | TurboDOS86 OS modules, `pcsmp/`, `tools/` | pcsmp, pcsmp-fat, smp, smp-sa, the x86 slaves | the live demo (`live-demo/`), `images/turbodos-VERSION-pcsmp.zip` (`release/mkpcsmp.sh`), the SMP PCs that pxe01 boots, turbodos01 |
-| TurboDOS86 `docs/manuals/` | none | the manuals in the live demo, the published manuals on nexus2 (`/home/jrl/turbodos_docs`) |
+| TurboDOS86 `docs/manuals/` | none | the manuals in the live demo (the PDFs and nexus2: at every change, see "Manuals and PDFs") |
 | TurboDOS_Z80 OS modules, `cmds/` | every Z80 machine in the lab | the Z80 SIMH image, the Min-eZ and Agon zips, the Z80 part of the pcsmp image, the Min-eZ, the Agon |
 | TurboDOS_Z80 `Min-Ez/`, `Agon/` | none (the boards are not in the lab) | that board's zip, that board (John's yes for its disk) |
 | tpcnet | the dos-1 and fdos-1 floppies | the live demo (TPCRDR, and CKTRDR built from `tpcrdr.asm`), pxe01's floppies, turbodos01 |
 | emu2-cpm86-TurboDOS | the lab's tools (`./lab build tools`) | none: it builds the others |
+
+## Manuals and PDFs (required)
+
+John (2026-12-28): whenever the manuals change, make their PDFs again and
+put them in the repository and on nexus2. This also holds between releases.
+The quick start guides count as manuals.
+
+| Text (the master) | PDF | Command |
+|---|---|---|
+| TurboDOS86 `docs/manuals/` | TurboDOS86 `docs/pdf/` | `python3 docs/tools/build_pdfs.py docs/manuals docs/pdf` |
+| TurboDOS_Z80 `Min-Ez/package/Min-eZ-Quick-Start.md`, `Agon/package/AgonLight2-Quick-Start.md` | beside the text | `DOCTOOLS=.../TurboDOS86/docs/tools package/mkpackage.py --guide BOARD` |
+
+1. Commit the new PDFs in the same pull request as the text, and look at the
+   changed pages first. Commit only the PDFs whose text changed.
+2. After the merge, copy the changed PDFs from the default branch to
+   `/home/jrl/turbodos_docs/pdf/` on nexus2, and the changed files of its
+   `markdown/`, `wiki/` and `docx/` too. If you can't reach nexus2, say so and
+   list the files.
+3. A change in another repository that changes what a manual says needs the
+   manual's pull request, with the PDFs, too.
+
+TurboDOS86 `docs/tools/README.md` has the requirements and the details.
 
 ## Related repositories
 

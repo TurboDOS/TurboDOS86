@@ -41,6 +41,7 @@ The device-driver sources are included as they are and have not been verified ye
 |---|---|
 | `*.A` | module sources; lines changed by the verification fixes are tagged `[fixed]` |
 | `docs/manuals/` | the TurboDOS 1.4 manuals in Markdown (User's, Programmer's and Implementor's Guides for 8086 and Z80, TurboDOS/PC Guide, 1.43 release bulletin); start at its README.md |
+| `docs/pdf/` | the same manuals as PDF files, made with `docs/tools/` |
 | `docs/plans/` | the roadmap (`ROADMAP.md`) and its plans |
 | `pkg/STD*.PKG` | PACKAGE lists for the six standard packages, in the shipped module order. The slave packages use `DSKTBLS` and `LSTTBLS`. |
 | `build/` | rebuild and compare scripts, Python tools for `.O` files, and the report |
