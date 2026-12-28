@@ -4,6 +4,24 @@
 
 Converted from the original Software 2000 WordStar manuals and updated with the TurboDOS 1.43 release bulletin. Notes marked "Update (TurboDOS 1.44)" describe changes of release 1.44. Notes marked "Update (TurboDOS86)" describe additions of the TurboDOS86 project since release 1.43, which are part of release 1.44 for the 8086. The 32-Bit Programmer's Guide is new and describes such additions only. The TDFSD File Server Guide is new, too, and describes the Linux file server tdfsd. This is not the original publication.
 
+## PDF Files
+
+Each manual is also one PDF file:
+
+- [TurboDOS 1.4 User's Guide](../pdf/TurboDOS-1.4-Users-Guide.pdf)
+- [TurboDOS 1.4 Z80 Programmer's Guide](../pdf/TurboDOS-1.4-Z80-Programmers-Guide.pdf)
+- [TurboDOS 1.4 Z80 Implementor's Guide](../pdf/TurboDOS-1.4-Z80-Implementors-Guide.pdf)
+- [TurboDOS 1.4 8086 Programmer's Guide](../pdf/TurboDOS-1.4-8086-Programmers-Guide.pdf)
+- [TurboDOS 86 32-Bit Programmer's Guide](../pdf/TurboDOS-86-32-Bit-Programmers-Guide.pdf)
+- [TurboDOS 1.4 8086 Implementor's Guide](../pdf/TurboDOS-1.4-8086-Implementors-Guide.pdf)
+- [TurboDOS/PC 1.0 Guide](../pdf/TurboDOS-PC-1.0-Guide.pdf)
+- [TDFSD File Server Guide](../pdf/TDFSD-File-Server-Guide.pdf)
+- [Release Bulletin: TurboDOS 1.45](../pdf/TurboDOS-1.45-Release-Bulletin.pdf)
+- [Release Bulletin: TurboDOS 1.44](../pdf/TurboDOS-1.44-Release-Bulletin.pdf)
+- [Release Bulletin: TurboDOS 1.43 and TurboDOS/PC 1.08](../pdf/TurboDOS-1.43-Release-Bulletin.pdf)
+- [TurboDOS Utilities: ATTACH, CAPTURE, RESET (1986)](../pdf/TurboDOS-Utilities-1986.pdf)
+- Quick start guides for the [Min-eZ](https://github.com/TurboDOS/TurboDOS_Z80/blob/main/Min-Ez/package/Min-eZ-Quick-Start.pdf) and the [AgonLight2](https://github.com/TurboDOS/TurboDOS_Z80/blob/main/Agon/package/AgonLight2-Quick-Start.pdf)
+
 ## Manuals
 
 - [TurboDOS 1.4 User's Guide](users-guide/README.md)
