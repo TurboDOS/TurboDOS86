@@ -83,12 +83,22 @@ From 1.43, follow “Upgrading from 1.43” in the [bulletin of 1.44](release-1.
 The limits of 1.44 still hold, but TPCRDR now prints and locks. Also:
 
 - Locks from DOS cover whole records of 128 bytes, and a restart of tdfsd drops them.
-- When two Z80 masters on serial links to tdfsd used each other’s drives at the same moment, 1.44 could give an empty DIR or “Unable to create destination file”. @@TWOZ80@@
+- When two Z80 masters on serial links to tdfsd used each other’s drives at the same moment, 1.44 could give an empty DIR or “Unable to create destination file”. The corrected drivers of 1.45 did not do this in 240 rounds of a new test in SIMH. That test does not bring the fault out with the older drivers either, so we can’t say for certain that it is gone.
 - The Ethernet connector of the Min-eZ has a driver that has not run on a board.
 
 ## What Was Tested
 
-@@TESTS@@
+All tests ran on release candidates, in simulators and emulators. The release itself has not been tested on real hardware yet. Earlier builds of some Min-eZ systems ran on the board in December 2026.
+
+| System | Tested on | Not tested |
+| --- | --- | --- |
+| Z80 modules | All 63 assemble. 50 are the same as in 1.43, and 13 are changed on purpose | |
+| RomWBW | SIMH: the disk rebuilds itself, and two masters use each other’s drives through tdfsd | Real boards, Z180 with W5500 |
+| Min-eZ | Board simulator: all systems, sessions, network and ATTACH. SIMH: the package rebuilds itself | A real board with 1.45, Ethernet |
+| AgonLight2 | Agon emulator: all systems, sessions, network, printing and MOSXFER. SIMH: the package rebuilds itself | A real board with 1.45 |
+| 8086 slaves | QEMU with tdfsd: serial line, NE2000 and virtio-net | Real hardware |
+| PC system and live demo | QEMU with several processors, started from disk and CD: commands, Telnet, SSH, SFTP, tdfsd and FreeDOS. The disk rebuilds itself | A real PC, KVM, the network start |
+| MS-DOS 3.31 and FreeDOS 1.4 | QEMU: files, locks, printing, NET and restarts of tdfsd, over the network and on a processor of a PC | Real DOS machines |
 
 ## Where to Get It
 
