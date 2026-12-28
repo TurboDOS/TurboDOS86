@@ -106,7 +106,7 @@ The script starts QEMU with the diskette and connects the second serial port of 
 
 ```
 TurboDOS serial boot...........................................................
-TurboDOS 1.44, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC
+TurboDOS 1.45, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC
 QEMU PC slave, drives A-O served by tdfsd
 0A}
 ```

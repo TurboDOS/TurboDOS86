@@ -2,55 +2,69 @@
 
 # Appendix B: Min-eZ eZ80F91 Port and Drivers
 
-> **Update (TurboDOS_Z80):** This appendix documents the Min-eZ V1.1M (eZ80F91 AcclaimPlus!) port and driver set in the `Min-Ez/` directory of the `TurboDOS_Z80` repository.
+> **Update (TurboDOS 1.45):** This appendix describes the drivers and systems for the Min-eZ V1.1M (eZ80F91) in the directory `Min-Ez/` of the repository TurboDOS_Z80. Its README.md has the details. The systems MINEZSGL, MINEZNET and MINEZBNK of release 1.44 are gone.
 
 ## Hardware Overview
 
-The Min-eZ V1.1M is an eZ80F91 single-board computer running at 50 MHz with:
+The Min-eZ V1.1M is a single-board computer with an eZ80F91 processor at 50 MHz. TurboDOS runs in the Z80 mode of the processor, and the drivers use its 24-bit instructions to reach the rest of the memory.
 
 | Resource | Address / Interface | TurboDOS Role |
 |---|---|---|
-| External SRAM | `04,0000h–23,FFFFh` (2 MB) | Z80 Bank 0 OS (`MBASE = 04h`) / Bank 1 TPA (`MBASE = 05h`) |
-| Internal GP SRAM | `FF,E000h–FF,FFFFh` (8 KB) | Common memory `E000h–FFFFh` (`RAM_CTL = 80h`, `GPRM_EN` only) |
-| Parallel MRAM (`MDRIVE`) | `D0,0000h–EF,FFFFh` (2 MB, `CS2`) | Local non-volatile drive `A:` |
-| `UART0` (CP2105) | Ports `0C0h–0C6h`, 115,200 8N1 RTS/CTS | Primary console (`CONEZ`) |
-| `UART1` (CP2105) | Ports `0D0h–0D6h`, 460,800 8N1 | `tdfsd` network circuit (`CKTU1`) |
-| Timer 1 & RTC | `065h–069h`, `0E0h–0EFh` | 60 Hz tick + BCD wall clock (`RTCEZ`) |
-| Internal Flash | `00,0000h–00,7FFFh` | Untouched (`eZ_RESET` + CP/M 2.2) |
+| External SRAM | From `20,0000h`, 2 MB (512 KB to 4 MB) | Bank 0 at `20,0000h`: TurboDOS. Last 64 KB: programs. Between them: CP/M's RAM disk, drive `A:` |
+| Internal SRAM | `FF,E000h-FF,FFFFh` (8 KB) | Common memory `E000h-FFFFh` |
+| Internal flash | 224 KB of it | ROM disk, drive `B:`, read-only |
+| microSD card | SPI | CP/M partition, drive `C:`, and RomWBW hd1k slices, drives `J:`, `K:`, `L:` and `N:` |
+| Parallel MRAM | `D0,0000h-EF,FFFFh` (2 MB) | Drive `M:` |
+| UART0 | 115,200 bps, RTS/CTS | Console |
+| UART1 | 460,800 bps | Circuit to tdfsd, or the console of a second session |
+| Timer 1 and clock chip | On the processor | 60 Hz tick, date and time |
+
+The BIOS of the board must place the external SRAM at `20,0000h`, as V1.4 does. The drive letters are those of CP/M on the same board.
 
 ## Driver Modules
 
-- **`MINEZ.INC`** — eZ80F91 internal I/O port equates (`IN0` / `OUT0`), `MDRIVE` geometry, and mixed-mode Z80/ADL macros (`JP_LIL`, `JP_SIS`, `CALL_IL`).
-- **`CONEZ.MAC`** — Polled `UART0` console driver implementing `E=0` (1-byte look-ahead cache), `E=1` (`HALT` on idle when interrupts enabled), `E=2` (CTS-checked transmit), and `E=10`.
-- **`RTCEZ.MAC`** — Enables mixed-memory mode (`STMIX` / `MADL = 1`), installs a 512-byte-aligned eZ80F91 IVT, runs the 60 Hz Timer 1 ISR in ADL mode (`RETI.L` exit), and seeds `RTCMGR` from the battery-backed RTC in BCD mode (avoiding AcclaimPlus! errata UP0139).
-- **`DSKMRM.MAC`** — `MDRIVE` (`A:`) disk driver copying 128-byte sectors to/from `D0,0000h–EF,FFFFh` in ADL mode via `LDIR.LIL`, using CP/M 2.2-compatible 2 KB blocks.
-- **`NITMEZ.MAC` / `NITNET.MAC` / `NITBNK.MAC`** — `HDWNIT` initialization routines for standalone `STDSINGL` (`MINEZSGL`), non-banked `STDMASTR` (`MINEZNET`), and banked `STDMASTR` (`MINEZBNK`).
-- **`BNKEZ.MAC`** — Bank-select driver (`SELBNK` / `BNKINA`) switching `MBASE` (`04h`/`05h`) and `RAM_ADDR_U` in ADL mode while keeping the 8 KB internal GP SRAM mapped as common memory at `E000h–FFFFh` (`RAM_CTL = 80h`, `GPRM_EN` only; `ERAM_EN` must remain `0` so EMAC SRAM does not shadow `C000h–DFFFh`).
-- **`CKTU1.MAC`** — Serial circuit driver over `UART1` (`460,800` bps via `CKTBRG = 7`, `RXSPIN = 35`) using `7Eh`/`7Dh` byte-stuffed framing, CRC-16, and piggybacked ACKs compatible with `tdfsd`.
-- **`CKTEMAC.MAC` / `CONTEL.MAC`** — eZ80F91 EMAC + `KSZ8081MNX` ARP/IPv4/UDP circuit driver and TCP/Telnet console driver for boards with working Ethernet hardware.
+Each type of device has its own driver, as Chapter 5 describes. The names start with EZ.
 
-## Configurations and Building
+| Module | Function |
+|---|---|
+| EZCON | Console on UART0. A receive interrupt fills a buffer |
+| EZRTC | Interrupt vectors, 60 Hz clock interrupt, start-up date and time from the clock chip |
+| EZDSKRAM | RAM disk and MRAM |
+| EZDSKROM | ROM disk |
+| EZDSKSD | microSD card |
+| EZDSKSF | Serial flash. In none of the systems, but ready to be added |
+| EZMEMDSK | Routines that the memory disk drivers share. Not a driver |
+| EZBNK | Bank-select driver |
+| EZCKTU1 | Circuit driver for tdfsd on UART1 |
+| EZCKTEMC, EZCONTEL | Circuit driver and Telnet console for Ethernet. They have not run on a board |
+| EZNITSGL, EZNITNET, EZNITLDR | HDWNIT for the single-user system, the network system and the loader |
+| EZBKMGR, EZBNK2 | Bank manager and bank driver without common memory. Programs get 63 KB |
+| EZSES, EZTSL, EZCON2, EZATT, EZCONTBL | Several user sessions: the state of the user, a time slice, consoles, and consoles to attach to over the network |
+| EZNITSES, EZNITATT | HDWNIT for the systems with sessions |
 
-Three configurations are provided in `Min-Ez/`:
+## Systems
 
-- **`MINEZSGL.GEN` / `MINEZSGL.PAR`** — Standalone `STDSINGL` with local `A:` (`MDRIVE`).
-- **`MINEZNET.GEN` / `MINEZNET.PAR`** — Non-banked `STDMASTR` with local `A:` (`MDRIVE`) and remote `tdfsd` drives `B:`–`E:` (`A:`–`D:` on node `0101h`) via `CKTU1`.
-- **`MINEZBNK.GEN` / `MINEZBNK.PAR`** — Banked `STDMASTR` + `BNKMGR` + `BNKREQ` + `BNKEZ`, expanding the User TPA in Bank 1 (`MBASE = 05h`) to ~56 KB (`0100h–DFFFh`) while keeping the OS in Bank 0 (`MBASE = 04h`) and `/?BANK?/` in 8 KB GP SRAM common (`E000h–FFFFh`). Link with `GEN MINEZBNK.SYS ;KE000;UF8D0` (omit `FASLOD`, as `BNKMGR` provides `LCLLOD`).
+| System | Contents | Link with |
+|---|---|---|
+| TDSGL | Single user, no network | `GEN TDSGL.SYS ;KE000;UF8D0` |
+| TDBPI | One user, network to tdfsd on UART1 | `GEN TDBPI.SYS ;KE000;UF8D0` |
+| TDMUL | Two sessions, on UART0 and UART1, no network | `GEN TDMUL.SYS` |
+| TDATT | A terminal, the network, and four sessions to attach to with tdattach | `GEN TDATT.SYS` |
+| TDLOAD | Loader, made from STDLOADR | `GEN TDLOAD.COM` |
 
-Build with `M80` and `GEN`:
+BNKMGR provides LCLLOD, so these systems have no FASLOD, and BNKREQ takes the place of NETLOD.
+
+## Starting from CP/M
+
+TDLOAD is the standard TurboDOS loader. It is named TDLOAD because the CP/M of the board has an OSLOAD already. Without an argument it loads `M:TDSGL.SYS`:
 
 ```text
-M80 =NITNET
-M80 =RTCEZ
-M80 =CONEZ
-M80 =DSKMRM
-M80 =CKTU1
-GEN MINEZNET.SYS ;UF8D0
+TDLOAD
+TDLOAD M:TDBPI
+TDLOAD C:TDSGL
 ```
 
-## Booting via CP/M 2.2
-
-Because CP/M 2.2 maps the 8 KB internal GP SRAM at `04,E000h–04,FFFFh`, a transient RAM loader (`TDLOAD.COM`) must execute `DI`, set `RAM_ADDR_U = 0FFh` (`0B5h`) and `RAM_CTL = 40h` (`0B4h`, `GPRM_EN = 0`) before relocating the system image with `LDDR`, ensuring `E000h–FFFFh` stays backed by external SRAM bank `04h` when TurboDOS starts.
+The drive that the system is loaded from becomes the system disk. TDLOAD asks the BIOS for the size of the RAM disk, so files on `A:` are the same under CP/M and TurboDOS. Do not fill `A:` to the end under CP/M, because TurboDOS runs programs in the last 64 KB of the memory. RESET goes back to CP/M.
 
 ---
 
