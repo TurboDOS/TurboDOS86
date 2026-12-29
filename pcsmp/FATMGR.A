@@ -2848,6 +2848,8 @@ __S2:	CMP	CL,=2
 	CMP	CL,=32
 	JBE	__SC
 	SHL	AX,=1			; 32K -> 16K
+	JNC	__SC
+	MOV	AX,=0xFFFE		; 1 GB at most
 __SC:	PUSH	AX			; total blocks
 	PUSH	DX			; DL = BLKSIZ
 	; Count free clusters
@@ -2878,6 +2880,8 @@ __FD:	PUSH	DX
 __FD2:	CMP	CL,=64
 	JNZ	__FDO
 	SHL	DX,=1
+	JNC	__FDO
+	MOV	DX,=0xFFFE		; (DIR takes 0xFFFF for a read-only disk)
 __FDO:	POP	AX			; AL = BLKSIZ (3..7, no 0xC0)
 	POP	BX			; total blocks
 	MOV	SI,WPCB

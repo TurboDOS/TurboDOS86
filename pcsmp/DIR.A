@@ -16,6 +16,8 @@
 ;  2026 as "<6"), and on FAT and tdfsd drives directories are listed, first,
 ;  as <DIR>, with a line that names the directory shown if it is not the root.
 ;  TurboDOS takes "\" as the separator of commands, so paths have "/".
+;  T-function 19 can't say more than 1 GB, so a FAT disk with more free space
+;  shows ">1,048,544K".
 ;
 ;  On drives with directories (user 0) the files come from the "FATDIR  "
 ;  module of T-function 41: function 5 (find) gives sizes and dates, and it
@@ -971,11 +973,20 @@ __NH:	CALL	SPACES
 	MOV	SI,&DSKRO
 	CMP	RDONLY,=0
 	JNZ	__FR
-	MOV	CX,=10
+	MOV	CX,=7
 	CALL	SPACES
 	MOV	AX,FREE
 	MOV	DX,FREE+2
-	MOV	CX,=7
+	MOV	CL,=' '
+	CMP	AX,=0xFFE0		; 0xFFFE blocks of 16K, the most that
+	JNZ	__LT			; T-function 19 can say: that or more
+	CMP	DX,=0x000F
+	JNZ	__LT
+	MOV	CL,='>'
+__LT:	XCHG	AX,CX
+	CALL	PUTC
+	XCHG	AX,CX
+	MOV	CX,=9
 	CALL	PUTNUM
 	MOV	SI,&REMAIN
 __FR:	CALL	PUTS
@@ -1004,11 +1015,11 @@ __ONE:	CALL	PUTC
 	MOV	SI,&FCB+1
 	MOV	AL,=0
 	CALL	PUTNAM
-	MOV	CX,=8
+	MOV	CX,=6
 	CALL	SPACES
 	MOV	AX,TOTAL
 	MOV	DX,TOTAL+2
-	MOV	CX,=7
+	MOV	CX,=9
 	CALL	PUTNUM
 	MOV	SI,&DISPLD
 	CALL	PUTS
