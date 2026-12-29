@@ -88,16 +88,18 @@ The limits of 1.44 still hold, but TPCRDR now prints and locks. Also:
 
 ## What Was Tested
 
-All tests ran on release candidates, in simulators and emulators. The release itself has not been tested on real hardware yet. Builds from just before the release did: all AgonLight2 systems, and some of the Min-eZ, ran on the boards in December 2026.
+The tests in the table ran on release candidates, in simulators and emulators.
+
+After the release, on December 28, 2026, 1.45 was installed on real systems. It started on an AgonLight2 (AGBIG) and on a Min-eZ (TDATT), and both connected to tdfsd and listed a directory there. The PC system started in a Proxmox virtual machine, where SSH, SFTP, FreeDOS on a processor and the five drives we opened worked. tdfsd runs on a Raspberry Pi. The other systems of the two boards ran there only in builds from just before the release: all of the AgonLight2, and some of the Min-eZ.
 
 | System | Tested on | Not tested |
 | --- | --- | --- |
 | Z80 modules | All 63 assemble. 50 are the same as in 1.43, and 13 are changed on purpose | |
 | RomWBW | SIMH: the disk rebuilds itself, and two masters use each other’s drives through tdfsd | Real boards, Z180 with W5500 |
-| Min-eZ | Board simulator: all systems, sessions, network and ATTACH. SIMH: the package rebuilds itself | A real board with 1.45, Ethernet |
-| AgonLight2 | Agon emulator: all systems, sessions, network, printing and MOSXFER. SIMH: the package rebuilds itself | A real board with 1.45 |
+| Min-eZ | Board simulator: all systems, sessions, network and ATTACH. SIMH: the package rebuilds itself | The other systems on a real board with 1.45, Ethernet |
+| AgonLight2 | Agon emulator: all systems, sessions, network, printing and MOSXFER. SIMH: the package rebuilds itself | The other systems on a real board with 1.45 |
 | 8086 slaves | QEMU with tdfsd: serial line, NE2000 and virtio-net | Real hardware |
-| PC system and live demo | QEMU with several processors, started from disk and CD: commands, Telnet, SSH, SFTP, tdfsd and FreeDOS. The disk rebuilds itself | A real PC, KVM, the network start |
+| PC system and live demo | QEMU with several processors, started from disk and CD: commands, Telnet, SSH, SFTP, tdfsd and FreeDOS. The disk rebuilds itself | A real PC, the network start |
 | MS-DOS 3.31 and FreeDOS 1.4 | QEMU: files, locks, printing, NET and restarts of tdfsd, over the network and on a processor of a PC | Real DOS machines |
 
 ## Where to Get It
