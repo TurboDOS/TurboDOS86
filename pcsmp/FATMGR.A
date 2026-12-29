@@ -137,6 +137,10 @@ MONLEN:	BYTE	31,28,31,30,31,30,31,31,30,31,30,31	; for STAMP
 ;    BL=1: GETCWD (DL=drive 0..15, ES:CX = 64B buffer) -> AL=0 ok, 0xFF err,
 ;	   DH = 0xFA: a FAT drive, where all files belong to user 0 (tdfsd
 ;	   leaves DH as it was)
+;    BL=2: test (DH=0). DH=1: also the free space and the size of the disk in
+;	   K, 32 bits each, to the record. This is not a function of its own:
+;	   in older systems its number belongs to the next module (PCPOWER).
+;	   They leave the record as it is.
 ;------------------------------------------------------------------------------
 USRINA::
 	MOV	AL,=8
@@ -180,6 +184,9 @@ __B1:	CMP	BL,=1
 __B2:	CMP	BL,=2
 	JNZ	__B3
 	XOR	AL,AL
+	CMP	DH,=1
+	JNZ	__DN
+	CALL	DOSPC
 	JMPS	__DN
 __B3:	CMP	BL,=3
 	JNZ	__B4
@@ -2852,26 +2859,7 @@ __S2:	CMP	CL,=2
 	MOV	AX,=0xFFFE		; 1 GB at most
 __SC:	PUSH	AX			; total blocks
 	PUSH	DX			; DL = BLKSIZ
-	; Count free clusters
-	XOR	DX,DX
-	MOV	CX,20[BX]
-	MOV	AX,=2
-__FL:	CMP	AX,CX
-	JA	__FD
-	PUSH	AX
-	PUSH	DX
-	CALL	GETFAT
-	TEST	AX,AX
-	POP	DX
-	POP	AX
-	JNZ	__FN
-	INC	DX
-__FN:	INC	AX
-	JMPS	__FL
-__FD:	PUSH	DX
-	MOV	AL,WDRV
-	CALL	DRVPTR
-	POP	DX
+	CALL	FRECNT
 	MOV	CL,2[BX]
 	CMP	CL,=1
 	JNZ	__FD2
@@ -2890,6 +2878,64 @@ __FDO:	POP	AX			; AL = BLKSIZ (3..7, no 0xC0)
 	MOV	BYTE 0x53[SI],=8	; dir blocks approx
 	MOV	0x55[SI],DX		; free blocks
 	RET
+
+; FRECNT - count the free clusters of drive entry BX (WDRV) into DX. Keeps BX.
+FRECNT:	XOR	DX,DX
+	MOV	CX,20[BX]
+	MOV	AX,=2
+__FL:	CMP	AX,CX
+	JA	__FD
+	PUSH	AX
+	PUSH	DX
+	CALL	GETFAT
+	TEST	AX,AX
+	POP	DX
+	POP	AX
+	JNZ	__FN
+	INC	DX
+__FN:	INC	AX
+	JMPS	__FL
+__FD:	PUSH	DX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	POP	DX
+	RET
+
+;------------------------------------------------------------------------------
+;  DOSPC - T41 disk size (ES:CX = record): free K, total K
+;------------------------------------------------------------------------------
+DOSPC:	PUSH	ES
+	PUSH	CX
+	MOV	AL,WDRV
+	CALL	DRVPTR
+	CALL	FRECNT
+	MOV	AX,DX
+	CALL	CLTOK
+	POP	DI
+	POP	ES
+	ES MOV	[DI],AX
+	ES MOV	2[DI],DX
+	MOV	AX,20[BX]
+	DEC	AX			; total clusters = maxcl - 1
+	CALL	CLTOK
+	ES MOV	4[DI],AX
+	ES MOV	6[DI],DX
+	XOR	AL,AL
+	RET
+
+; CLTOK - AX clusters of drive entry BX to K in DX:AX
+CLTOK:	XOR	DX,DX
+	MOV	CL,2[BX]		; spc (1..128)
+	SHR	CL,=1
+	JNZ	__L
+	SHR	AX,=1			; 512-byte clusters
+	RET
+__L:	SHR	CL,=1
+	JZ	__X
+	SHL	AX,=1
+	RCL	DX,=1
+	JMPS	__L
+__X:	RET
 
 ;------------------------------------------------------------------------------
 ;  DOCHDR / DOGTWD - T41 CHDIR / GETCWD (ES:CX = buffer)

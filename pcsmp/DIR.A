@@ -16,8 +16,9 @@
 ;  2026 as "<6"), and on FAT and tdfsd drives directories are listed, first,
 ;  as <DIR>, with a line that names the directory shown if it is not the root.
 ;  TurboDOS takes "\" as the separator of commands, so paths have "/".
-;  T-function 19 can't say more than 1 GB, so a FAT disk with more free space
-;  shows ">1,048,544K".
+;  T-function 19 can't say more than 1 GB. If it returns the most it can, the
+;  free space comes from function 2 of FATDIR with DH=1. If the system of the
+;  drive doesn't have that yet, a FAT disk shows ">1,048,544K".
 ;
 ;  On drives with directories (user 0) the files come from the "FATDIR  "
 ;  module of T-function 41: function 5 (find) gives sizes and dates, and it
@@ -61,6 +62,7 @@ KSHIFT:	BYTE	0			; block size = 1K << KSHIFT
 WORDAL:	BYTE	0			; 1: allocation map has words
 RDONLY:	BYTE	0			; 1: disk read only
 FREE:	WORD	0,0			; K
+CAPPED:	BYTE	0			; 1: T-function 19 can't say all of it
 TOTAL:	WORD	0,0			; K
 NFILES:	WORD	0
 NDIRS:	WORD	0
@@ -324,7 +326,10 @@ __OK:	AND	AL,=7
 __BY:	CMP	DX,=0xFFFF
 	JNZ	__FR
 	INC	RDONLY
-__FR:	MOV	AX,DX
+__FR:	CMP	DX,=0xFFFE
+	JNZ	__NC
+	INC	CAPPED
+__NC:	MOV	AX,DX
 	XOR	DX,DX
 	CALL	BLOCKS
 	MOV	FREE,AX
@@ -431,6 +436,25 @@ __CWD:	MOV	DI,&SAVCWD
 	CALL	GETREC
 	MOV	DI,&PATH
 	CALL	GETREC
+	CMP	CAPPED,=0
+	JZ	__X
+	XOR	AX,AX			; an older system leaves the record alone
+	MOV	WORD TAIL+4,AX
+	MOV	WORD TAIL+6,AX
+	MOV	BL,FATBAS
+	ADD	BL,=2
+	MOV	DH,=1			; free space and size
+	CALL	USRFN1
+	TEST	AL,AL
+	JNZ	__X
+	MOV	AX,TAIL+4
+	OR	AX,TAIL+6
+	JZ	__X
+	MOV	AX,TAIL
+	MOV	FREE,AX
+	MOV	AX,TAIL+2
+	MOV	FREE+2,AX
+	MOV	CAPPED,=0
 __X:	RET
 
 PUTREC:	MOV	DI,&TAIL		; string or name at SI to the record
@@ -445,10 +469,10 @@ COPY:	PUSH	DS
 
 FATFN:	MOV	BL,FATBAS		; function AL of FATDIR
 	ADD	BL,AL
-USRFN:	MOV	CL,=41
+USRFN:	MOV	DH,=0
+USRFN1:	MOV	CL,=41
 	MOV	CH,FATCH
 	MOV	DL,DRIVE
-	MOV	DH,=0
 	INT	0xDF
 	RET
 
@@ -978,9 +1002,9 @@ __NH:	CALL	SPACES
 	MOV	AX,FREE
 	MOV	DX,FREE+2
 	MOV	CL,=' '
-	CMP	AX,=0xFFE0		; 0xFFFE blocks of 16K, the most that
-	JNZ	__LT			; T-function 19 can say: that or more
-	CMP	DX,=0x000F
+	CMP	CAPPED,=0		; blocks of 16K: a FAT disk
+	JZ	__LT
+	CMP	KSHIFT,=4
 	JNZ	__LT
 	MOV	CL,='>'
 __LT:	XCHG	AX,CX
