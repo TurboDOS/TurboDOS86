@@ -17,6 +17,10 @@
 ;      managed via T-function 41 module "FATDIR  " (CHDIR / GETCWD)
 ;
 ;  Assembles purely with TurboDOS TASM.CMD (all symbols <= 6 chars).
+;
+;  KEEP IN STEP: TurboDOS_Z80 has a port, FATMGR.MAC, with the same routines,
+;  tables and order. A change to one goes into the other; its tests/fat/ runs
+;  the same operations on both and compares the disks.
 ;==============================================================================
 	MODULE	"FATMGR"
 
@@ -269,7 +273,7 @@ __OK:	MOV	BX,WPCB
 
 FATSFF::
 	PUSH	SI
-	CALL	CHKSFF
+	CALL	CHKFCB
 	JNZ	__NF
 	MOV	BX,WPCB
 	MOV	AX,0x55[BX]
@@ -607,28 +611,8 @@ FATHLD::CALL	LOCKF
 	JMP	CFLUSH
 FATREL::JMP	UNLKF
 
-;  CHKSFF / CHKFCB - acquire FATSEM, check drive; if FAT, keep lock & ZF=1!
+;  CHKFCB - acquire FATSEM, check drive; if FAT, keep lock & ZF=1!
 ;  If NOT FAT, release FATSEM & ZF=0.
-CHKSFF:	CALL	LOCKF
-	MOV	WPCB,SI
-	MOV	BX,0x55[SI]
-	MOV	ES,0x5D[SI]
-	MOV	WFCBO,BX
-	MOV	AX,ES
-	MOV	WFCBS,AX
-	ES MOV	AL,[BX]
-	AND	AL,=0x7F
-	CMP	AL,='?'
-	JNZ	__D1
-	MOV	AL,0x69[SI]
-	JMPS	CHKDAL
-__D1:	TEST	AL,AL
-	JNZ	__D2
-	MOV	AL,0x69[SI]
-	JMPS	CHKDAL
-__D2:	DEC	AL
-	JMPS	CHKDAL
-
 CHKFCB:	CALL	LOCKF
 	MOV	WPCB,SI
 	MOV	BX,0x55[SI]
@@ -638,9 +622,10 @@ CHKFBX:	MOV	WFCBO,BX
 	MOV	WFCBS,AX
 	ES MOV	AL,[BX]
 	AND	AL,=0x7F
-	TEST	AL,AL
+	JZ	__D0
+	CMP	AL,='?'			; search for all entries: current drive
 	JNZ	__D1
-	MOV	AL,0x69[SI]
+__D0:	MOV	AL,0x69[SI]
 	JMPS	CHKDAL
 __D1:	DEC	AL
 CHKDAL:	AND	AL,=0x0F
@@ -2101,23 +2086,23 @@ __NF:	MOV	AL,=0xFF
 DOREN:	MOV	BX,WPCB
 	CMP	BYTE 0x6E[BX],=0
 	JNZ	__NF
-	; Copy new name (FCB+16..27) to WNAM2
-	MOV	ES,WFCBS
-	MOV	SI,WFCBO
-	ADD	SI,=17
+	; New name (FCB+17..27) to WNAM2: no '?', and no other file has it
+	ADD	WFCBO,=16
+	CALL	CPYNAM
+	SUB	WFCBO,=16
+	PUSH	DS
+	POP	ES
+	MOV	SI,&WNAM
 	MOV	DI,&WNAM2
 	MOV	CX,=11
-__C2:	ES MOV	AL,[SI]
-	AND	AL,=0x7F
-	CMP	AL,='a'
-	JB	__U2
-	CMP	AL,='z'
-	JA	__U2
-	SUB	AL,=0x20
-__U2:	MOV	[DI],AL
-	INC	SI
-	INC	DI
-	LOOP	__C2
+	CLD
+	REP	MOVS	BYTE
+	CALL	ISWILD
+	JZ	__NF
+	XOR	CX,CX
+	MOV	AL,=1
+	CALL	FINDNM
+	JNC	__NF
 	CALL	CPYNAM
 	CALL	ISWILD
 	JZ	__NF
@@ -2125,6 +2110,8 @@ __U2:	MOV	[DI],AL
 	MOV	AL,=0
 	CALL	FINDNM
 	JC	__NF
+	TEST	WATTR,=1		; read-only?
+	JNZ	__NF
 	MOV	BX,WOFF
 	PUSH	DS
 	POP	ES
@@ -3634,6 +3621,8 @@ __S1:	ES MOV	AL,11[DI]
 ;------------------------------------------------------------------------------
 DOMVRN:	MOV	DI,CX
 	MOV	SI,DI
+	MOV	AX,WCWD
+	MOV	WORD WPATH+32,AX	; the new path starts there, too
 	PUSH	ES
 	PUSH	DI
 	CALL	SPLTPTH
@@ -3666,6 +3655,8 @@ __SV:	MOV	AL,SECBUF[BX+SI]
 	CMP	SI,=32
 	JB	__SV
 	; Resolve dst_path at ES:DI+64
+	MOV	AX,WORD WPATH+32
+	MOV	WCWD,AX
 	MOV	SI,DI
 	ADD	SI,=64
 	PUSH	ES
@@ -3738,7 +3729,9 @@ __CPN:	INC	SI
 	MOV	AX,WPATH+26
 	MOV	WCWD,AX
 	MOV	CX,=1
+	PUSH	DX			; DIRAT destroys DX
 	CALL	DIRAT
+	POP	DX
 	JC	__OK
 	MOV	BX,WOFF
 	MOV	SECBUF+26[BX],DX
