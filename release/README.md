@@ -32,4 +32,4 @@ The systems and programs are built by running the DO files under emu2 and
 must equal those of `pcsmp/build.sh`, or the script stops. A module added to
 `pcsmp/build.sh` therefore goes into `BUILDSMP.DO` too.
 
-The released image is [`images/turbodos-1.44-pcsmp.zip`](../images/).
+The released image is [`images/turbodos-1.45-pcsmp.zip`](../images/).

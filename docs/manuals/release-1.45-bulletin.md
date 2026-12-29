@@ -88,7 +88,7 @@ The limits of 1.44 still hold, but TPCRDR now prints and locks. Also:
 
 ## What Was Tested
 
-All tests ran on release candidates, in simulators and emulators. The release itself has not been tested on real hardware yet. Earlier builds of some Min-eZ systems ran on the board in December 2026.
+All tests ran on release candidates, in simulators and emulators. The release itself has not been tested on real hardware yet. Builds from just before the release did: all AgonLight2 systems, and some of the Min-eZ, ran on the boards in December 2026.
 
 | System | Tested on | Not tested |
 | --- | --- | --- |
