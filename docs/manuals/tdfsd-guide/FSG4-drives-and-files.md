@@ -77,7 +77,7 @@ User 0 can also use other Linux subdirectories, with the commands CD, MKDIR and 
 
 0B}DIR ;D
 
-B       .              24 Dec 26           01:18:49          131,068K REMAINING
+B       .              24 Dec 26           01:18:49       54,167,244K REMAINING
             1 FILE            0B:????????.???              2K DISPLAYED
     Directory B:\LETTERS, 1 SUBDIRECTORY
 
