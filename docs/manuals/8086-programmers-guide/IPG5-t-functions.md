@@ -975,7 +975,7 @@ FATDIR is a user-defined module which programs call through T-function 41. It pr
 | CL | 41 |
 | CH | 10 hex + drive (0 for A), so that the call goes to the processor which has the drive |
 | DL | drive (0 for A) |
-| DH | 0, except for function 6 |
+| DH | 0, except for functions 2 and 6 |
 | BL | function number, see below |
 
 The 128-byte record at the current DMA address holds the arguments and results. Use a DMA buffer of 128 bytes for every call, even if a function needs less.
@@ -1019,7 +1019,16 @@ Returns the path of the current directory in the record, starting with "\\" and 
 
 **Function 2: Test for Directories**
 
-Returns AL=0 if the drive has directories. The record is not used.
+With DH=0, returns AL=0 if the drive has directories. The record is not used.
+
+With DH=1, it also returns the free space and the size of the disk in the record, both in K (1,024 bytes). Use this for a disk with more free space than T-function 19 can return, which is 1 gigabyte with blocks of 16K:
+
+| Offset | Description |
+|---|---|
+| 0-3 | free space in K |
+| 4-7 | size of the disk in K |
+
+Systems made before this was added, and tdfsd, return AL=0 and leave the record as it was. So set bytes 4-7 to zero before the call: if they are still zero after it, the size is not available. FATMGR reads the whole file allocation table for this call, as it does for T-function 19, which can take a second on a large disk.
 
 **Function 3: Make Directory**
 
