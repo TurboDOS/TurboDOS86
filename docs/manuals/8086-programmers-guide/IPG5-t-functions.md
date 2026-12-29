@@ -1021,14 +1021,14 @@ Returns the path of the current directory in the record, starting with "\\" and 
 
 With DH=0, returns AL=0 if the drive has directories. The record is not used.
 
-With DH=1, it also returns the free space and the size of the disk in the record, both in K (1,024 bytes). Use this for a disk with more free space than T-function 19 can return, which is 1 gigabyte with blocks of 16K:
+With DH=1, it also returns the free space and the size of the disk in the record, both in K (1,024 bytes). Use this for a disk with more free space than T-function 19 can return, which is 1 gigabyte with blocks of 16K, and 128 megabytes with the 2K blocks of a tdfsd drive:
 
 | Offset | Description |
 |---|---|
-| 0-3 | free space in K |
+| 0-3 | free space in K, 0 for a read-only tdfsd drive |
 | 4-7 | size of the disk in K |
 
-Systems made before this was added, and tdfsd, return AL=0 and leave the record as it was. So set bytes 4-7 to zero before the call: if they are still zero after it, the size is not available. FATMGR reads the whole file allocation table for this call, as it does for T-function 19, which can take a second on a large disk.
+A size of 4 terabytes or more is returned as 0xFFFFFFFF. Systems and versions of tdfsd made before this was added return AL=0 and leave the record as it was. So set bytes 4-7 to zero before the call: if they are still zero after it, the size is not available. FATMGR reads the whole file allocation table for this call, as it does for T-function 19, which can take a second on a large disk.
 
 **Function 3: Make Directory**
 

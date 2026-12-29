@@ -49,7 +49,7 @@ Chapter 3 describes each of them. One tdfsd can serve all of them at the same ti
 - 16 connections at the same time. Each TurboDOS or MS-DOS computer, and each serial line, takes one of them.
 - 8 serial lines and 4 Ethernet lines in the configuration file.
 - 512 open files, counted over all computers.
-- 128 megabytes for a file, as in any TurboDOS. DIR never shows more than about 131,000K of free space, even if the Linux disk is larger.
+- 128 megabytes for a file, as in any TurboDOS. The free space can be larger: DIR shows up to 4 terabytes. The DIR command of release 1.43 never shows more than 131,068K.
 - Linux programs should not change a file while a TurboDOS computer has it open.
 - Locks are kept in the memory of tdfsd. They are lost if you restart tdfsd.
 

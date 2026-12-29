@@ -132,7 +132,7 @@ The file that you have made on Linux is there, in upper case:
 ```
 0A}DIR B:
 
-B       .              24 Dec 26           01:18:47          131,068K REMAINING
+B       .              24 Dec 26           01:18:47       54,167,244K REMAINING
             1 FILE            0B:????????.???              2K DISPLAYED
 
 HELLO   .TXT  2K               

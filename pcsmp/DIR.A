@@ -16,9 +16,10 @@
 ;  2026 as "<6"), and on FAT and tdfsd drives directories are listed, first,
 ;  as <DIR>, with a line that names the directory shown if it is not the root.
 ;  TurboDOS takes "\" as the separator of commands, so paths have "/".
-;  T-function 19 can't say more than 1 GB. If it returns the most it can, the
-;  free space comes from function 2 of FATDIR with DH=1. If the system of the
-;  drive doesn't have that yet, a FAT disk shows ">1,048,544K".
+;  T-function 19 can't say more than 1 GB on a FAT drive and 128 MB on a drive
+;  of tdfsd. If it returns the most it can, the free space comes from function 2
+;  of FATDIR with DH=1, in every user area. If the system of the drive doesn't
+;  have that yet, a FAT disk shows ">1,048,544K".
 ;
 ;  On drives with directories (user 0) the files come from the "FATDIR  "
 ;  module of T-function 41: function 5 (find) gives sizes and dates, and it
@@ -96,7 +97,7 @@ NEW:	RES	RECLEN
 LABEL:	RES	16			; directory label entry
 LABFCB:	BYTE	"????????????\0\0\0\0"
 	RES	20
-DIGBUF:	RES	12
+DIGBUF:	RES	13			; 4,294,967,295
 DIGEND:	BYTE	0
 FATNAM:	BYTE	"FATDIR  "
 MNAMES:	BYTE	"JanFebMarAprMayJunJulAugSepOctNovDec"
@@ -413,9 +414,7 @@ __NO:	MOV	SI,&ENOMEM
 ;  FINDFD - look for the FATDIR module of the drive; FATBAS stays 0 if there is
 ;  none, or if this user area or drive has no directories.
 ;------------------------------------------------------------------------------
-FINDFD:	CMP	USER,=0
-	JNZ	__X
-	MOV	AL,DRIVE
+FINDFD:	MOV	AL,DRIVE
 	OR	AL,=0x10
 	MOV	FATCH,AL
 	MOV	SI,&FATNAM
@@ -425,7 +424,12 @@ FINDFD:	CMP	USER,=0
 	TEST	AL,AL
 	JZ	__X
 	MOV	FATBAS,AL
-	MOV	AL,=1			; get current directory
+	CMP	USER,=0
+	JZ	__U0
+	CALL	SPACE			; no directories in this user area
+	MOV	FATBAS,=0
+__X:	RET
+__U0:	MOV	AL,=1			; get current directory
 	CALL	FATFN
 	MOV	HOST,DH
 	TEST	AL,AL
@@ -436,7 +440,7 @@ __CWD:	MOV	DI,&SAVCWD
 	CALL	GETREC
 	MOV	DI,&PATH
 	CALL	GETREC
-	CMP	CAPPED,=0
+SPACE:	CMP	CAPPED,=0		; more than T-function 19 can say
 	JZ	__X
 	XOR	AX,AX			; an older system leaves the record alone
 	MOV	WORD TAIL+4,AX
@@ -997,21 +1001,21 @@ __NH:	CALL	SPACES
 	MOV	SI,&DSKRO
 	CMP	RDONLY,=0
 	JNZ	__FR
-	MOV	CX,=7
-	CALL	SPACES
 	MOV	AX,FREE
 	MOV	DX,FREE+2
-	MOV	CL,=' '
-	CMP	CAPPED,=0		; blocks of 16K: a FAT disk
+	MOV	CX,=17
+	CMP	CAPPED,=0
 	JZ	__LT
-	CMP	KSHIFT,=4
+	CMP	KSHIFT,=4		; blocks of 16K: a FAT disk
 	JNZ	__LT
-	MOV	CL,='>'
-__LT:	XCHG	AX,CX
+	PUSH	AX
+	MOV	CX,=7
+	CALL	SPACES
+	MOV	AL,='>'
 	CALL	PUTC
-	XCHG	AX,CX
+	POP	AX
 	MOV	CX,=9
-	CALL	PUTNUM
+__LT:	CALL	PUTNUM
 	MOV	SI,&REMAIN
 __FR:	CALL	PUTS
 	MOV	SI,&CRLF
