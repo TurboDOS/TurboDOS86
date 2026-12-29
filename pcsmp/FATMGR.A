@@ -476,6 +476,28 @@ FATRDM::
 	RET
 
 ;------------------------------------------------------------------------------
+;  T-function 42 (FIXDIR): only for CP/M directories. FILMGR would take the
+;  start of the disk for a directory and write to it, so it is refused here.
+;------------------------------------------------------------------------------
+FATRDD::
+	PUSH	SI
+	CALL	LOCKF
+	MOV	WPCB,SI
+	MOV	AL,0x55[SI]
+	AND	AL,=0x0F
+	CALL	PRBDRV
+	JZ	__GO
+	CALL	UNLKF
+	POP	SI
+	MOV	AL,=1
+	RET
+__GO:	CALL	UNLKF
+	POP	SI
+	MOV	BYTE 0x4F[SI],=0xFF
+	XOR	AL,AL
+	RET
+
+;------------------------------------------------------------------------------
 ;  TPCSUP hook entry points (T-functions 44-49)
 ;------------------------------------------------------------------------------
 FATTOF::

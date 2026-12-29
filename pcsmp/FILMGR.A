@@ -1782,7 +1782,11 @@ RDMEND:
 ;  entries end up at the end. EXIT: AL=0 ok, else error.
 ;------------------------------------------------------------------------------
 RDDFCN::
-	CALL	SELDSK#			;0926  E8 00 00          select drive
+	CALL	FATRDD#
+	TEST	AL,AL
+	JNZ	__NFAT
+	RET
+__NFAT:	CALL	SELDSK#			;0926  E8 00 00          select drive
 	CALL	ZERODN#			;0929  E8 00 00          directory position := 0
 RDDLP:
 	CALL	GETDEA#			;092C  E8 00 00          BX = entry in buffer
