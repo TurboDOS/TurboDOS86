@@ -121,7 +121,7 @@ Rules:
 | `hal.ticks50Hz()` / `hal.waitInterrupt()` | 20 ms tick counter, low-power idle |
 | `hal.mmuCreateUser(tpa_size)` / `hal.mmuDestroyUser()` | User address space |
 | `hal.copyFromUser` / `hal.copyToUser` | The only way to reach user memory: check the range, then copy |
-| `hal.enterUser(entry, sp)` | Run a program; returns its exit code, the fault, or "aborted" (section 4.6) |
+| `hal.enterUser(entry, sp)` | Run a program; returns its exit code, the fault, or "aborted" (section 4.7) |
 
 **Hard rule:** no file under `src/kernel/` contains inline assembly, CSR/MSR access, MMIO addresses or a test for a board name.
 
@@ -255,7 +255,7 @@ qemu-system-riscv64 -machine virt -m 128 -nographic \
 
 Debian and Ubuntu do not install the RV32 firmware where QEMU looks for it. If QEMU reports "Unable to find the RISC-V BIOS", install `opensbi` and add `-bios /usr/lib/riscv32-linux-gnu/opensbi/generic/fw_dynamic.bin`.
 
-### 4.6 Program End and Abort
+### 4.7 Program End and Abort
 
 Every way out of a program (exit, fault, abort) goes through one path, as `WARMST` in `LCLUSR.A`.
 
