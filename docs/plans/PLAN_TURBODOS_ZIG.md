@@ -306,7 +306,10 @@ The commands inside `cmdint.zig` were a start, because `.CMD` files can't run on
 - **Each command becomes a program** built from one source for every CPU, on top of `user/libtdos/` (step 1.7). The details are in `docs/TURBODOS_ZIG_COMMANDS.md` of the TurboDOS-Zig repository, proposed in [its pull request 12](https://github.com/TurboDOS/TurboDOS-Zig/pull/12).
 - **The User's Guide, chapter 5, decides** names, arguments, options, prompts and messages. Leave out options and features it doesn't have until the system works.
 - **FAT handling is in the first version of each command:** paths in every command that takes a file name, and subdirectories, as `DIR` of 1.45 has them (`pcsmp/DIR.A`). Put it in `libtdos` once.
-- **Paths are written with `/`,** as in `DIR LETTERS/*.TXT`, because `\` separates commands. Only after `CD`, `MKDIR` and `RMDIR` does `\` belong to the path, up to the next space (`FIXPTH` in `pcsmp/CMDINT38.A`).
+- **`/` is the only path separator** (John, 2026-12-30), as in Unix: in what the user types, and in what the prompt (`A/LETTERS}`) and the commands show. `\` always separates commands, as in release 1.43, so `CMDINT` needs no exception for `CD`, `MKDIR` and `RMDIR`. This holds for TurboDOS-Zig only; the 8086 and Z80 versions stay as they are for now.
+  - The FATDIR functions of `FATMGR` and tdfsd accept `/`. Function 1 returns the current directory with `\`: change it to `/` before showing it.
+  - Different from 1.45: type `CD /` and `CD /LETTERS`, not `CD \` and `CD \LETTERS`.
+  - `CMDINT` of 1.43 allows `/` in a file name. The Zig commands can't name such a file on a CP/M disk.
 - **`cmdint.zig` keeps what `CMDINT` does:** the prompt, a bare drive or user number (`B:`, `3:`), the command separator, finding the program on the current drive and then on `SRHDRV`, the Base Page, and the end of a program (section 4.7).
 - **Remove a command from `cmdint.zig` only when its program has passed the same tests** on every CPU. Without its programs on `A:`, or without tdfsd, a slave then has no commands, like any diskless TurboDOS slave.
 
@@ -354,5 +357,5 @@ Check both rows on the board itself before planning work on them.
 - Corrected: the FCB part of a message (37 bytes, was 36), the abort and disk error replies, node assignment, the Zig rules, the code model, the memory table, virtio version 2, command names.
 - Moved: FAT32, long names and the `VFS_*` calls from Phase 1 to Phase 2.
 - Split: network and dispatcher work into separate steps, so step numbers differ from the first version.
-- Changed later the same day: the user commands are programs on disk, not part of `CMDINT` (John).
+- Changed later the same day: the user commands are programs on disk, not part of `CMDINT`, and `/` is the only path separator (John).
 - Tested so far, with small programs only: the Zig rules in section 1, that kernels at these addresses start on RV64 and RV32 in QEMU 8.2.2, and that clearing `f0` and `fcsr` there works with `FS` on and traps with it off (step 3 of section 4.1).
