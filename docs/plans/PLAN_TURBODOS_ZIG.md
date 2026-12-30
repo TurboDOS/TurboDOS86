@@ -121,7 +121,7 @@ Rules:
 | `hal.ticks50Hz()` / `hal.waitInterrupt()` | 20 ms tick counter, low-power idle |
 | `hal.mmuCreateUser(tpa_size)` / `hal.mmuDestroyUser()` | User address space |
 | `hal.copyFromUser` / `hal.copyToUser` | The only way to reach user memory: check the range, then copy |
-| `hal.enterUser(entry, sp)` | Run a program; returns its exit code or the fault |
+| `hal.enterUser(entry, sp)` | Run a program; returns its exit code, the fault, or "aborted" (section 4.7) |
 
 **Hard rule:** no file under `src/kernel/` contains inline assembly, CSR/MSR access, MMIO addresses or a test for a board name.
 
@@ -155,9 +155,23 @@ The user part is the same as `.X64` in TurboDOS 1.5:
 
 The devices lie below 2 GB, inside the range a program could grow into. With this identity mapping the user area must end below `0x0C00_0000`, so `TPAMB` may be at most 188; `build.zig` refuses more. A later board or a larger area needs the devices mapped high.
 
+The first 2 MB (`Sv39`) or 4 MB (`Sv32`) slot holds both the unmapped NULL guard page at `0x0000_0000` and the user Base Page at `0x0000_1000`, so it must use a leaf 4 KB page table (never a single megapage). The user TPA from `0x0040_0000` upward may use 4 KB pages or megapages.
+
 RAM size and the device tree's own place come from the device tree. Keep the kernel's memory manager away from both OpenSBI and the device tree.
 
-User programs at `0x0040_0000` link with the default code model on RV32 and RV64.
+User programs at `0x0040_0000` link with the default code model on RV32 and RV64. `arch/riscv` starts a new program in this order:
+
+1. Build the page tables, then execute `sfence.vma`, before the kernel copies anything into the program's area through them.
+2. Load the program, then execute `fence.i`, so that the CPU does not run old instructions from its cache. QEMU hides a missing `fence.i`; real chips may not.
+3. Set `sstatus.FS` to Initial, then clear `f0`–`f31` and `fcsr`. With `FS` off these instructions trap.
+4. Enter user mode with `sret`.
+
+When a program ends, unmap its area, execute `sfence.vma`, and only then give its memory back.
+
+**Floating point.** User programs use hardware floating point from the start (F and D; ABI `lp64d` on RV64, `ilp32d` on RV32). Objects built with and without it do not link together, so a later change would mean building every program and library again. A chip without an FPU, such as the RP2350, needs its own build of the programs.
+
+- The kernel is built without F and D, so the assembler refuses the instructions of step 3 in kernel code. Put only that routine between `.option push`, `.option arch, +d` and `.option pop`.
+- Phase 1 has one user process and the kernel does not touch these registers, so a context switch need not save them. A second user process will need that.
 
 ### 4.2 System Call ABI (`ECALL`)
 
@@ -222,7 +236,7 @@ OpenZFS in the kernel is out of scope. Put `tdfsd`'s directory on a ZFS dataset 
 As in IIG2 and `pcsmp/OSSLAVES.{GEN,PAR}`:
 
 - **`.GEN`** lists the modules. `build.zig` turns the names into build options, and modules that are not listed are not in the kernel. Phase 1 names: `ARCH_RV64`/`ARCH_RV32`, `PLAT_QEMU_VIRT`, `STDSLAVE`, `CONUART`, `CKTVIO`. An unknown name, or one that is planned but not built (`NETSVC`, `VFS_FAT32`), is an error.
-- **`.PAR`** uses the usual syntax. Phase 1 names: `AUTUSR`, `COMPAT`, `SRHDRV`, `ATNCHR`, `DEFDID`, `NMBCKT`, `CKTAST`, `DSKAST`, `PTRAST`, `QUEAST`, plus `TPAMB`. An unknown name is an error.
+- **`.PAR`** uses the usual syntax. Phase 1 names: `AUTUSR`, `COMPAT`, `SRHDRV`, `ATNCHR`, `DEFDID`, `NMBCKT`, `CKTAST`, `DSKAST`, `PTRAST`, `QUEAST`, plus `TPAMB`. An unknown name is an error. In `CKTAST`, the generic circuit-driver symbol `CKTDRA` (as in IIG2) binds to whichever circuit-A driver was selected in `.GEN` (e.g., `CKTVIO`).
 - The settings go into an ELF section `.tdos_par` with a magic number and a version, in memory as well as in the file.
 - `zig build par -- tdos-rv64.elf node2.par -o tdos-rv64-n2.elf` changes that section in a finished kernel, without a rebuild.
 
@@ -241,6 +255,25 @@ qemu-system-riscv64 -machine virt -m 128 -nographic \
 
 Debian and Ubuntu do not install the RV32 firmware where QEMU looks for it. If QEMU reports "Unable to find the RISC-V BIOS", install `opensbi` and add `-bios /usr/lib/riscv32-linux-gnu/opensbi/generic/fw_dynamic.bin`.
 
+### 4.7 Program End and Abort
+
+Every way out of a program (exit, fault, abort) goes through one path, as `WARMST` in `LCLUSR.A`.
+
+**Where attention is checked:** as in `CONMGR.A`, at the start of every system call and while a program waits for console input. New here: also when the tick interrupts a program in user mode, so that an endless loop can be ended. All three run on the local user process's own kernel stack. Never check it while a network request waits for its reply, so that an abort leaves no request behind. That includes the operator's question about a server's disk error: its answer (retry, ignore or abort) goes back to the server first.
+
+**On attention and `Ctrl-C`** (or an abort answer to a disk error):
+
+1. Unwind the kernel stack to the entry of the system call or trap, as `ERRXIT` in `OSNTRY.A` does.
+2. Cancel the do-file and the rest of the command line (`CLRCDC`), and `enterUser` returns "aborted".
+
+In TurboDOS a program can catch the abort with T-function 8 (Set Abort Address). No system call number for it exists yet, in `.386` programs either, so Phase 1 programs can't. Keep a place for it between the two steps; a number is added to the table in the roadmap first.
+
+**After every program end**, `cmdint.zig`:
+
+1. Ends the program's print job (T-function 28).
+2. Runs T-function 0. It sends the "last message of session" to every server the program used (`RSTFCN` in `NETREQ.A`), which closes its files and releases its locks. Freeing memory alone would leave them open in tdfsd.
+3. Calls `mmuDestroyUser` and shows the prompt.
+
 ---
 
 ## 5. Phase 1: a Diskless RISC-V Slave
@@ -256,7 +289,7 @@ One branch and pull request per step, tested on RV64 and RV32.
 | **1.3 Link** | `virtio_net.zig`, `link_v3.zig` | `HELLO` and node from tdfsd; the link stays up for 5 minutes; it recovers after tdfsd restarts and after lost frames |
 | **1.4 Network requests** | `netmgr.zig`, `msgfmt.zig`, `netreq.zig` | Lists the files of the test `A:` with search first and next. Message bytes for open, read, write and search equal a trace of a real 8086 slave (`tdfsd -t`), apart from addresses. A request from another node gets the `NOSVC` answer |
 | **1.5 Command interpreter** | `vfs.zig`, `tdfsd_fs.zig`, `conmgr.zig`, `cmdint.zig`, `osntry.zig` | `0A}` prompt; `DIR`, `TYPE`, `DATE`, `DRIVE`, `USER`, `DELETE`, `RENAME`, `CD`, `MKDIR`, `RMDIR`; attention key and `Ctrl-C` |
-| **1.6 Programs** | `mmu_sv39.zig`, `mmu_sv32.zig`, `elf_load.zig`, `ECALL` | `HELLO.R64` / `HELLO.R32` run from `A:` and return to `0A}`. A NULL access prints `scause`, `sepc` and `stval` and returns to `0A}`. A program in an endless loop keeps the link up for 3 minutes, and attention and `Ctrl-C` end it. Bad pointers in system calls are refused |
+| **1.6 Programs** | `mmu_sv39.zig`, `mmu_sv32.zig`, `elf_load.zig`, `ECALL` | `HELLO.R64` / `HELLO.R32` run from `A:` and return to `0A}`; a program that calculates with `double` prints the right result, and the next one starts with cleared floating point registers. A NULL access prints `scause`, `sepc` and `stval` and returns to `0A}`. A program in an endless loop keeps the link up for 3 minutes, and attention and `Ctrl-C` end it. They also end a program that waits for a key, and one that has a file open: afterwards tdfsd has no open file or lock of it left. Bad pointers in system calls are refused |
 | **1.7 Library and stress test** | `user/libtdos/`, `stresrv.c`, `par` tool | `STRESRV` passes: arguments, create, write, read, seek, delete, `malloc`, T-function 41, fault recovery. A changed `.PAR` works without a rebuild. Then, with John's yes, optional lab machines `rv64-1` and `rv32-1`, started by hand, consoles on 2371 and 2372 |
 
 **Stop for a review by John after step 1.6**, when the first program runs.
@@ -307,4 +340,4 @@ Check both rows on the board itself before planning work on them.
 - Corrected: the FCB part of a message (37 bytes, was 36), the abort and disk error replies, node assignment, the Zig rules, the code model, the memory table, virtio version 2, command names.
 - Moved: FAT32, long names and the `VFS_*` calls from Phase 1 to Phase 2.
 - Split: network and dispatcher work into separate steps, so step numbers differ from the first version.
-- Tested so far, with small programs only: the Zig rules in section 1, and that kernels at these addresses start on RV64 and RV32 in QEMU 8.2.2.
+- Tested so far, with small programs only: the Zig rules in section 1, that kernels at these addresses start on RV64 and RV32 in QEMU 8.2.2, and that clearing `f0` and `fcsr` there works with `FS` on and traps with it off (step 3 of section 4.1).
