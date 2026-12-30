@@ -16,7 +16,7 @@
 1. **One shared core.** The TurboDOS 2.0 kernel (`KER64`, Stage E of the roadmap) and this RISC-V kernel are the same portable code in the same repository. `KER64` is its x86-64 target, not a second kernel.
 2. **A side project.** It may start now, beside Stages A to D, and holds nothing else up. No other plan waits for it.
 3. **Zig 0.17.1**, pinned, for this repository. `tools/zig386` in TurboDOS86 stays on Zig 0.13 or 0.14: its `tdos386.zig` does not compile with 0.16.0 or 0.17.1.
-4. **No internal commands.** `CMDINT` has none, as in the 8086 TurboDOS: every user command is a program on disk (`DIR.R64`, `DIR.R32`). The commands inside `cmdint.zig` from step 1.5 are temporary, see section 5.
+4. **No internal commands.** `CMDINT` has none, as in the 8086 TurboDOS: every user command is a program on disk (`DIR.R64`, `DIR.R32`). The commands inside `cmdint.zig` from step 1.5 are temporary, see section 5. The commands stay as close to the original as possible until there is a working system. The exception is what FAT drives need, such as paths: that goes in from the start, so that no command is written twice.
 
 ---
 
@@ -302,7 +302,9 @@ One branch and pull request per step, tested on RV64 and RV32.
 The commands inside `cmdint.zig` were a start, because `.CMD` files can't run on RISC-V and step 1.5 came before the program loader. They go away (section 0, point 4):
 
 - **Each command becomes a program** built from one source for every CPU, on top of `user/libtdos/` (step 1.7). The details are in `docs/TURBODOS_ZIG_COMMANDS.md` of the TurboDOS-Zig repository, proposed in [its pull request 12](https://github.com/TurboDOS/TurboDOS-Zig/pull/12).
-- **The User's Guide, chapter 5, decides** names, arguments, options, prompts and messages. Mark anything it doesn't have as an addition.
+- **The User's Guide, chapter 5, decides** names, arguments, options, prompts and messages. Leave out options and features it doesn't have until the system works.
+- **FAT handling is in the first version of each command:** paths in every command that takes a file name, and subdirectories, as `DIR` of 1.45 has them (`pcsmp/DIR.A`). Put it in `libtdos` once.
+- **Paths are written with `/`,** as in `DIR LETTERS/*.TXT`, because `\` separates commands. Only after `CD`, `MKDIR` and `RMDIR` does `\` belong to the path, up to the next space (`FIXPTH` in `pcsmp/CMDINT38.A`).
 - **`cmdint.zig` keeps what `CMDINT` does:** the prompt, a bare drive or user number (`B:`, `3:`), the command separator, finding the program on the current drive and then on `SRHDRV`, the Base Page, and the end of a program (section 4.7).
 - **Remove a command from `cmdint.zig` only when its program has passed the same tests** on every CPU. Without its programs on `A:`, or without tdfsd, a slave then has no commands, like any diskless TurboDOS slave.
 
