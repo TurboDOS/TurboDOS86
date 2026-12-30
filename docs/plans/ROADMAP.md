@@ -1,19 +1,20 @@
 # TurboDOS Evolution Roadmap (Master Index)
 
 > **Start here** — whether you are a **human reviewer** or an **autonomous coding agent**.  
-> This 1-page index ties together the three detailed engineering plans in this directory, locks down the **execution order**, and acts as the **single source of truth for shared technical invariants** (packet formats, memory map, syscall numbers, and guardrails).
+> This 1-page index ties together the four detailed engineering plans in this directory, locks down the **execution order**, and acts as the **single source of truth for shared technical invariants** (packet formats, memory map, syscall numbers, and guardrails).
 
 ---
 
-## 1. The Three Plans & When to Read Each
+## 1. The Four Plans & When to Read Each
 
 | Plan Document | Scope & Repositories | Read When Working On… |
 |---|---|---|
 | **[`PLAN_MULTITASKING_TCPIP.md`](PLAN_MULTITASKING_TCPIP.md)** | `TurboDOS86` (`pcsmp/`, `tools/tcpip386/`) | **Active Now:** AP reset cleanup (built, PR `#34`), then the AP watchdog and the slave OS download; UNDI IP frames; Step 5 `LOGON`/FTP/SSH/DHCP/sockets; Step 6 `vslave` CPU sharing. The IP bridge, ping, Telnet and the multi-AP test have landed |
 | **[`PLAN_TPCRDR_DOS_FILESERVER.md`](PLAN_TPCRDR_DOS_FILESERVER.md)** | `tpcnet` (`src/tpcrdr.asm`, `src/link.inc`), `tdfsd` (`src/*.c`), `turbodos-lab` | DOS redirector correctness (byte locks, `mtime`, `COMMIT`, `DIR` cache), `LPT` printing + `TPCNET.COM`, **Unified Big Message v2 (`FT_MSG2`)**, multi-user auth/ACLs/`mangle83`, modular `TPCLFN.COM` LFN |
 | **[`PLAN_TURBODOS_1_5.md`](PLAN_TURBODOS_1_5.md)** | `TurboDOS86` (`pcsmp/`, `tools/tlink86/`, `tools/libc64/`, `tools/zig64/`, `tools/fasm64/`) | **TurboDOS 1.5** 64-bit `.X64` mode (`MON64`, `ELF64`, Zig, `LUA.X64`/`TCC.X64`/`WASM3.X64`) and **TurboDOS 2.0** slow-roll 64-bit Zig kernel (`KER64`, `EMU86.X64`, `BOOTX64.EFI`) |
+| **[`PLAN_TURBODOS_ZIG.md`](PLAN_TURBODOS_ZIG.md)** | `TurboDOS-Zig` (new repository, not created yet) | **Side project** (John, 2026-12-30): the portable Zig kernel, first as a diskless RISC-V slave of `tdfsd` in QEMU. The same core becomes `KER64` in Stage E |
 
-*(These four files used to live in the `turbodos-lab` folder on John's machine. This directory is the only copy to edit; change it with a pull request.)*
+*(The roadmap and the first three plans used to live in the `turbodos-lab` folder on John's machine. This directory is the only copy to edit; change it with a pull request.)*
 
 ---
 
@@ -54,17 +55,20 @@
                       │
                       ▼
 [STAGE E]       TurboDOS 2.0 — Slow-Roll 64-Bit Zig Kernel (PLAN_TURBODOS_1_5 Phase 5)
+                • KER64 = the x86-64 target of the shared core in TurboDOS-Zig (PLAN_TURBODOS_ZIG), not a second kernel
                 • KER64 (-OReleaseSafe) on AP 1 with 16-bit BSP I/O proxy
                 • Module-by-module migration (FATMGR → NETSVC → native virtio/AHCI/NIC)
                 • Full POSIX task layer: preemptive SMP scheduler, 4 KB COW fork()/execve()/pipe()/waitpid(), pthread
                 • Promote KER64 to CPU 0 + hardware .386 Compat Mode + EMU86.X64 + BOOTX64.EFI
 ```
 
+**Beside the stages:** `PLAN_TURBODOS_ZIG.md` may be worked on at any time. It holds nothing else up, and no stage before E waits for it (John, 2026-12-30).
+
 ---
 
 ## 3. Single Source of Truth: Shared Technical Invariants
 
-Every agent working in **any** of the three plans MUST obey these shared contracts so components compose cleanly without rework or address collisions.
+Every agent working in **any** of the plans MUST obey these shared contracts so components compose cleanly without rework or address collisions.
 
 ### 3.1 Unified Big Message v2 Wire Contract (`FT_MSG2`)
 Classic 184-byte `FT_DATA` messages remain **100% unchanged** for Z80, SC126, vintage 8086, `OSMASTRS`, and legacy 16-bit slaves. High-bandwidth services negotiate **Big Message v2**:
@@ -118,6 +122,7 @@ The 64-bit rows are a proposal that has never been built. Check them again when 
 | `248` | Comm channels *(`LOD386`, `CPM386`)* | `tdos_comm`: passes T-functions 34 to 40 on. `COM1` to `COM4` are channels of the master (`COMPC.A`) |
 | `249` | Free | Not assigned |
 | `250..255` | TurboDOS 1.5 (`.X64`) | `250` `MEM_INFO`, `251` `MALLOC_PAGES`, `252` `BULK_IO`, `253` `GET_TICKS`, `254` `SPAWN` (sync or spare-AP async), `255` `WAIT` |
+| `256..261` | `TurboDOS-Zig` (reserved) | `VFS_OPEN`, `VFS_READ`, `VFS_WRITE`, `VFS_SEEK`, `VFS_CLOSE`, `VFS_READDIR`/`STAT`: `PLAN_TURBODOS_ZIG.md` 4.3 |
 
 ### 3.4 Shared `vslave` ↔ `MON64` Runtime Contracts
 - **Scaling past 11 slaves (`NMBSVC` decoupled from slave count):** `11` is only the **current** fixed-offset layout limit (`Alt-F1..F11`, `0x70000` IPC rings, `0x110000` `MON32` tables hitting `0x140000`, `0x200000` RAM hitting `VSERSMP` at `0xD00000`). `NMBSVC` is the BSP's pool of concurrent server workers (`NETMGR` queues across it), so it need not equal the slave count. **Whether `NMBSVC = 11..16` can serve 32–64 virtual slaves is unproven:** a request that waits on an empty FIFO holds its worker, and the master's message buffers are limited (`MAXMBS`, `OSMLEN`). Load-test it before planning for more than 11. It also needs `vslave` to move per-vslave IPC/`CONSMP` rings and `v >= 12` RAM slices into extended memory (accessed via BSP unreal mode, just like `CKTANY` at `0x140000` and `VSERSMP` at `0xD00000`), keeping `CONVC` VGA hotkeys on `1..11` while `12..N` run headless via Telnet/serial/`BATCH`.
@@ -132,7 +137,7 @@ The 64-bit rows are a proposal that has never been built. Check them again when 
 ### 3.5 Binary Size, CPU & Toolchain Floors
 - **16-bit SMP binaries (`pcsmp/build.sh` checks):** `SMPMAIN.SYS <= 57,344 B`, because it runs at `0x60000`, below the AP start code at `0x6F000`; `OSSLAVES.SYS <= 131,072 B` (22,144 B now), since the slave OS download removed the fixed places in the boot image; masters `<= 61,440 B` (`OSMASTFT.SYS` has 60,416 B, so only 1 KB is left; `TASM` symbols `<= 6` chars).
 - **16-bit DOS redirector (`tpcnet`):** `cpu 8086` clean (no 186+ instructions); base `TPCRDR.COM < 16 KB` resident; `TPCLFN.COM` optional (`~4–5 KB`).
-- **64-bit toolchain standard:** One pinned **Zig** version (`fetch-zig.sh`, `-OReleaseSafe`), chosen when Stage D starts, for `zig64`, `KER64`, and `BOOTX64.EFI`; NASM for the ~450-line `MON64` mode-switch trampoline; `tlink86` for both `ELF32` (`.386`) and `ELF64` (`.X64`).
+- **64-bit toolchain standard:** **Zig 0.17.1**, pinned (`fetch-zig.sh`, `-OReleaseSafe`; John, 2026-12-30), for the shared core in `TurboDOS-Zig`, `KER64`, `zig64` and `BOOTX64.EFI`. `tools/zig386` stays on 0.13 or 0.14; NASM for the ~450-line `MON64` mode-switch trampoline; `tlink86` for both `ELF32` (`.386`) and `ELF64` (`.X64`).
 
 ---
 
