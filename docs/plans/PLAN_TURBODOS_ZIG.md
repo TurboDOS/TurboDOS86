@@ -304,12 +304,7 @@ The commands inside `cmdint.zig` were a start, because `.CMD` files can't run on
 - **Each command becomes a program** built from one source for every CPU, on top of `user/libtdos/` (step 1.7). The details are in `docs/TURBODOS_ZIG_COMMANDS.md` of the TurboDOS-Zig repository, proposed in [its pull request 12](https://github.com/TurboDOS/TurboDOS-Zig/pull/12).
 - **The User's Guide, chapter 5, decides** names, arguments, options, prompts and messages. Leave out options and features it doesn't have until the system works.
 - **FAT handling is in the first version of each command:** paths in every command that takes a file name, and subdirectories, as `DIR` of 1.45 has them (`pcsmp/DIR.A`). Put it in `libtdos` once.
-- **Path separator (proposed, John decides):** `/` everywhere, as in Unix, in what the user types and in what the commands and the prompt show (`A/LETTERS}`). `\` always separates commands, as in release 1.43, so `CMDINT` needs no exception.
-  - `/` works today: `DIR` of 1.45 uses it, and the FATDIR functions of `FATMGR` and tdfsd take both characters. The User's Guide has no option that starts with `/`.
-  - Function 1 of FATDIR returns the current directory with `\`. `libtdos` and the prompt change it to `/` when they show it.
-  - Different from 1.45: `CD \` and `CD\LETTERS` no longer work; type `CD /` and `CD LETTERS`.
-  - `CMDINT` of 1.43 allows `/` in a file name. Such a file on a CP/M disk could not be named in these commands.
-  - The other choice is what 1.45 does: `/` everywhere, and `\` too after `CD`, `MKDIR` and `RMDIR`, up to the next space (`FIXPTH` in `pcsmp/CMDINT38.A`).
+- **Paths are written with `/`,** as in `DIR LETTERS/*.TXT`, because `\` separates commands. Only after `CD`, `MKDIR` and `RMDIR` does `\` belong to the path, up to the next space (`FIXPTH` in `pcsmp/CMDINT38.A`).
 - **`cmdint.zig` keeps what `CMDINT` does:** the prompt, a bare drive or user number (`B:`, `3:`), the command separator, finding the program on the current drive and then on `SRHDRV`, the Base Page, and the end of a program (section 4.7).
 - **Remove a command from `cmdint.zig` only when its program has passed the same tests** on every CPU. Without its programs on `A:`, or without tdfsd, a slave then has no commands, like any diskless TurboDOS slave.
 
