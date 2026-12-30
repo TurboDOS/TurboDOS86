@@ -16,6 +16,7 @@
 1. **One shared core.** The TurboDOS 2.0 kernel (`KER64`, Stage E of the roadmap) and this RISC-V kernel are the same portable code in the same repository. `KER64` is its x86-64 target, not a second kernel.
 2. **A side project.** It may start now, beside Stages A to D, and holds nothing else up. No other plan waits for it.
 3. **Zig 0.17.1**, pinned, for this repository. `tools/zig386` in TurboDOS86 stays on Zig 0.13 or 0.14: its `tdos386.zig` does not compile with 0.16.0 or 0.17.1.
+4. **No internal commands.** `CMDINT` has none, as in the 8086 TurboDOS: every user command is a program on disk (`DIR.R64`, `DIR.R32`). The commands inside `cmdint.zig` from step 1.5 are temporary, see section 5. The commands stay as close to the original as possible until there is a working system. The exception is what FAT drives need, such as paths: that goes in from the start, so that no command is written twice.
 
 ---
 
@@ -81,7 +82,9 @@ TurboDOS-Zig/
 │   │   └── aarch64/                 # Later
 │   ├── platform/                    # Memory map, linker script and wiring per board
 │   │   └── qemu_riscv_virt/         # Kernel at 0x80200000 (RV64) / 0x80400000 (RV32)
-│   └── user/libtdos/                # User library (Zig and C), crt0, setjmp, libc files
+│   └── user/
+│       ├── libtdos/                 # User library (Zig and C), crt0, setjmp, libc files
+│       └── cmd/                     # User commands: DIR, COPY, DELETE ...
 └── tests/run_qemu.sh                # Tests RV64 & RV32 against a private tdfsd
 ```
 
@@ -288,13 +291,22 @@ One branch and pull request per step, tested on RV64 and RV32.
 | **1.2 Dispatcher** | `dspchr.zig`, `memmgr.zig`, `switch.S` | A test build runs several processes: semaphores wake in order, `delay` is right within one tick, a message passes between two processes, a poll routine signals once, and an idle machine sits in `wfi`. No stack overrun after 100,000 switches |
 | **1.3 Link** | `virtio_net.zig`, `link_v3.zig` | `HELLO` and node from tdfsd; the link stays up for 5 minutes; it recovers after tdfsd restarts and after lost frames |
 | **1.4 Network requests** | `netmgr.zig`, `msgfmt.zig`, `netreq.zig` | Lists the files of the test `A:` with search first and next. Message bytes for open, read, write and search equal a trace of a real 8086 slave (`tdfsd -t`), apart from addresses. A request from another node gets the `NOSVC` answer |
-| **1.5 Command interpreter** | `vfs.zig`, `tdfsd_fs.zig`, `conmgr.zig`, `cmdint.zig`, `osntry.zig` | `0A}` prompt; `DIR`, `TYPE`, `DATE`, `DRIVE`, `USER`, `DELETE`, `RENAME`, `CD`, `MKDIR`, `RMDIR`; attention key and `Ctrl-C` |
+| **1.5 Command interpreter** | `vfs.zig`, `tdfsd_fs.zig`, `conmgr.zig`, `cmdint.zig`, `osntry.zig` | `0A}` prompt; `DIR`, `TYPE`, `DATE`, `DRIVE`, `USER`, `DELETE`, `RENAME`, `CD`, `MKDIR`, `RMDIR` (temporary, inside `cmdint.zig`); attention key and `Ctrl-C` |
 | **1.6 Programs** | `mmu_sv39.zig`, `mmu_sv32.zig`, `elf_load.zig`, `ECALL` | `HELLO.R64` / `HELLO.R32` run from `A:` and return to `0A}`; a program that calculates with `double` prints the right result, and the next one starts with cleared floating point registers. A NULL access prints `scause`, `sepc` and `stval` and returns to `0A}`. A program in an endless loop keeps the link up for 3 minutes, and attention and `Ctrl-C` end it. They also end a program that waits for a key, and one that has a file open: afterwards tdfsd has no open file or lock of it left. Bad pointers in system calls are refused |
 | **1.7 Library and stress test** | `user/libtdos/`, `stresrv.c`, `par` tool | `STRESRV` passes: arguments, create, write, read, seek, delete, `malloc`, T-function 41, fault recovery. A changed `.PAR` works without a rebuild. Then, with John's yes, optional lab machines `rv64-1` and `rv32-1`, started by hand, consoles on 2371 and 2372 |
 
 **Stop for a review by John after step 1.6**, when the first program runs.
 
-The built-in commands are there because `.CMD` files can't run on RISC-V. They use the TurboDOS names and prompts (User's Guide, chapter 5).
+### User Commands
+
+The commands inside `cmdint.zig` were a start, because `.CMD` files can't run on RISC-V and step 1.5 came before the program loader. They go away (section 0, point 4):
+
+- **Each command becomes a program** built from one source for every CPU, on top of `user/libtdos/` (step 1.7). The details are in `docs/TURBODOS_ZIG_COMMANDS.md` of the TurboDOS-Zig repository, proposed in [its pull request 12](https://github.com/TurboDOS/TurboDOS-Zig/pull/12).
+- **The User's Guide, chapter 5, decides** names, arguments, options, prompts and messages. Leave out options and features it doesn't have until the system works.
+- **FAT handling is in the first version of each command:** paths in every command that takes a file name, and subdirectories, as `DIR` of 1.45 has them (`pcsmp/DIR.A`). Put it in `libtdos` once.
+- **Paths are written with `/`,** as in `DIR LETTERS/*.TXT`, because `\` separates commands. Only after `CD`, `MKDIR` and `RMDIR` does `\` belong to the path, up to the next space (`FIXPTH` in `pcsmp/CMDINT38.A`).
+- **`cmdint.zig` keeps what `CMDINT` does:** the prompt, a bare drive or user number (`B:`, `3:`), the command separator, finding the program on the current drive and then on `SRHDRV`, the Base Page, and the end of a program (section 4.7).
+- **Remove a command from `cmdint.zig` only when its program has passed the same tests** on every CPU. Without its programs on `A:`, or without tdfsd, a slave then has no commands, like any diskless TurboDOS slave.
 
 ---
 
@@ -340,4 +352,5 @@ Check both rows on the board itself before planning work on them.
 - Corrected: the FCB part of a message (37 bytes, was 36), the abort and disk error replies, node assignment, the Zig rules, the code model, the memory table, virtio version 2, command names.
 - Moved: FAT32, long names and the `VFS_*` calls from Phase 1 to Phase 2.
 - Split: network and dispatcher work into separate steps, so step numbers differ from the first version.
+- Changed later the same day: the user commands are programs on disk, not part of `CMDINT` (John).
 - Tested so far, with small programs only: the Zig rules in section 1, that kernels at these addresses start on RV64 and RV32 in QEMU 8.2.2, and that clearing `f0` and `fcsr` there works with `FS` on and traps with it off (step 3 of section 4.1).
