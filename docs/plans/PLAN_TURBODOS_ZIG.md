@@ -155,9 +155,13 @@ The user part is the same as `.X64` in TurboDOS 1.5:
 
 The devices lie below 2 GB, inside the range a program could grow into. With this identity mapping the user area must end below `0x0C00_0000`, so `TPAMB` may be at most 188; `build.zig` refuses more. A later board or a larger area needs the devices mapped high.
 
+The first 2 MB (`Sv39`) or 4 MB (`Sv32`) slot holds both the unmapped NULL guard page at `0x0000_0000` and the user Base Page at `0x0000_1000`, so it must use a leaf 4 KB page table (never a single megapage). The user TPA from `0x0040_0000` upward may use 4 KB pages or megapages.
+
 RAM size and the device tree's own place come from the device tree. Keep the kernel's memory manager away from both OpenSBI and the device tree.
 
-User programs at `0x0040_0000` link with the default code model on RV32 and RV64.
+User programs at `0x0040_0000` link with the default code model on RV32 and RV64. Before entering a new user program in U-mode, `arch/riscv` must:
+- Execute `fence.i` and `sfence.vma` after loading ELF code bytes so the instruction cache and TLB see the new program (QEMU hides a missing `fence.i`, but real RISC-V silicon does not).
+- Enable user floating point by setting `sstatus.FS = Initial` and zeroing `f0`–`f31` and `fcsr` once per program load (if Phase 1 user programs use hardware F/D; since Phase 1 has one user process and the kernel is built with `-d-f`, no FP save/restore is needed on kernel context switches). Or build Phase 1 user programs soft-float (`-d-f`) until FP is enabled.
 
 ### 4.2 System Call ABI (`ECALL`)
 
@@ -222,7 +226,7 @@ OpenZFS in the kernel is out of scope. Put `tdfsd`'s directory on a ZFS dataset 
 As in IIG2 and `pcsmp/OSSLAVES.{GEN,PAR}`:
 
 - **`.GEN`** lists the modules. `build.zig` turns the names into build options, and modules that are not listed are not in the kernel. Phase 1 names: `ARCH_RV64`/`ARCH_RV32`, `PLAT_QEMU_VIRT`, `STDSLAVE`, `CONUART`, `CKTVIO`. An unknown name, or one that is planned but not built (`NETSVC`, `VFS_FAT32`), is an error.
-- **`.PAR`** uses the usual syntax. Phase 1 names: `AUTUSR`, `COMPAT`, `SRHDRV`, `ATNCHR`, `DEFDID`, `NMBCKT`, `CKTAST`, `DSKAST`, `PTRAST`, `QUEAST`, plus `TPAMB`. An unknown name is an error.
+- **`.PAR`** uses the usual syntax. Phase 1 names: `AUTUSR`, `COMPAT`, `SRHDRV`, `ATNCHR`, `DEFDID`, `NMBCKT`, `CKTAST`, `DSKAST`, `PTRAST`, `QUEAST`, plus `TPAMB`. An unknown name is an error. In `CKTAST`, the generic circuit-driver symbol `CKTDRA` (as in IIG2) binds to whichever circuit-A driver was selected in `.GEN` (e.g., `CKTVIO`).
 - The settings go into an ELF section `.tdos_par` with a magic number and a version, in memory as well as in the file.
 - `zig build par -- tdos-rv64.elf node2.par -o tdos-rv64-n2.elf` changes that section in a finished kernel, without a rebuild.
 
@@ -256,7 +260,7 @@ One branch and pull request per step, tested on RV64 and RV32.
 | **1.3 Link** | `virtio_net.zig`, `link_v3.zig` | `HELLO` and node from tdfsd; the link stays up for 5 minutes; it recovers after tdfsd restarts and after lost frames |
 | **1.4 Network requests** | `netmgr.zig`, `msgfmt.zig`, `netreq.zig` | Lists the files of the test `A:` with search first and next. Message bytes for open, read, write and search equal a trace of a real 8086 slave (`tdfsd -t`), apart from addresses. A request from another node gets the `NOSVC` answer |
 | **1.5 Command interpreter** | `vfs.zig`, `tdfsd_fs.zig`, `conmgr.zig`, `cmdint.zig`, `osntry.zig` | `0A}` prompt; `DIR`, `TYPE`, `DATE`, `DRIVE`, `USER`, `DELETE`, `RENAME`, `CD`, `MKDIR`, `RMDIR`; attention key and `Ctrl-C` |
-| **1.6 Programs** | `mmu_sv39.zig`, `mmu_sv32.zig`, `elf_load.zig`, `ECALL` | `HELLO.R64` / `HELLO.R32` run from `A:` and return to `0A}`. A NULL access prints `scause`, `sepc` and `stval` and returns to `0A}`. A program in an endless loop keeps the link up for 3 minutes, and attention and `Ctrl-C` end it. Bad pointers in system calls are refused |
+| **1.6 Programs** | `mmu_sv39.zig`, `mmu_sv32.zig`, `elf_load.zig`, `ECALL` | `HELLO.R64` / `HELLO.R32` run from `A:` and return to `0A}` (`fence.i` + `sfence.vma` before `sret`; `sstatus.FS` initialized or soft-float). A NULL access prints `scause`, `sepc` and `stval` and returns to `0A}`. A program in an endless loop keeps the link up for 3 minutes, and attention and `Ctrl-C` end it (checked on the local-user process's own kernel stack before returning to U-mode so `enterUser` returns aborted and `cmdint` tears down `mmuDestroyUser` cleanly). Bad pointers in system calls are refused |
 | **1.7 Library and stress test** | `user/libtdos/`, `stresrv.c`, `par` tool | `STRESRV` passes: arguments, create, write, read, seek, delete, `malloc`, T-function 41, fault recovery. A changed `.PAR` works without a rebuild. Then, with John's yes, optional lab machines `rv64-1` and `rv32-1`, started by hand, consoles on 2371 and 2372 |
 
 **Stop for a review by John after step 1.6**, when the first program runs.
