@@ -68,7 +68,7 @@ Before starting implementation, an agent should confirm these **5 decisions** wi
    - Report **TurboDOS 1.5** (`BDOS_S_OSVER` = `0x2002` for 64-bit mode, `0x2001` for `.386` mode; `TDOS_NODE_INFO.version = 0x15` or keep `0x14` for legacy 16-bit tools if strict compatibility is required—confirm with user!).
 6. **Delivery Order vs. `PLAN_MULTITASKING_TCPIP.md` (`vslave`) & Implementation Language:**
    - Confirm whether `PLAN_MULTITASKING_TCPIP.md` Steps 1–4 (and/or Step 6 `vslave`) land first, and follow the same small-PR workflow (small PRs to `main`, each approved by John, gated by the Step 1 repeatable multi-AP test, with zero behavioral change on machines that do not run `.X64`).
-   - **Recommended 64-bit Kernel & SDK Language — Zig (one version, pinned via `fetch-zig.sh`):** Choose the version when this work starts; `0.14.0` is already behind (`0.16.0` came out in April 2026). Keep the ~450-line `MON64` mode-switch/trap trampoline in NASM, and write new 64-bit kernel modules (`KER64`), `BOOTX64.EFI`, and modern utilities in **Zig `-OReleaseSafe`** (bounds checks, optionals, mandatory error unions, `packed struct(u64)` hardware layouts, and seamless `@cImport`/`zig cc` interop with existing `tdfsd`/`lwIP`/`libc64` C code for a zero-friction slow roll). Use a tiny generic `SpinLock(T)` + fixed-pool allocators for SMP lock discipline.
+   - **Recommended 64-bit Kernel & SDK Language — Zig 0.17.1, pinned via `fetch-zig.sh` (John, 2026-12-30).** `KER64` is the x86-64 target of the shared core in [`PLAN_TURBODOS_ZIG.md`](PLAN_TURBODOS_ZIG.md); its rules for Zig 0.17.1 apply here too. Keep the ~450-line `MON64` mode-switch/trap trampoline in NASM, and write new 64-bit kernel modules (`KER64`), `BOOTX64.EFI`, and modern utilities in **Zig `-OReleaseSafe`** (bounds checks, optionals, mandatory error unions, `packed struct(u64)` hardware layouts, and C interop (`zig cc` and `extern fn`; `@cImport` is gone since 0.17) with existing `tdfsd`/`lwIP`/`libc64` C code for a zero-friction slow roll). Use a tiny generic `SpinLock(T)` + fixed-pool allocators for SMP lock discipline.
 
 ---
 
@@ -225,11 +225,13 @@ With 16–256 MB per AP + `libc64.a` + SSE2, bring up showcase 64-bit native app
 ---
 
 ### Phase 5 (TurboDOS 2.0 Slow-Roll): Pure 64-Bit Zig Kernel (`KER64`), `EMU86.X64` & UEFI Boot
-Once Phases 1–4 are proven, migrate the 16-bit TASM master kernel to a pure **64-bit Zig kernel (`KER64`)** one module at a time using the strangler-fig pattern (zero big-bang rewrite):
+`KER64` is not a kernel of its own: it is the x86-64 target of the portable core in `TurboDOS-Zig` (John, 2026-12-30). See [`PLAN_TURBODOS_ZIG.md`](PLAN_TURBODOS_ZIG.md) for its process model, HAL and layout. The file names below stand for modules of that core.
+
+Once Phases 1–4 are proven, migrate the 16-bit TASM master kernel to it one module at a time using the strangler-fig pattern (zero big-bang rewrite):
 1. **Boot `KER64` on AP 1 first (16-bit BSP as thin BIOS I/O proxy):** BSP continues booting via BIOS/PXE/SYSLINUX (`DSKBIO`, `CKTUND`, `CONVC`) and forwards raw sectors/frames/keys to `KER64` over IPC—no day-1 hardware drivers required!
 2. **Migrate master modules one PR at a time into Zig (`-OReleaseSafe`):**
    - `FATMGR.A` → `fatmgr64.zig` (multi-MB FAT/dir cache, `MAXOF = 512+`, VFAT LFN, zero 61 KB BSP ceiling).
-   - `FILMGR`/`NETSVC`/`TPCSUP`/`MPMSUP`/`QUEMGR` → 64-bit Zig/C (reusing battle-tested `tdfsd/src/fs.c`, `prt.c`, `node.c` via `@cImport`/`zig cc` initially, then replacing module-by-module), speaking **Big Message v2** natively!
+   - `FILMGR`/`NETSVC`/`TPCSUP`/`MPMSUP`/`QUEMGR` → 64-bit Zig/C (reusing battle-tested `tdfsd/src/fs.c`, `prt.c`, `node.c` compiled with `zig cc` initially, then replacing module-by-module), speaking **Big Message v2** natively!
    - `.386` binaries run **natively in hardware 32-bit Compatibility Mode (`L=0, D=1`)** inside `KER64`—zero leaving Long Mode!
 3. **Replace BIOS proxies with native 64-bit Zig drivers:** `virtio-blk` / AHCI / NVMe storage; `virtio-net` / `e1000e` / RTL8139 + lwIP TCP/IP; framebuffer / PS/2 / serial / Telnet consoles.
 4. **Full POSIX Process & Multitasking Layer (inside `KER64`):** Once `KER64` owns 64-bit paging and replaces the 16-bit BSP/IPC bottleneck, add a preemptive SMP task scheduler, per-process FD tables + in-memory anonymous `pipe()`, **kernel threads (`clone` / `pthread`)** sharing a `PML4` across physical cores, and **4 KB Copy-on-Write `fork()` + `execve()` + `waitpid()`** — unlocking unmodified POSIX shells (`dash`/`busybox`), `GNU make`, `dropbear`/`openssh`, and multithreaded C/Zig/Rust services alongside classic TurboDOS slaves.
