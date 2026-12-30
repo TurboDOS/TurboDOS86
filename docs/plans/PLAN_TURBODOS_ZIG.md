@@ -2,12 +2,13 @@
 
 > **Master Index:** Part of the [TurboDOS Evolution Roadmap](ROADMAP.md). This directory holds the only copy to edit; change it with a pull request.
 
-**Target Repository:** `TurboDOS/TurboDOS-Zig` *(new; it does not exist yet. Phase 1 leaves `TurboDOS86`, `TurboDOS_Z80` and `tdfsd` untouched)*  
+**Repository:** [`TurboDOS/TurboDOS-Zig`](https://github.com/TurboDOS/TurboDOS-Zig) *(Phase 1 leaves `TurboDOS86`, `TurboDOS_Z80` and `tdfsd` untouched)*  
 **Phase 1 Targets:** `qemu-system-riscv64 -machine virt` (RV64, primary) and `qemu-system-riscv32 -machine virt` (RV32, same codebase)  
-**Later Targets (Same Portable Core):** x86-64 (`KER64`, the TurboDOS 2.0 kernel), real RISC-V boards (StarFive VisionFive 2, Milk-V Mars, Milk-V Duo S, RP2350) and ARM64  
+**Also Running, for Comparison:** x86-64 PC in QEMU, as a diskless slave (John, 2026-12-30)  
+**Later Targets (Same Portable Core):** `KER64`, the TurboDOS 2.0 kernel on x86-64, real RISC-V boards (StarFive VisionFive 2, Milk-V Mars, Milk-V Duo S, RP2350) and ARM64  
 **Reference Sources:** `docs/manuals/8086-implementors-guide/` (`IIG1`, `IIG2`, `IIG4`, `IIG5`), `NETREQ.A`, `NETMGR.A`, `MSGFMT.A`, `DSPCHR.A`, [`PLAN_TURBODOS_1_5.md`](PLAN_TURBODOS_1_5.md), `docs/link-protocol.md` in tdfsd, `tools/libc386/`  
 **Audience:** Human reviewers and AI coding agents  
-**Status:** Reviewed and corrected 2026-12-30. No kernel code exists yet.
+**Status:** Reviewed and corrected 2026-12-30. Steps 1.1 to 1.6 are in the repository's `main` and pass their tests on RV64 and RV32 in QEMU; the x86-64 port passes the same checks. Next: step 1.7 and the user commands. Not tested on real hardware.
 
 ---
 
@@ -78,10 +79,11 @@ TurboDOS-Zig/
 │   ├── arch/
 │   │   ├── riscv/                   # asm.h, boot.S, trap.S, switch.S, csr, plic,
 │   │   │                            # mmu_sv39, mmu_sv32 (later mmu_flat for MCUs)
-│   │   ├── x86_64/                  # Later: KER64
+│   │   ├── x86_64/                  # PC slave, for comparison. Later: KER64
 │   │   └── aarch64/                 # Later
 │   ├── platform/                    # Memory map, linker script and wiring per board
-│   │   └── qemu_riscv_virt/         # Kernel at 0x80200000 (RV64) / 0x80400000 (RV32)
+│   │   ├── qemu_riscv_virt/         # Kernel at 0x80200000 (RV64) / 0x80400000 (RV32)
+│   │   └── pc/                      # x86-64 PC in QEMU
 │   └── user/
 │       ├── libtdos/                 # User library (Zig and C), crt0, setjmp, libc files
 │       └── cmd/                     # User commands: DIR, COPY, DELETE ...
@@ -329,7 +331,7 @@ Check both rows on the board itself before planning work on them.
 
 **Phase 3: master, and `KER64`**
 - `NETSVC` for files, `SPOOLR`, `QUEMGR`, and `FT_MSG2` once its rules are written in tdfsd.
-- `src/arch/x86_64/` and the PC platform: `KER64`, as described in Phase 5 of [`PLAN_TURBODOS_1_5.md`](PLAN_TURBODOS_1_5.md). It uses `src/kernel/` unchanged.
+- `KER64`, from the x86-64 port that exists already (`src/arch/x86_64/`, `src/platform/pc/`), as described in Phase 5 of [`PLAN_TURBODOS_1_5.md`](PLAN_TURBODOS_1_5.md). It uses `src/kernel/` unchanged.
 - `.COM` and `.CMD` programs through `TZ80` and `EMU86` in user mode.
 
 ---

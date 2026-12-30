@@ -12,7 +12,7 @@
 | **[`PLAN_MULTITASKING_TCPIP.md`](PLAN_MULTITASKING_TCPIP.md)** | `TurboDOS86` (`pcsmp/`, `tools/tcpip386/`) | **Active Now:** AP reset cleanup (built, PR `#34`), then the AP watchdog and the slave OS download; UNDI IP frames; Step 5 `LOGON`/FTP/SSH/DHCP/sockets; Step 6 `vslave` CPU sharing. The IP bridge, ping, Telnet and the multi-AP test have landed |
 | **[`PLAN_TPCRDR_DOS_FILESERVER.md`](PLAN_TPCRDR_DOS_FILESERVER.md)** | `tpcnet` (`src/tpcrdr.asm`, `src/link.inc`), `tdfsd` (`src/*.c`), `turbodos-lab` | DOS redirector correctness (byte locks, `mtime`, `COMMIT`, `DIR` cache), `LPT` printing + `TPCNET.COM`, **Unified Big Message v2 (`FT_MSG2`)**, multi-user auth/ACLs/`mangle83`, modular `TPCLFN.COM` LFN |
 | **[`PLAN_TURBODOS_1_5.md`](PLAN_TURBODOS_1_5.md)** | `TurboDOS86` (`pcsmp/`, `tools/tlink86/`, `tools/libc64/`, `tools/zig64/`, `tools/fasm64/`) | **TurboDOS 1.5** 64-bit `.X64` mode (`MON64`, `ELF64`, Zig, `LUA.X64`/`TCC.X64`/`WASM3.X64`) and **TurboDOS 2.0** slow-roll 64-bit Zig kernel (`KER64`, `EMU86.X64`, `BOOTX64.EFI`) |
-| **[`PLAN_TURBODOS_ZIG.md`](PLAN_TURBODOS_ZIG.md)** | `TurboDOS-Zig` (new repository, not created yet) | **Side project** (John, 2026-12-30): the portable Zig kernel, first as a diskless RISC-V slave of `tdfsd` in QEMU. The same core becomes `KER64` in Stage E |
+| **[`PLAN_TURBODOS_ZIG.md`](PLAN_TURBODOS_ZIG.md)** | [`TurboDOS-Zig`](https://github.com/TurboDOS/TurboDOS-Zig) | **Side project** (John, 2026-12-30): the portable Zig kernel, first as a diskless RISC-V slave of `tdfsd` in QEMU. The same core becomes `KER64` in Stage E |
 
 *(The roadmap and the first three plans used to live in the `turbodos-lab` folder on John's machine. This directory is the only copy to edit; change it with a pull request.)*
 
