@@ -17,6 +17,8 @@ const Socket = socket.Socket;
 const DEFAULT_PORT = 22;
 /// After a wrong password, in milliseconds.
 const PAUSE = 1000;
+/// From connecting until the keys are agreed on, in milliseconds.
+const KEY_TIME = 20_000;
 
 /// What comes from the network is checked. A fault ends the program with this message in
 /// its log, and the service manager starts it again.
@@ -55,6 +57,8 @@ const c = struct {
     extern fn ssh_disconnect(ssh: *Ssh) void;
 };
 
+const KEYS = "AUTHKEYSSYS";
+
 /// `USERID.SYS` or `AUTHKEYS.SYS`, only while somebody logs on.
 var file_buf: [16384]u8 = undefined;
 
@@ -69,6 +73,7 @@ const Link = struct {
 
     s: Socket,
     ssh: *c.Ssh,
+    since: u32,
     state: enum {
         /// Before the first key exchange.
         new,
@@ -100,6 +105,7 @@ const Link = struct {
 
     pub fn start(self: *Link, s: Socket) !void {
         self.s = s;
+        self.since = remote.now();
         self.state = .new;
         self.more = true;
         self.wrong_since = null;
@@ -166,7 +172,9 @@ const Link = struct {
         if (self.state == .over) return .{ .writable = true };
         if (self.isWaiting() or !self.mayExchange()) return .{ .writable = self.out_len > 0 };
         // More to do: a socket that can take something ends the wait at once.
-        return .{ .readable = !self.more, .writable = self.out_len > 0 or self.more };
+        // While it has something to send, SSH takes nothing.
+        const sending = c.ssh_sending(self.ssh) != 0;
+        return .{ .readable = !self.more and !sending, .writable = self.out_len > 0 or self.more or sending };
     }
 
     pub fn canSay(self: *const Link) bool {
@@ -206,6 +214,7 @@ const Link = struct {
     pub fn pump(self: *Link) socket.Error!bool {
         var some = try self.flush();
         if (self.state == .over) return if (self.out_len == 0) error.Reset else some;
+        if (self.state == .new and remote.passed(self.since) > KEY_TIME) return error.Reset;
         if (!self.isWaiting() and self.mayExchange()) {
             const since = remote.now();
             const r = c.ssh_step(self.ssh);
@@ -292,8 +301,10 @@ export fn sshd_key(link: *Link, user: [*]const u8, user_len: c_uint, key: *const
     link.user = null;
     const name = nameOf(user, user_len) orelse return c.NO;
     defer std.crypto.secureZero(u8, &file_buf);
-    if (!authkeys.has(logon.readFile("AUTHKEYSSYS", &file_buf) orelse return c.NO, name, key)) return c.NO;
-    const found = tdos.users.find(logon.readUsers(&file_buf) orelse return c.NO, name) orelse return c.NO;
+    // Only beside USERID.SYS: more people may be able to write in library 0.
+    const where = logon.findFile(logon.USERS) orelse return c.NO;
+    if (!authkeys.has(logon.readFile(where, KEYS, &file_buf) orelse return c.NO, name, key)) return c.NO;
+    const found = tdos.users.find(logon.readFile(where, logon.USERS, &file_buf) orelse return c.NO, name) orelse return c.NO;
     link.accept(found.user, false);
     return c.YES;
 }
@@ -342,8 +353,20 @@ fn fcbName(name: []const u8) ?[11]u8 {
 fn loadHostKey(file: *const [11]u8, name: []const u8) ?hostkey.Pair {
     var buf: [hostkey.MAX_TEXT]u8 = undefined;
     defer std.crypto.secureZero(u8, &buf);
-    if (logon.findFile(file) != null) {
-        const text = logon.readFile(file, &buf) orelse {
+    // Beside USERID.SYS, where no other user can read it.
+    const where = logon.findFile(logon.USERS) orelse {
+        io.writeLine("SSHD: cannot read USERID.SYS");
+        return null;
+    };
+    if (where != 0) {
+        if (logon.fileExists(0, KEYS)) io.writeLine("SSHD: AUTHKEYS.SYS in library 0 doesn't count. Move it to USERID.SYS.");
+        if (logon.fileExists(0, file)) {
+            io.writeFmt("SSHD: the host key {s} is in library 0. Move it to USERID.SYS.\r\n", .{name});
+            return null;
+        }
+    }
+    if (logon.fileExists(where, file)) {
+        const text = logon.readFile(where, file, &buf) orelse {
             io.writeFmt("SSHD: cannot read the host key {s}\r\n", .{name});
             return null;
         };
@@ -353,11 +376,6 @@ fn loadHostKey(file: *const [11]u8, name: []const u8) ?hostkey.Pair {
             return null;
         };
     }
-    // Beside USERID.SYS, where no other user can read it.
-    const where = logon.findFile("USERID  SYS") orelse {
-        io.writeLine("SSHD: cannot read USERID.SYS");
-        return null;
-    };
     var random: [36]u8 = undefined;
     defer std.crypto.secureZero(u8, &random);
     tdos.random.fill(&random) catch unreachable; // it has just worked

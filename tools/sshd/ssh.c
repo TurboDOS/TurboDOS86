@@ -15,7 +15,7 @@
 #include <wolfssl/wolfcrypt/asn_public.h>
 #include <wolfssl/wolfcrypt/ed25519.h>
 #include <wolfssl/wolfcrypt/memory.h>
-#include <wolfssh/internal.h>       /* only for sessionIdSz and the count of failures */
+#include <wolfssh/internal.h>       /* sessionIdSz, the count of failures, SendPacket */
 #include <wolfssh/ssh.h>
 
 #define TRIES  3                /* passwords, then we disconnect */
@@ -277,6 +277,13 @@ int ssh_step(struct ssh *c)
 
     if (c->over) return SSH_OVER;
     c->hungry = false;
+    /* What waits goes out before anything more comes in. Else the answers for a client that
+     * asks and never reads would take all the memory, which others need too. */
+    if (c->in && wolfSSH_OutputPending(c->ssh)) {
+        r = wolfSSH_SendPacket(c->ssh);
+        if (r == WS_WANT_WRITE || (r == WS_FATAL_ERROR && wolfSSH_get_error(c->ssh) == WS_WANT_WRITE)) return SSH_NOTHING;
+        if (r != WS_SUCCESS) { c->over = true; return SSH_OVER; }
+    }
     r = c->in ? wolfSSH_worker(c->ssh, NULL) : wolfSSH_accept(c->ssh);
     error = wolfSSH_get_error(c->ssh);
     if (!c->in) {
@@ -299,7 +306,7 @@ int ssh_step(struct ssh *c)
 
 int ssh_keyed(const struct ssh *c) { return c->keyed; }
 int ssh_shell(const struct ssh *c) { return c->in && c->shell; }
-int ssh_sending(const struct ssh *c) { return wolfSSH_OutputPending(c->ssh); }
+int ssh_sending(const struct ssh *c) { return c->in && wolfSSH_OutputPending(c->ssh); }
 
 int ssh_window(struct ssh *c, unsigned *cols, unsigned *rows)
 {
@@ -329,7 +336,8 @@ unsigned ssh_write(struct ssh *c, const uint8_t *from, unsigned len)
 
 void ssh_exit(struct ssh *c, int status)
 {
-    if (c->over || c->ended || !c->shell) return;
+    /* During a key exchange nothing may go out. The caller tries again. */
+    if (c->over || c->ended || !c->shell || wolfSSH_RekeyPending(c->ssh)) return;
     wolfSSH_stream_exit(c->ssh, status);
     c->ended = true;
 }

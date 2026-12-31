@@ -18,6 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 HERE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -450,6 +451,32 @@ def test_places(m: Machine) -> None:
     finally:
         end(sess, net)
 
+    # In library 0, while USERID.SYS is in 31, no key counts, and no host key is used.
+    lib = lib.replace(f"drive{m.runs}", f"drive{m.runs + 1}")
+    os.environ["PREPARE"] = f"cd {lib}/..; mkdir 31; mv USERID.SYS 31"
+    try:
+        sess, net = begin(m, files)
+        os.environ["PREPARE"] = os.environ["PREPARE"].replace(f"drive{m.runs}", f"drive{m.runs + 1}")
+        try:
+            expect(sess.run_cmd("SERVICE LOG SSHD"), "AUTHKEYS.SYS in library 0 doesn't count")
+            with Ssh(m, "barbara", "", *key) as c:
+                status, out, err = c.rest()
+            assert status == 255 and out == "" and "Permission denied" in err, (status, out, err)
+            with Ssh(m, "barbara", "shazam") as c:
+                c.wait(b"5A}")
+        finally:
+            end(sess, net)
+        host = open(f"{m.tmp}/key31").read()
+        sess, net = begin(m, {"HOSTKEY.SYS": host}, ready=False)
+        try:
+            expect(sess.run_cmd("SSHD"), "the host key HOSTKEY.SYS is in library 0")
+            assert not os.path.exists(drive(m, "31/HOSTKEY.SYS"))
+            assert open(drive(m, "HOSTKEY.SYS")).read() == host
+        finally:
+            end(sess, net)
+    finally:
+        del os.environ["PREPARE"]
+
     tmp = os.path.join(m.tmp, "fat")
     os.makedirs(tmp)
     make_par = run_tcpip.make_par
@@ -489,6 +516,78 @@ def private(m: Machine, path: str) -> str:
     return copy
 
 
+def test_unread(m: Machine) -> None:
+    """A client that asks and never reads the answers doesn't take the memory of the others."""
+    try:
+        import paramiko
+    except ImportError:
+        print(f"{m.arch}: test_unread SKIPPED, it needs paramiko", flush=True)
+        return
+    sess, net = begin(m)
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.settimeout(20)
+    s.connect((THERE, 22))
+    t = paramiko.Transport(s)
+    try:
+        t.connect(username="ann", password="pw")
+        chan = t.open_session()
+        chan.settimeout(20)
+        chan.get_pty()
+        chan.invoke_shell()
+        text = b""
+        while b"7A}" not in text:
+            text += chan.recv(1000)
+
+        # From now on nothing is read, and each request wants an answer.
+        reading = threading.Event()
+        read = t.packetizer.read_message
+
+        def held():
+            reading.wait()
+            return read()
+
+        t.packetizer.read_message = held
+        sent = 0
+
+        def ask() -> None:
+            nonlocal sent
+            for _ in range(60000):
+                msg = paramiko.Message()
+                msg.add_byte(bytes([80]))
+                msg.add_string("keepalive@test")
+                msg.add_boolean(True)
+                t._send_message(msg)
+                sent += 1
+
+        thread = threading.Thread(target=ask, daemon=True)
+        thread.start()
+        before, still = 0, 0
+        deadline = time.monotonic() + 30
+        while thread.is_alive() and still < 3:
+            assert time.monotonic() < deadline, f"the server still takes requests, {sent} so far"
+            time.sleep(1)
+            still = still + 1 if sent == before else 0
+            before = sent
+        print(f"{m.arch}: {sent} requests without reading, then the server took no more", flush=True)
+        assert thread.is_alive(), "the server took everything"
+        with Ssh(m, "barbara", "shazam") as c:
+            c.wait(b"5A}")
+            expect(c.cmd("TYPE USERID.SYS", "5A}"), "TYPE")
+        # Reading again, everything goes on.
+        reading.set()
+        thread.join(40)
+        assert not thread.is_alive() and sent == 60000, sent
+        chan.send(b"USER\r")
+        text = b""
+        while b"Current user: 7" not in text:
+            text += chan.recv(1000)
+        wait_state(sess, "SSHD", "running", 1)
+    finally:
+        t.close()
+        end(sess, net)
+
+
 def test_no_random_numbers(m: Machine) -> None:
     if m.arch != "x64":
         return  # the firmware gives a seed there
@@ -504,7 +603,7 @@ def test_no_random_numbers(m: Machine) -> None:
 
 
 run_sockets.TESTS = tuple(t for t in (test_password, test_keys, test_return, test_other_uses, test_limits, test_idle, test_places,
-                                      test_no_random_numbers)
+                                      test_unread, test_no_random_numbers)
                           if os.environ.get("ONLY", "") in t.__name__)
 run_sockets.NETFRM = "NETFRM\nSOCMGR\nPTYMGR\n"
 run_sockets.NAME = "SSH"
