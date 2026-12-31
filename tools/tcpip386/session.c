@@ -7,6 +7,12 @@
  * again, with this server or another one, or gives it back to the machine's own console
  * with the menu's R command.
  *
+ * ^S D closes the connection from the keyboard. The ^S goes to the AP at once, as every
+ * key does: it is the attention request of TurboDOS, and the D would be one of the
+ * answers to it. So the AP gets a ^Q after it, or its program would stand still. ^S and
+ * ^Q stand here for the two keys of session_attention(): we cannot see which ones the
+ * system of the AP has.
+ *
  * Nothing here waits, except for the disk when the users are read. Input that an AP
  * does not take stays with the server, which stops the client; output that the client
  * does not take stays in the AP's console ring, which holds up that AP's program.
@@ -23,9 +29,11 @@
 #define WRONG_MS    2000        /* from a wrong user id or password until the answer */
 #define CLOSE_MS    5000        /* for the client to take our last words */
 
+static uint8_t atnchr = 0x13, reschr = 0x11;            /* ^S ^Q; atnchr 0 = no key disconnects */
 static struct session *all;         /* of all servers */
 static uint32_t ours;               /* bit k = we have claimed the console of AP k */
 static uint32_t commands;           /* and of these: it is for a command, see exec.c */
+static uint32_t resume;             /* and its program is still to get ^S ^Q, see detach() */
 static char owner[TDOS_CON_MAX + 1][USER_MAX + 1];     /* whose session it is, while it is ours */
 
 /* ---- the consoles of the APs --------------------------------------------- */
@@ -60,6 +68,7 @@ static void give_back(int ap)
     console(2, ap);
     ours &= ~(1u << ap);
     commands &= ~(1u << ap);
+    resume &= ~(1u << ap);
     owner[ap][0] = '\0';
 }
 
@@ -245,6 +254,40 @@ static bool check_one(void)
 
 /* ---- the connected AP ---------------------------------------------------- */
 
+/* The ^S ^Q after ^S D. False: the AP has no room for them yet. If it took only the ^S,
+ * it gets another one the next time, which does no harm. */
+static bool resumed(int ap)
+{
+    uint8_t keys[] = { atnchr, reschr };
+    int n;
+
+    if (!(resume & 1u << ap)) return true;
+    n = console_io(TDOS_CON_WRITE, ap, keys, sizeof(keys));
+    if (n >= 0 && n < (int)sizeof(keys)) return false;
+    resume &= ~(1u << ap);              /* also after an error: the AP is being reset */
+    return true;
+}
+
+/* ^S D. What the AP has not taken yet is dropped, and the ^S can be a part of that. An
+ * earlier one can have stopped the program all the same, so the AP gets both keys. */
+static void detach(struct session *s)
+{
+    s->key_at = s->key_len = 0;
+    resume |= 1u << s->ap;
+    session_close(s, "\r\nDisconnected. The AP goes on: connect to it again to return.\r\n");
+}
+
+/* The next key for the AP, or -1 */
+static int ap_key(struct session *s)
+{
+    int c = s->server->key(s);
+
+    if (c < 0) return c;
+    if (s->attention && (c == 'D' || c == 'd')) { detach(s); return -1; }
+    s->attention = atnchr != 0 && c == atnchr;
+    return c;
+}
+
 static bool join(struct session *s)
 {
     static uint8_t buf[255];
@@ -258,10 +301,11 @@ static bool join(struct session *s)
         if (n > 0) { s->server->put(s, buf, (unsigned)n); some = true; }
     }
     /* our input */
-    for (;;) {
+    while (resumed(s->ap)) {
         int c;
         if (s->key_at == s->key_len) s->key_at = s->key_len = 0;
-        while (s->key_len < sizeof(s->key) && (c = s->server->key(s)) >= 0) s->key[s->key_len++] = (uint8_t)c;
+        while (s->key_len < sizeof(s->key) && (c = ap_key(s)) >= 0) s->key[s->key_len++] = (uint8_t)c;
+        if (s->state != S_JOINED) return true;
         if (s->key_at == s->key_len) break;
         n = console_io(TDOS_CON_WRITE, s->ap, s->key + s->key_at, s->key_len - s->key_at);
         if (n <= 0) break;
@@ -272,6 +316,12 @@ static bool join(struct session *s)
 }
 
 /* -------------------------------------------------------------------------- */
+
+void session_attention(uint8_t attention, uint8_t go_on)
+{
+    atnchr = attention;
+    reschr = go_on;
+}
 
 void session_begin(struct session *s, struct server *server, const ip_addr_t *from)
 {
@@ -322,9 +372,11 @@ bool session_serve(struct session *s)
     case S_CLAIM:
         r = console(0, s->ap);
         if (r == 0 && con.ready) {
-            char text[80];
-            snprintf(text, sizeof(text), "\r\nConnected to AP %d. Closing the connection detaches it.\r\n", s->ap);
+            char text[80], key[24] = "Closing";
+            if (atnchr != 0) snprintf(key, sizeof(key), "Ctrl-%c D or closing", atnchr + '@');
+            snprintf(text, sizeof(text), "\r\nConnected to AP %d. %s the connection detaches it.\r\n", s->ap, key);
             session_say(s, text);
+            s->attention = false;
             s->state = S_JOINED;
         } else if (r != 0 || sys_now() - s->since > CLAIM_MS) {
             give_back(s->ap);
@@ -345,8 +397,10 @@ bool sessions_poll(void)
     bool some = check_one();
 
     for (int ap = 1; ap <= TDOS_CON_MAX; ap++)      /* detached: let their programs go on */
-        if ((ours & ~commands & 1u << ap) && user_of(ap) == NULL && console_io(TDOS_CON_READ, ap, away, sizeof(away)) > 0)
-            some = true;
+        if ((ours & ~commands & 1u << ap) && user_of(ap) == NULL) {
+            resumed(ap);
+            if (console_io(TDOS_CON_READ, ap, away, sizeof(away)) > 0) some = true;
+        }
     return some;
 }
 
