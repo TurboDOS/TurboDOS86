@@ -977,7 +977,7 @@ FATDIR is a user-defined module which programs call through T-function 41. It pr
 | CL | 41 |
 | CH | 10 hex + drive (0 for A), so that the call goes to the processor which has the drive |
 | DL | drive (0 for A) |
-| DH | 0, except for functions 2 and 6 |
+| DH | 0, except for functions 0, 2 and 6 |
 | BL | function number, see below |
 
 The 128-byte record at the current DMA address holds the arguments and results. Use a DMA buffer of 128 bytes for every call, even if a function needs less.
@@ -1014,6 +1014,8 @@ FATDIR does not look at the current user number. Under user numbers 1 through 31
 **Function 0: Change Directory**
 
 Makes the directory the current one for this drive. TurboDOS keeps a current directory for each combination of processor and drive, and uses it for all C-functions that take an FCB. It remains set when the program ends, so a program that changes it should restore it. If an error is returned, the current directory is unchanged.
+
+With DH=1, tdfsd keeps the directory only for the process that makes the call, and returns DH=2. TurboDOS-Zig uses this to give each session its own directories. Other processors, and older versions of tdfsd, ignore DH.
 
 **Function 1: Get Current Directory**
 
