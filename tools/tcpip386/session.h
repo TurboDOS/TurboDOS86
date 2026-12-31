@@ -80,11 +80,14 @@ struct session {
     int ap;                         /* S_CLAIM, S_JOINED */
     uint8_t key[64];                /* input for the AP */
     unsigned key_at, key_len;
-    bool attention;                 /* the last key was ^S: D disconnects */
+    bool attention;                 /* the last key was ATNCHR: D disconnects */
     char line[8];                   /* the menu's input line */
     unsigned line_len;
 };
 
+/* ATNCHR and RESCHR of the APs, control characters. ATNCHR and then D disconnects; 0 =
+ * no key does. Without this call they are ^S and ^Q. */
+void session_attention(uint8_t attention, uint8_t go_on);
 /* A new connection. s is all zero. It starts in S_ASK. */
 void session_begin(struct session *s, struct server *server, const ip_addr_t *from);
 /* It is over. An AP that it had is detached. s is all zero after it. */

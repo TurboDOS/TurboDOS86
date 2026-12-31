@@ -9,7 +9,9 @@
  *
  * ^S D closes the connection from the keyboard. The ^S goes to the AP at once, as every
  * key does: it is the attention request of TurboDOS, and the D would be one of the
- * answers to it. So the AP gets a ^Q after it, or its program would stand still.
+ * answers to it. So the AP gets a ^Q after it, or its program would stand still. ^S and
+ * ^Q stand here for the two keys of session_attention(): we cannot see which ones the
+ * system of the AP has.
  *
  * Nothing here waits, except for the disk when the users are read. Input that an AP
  * does not take stays with the server, which stops the client; output that the client
@@ -27,9 +29,7 @@
 #define WRONG_MS    2000        /* from a wrong user id or password until the answer */
 #define CLOSE_MS    5000        /* for the client to take our last words */
 
-#define ATTENTION   0x13        /* ^S and ^Q: ATNCHR and RESCHR of TurboDOS */
-#define RESUME      0x11
-
+static uint8_t atnchr = 0x13, reschr = 0x11;            /* ^S ^Q; atnchr 0 = no key disconnects */
 static struct session *all;         /* of all servers */
 static uint32_t ours;               /* bit k = we have claimed the console of AP k */
 static uint32_t commands;           /* and of these: it is for a command, see exec.c */
@@ -258,7 +258,7 @@ static bool check_one(void)
  * it gets another one the next time, which does no harm. */
 static bool resumed(int ap)
 {
-    static uint8_t keys[] = { ATTENTION, RESUME };
+    uint8_t keys[] = { atnchr, reschr };
     int n;
 
     if (!(resume & 1u << ap)) return true;
@@ -284,7 +284,7 @@ static int ap_key(struct session *s)
 
     if (c < 0) return c;
     if (s->attention && (c == 'D' || c == 'd')) { detach(s); return -1; }
-    s->attention = c == ATTENTION;
+    s->attention = atnchr != 0 && c == atnchr;
     return c;
 }
 
@@ -316,6 +316,12 @@ static bool join(struct session *s)
 }
 
 /* -------------------------------------------------------------------------- */
+
+void session_attention(uint8_t attention, uint8_t go_on)
+{
+    atnchr = attention;
+    reschr = go_on;
+}
 
 void session_begin(struct session *s, struct server *server, const ip_addr_t *from)
 {
@@ -366,8 +372,9 @@ bool session_serve(struct session *s)
     case S_CLAIM:
         r = console(0, s->ap);
         if (r == 0 && con.ready) {
-            char text[80];
-            snprintf(text, sizeof(text), "\r\nConnected to AP %d. Ctrl-S D or closing the connection detaches it.\r\n", s->ap);
+            char text[80], key[24] = "Closing";
+            if (atnchr != 0) snprintf(key, sizeof(key), "Ctrl-%c D or closing", atnchr + '@');
+            snprintf(text, sizeof(text), "\r\nConnected to AP %d. %s the connection detaches it.\r\n", s->ap, key);
             session_say(s, text);
             s->attention = false;
             s->state = S_JOINED;

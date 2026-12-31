@@ -15,6 +15,7 @@
  * its random numbers (random.c) and host key (hostkey.c). Its config file is A:TCPIPS.CFG.
  */
 #include <stdbool.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,10 +46,10 @@
 #include "ssh.h"
 #include "test.h"
 #define CONFIG "A:TCPIPS.CFG"
-#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, SSH, SFTP, EXEC, TELNET, FTP, USERS, HOSTKEY, SEED, AUTHKEYS, TIMEZONE or AGENT"
+#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, SSH, SFTP, EXEC, TELNET, FTP, USERS, HOSTKEY, SEED, AUTHKEYS, ATTENTION, TIMEZONE or AGENT"
 #else
 #define CONFIG "A:TCPIP.CFG"
-#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, TELNET, FTP, USERS, TIMEZONE or AGENT"
+#define CONFIG_WORDS "expected ADDRESS, MASK, GATEWAY, TELNET, FTP, USERS, ATTENTION, TIMEZONE or AGENT"
 #endif
 
 #define C_READ 1
@@ -164,6 +165,7 @@ static u16_t ftp_port = FTP_DATA_PORT;
 static ip4_addr_t ftp_address;
 static char users[16] = "A:USERID.SYS";         /* USERS */
 static bool zoned;                              /* TIMEZONE */
+static int attention = -1;                      /* ATTENTION: 0 = OFF, -1 = not told */
 #ifdef TCPIPS
 static char seed[16], hostkey[16];              /* SEED, HOSTKEY */
 static uint32_t ssh_aps;                        /* SSH: bit k = AP k */
@@ -228,6 +230,16 @@ static u16_t port_number(const char *s)
     return *s == '\0' && n >= 1024 && n < 65535 ? (u16_t)n : 0;
 }
 
+/* A control character like ^S, or 0. Not Return: a command that starts with D would
+ * disconnect. */
+static int control_key(const char *s)
+{
+    int c;
+    if (s[0] != '^' || s[1] == '\0' || s[2] != '\0') return 0;
+    c = toupper((unsigned char)s[1]) - '@';
+    return c >= 1 && c < ' ' && c != '\r' ? c : 0;
+}
+
 #ifdef TCPIPS
 /* The port of SSH and SFTP, from either line. False: s is a port, but not the same. */
 static bool same_port(const char *s, u16_t *port)
@@ -280,6 +292,15 @@ static void read_config(const char *file)
         if (!strcasecmp(word[0], "TIMEZONE")) {
             if (n < 2 || n > 3 || !zone_set(word[1], word[2])) bad_config(file, line, "expected hours from UTC like TIMEZONE -5, and US or EU for summer time");
             zoned = true;
+            continue;
+        }
+        if (!strcasecmp(word[0], "ATTENTION")) {
+            bool off = n == 2 && !strcasecmp(word[1], "OFF");
+            int go_on = n == 3 ? control_key(word[2]) : 0x11;
+            attention = n == 2 || n == 3 ? control_key(word[1]) : 0;
+            if (!off && (attention == 0 || go_on == 0 || go_on == attention))
+                bad_config(file, line, "expected ATNCHR of the APs like ATTENTION ^S, or with RESCHR like ATTENTION ^S ^Q, or OFF");
+            session_attention((uint8_t)attention, (uint8_t)go_on);
             continue;
         }
         if (!strcasecmp(word[0], "AGENT")) {
@@ -495,6 +516,8 @@ int main(int argc, char **argv)
     printf("TCPIP: address %s mask %s gateway %s\n", text[0], text[1],
            ip4_addr_isany_val(gateway) ? "none" : text[2]);
     if (zoned) { printf("TCPIP: time zone "); zone_print(); printf("\n"); }
+    if (attention > 0) printf("TCPIP: Ctrl-%c D disconnects from an AP\n", attention + '@');
+    if (attention == 0) printf("TCPIP: no key disconnects from an AP\n");
     start_telnet();
     start_ftp();
 #ifdef TCPIPS

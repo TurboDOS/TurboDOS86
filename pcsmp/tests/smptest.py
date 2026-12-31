@@ -786,6 +786,20 @@ def test_watch(cons):
         check(state == [1] * len(APS) and stops() == was, f'no AP is stopped when {name}', f'{state} {stops() - was}')
 
 # ---- load ----------------------------------------------------------------------
+def new_slaves(master, data):
+    """Replace OSSLAVES.SYS on A: of the master, or only delete it."""
+    if not FAT:
+        if data is None: os.unlink(f'{host("A")}/OSSLAVES.SYS')
+        else: open(f'{RUN}/new', 'wb').write(data); os.replace(f'{RUN}/new', f'{host("A")}/OSSLAVES.SYS')
+        return
+    if master.listed('A', 'OSSLAVES.SYS'):
+        bad = master.delete('A', 'OSSLAVES.SYS')
+        if bad: raise Hang(bad)
+    if data is not None:
+        open(f'{host(SRC)}/OSSLAVES.SYS', 'wb').write(data)
+        o = master.cmd(f'COPY {SRC}:OSSLAVES.SYS A:')
+        if 'copied' not in o: raise Hang(f'COPY OSSLAVES.SYS: {o[-200:]!r}')
+
 def test_load(cons):
     qmp = Qmp(); master = cons[0]
     ram = mmap.mmap(os.open(f'{RUN}/ram', os.O_RDWR), 0)
@@ -798,19 +812,7 @@ def test_load(cons):
     sign = b'SMP/V86 slave, 958KB private RAM'
     check(good.count(sign) == 1, 'the sign-on is in OSSLAVES.SYS')
     was = stops()
-    def put(data):
-        """Replace OSSLAVES.SYS on A: of the master, or only delete it."""
-        if not FAT:
-            if data is None: os.unlink(f'{host("A")}/OSSLAVES.SYS')
-            else: open(f'{RUN}/new', 'wb').write(data); os.replace(f'{RUN}/new', f'{host("A")}/OSSLAVES.SYS')
-            return
-        if master.listed('A', 'OSSLAVES.SYS'):
-            bad = master.delete('A', 'OSSLAVES.SYS')
-            if bad: raise Hang(bad)
-        if data is not None:
-            open(f'{host(SRC)}/OSSLAVES.SYS', 'wb').write(data)
-            o = master.cmd(f'COPY {SRC}:OSSLAVES.SYS A:')
-            if 'copied' not in o: raise Hang(f'COPY OSSLAVES.SYS: {o[-200:]!r}')
+    def put(data): new_slaves(master, data)
     def lines(ks, why, since):
         """Lines on the console of the master about the APs ks"""
         return len(re.findall(rf'AP {" ".join(map(str, ks))} cannot load OSSLAVES\.SYS: {re.escape(why)}[^\n]* Trying again\.', log()[since:]))
@@ -2779,6 +2781,52 @@ def test_detach(cons):
         t.start(f'{PROG}SPIN86', 'SPINNING'); t0 = time.time(); left(t, f'{way}, while a program computes'); check(time.time() - t0 < 20, f'{way}: that does not wait for the program')
         time.sleep(max(0, t0 + 70 - time.time())); t = new(); works(t, 'the program has ended and the AP goes on'); t.close(); wait_state(2, 'detached', 20)
     p.q(); gets_back(b, 'TCPIPS.386 has ended')
+
+    say('--- detach: the ATTENTION line')
+    for bad in ('', ' S', ' ^', ' ^SS', ' ^1', ' ^@', ' ^M', ' ^S ^S', ' ^S Q', ' ^S ^Q ^C', ' OFF ^Q', ' ON'):
+        open(f'{host(NET)}/DATT.CFG', 'w', newline='').write(f'ATTENTION{bad}\r\n'); o = a.cmd(f'{PROG}TCPIPS {NET}:DATT.CFG')
+        check('line 1: expected ATNCHR' in o, f'"ATTENTION{bad}" is refused', o[-200:])
+    def server(line): return Secure(a, f'USERS {NET}:USERS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSEED {LOCAL}:{SED}\r\nSSH 2 3\r\nTELNET 2 3\r\nATTENTION {line}\r\n')
+    def again(way, prompt=True):
+        t, _ = telnet('t') if way == 'telnet' else ssh('t', client=way); e = t.join(2)
+        if e: raise Hang(f'{way}: AP 2: {e!r}')
+        if prompt: t.send('\r'); t.until(PROMPT.search, 30, 'the prompt of AP 2')
+        return t
+    def greeting(way, want):
+        t, _ = telnet('t') if way == 'telnet' else ssh('t', client=way); t.flush(); t.send('2\r'); o = t.until(lambda x: 'detaches it.' in x, 20, 'the message of the server')
+        check(want in o, f'{way}: the server says "{want}"', o[-200:]); t.send('\r'); t.until(PROMPT.search, 30, 'the prompt of AP 2'); return t
+    def bell(t, key): t.flush(); t.send(key); t.until(lambda x: '\7' in x, 30, f'the bell of {key!r}')
+    def works(t, what): o = t.cmd(one, 30); check('1 FILE' in o, what, o[-200:])
+    def echo(t): t.flush(); t.send(f'{PROG}CONTAKE E\r'); t.until(lambda x: ']' in x[100:], 30, 'CONTAKE E')
+    def gives(t, keys, want, what):
+        t.flush(); t.send(keys); o = t.until(lambda x: len(x.split()) >= len(want.split()), 20, 'the keys'); check(o.split() == want.split(), what, repr(o))
+    ways = ways[:2]
+
+    p = server('OFF'); check(p.until(READY) and 'no key disconnects' in p.out, 'ATTENTION OFF: TCPIPS.386 says so', p.out[-400:])
+    for way in ways:
+        t = greeting(way, 'Connected to AP 2. Closing the connection detaches it.')
+        bell(t, '\x13'); bell(t, 'D'); t.send('\x11'); works(t, f'{way}: ^S D goes to the AP, which rings its bell, and ^Q ends it'); t.close(); wait_state(2, 'detached', 20)
+    p.q(); gets_back(b, 'ATTENTION OFF')
+
+    p = server('^\\'); check(p.until(READY) and 'Ctrl-\\ D disconnects' in p.out, 'ATTENTION ^\\, but the APs have ^S: TCPIPS.386 names the key', p.out[-400:])
+    for way in ways:
+        t = greeting(way, 'Connected to AP 2. Ctrl-\\ D or closing the connection detaches it.'); echo(t)
+        gives(t, '\x1cxD', '1C 78 44', f'{way}: the program gets ^\\ X D')
+        left(t, f'{way}, ^\\ D', '\x1cD'); t = again(way, False); gives(t, 'y', '79', f'{way}: the program goes on')
+        t.send('Z'); t.until(PROMPT.search, 30, 'the end of CONTAKE'); t.close(); wait_state(2, 'detached', 20)
+    p.q(); gets_back(b, 'ATTENTION ^\\')
+
+    good = open(f'{A.build}/OSSLAVES.SYS', 'rb').read(); table = bytes((0x13, 0x11, 3, 0x10, 12, 0)); check(good.count(table) == 1, 'CONTBL is in OSSLAVES.SYS')
+    def system(data): b.flush(); new_slaves(cons[0], data); o = cons[0].cmd('PCSRESET 2', 120); check('AP restarted' in o, 'PCSRESET 2', o); b.until(PROMPT.search, 60, 'AP 2 after its reset')
+    system(good.replace(table, b'\x1c\x12' + table[2:]))
+    p = server('^\\ ^r'); check(p.until(READY), 'AP 2 has ATNCHR ^\\ and RESCHR ^R now, and so has the ATTENTION line')
+    for way in ways:
+        t = again(way); left(t, f'{way}, at the prompt', '\x1cD'); t = again(way); works(t, f'{way}: connected again, the AP does not wait for ^R')
+        bell(t, '\x1c'); left(t, f'{way}, ^\\ and a d later', 'd'); t = again(way); works(t, f'{way}: the AP goes on')
+        bell(t, '\x1c'); t.send('\x12'); works(t, f'{way}: ^\\ ^R, as ^S ^Q before')
+        t.flush(); t.send(show + '\r'); t.read(1); left(t, f'{way}, while TYPE types', '\x1cD'); t = again(way); works(t, f'{way}: TYPE has gone on to its end')
+        echo(t); gives(t, '\x13D\x11', '13 44 11', f'{way}: ^S D ^Q are keys for the program'); t.send('Z'); t.until(PROMPT.search, 30, 'the end of CONTAKE'); t.close(); wait_state(2, 'detached', 20)
+    p.q(); gets_back(b, 'ATTENTION ^\\ ^R'); system(good)
 
 # ---- keys ----------------------------------------------------------------------
 class Agent(threading.Thread):
