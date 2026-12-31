@@ -30,7 +30,7 @@ This function fills a structure of 8 bytes with the version of TurboDOS and two 
 | Offset | Length | Description |
 |---|---|---|
 | 0 | 2 | Origin number, 0 since release 1.44 |
-| 2 | 2 | Unit number, 0 since release 1.44 |
+| 2 | 2 | Unit number up to release 1.43, 0 in the releases 1.44 and 1.45. Later systems return the release here, 0x0145 for 1.45 |
 | 4 | 1 | Version, 0x14 for TurboDOS 1.4 |
 | 5 | 1 | 0x80 if the user has a privileged log-on |
 

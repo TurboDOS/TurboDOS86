@@ -316,6 +316,8 @@ The Return Serial Number function returns the origin and unit numbers with which
 
 > **Update (TurboDOS 1.44):** Release 1.44 has no serial number. HL and DE are always 0. The version number is still 14H, and the flag works as before.
 
+> **Update (after TurboDOS 1.45):** DE returns the release as four decimal digits, two for each part: 0145H for 1.45. HL is still 0. The systems of the releases 1.44 and 1.45 return 0 in both registers. Up to 1.43 the origin number is not 0. A program therefore finds a release in DE only if HL is 0 and DE is not.
+
 This function also returns the TurboDOS version number, and a flag which indicates whether or not the current log-on is privileged.
 
 ### T-Function 13
