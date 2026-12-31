@@ -2088,6 +2088,47 @@ The TYPE command displays the contents of the text file specified by "filename".
 File not found
 ```
 
+### VER Command
+
+The VER command shows which system you are using: the version of TurboDOS, the processor and its place in the network.
+
+> **Update (TurboDOS86, TurboDOS_Z80):** This command was added in December 2026, after release 1.45. TurboDOS-Zig has a VER command that displays the same kind of line.
+
+**Syntax**
+
+```
+VER
+```
+
+### Explanation
+
+VER displays one line and ends. It has no options.
+
+| Item | Meaning |
+|---|---|
+| TurboDOS 1.4 | The version that TurboDOS reports to programs. It is 1.4 for all releases up to 1.45. The sign-on message shows the release, such as 1.45. |
+| Processor | 8086, 80186, 80286 or 80386; Z80, Z180 or eZ80. The name 8086 also stands for the 8088, and 80386 for all later processors. |
+| BDOS | The version of CP/M that TurboDOS reports to programs. 0x0031 is version 3.1. |
+| node | The network address of the processor, on its first circuit. It is 0x0000 if the system has no network. |
+
+The numbers after 0x are hexadecimal. The first two digits of the node are the number of the circuit, and the last two are the processor on that circuit.
+
+**Examples**
+
+On a PC, and on a Z80 computer:
+
+```
+0A}VER
+TurboDOS 1.4 (80386, BDOS=0x0031, node=0x0201)
+0A}
+```
+
+```
+0A}VER
+TurboDOS 1.4 (Z80, BDOS=0x0031, node=0x0102)
+0A}
+```
+
 ### VERIFY Command
 
 The VERIFY command scans a disk for bad blocks, and (optionally) marks them so that TurboDOS will avoid using them.

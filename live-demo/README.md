@@ -26,7 +26,7 @@ There is also a ready-made image of the release, [`images/turbodos-1.45-pcsmp.zi
   3. If neither is present, prints **`Network: unable to network (standalone mode)`** on the sign-on banner and continues normal standalone operation off the local FAT16 drive with zero delay.
 - **Full TurboDOS 86 Utility Suite (`A:\`)**:
   - All 44 stock TurboDOS 86 `.CMD` utilities (`TASM`, `TLINK`, `PACKAGE`, `TBUG`, `OTOASM`, `TZ80`, `TPC2`, `DIR`, `COPY`, `TYPE`, `DELETE`, `RENAME`, `SET`, `SHOW`, `DATE`, `DRIVE`, `DUMP`, `BACKUP`, `PRINT`, `QUEUE`, etc.).
-  - PC SMP, 32-bit & FAT16 utilities: **`TLINK86.386`** / **`TLINK86.CMD`** (native TurboDOS linker for `.CMD`/`.SYS`/`.386`), **`CPM386`**, **`PCSLIST`**, **`PCSRESET`**, **`TDFDISK`**, **`CD`**, **`MKDIR`**, **`RMDIR`**, **`TPC3`** (MS-DOS 3.30 emulator + `COMMAND.COM`-like shell), and **`TPA`**.
+  - PC SMP, 32-bit & FAT16 utilities: **`TLINK86.386`** / **`TLINK86.CMD`** (native TurboDOS linker for `.CMD`/`.SYS`/`.386`), **`CPM386`**, **`PCSLIST`**, **`PCSRESET`**, **`TDFDISK`**, **`CD`**, **`MKDIR`**, **`RMDIR`**, **`VER`**, **`TPC3`** (MS-DOS 3.30 emulator + `COMMAND.COM`-like shell), and **`TPA`**.
 - **Self-Hosting Build Kit (`A:\BUILD\`) & Full OS Source Tree (`A:\SRC\`)**:
   - `A:\BUILD\`: all `.O` files, with the PC SMP modules as `pcsmp/build.sh` assembled them, `STDMASTR.PKG`, `STDSLAVE.PKG` (configured with `CMDINT38` + `DSPCHRID`), and PC SMP `.A`/`.GEN`/`.PAR` sources (`LOD386`, `CMDINT38`, `MPMSUP`, `FATMGR`, `CKTANY`, `SYSJOIN`, etc.) so you can assemble and link TurboDOS 86 utilities or OS images natively inside TurboDOS 86. The two systems that the demo starts, `OSSLAVEF.SYS` and `OSSLAVES.SYS` (made as `OSSLAVSF.SYS`), are byte for byte those of `pcsmp/build.sh` when made there. `README.TXT` there says how, and how to install them.
   - `A:\SRC\`: all TurboDOS 86 1.45 `.A` source files (`CMDINT.A`, `FILMGR.A`, `FILCOM.A`, `LCLUSR.A`, `NETSVC.A`, `NETFWD.A`, `OSLOAD.A`, `SYSNIT.A`, etc.), organized with board subdirectories (`CPS16X`, `CPS186`, `CPZ186`, `CPZ186B`, `CTVI925`, `MCDCPS`, `MTVI925`) and `SMP/`.
@@ -103,6 +103,7 @@ qemu-system-i386 -machine pc -smp 4 -m 64 \
    ```text
    PCSLIST              ; view running AP CPUs and IPC ring counters
    TPA                  ; view node ID and free TPA (~948 KB on APs)
+   VER                  ; TurboDOS version, CPU and network node
    DATE                 ; date and time, set from the clock of the PC
    DIR ;D               ; files with the date and time of their last change
                         ; (up-arrow or Ctrl-R: the last command again)

@@ -24,6 +24,7 @@ NATIVE EXECUTABLE SEARCH ORDER (CMDINT38):
 QUICK THINGS TO TRY:
   PCSLIST                  Show live SMP AP status table
   TPA                      Show CPU node and free TPA memory
+  VER                      Show the TurboDOS version, the CPU and the node
   DATE                     Show the date and time (set from the PC clock)
   DIR                      List files in current directory
   DIR ;D                   The same with the date and time of each file

@@ -151,6 +151,7 @@ try:
     typed('\r')
     wait(lambda s: prompt(s) and sum(x.endswith('}TPA') for x in s) == 2, 'and Return runs it')
     run('DIR TCPIP.CFG ;D', time.strftime('%b %y'), what='DIR ;D shows the date of a file')
+    run('VER', 'TurboDOS 1.4 (80386, BDOS=0x0031, node=0x0')
     run('MKDIR TEST')
     run('CD TEST')
     run('CD', 'TEST')
@@ -271,7 +272,7 @@ try:
         time.sleep(3)
         stop()
         built = [f'{x}.SYS' for x in ('OSMASTFT', 'OSSLAVSF', 'SMPMAIN', 'OSSLAVEF')]
-        built += [f'{x}.CMD' for x in ('CD', 'MKDIR', 'RMDIR', 'DATE', 'DIR')]
+        built += [f'{x}.CMD' for x in ('CD', 'MKDIR', 'RMDIR', 'DATE', 'DIR', 'VER')]
         for x in built:
             subprocess.run(['mcopy', '-i', f'{RUN}/{name}@@1048576', f'::/BUILD/{x}', RUN], check=True)
             check(open(f'{RUN}/{x}', 'rb').read() == open(f'{REPO}/work/pcsmpbuild/{x}', 'rb').read(),

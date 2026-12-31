@@ -68,7 +68,7 @@ for f in "$PC"/*.A "$HERE"/*.A; do text "$f" "$W/2/$(basename "$f")"; done
 for f in "$PC"/*.{GEN,PAR} "$HERE"/*.GEN "$BUILT"/STD{SLAVE,MASTR}.PKG "$HERE"/{BUILDSMP,INSTALL}.DO; do
     text "$f" "$W/2/$(basename "$f")"
 done
-for f in SMPMAIN SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE DIR CPM386 TPC3; do
+for f in SMPMAIN SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE DIR VER CPM386 TPC3; do
     text "$BUILT/$f.GEN" "$W/2/$f.GEN"
 done
 for f in blobs mon32 tdosboot; do text "$PC/$f.asm" "$W/2/$(echo $f | tr a-z A-Z).ASM"; done
@@ -104,7 +104,7 @@ run 1 BUILDOS.DO
 run 2 BUILDSMP.DO
 echo "8086 kit: $(ls "$W"/1/*.O | wc -l) objects in user 1, $(ls "$W"/2/*.SYS | wc -l) systems in user 2"
 for f in OSSLAVE{F,P,C,S} OSSLAVFC OSSLAVSF; do cmp "$W/2/$f.SYS" "$BUILT/$f.SYS"; done
-for f in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE DIR CPM386 TPC3; do cmp "$W/2/$f.CMD" "$BUILT/$f.CMD"; done
+for f in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE DIR VER CPM386 TPC3; do cmp "$W/2/$f.CMD" "$BUILT/$f.CMD"; done
 
 # User 6: the files of 1986 that are not commands
 for f in "$DIST86"/*; do

@@ -1,0 +1,135 @@
+;==============================================================================
+;  VER.A - Show the TurboDOS version, the CPU and the network node.
+;
+;  Usage:
+;    VER
+;
+;  Displays one line, as the VER of TurboDOS-Zig does:
+;    TurboDOS 1.4 (80386, BDOS=0x0031, node=0x0201)
+;
+;  Version    T-function 12. The system has no number for the release (1.45),
+;             only the text of its sign-on message.
+;  CPU        8086 (also 8088, V20, V30), 80186, 80286, or 80386 for that and
+;             all later ones. Works in V86 mode, too.
+;  BDOS, node C-function 12: the CP/M version that programs see (CPMVER), and
+;             the address of circuit 0. It is 0 in a system without a network.
+;
+;  Runs on every 8086 TurboDOS, not only on pcsmp. VER.MAC in TurboDOS_Z80 is
+;  the same program for the Z80: keep the two in step.
+;  Assembles with TASM.CMD / TLINK.CMD.
+;==============================================================================
+	MODULE	"VER"
+
+	LOC	Data#
+
+BANNER:	BYTE	"TurboDOS $"
+OPEN:	BYTE	" ($"
+BDOS:	BYTE	", BDOS=0x$"
+NODE:	BYTE	", node=0x$"
+CLOSE:	BYTE	")",13,10,"$"
+N86:	BYTE	"8086$"
+N186:	BYTE	"80186$"
+N286:	BYTE	"80286$"
+N386:	BYTE	"80386$"
+BDOSV:	WORD	0
+NODEV:	WORD	0
+
+	LOC	Code#
+
+START::
+	MOV	DX,&BANNER
+	CALL	PRINT
+	MOV	CL,=12			; T-function 12: CL = 0x14 for 1.4
+	INT	0xDF
+	PUSH	CX
+	SHR	CL,=1
+	SHR	CL,=1
+	SHR	CL,=1
+	SHR	CL,=1
+	CALL	DIGIT
+	MOV	DL,='.'
+	CALL	CHAR
+	POP	CX
+	CALL	DIGIT
+	MOV	DX,&OPEN
+	CALL	PRINT
+	CALL	CPU
+	CALL	PRINT
+	MOV	CL,=12			; C-function 12: BX = BDOS, DX = node
+	INT	0xE0			; (and ES)
+	MOV	BDOSV,BX
+	MOV	NODEV,DX
+	MOV	DX,&BDOS
+	CALL	PRINT
+	MOV	AX,BDOSV
+	CALL	HEX4
+	MOV	DX,&NODE
+	CALL	PRINT
+	MOV	AX,NODEV
+	CALL	HEX4
+	MOV	DX,&CLOSE
+	CALL	PRINT
+	MOV	CL,=0
+	INT	0xE0
+	RET
+
+; CPU - DX = name of the CPU. Uses AX, CX.
+CPU:	MOV	AX,=1			; the 80186 and later use 5 bits of the
+	MOV	CL,=33			; count, so they shift by 1, not by 33
+	SHL	AX,CL
+	MOV	DX,&N86
+	TEST	AX,AX
+	JZ	__X
+	PUSH	SP			; the 80286 and later push the old SP
+	POP	AX
+	MOV	DX,&N186
+	CMP	AX,SP
+	JNZ	__X
+	PUSHF				; bit 14 stays 0 on an 80286 in real mode
+	POP	CX
+	MOV	AX,CX
+	OR	AH,=0x40
+	CLI
+	PUSH	AX
+	POPF
+	PUSHF
+	POP	AX
+	PUSH	CX			; back to the old flags
+	POPF
+	MOV	DX,&N286
+	TEST	AH,=0x40
+	JZ	__X
+	MOV	DX,&N386
+__X:	RET
+
+; HEX4 - display AX as four hex digits
+HEX4:	MOV	CX,=4
+__N:	ROL	AX,=1
+	ROL	AX,=1
+	ROL	AX,=1
+	ROL	AX,=1
+	PUSH	AX
+	PUSH	CX
+	MOV	CL,AL
+	CALL	DIGIT
+	POP	CX
+	POP	AX
+	LOOP	__N
+	RET
+
+; DIGIT - display the low 4 bits of CL as a hex digit
+DIGIT:	MOV	DL,CL
+	AND	DL,=0x0F
+	ADD	DL,='0'
+	CMP	DL,=':'
+	JB	CHAR
+	ADD	DL,=39			; to 'a'
+CHAR:	MOV	CL,=2
+	INT	0xE0
+	RET
+
+PRINT:	MOV	CL,=9
+	INT	0xE0
+	RET
+
+	END
