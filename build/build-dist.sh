@@ -18,6 +18,11 @@ src=$(dirname "$here")
 export EMU=${EMU:-$HOME/src/emu2-cpm86/emu2}
 TOOLS=${TOOLS:-$HOME/src/turbodos86}
 [ $# = 1 ] || { sed -n '2,/^set/p' "$0" | sed '$d'; exit 2; }
+# VER takes the release from T-function 12, so it must be that of the sign-on line
+signon=$(sed -n 's/.*"TurboDOS \([0-9]\)\.\([0-9][0-9]\), .*/0\1\2/p' "$src/LCLUSR.A")
+number=$(sed -n 's/^\tMOV\tWORD 0x55\[SI\],=0x\([0-9]*\).*release.*/\1/p' "$src/NONFIL.A")
+[ -n "$signon" ] && [ "$signon" = "$number" ] ||
+    { echo "LCLUSR.A says release '$signon', NONFIL.A '$number'" >&2; exit 1; }
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
 [ -z "$(ls -A "$out")" ] || { echo "$out is not empty" >&2; exit 2; }

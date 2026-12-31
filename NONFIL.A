@@ -219,8 +219,11 @@ CLOFCN::
 
 ;------------------------------------------------------------------------------
 ;  ROUFCN - T-function 12 Return Serial Number: CL = 0x14 (version 1.4), CH =
-;  0x80 if privileged log-on else 0, DX = 0, BX = 0. Up to 1.43 DX was the
-;  unit and BX the origin number; 1.44 has no serial number.
+;  0x80 if privileged log-on else 0, BX = 0, DX = the release in BCD, 0x0145
+;  for 1.45. Up to 1.43 BX was the origin (never 0) and DX the unit number of
+;  the serial number; the first 1.44 and 1.45 return 0 in both. A new release
+;  changes this number and the sign-on line in LCLUSR; build-dist.sh compares
+;  them.
 ;------------------------------------------------------------------------------
 ROUFCN::
 	MOV	BYTE 0x53[SI],=0x14	;00C5  C6 44 53 14       CL = version 1.4
@@ -230,7 +233,7 @@ ROUFCN::
 	OR	AL,=0x80		;00D2  0C 80             CH = 0x80
 L00D4:
 	MOV	0x54[SI],AL		;00D4  88 44 54          CH in frame
-	MOV	WORD 0x55[SI],=0	;00D7  C7 44 55 00 00    DX = 0 (was unit number)
+	MOV	WORD 0x55[SI],=0x0145	;00D7  C7 44 55 45 01    DX = release (was unit number)
 	MOV	WORD 0x51[SI],=0	;00DC  C7 44 51 00 00    BX = 0 (was origin number)
 	RET				;00E1  C3
 

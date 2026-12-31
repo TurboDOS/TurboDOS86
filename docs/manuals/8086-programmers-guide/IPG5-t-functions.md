@@ -318,6 +318,8 @@ The Return Serial Number function returns the origin and unit numbers with which
 
 > **Update (TurboDOS 1.44):** Release 1.44 has no serial number. BX and DX are always 0. The version number is still 0x14, and the flag works as before.
 
+> **Update (after TurboDOS 1.45):** DX returns the release as four decimal digits, two for each part: 0x0145 for 1.45. BX is still 0. The systems of the releases 1.44 and 1.45 return 0 in both registers. Up to 1.43 the origin number is not 0. A program therefore finds a release in DX only if BX is 0 and DX is not.
+
 This function also returns the TurboDOS version number, and a flag which indicates whether or not the current log-on is privileged.
 
 ### T-Function 13

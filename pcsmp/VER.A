@@ -5,10 +5,11 @@
 ;    VER
 ;
 ;  Displays one line, as the VER of TurboDOS-Zig does:
-;    TurboDOS 1.4 (80386, BDOS=0x0031, node=0x0201)
+;    TurboDOS 1.45 (80386, BDOS=0x0031, node=0x0201)
 ;
-;  Version    T-function 12. The system has no number for the release (1.45),
-;             only the text of its sign-on message.
+;  Version    T-function 12: BX = 0 and DX = the release, 0x0145 for 1.45. A
+;             system from before that change shows the version in CL, 1.4: up
+;             to 1.43 BX is not 0, the first 1.44 and 1.45 have 0 in DX.
 ;  CPU        8086 (also 8088, V20, V30), 80186, 80286, or 80386 for that and
 ;             all later ones. Works in V86 mode, too.
 ;  BDOS, node C-function 12: the CP/M version that programs see (CPMVER), and
@@ -41,15 +42,24 @@ START::
 	CALL	PRINT
 	MOV	CL,=12			; T-function 12: CL = 0x14 for 1.4
 	INT	0xDF
-	PUSH	CX
-	SHR	CL,=1
-	SHR	CL,=1
-	SHR	CL,=1
-	SHR	CL,=1
+	TEST	BX,BX
+	JNZ	__V			; a serial number
+	TEST	DX,DX
+	JZ	__V			; no release
+	PUSH	DX
+	MOV	CL,DH			; DX = 0x0145: 1, then 45
 	CALL	DIGIT
 	MOV	DL,='.'
 	CALL	CHAR
 	POP	CX
+	PUSH	CX
+	CALL	HIGH4
+	JMP	__L
+__V:	PUSH	CX
+	CALL	HIGH4
+	MOV	DL,='.'
+	CALL	CHAR
+__L:	POP	CX
 	CALL	DIGIT
 	MOV	DX,&OPEN
 	CALL	PRINT
@@ -117,7 +127,11 @@ __N:	ROL	AX,=1
 	LOOP	__N
 	RET
 
-; DIGIT - display the low 4 bits of CL as a hex digit
+; HIGH4 - display the high 4 bits of CL as a hex digit, DIGIT the low 4 bits
+HIGH4:	SHR	CL,=1
+	SHR	CL,=1
+	SHR	CL,=1
+	SHR	CL,=1
 DIGIT:	MOV	DL,CL
 	AND	DL,=0x0F
 	ADD	DL,='0'

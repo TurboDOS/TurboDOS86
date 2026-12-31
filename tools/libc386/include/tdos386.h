@@ -86,7 +86,7 @@ typedef struct {
 
 typedef struct {
     uint16_t origin;     /* +0: TurboDOS origin number, 0 since 1.44 */
-    uint16_t unit;       /* +2: TurboDOS unit number, 0 since 1.44 */
+    uint16_t unit;       /* +2: release in BCD, 0x0145 = 1.45 (1.44 and 1.45: 0; before: unit number) */
     uint8_t  version;    /* +4: OS version (e.g. 0x14 = 1.4) */
     uint8_t  priv;       /* +5: privilege flags (0x80 = privileged) */
     uint16_t rsvd;       /* +6 */
