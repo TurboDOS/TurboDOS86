@@ -251,6 +251,7 @@ _Page numbers refer to the original printed manual._
   - copy to/from different, 5-16
   - directory of different, 5-22
 - USERID.SYS, 5-37, 5-38
+- VER command, Chapter 5
 - VERIFY command,  4-8, 4-12, 5-57
 - volume label, 2-14, 2-15, 5-36
 - warm start, 4-7

@@ -216,6 +216,7 @@ You'll need the _Implementor's Guide_ if you are adapting TurboDOS to a new hard
 - TCPIP Command
 - TCPIPS Command
 - TYPE Command
+- VER Command
 - VERIFY Command
 
 ### Appendices
