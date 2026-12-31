@@ -27,7 +27,7 @@ Every documented OS module was checked: the 38 in STDMASTR, the other standard-p
 | `FILMGR` | Opening `$.DIR` or `$.DSK` with CR = 0xFF returns 0 for the S1 byte (the Software 2000 patch 1.43-01, now in the source) |
 | `LCLUSR` | New sign-on line, `TurboDOS 1.45, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC`, without the serial number |
 | `NETREQ` | T-function 41 goes to the machine that owns the drive |
-| `NONFIL` | T-function 12 returns 0 for the origin and the unit number. The version byte stays 0x14 |
+| `NONFIL` | T-function 12 returns 0 for the origin number, and the release in the place of the unit number: 0x0145 for 1.45. The version byte stays 0x14 |
 | `OSLOAD` | The copyright line of the loader no longer ends with the serial number |
 | all | The serial number (`Origin` and `Unit`) is gone |
 

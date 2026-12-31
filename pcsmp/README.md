@@ -220,7 +220,7 @@ Patch points in the master's `.PAR` file: `LODMAX` (2) APs load at the same time
   - On FAT and `tdfsd` drives, in user area 0, directories are listed first, as `<DIR>`, and a line under the heading names the directory, with the number of its subdirectories. This line is left out in a root without directories.
   - `DIR SUB`, `DIR SUB/*.TXT`, `DIR E:/JRL/SUB` and `DIR ..` list another directory. The current directory stays as it is. Use `/`: TurboDOS takes `\` as the end of the command here.
   - `;D` shows the date and time of the last change after each size. Files on CP/M drives and in the user areas above 0 of `tdfsd` have no dates, so nothing is shown for them. `;L` prints, as before.
-- **`VER.CMD`** shows the TurboDOS version, the CPU and the network node in one line: `TurboDOS 1.4 (80386, BDOS=0x0031, node=0x0201)`. It runs on every 8086 TurboDOS, also on slaves of `tdfsd`.
+- **`VER.CMD`** shows the TurboDOS version, the CPU and the network node in one line: `TurboDOS 1.45 (80386, BDOS=0x0031, node=0x0201)`. The systems of the release 1.45 itself and older ones show 1.4, because their T-function 12 does not return the release. It runs on every 8086 TurboDOS, also on slaves of `tdfsd`.
 - **`CD.CMD`, `MKDIR.CMD`, `RMDIR.CMD`** (run on BSP or any AP): change/display, create, or remove subdirectories on local FAT12/FAT16 drives (`A:`–`D:` / `O:`–`P:`) and `tdfsd` drives (`E:`–`J:` / `A:`–`J:`).
   - Uses TurboDOS T-function 41 module `"FATDIR  "` so each AP console and the BSP have independent current directories per drive.
   - Programs (`.CMD`, `.386`, `.EXE`) in the root of `A:` are found from any directory of `A:`, on FAT and `tdfsd` drives alike. Other files are not.

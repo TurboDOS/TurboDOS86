@@ -144,3 +144,10 @@ The packages that contain these modules can't be byte-identical to the shipped f
 # Part 5: release 1.45 (2026-12-28)
 
 The operating-system modules are those of 1.44. Only the sign-on line in `LCLUSR` names the new release; the list `changed-1.44.txt` keeps its name.
+
+---
+
+# Part 6: the release in T-function 12 (after 1.45)
+
+- **NONFIL:** T-function 12 returns the release in DX, in the place of the unit number: 0x0145. BX, the origin number, stays 0. Only the number in one instruction differs from 1.45, the size is the same. The commands of 1.43 in the released PC and Z80 images use only the privilege flag in CH (B) from T-function 12, as the code after each call shows. The one exception is `TPA.CMD`, which displays the two numbers: it now shows `Serial Number 0/325`, the decimal form of 0x0145.
+- A new release changes this number together with the sign-on line in `LCLUSR`. `build-dist.sh` stops if the two differ.
