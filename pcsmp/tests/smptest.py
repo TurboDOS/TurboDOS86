@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """smptest.py - boot PC SMP with serial consoles in QEMU and test all its CPUs.
 
-    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,dirs,special,serialno,print,many,frames,share,ping,telnet,ftp,random,ssh,keys,exec,sftp,ansible,comm,agent]
+    pcsmp/tests/smptest.py [--boot fat|pxe] [--cpus 4] [--tests stress,copy,reset,dirs,special,serialno,print,many,frames,share,ping,telnet,ftp,random,ssh,detach,keys,exec,sftp,ansible,comm,agent]
 
 It starts its own tdfsd and QEMU on 127.0.0.1, drives every console, prints
 one PASS or FAIL line per check and a RESULT line, and exits with status 0 only
@@ -74,6 +74,10 @@ after a failure (or with --keep) the directory with all logs stays.
           sessions that go from SSH to Telnet and back, new keys, clients that
           vanish or stop reading, damaged input, too many connections. The
           memory of the machine must not have the private key after the end
+  detach  ^S D in a session of TCPIPS.386 on AP 1 (FAT boot only; make -C
+          tools/tcpip386 all test), with Telnet and the clients of the test ssh:
+          at the prompt, while a program types, computes or waits after ^S, and
+          keys that are no ^S D. The AP must go on, and not wait for a ^Q
   keys    logging on to that SSH server with a key (FAT boot only; make -C
           tools/tcpip386 all test): the file of AUTHKEYS, right and wrong, keys of
           others, keys and passwords mixed, an agent that signs with rubbish, and
@@ -146,10 +150,10 @@ ap.add_argument('--work', default=f'{REPO}/work', help='where the run directory 
 ap.add_argument('--keep', action='store_true')
 A = ap.parse_args()
 TESTS = A.tests.split(',')
-NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))
-TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))
-KEEPS = bool({'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))             # the machine writes to its disk image
-if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'dirs', 'special', 'serialno', 'print', 'bootid', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'comm', 'agent'}:
+NETTEST = bool({'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'detach', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))
+TCPTEST = bool({'telnet', 'ftp', 'random', 'ssh', 'detach', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))
+KEEPS = bool({'ftp', 'random', 'ssh', 'detach', 'keys', 'exec', 'sftp', 'ansible', 'agent'} & set(TESTS))             # the machine writes to its disk image
+if not 3 <= A.cpus <= 12 or set(TESTS) - {'stress', 'copy', 'reset', 'dirs', 'special', 'serialno', 'print', 'bootid', 'many', 'pause', 'watch', 'load', 'frames', 'share', 'ping', 'telnet', 'ftp', 'random', 'ssh', 'detach', 'keys', 'exec', 'sftp', 'ansible', 'comm', 'agent'}:
     ap.error('--cpus must be 3 to 12, --tests a list of stress, copy, reset, dirs, special, serialno, print, bootid, many, pause, watch, load, frames, share, ping, telnet, ftp, random, ssh, keys, exec, sftp, ansible, comm, agent')
 if NETTEST and A.boot != 'fat': ap.error('frames, share, ping, telnet, ftp, random, ssh, keys, exec, sftp, ansible and agent need --boot fat (virtio-net)')
 if TCPTEST and A.cpus < 4: ap.error('telnet, ftp, random, ssh, keys, exec, sftp, ansible and agent need at least 4 CPUs')
@@ -317,7 +321,7 @@ def boot():
     if 'comm' in TESTS: progs += [f'{A.programs}/{f}' for f in ('COMTEST.386', 'COMIO.CMD')]
     if 'agent' in TESTS: progs.append(f'{A.programs}/POWER.386')
     if {'ping', 'telnet', 'ftp', 'agent'} & set(TESTS): progs += [f'{A.tcpip}/TCPIP.386', f'{A.tcpip}/TCPIP.CFG']
-    if {'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
+    if {'random', 'ssh', 'detach', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): progs += [f'{A.tcpip}/TCPIPS.386', f'{A.tcpip}/build/test/WOLFTEST.386']
     if A.secure:                                # it asks for TCPIPS.CFG if nobody names a file
         os.makedirs(f'{RUN}/secure')
         shutil.copyfile(f'{A.tcpip}/TCPIPS.386', f'{RUN}/secure/TCPIP.386')
@@ -336,8 +340,8 @@ def boot():
     start_tdfsd()
     time.sleep(0.5)
     if procs[0].poll() is not None: raise SystemExit(f'tdfsd did not start, see {RUN}/tdfsd.log')
-    if {'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): random_image(image)
-    if {'ssh', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): ssh_image(image)
+    if {'random', 'ssh', 'detach', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): random_image(image)
+    if {'ssh', 'detach', 'keys', 'exec', 'sftp', 'ansible'} & set(TESTS): ssh_image(image)
     return power_on(image)
 
 def power_on(image, **more):
@@ -2427,6 +2431,11 @@ class Ssh(Telnet):
 
 clients = []
 
+def ssh_clients_here():
+    for f in ('ssh', 'ssh-keygen', 'ssh-keyscan'):
+        if not shutil.which(f): raise SystemExit(f'this test needs {f}')
+    return ['ssh'] + ['plink'] * bool(PLINK) + ['dbclient'] * bool(DBCLIENT)
+
 def ssh(name, k=None, user='TEST', password='Secret1', *more, client='ssh'):
     """As telnet(): the session, with its menu if no AP is asked for"""
     t = Ssh(name, user, password, *more, client=client); m = t.menu()
@@ -2709,9 +2718,7 @@ def ram_count(what):
 
 def test_ssh(cons):
     global CLIENTS
-    for f in ('ssh', 'ssh-keygen', 'ssh-keyscan'):
-        if not shutil.which(f): raise SystemExit(f'the test ssh needs {f}')
-    CLIENTS = ['ssh'] + ['plink'] * bool(PLINK) + ['dbclient'] * bool(DBCLIENT)
+    CLIENTS = ssh_clients_here()
     say(f'--- ssh: TCPIPS.386 on AP 1, clients: {", ".join(CLIENTS)}'); a, b = cons[1], cons[2]
     users(('Test,Secret1,0P,A:,DIR', 'JO,PW,5', 'OPEN,,0')); base = f'USERS {NET}:USERS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSEED {LOCAL}:{SED}\r\n'
     peer.arp_for = '192.168.0.10'; p = Secure(a, ''); mac = peer.who_has(TELNET_IP)[0]; p.q(); ssh_config(a, mac, base)
@@ -2741,6 +2748,37 @@ def test_ssh(cons):
     for client in CLIENTS:
         n0 = ssh_counts(p)[1]['keys']; t = ssh('t', 2, client=client); o = t.cmd(f'TYPE {NET}:TLINES.TXT'); n = ssh_counts(p)[1]['keys'] - n0; check(lines in o and n >= 8, f'{client}: we want new keys every 9,000 bytes: {n} key exchanges, all bytes come', f'{n} {o[-200:]}'); t.close(); wait_state(2, 'detached', 20)
     p.q()
+
+# ---- detach --------------------------------------------------------------------
+def test_detach(cons):
+    a, b = cons[1], cons[2]; ways = ['telnet'] + ssh_clients_here(); show = f'TYPE {NET}:DLINES.TXT'; one = f'DIR {PROG}CONTAKE.386'
+    say(f'--- detach: TCPIPS.386 on AP 1, ^S D with {", ".join(ways)}')
+    text = ''.join(f'{i:06d} {"ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 2}\r\n' for i in range(3000)); open(f'{host(NET)}/DLINES.TXT', 'w', newline='').write(text)
+    users(('Test,Secret1,0P',)); peer.arp_for = '192.168.0.10'
+    p = Secure(a, f'USERS {NET}:USERS.TXT\r\nHOSTKEY {LOCAL}:{SSHKEY}\r\nSEED {LOCAL}:{SED}\r\nSSH 2 3\r\nTELNET 2 3\r\n'); p.until('host key 256'); check(p.until(READY), 'TCPIPS.386 is ready')
+    def left(t, what, keys='\x13D'):
+        t.send(keys); o = t.ends(20)
+        check(o is not None and 'Disconnected. The AP goes on' in o, f'{what}: the server says so and closes the connection', repr(o)[-300:])
+        if isinstance(t, Ssh): r = t.status(); check(r == 0, f'{what}: the client ends with status 0', f'{r} {t.error()}')
+        t.close(); check(wait_state(2, 'detached', 10), f'{what}: AP 2 is detached')
+    for way in ways:
+        def new(): return telnet('t', 2) if way == 'telnet' else ssh('t', 2, client=way)
+        def works(t, what): o = t.cmd(one, 30); check('1 FILE' in o, f'{way}: {what}', o[-200:])
+        left(new(), f'{way}, at the prompt'); t = new(); works(t, 'connected again: the AP does not wait for ^Q')
+        t.send('\x13'); t.until(lambda x: '\7' in x, 10, 'the bell of ^S'); time.sleep(1)
+        left(t, f'{way}, ^S and a d some time later', 'd'); t = new(); works(t, 'the AP goes on')
+        for x in ('', 'x', '\x13'):                            # ^S D in one packet and the program has stopped already
+            t.send('\x13'); t.until(lambda x: '\7' in x, 10, 'the bell of ^S'); t.send(x); time.sleep(0.5)
+            left(t, f'{way}, ^S {x!r} and then ^S D'); t = new(); works(t, 'the AP goes on')
+        t.send('\x13\x11'); works(t, '^S ^Q and then DIR is a command, as before')
+        t.send('\x13x'); time.sleep(0.5); t.send('D'); time.sleep(0.5); t.send('\x11'); works(t, '^S X D is not ^S D')
+        t.flush(); t.send(show + '\r'); t.read(1); t.send('\x13'); t.until(lambda x: '\7' in x, 30, 'the bell of ^S in TYPE')
+        o = ''.join(iter(lambda: t.read(1), '')); check(not o, f'{way}: ^S stops TYPE', o[-100:]); t.send('\x11'); o = t.until(PROMPT.search, 60, 'the end of TYPE')
+        check('002999' in o, f'{way}: ^Q and it types to the end', o[-200:])
+        t.flush(); t.send(show + '\r'); t.read(1); left(t, f'{way}, while TYPE types'); t = new(); works(t, 'TYPE has gone on to its end')
+        t.start(f'{PROG}SPIN86', 'SPINNING'); t0 = time.time(); left(t, f'{way}, while a program computes'); check(time.time() - t0 < 20, f'{way}: that does not wait for the program')
+        time.sleep(max(0, t0 + 70 - time.time())); t = new(); works(t, 'the program has ended and the AP goes on'); t.close(); wait_state(2, 'detached', 20)
+    p.q(); gets_back(b, 'TCPIPS.386 has ended')
 
 # ---- keys ----------------------------------------------------------------------
 class Agent(threading.Thread):
@@ -3617,7 +3655,7 @@ def main():
     t0 = time.time()
     try:
         cons = boot()
-        for t in ('comm', 'stress', 'copy', 'reset', 'dirs', 'special', 'serialno', 'print', 'bootid', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'keys', 'exec', 'sftp', 'ansible', 'agent'):
+        for t in ('comm', 'stress', 'copy', 'reset', 'dirs', 'special', 'serialno', 'print', 'bootid', 'many', 'pause', 'frames', 'share', 'ping', 'telnet', 'load', 'watch', 'ftp', 'random', 'ssh', 'detach', 'keys', 'exec', 'sftp', 'ansible', 'agent'):
             if t in TESTS: cons = globals()['test_' + t](cons) or cons
         if NETTEST: check(peer.lost() == 0, 'this script has read every frame in time', str(peer.lost()))
     except SystemExit as e:

@@ -1829,7 +1829,9 @@ Telnet and FTP are off unless their lines are present. Both need the file of use
 
 After the log-on, a menu shows the processors, which it calls AP 2, AP 3 and so on. Type the number of one to connect to its console, and press RETURN for the prompt.
 
-Closing the Telnet connection does not end the session. Its program goes on, but what it displays meanwhile is lost. To return to it, log on again and choose the same processor. Only the user who started a session, or a privileged one, can do that. Type R and the number to give the processor back to the computer's own console.
+To disconnect, type CTRL-S and then D. You can do this at any time, also while a program runs. Closing the window of your Telnet program has the same effect.
+
+Disconnecting does not end the session. Its program goes on, but what it displays meanwhile is lost. To return to it, log on again and choose the same processor. Only the user who started a session, or a privileged one, can do that. Type R and the number to give the processor back to the computer's own console.
 
 **FTP**
 
@@ -1875,7 +1877,7 @@ Enter password:
 Number = connect to that AP, R number = give a detached AP back to the
 machine's own console, Q = quit: 2
 
-Connected to AP 2. Closing the connection detaches it.
+Connected to AP 2. Ctrl-S D or closing the connection detaches it.
 ```
 
 To start the command each time the computer starts, use the AUTOLOAD command and give the file the name that belongs to the processor, WARMST01.AUT for processor 1:
@@ -1937,7 +1939,7 @@ Use either TCPIP or TCPIPS, not both at a time. If "filename" is omitted, TCPIPS
 | EXEC n ... | Turns on single commands over SSH and gives them the processors with these numbers. If this line is omitted, single commands are refused. |
 | SEED d:filename | A file that helps to make good random numbers soon after each start. |
 
-SSH uses the same file of users, the same menu and the same sessions as Telnet. You can leave a session with one and return to it with the other. If you want only encrypted log-ons, leave out the TELNET and FTP lines, because these are not encrypted with TCPIPS either.
+SSH uses the same file of users, the same menu and the same sessions as Telnet. You can leave a session with one and return to it with the other. CTRL-S and then D disconnects, as with Telnet. If you want only encrypted log-ons, leave out the TELNET and FTP lines, because these are not encrypted with TCPIPS either.
 
 SSH gives you a terminal, and single commands if there is an EXEC line. It does not forward ports.
 

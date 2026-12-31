@@ -80,6 +80,7 @@ struct session {
     int ap;                         /* S_CLAIM, S_JOINED */
     uint8_t key[64];                /* input for the AP */
     unsigned key_at, key_len;
+    bool attention;                 /* the last key was ^S: D disconnects */
     char line[8];                   /* the menu's input line */
     unsigned line_len;
 };

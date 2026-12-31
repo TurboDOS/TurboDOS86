@@ -50,7 +50,7 @@ Enter password:
 Number = connect to that AP, R number = give a detached AP back to the
 machine's own console, Q = quit: 2
 
-Connected to AP 2. Closing the connection detaches it.
+Connected to AP 2. Ctrl-S D or closing the connection detaches it.
 ```
 
 Press Return for the prompt.
@@ -82,6 +82,8 @@ While the file is read, everything else in `TCPIP` waits: normally some millisec
 
 - **The machine's own console** of that AP shows `[This console is in use by Telnet]`, and keys typed there are lost.
 - **Closing the connection detaches the AP.** It and its program go on, but their output is thrown away until its user or a privileged one connects again. The screen is not redrawn. `R 2` in the menu gives AP 2 back to the machine's own console, and only they can do that.
+- **`Ctrl-S` and then `D` closes the connection** from the keyboard, in Telnet and SSH alike, and so detaches the AP. `Ctrl-S` is the attention request of TurboDOS and goes to the AP as always, so its other answers (`Ctrl-Q`, `Ctrl-C`, `Ctrl-P`, `Ctrl-L`) work as before. After `Ctrl-S D` the AP gets a `Ctrl-Q`, so its program does not stay stopped. This works at any time, also while a program computes and looks at no key. `D` counts only as the very next key; after a wrong one type `Ctrl-S D` again. Keys that the AP had not taken yet are dropped.
+- **If `ATNCHR` of the APs is patched** so that programs get `Ctrl-S` themselves, `Ctrl-S D` still disconnects.
 - A client that crashes or loses its network is noticed after about two minutes. Until then its AP stays `in use`.
 - A client that stops reading holds up the program on its AP, and nothing is lost.
 - There can be 12 connections at once, also counting those that have not logged on yet. One that chooses nothing in the menu for two minutes is closed.
