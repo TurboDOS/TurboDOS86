@@ -2095,9 +2095,10 @@ __L:	PUSH	DX
 	JC	__DN
 	TEST	WATTR,=0x01		; read-only?
 	JNZ	__NX
-	MOV	BX,WOFF
-	MOV	BYTE SECBUF[BX],=0xE5
-	MOV	CDIRTY,=1
+	PUSH	DX
+	CALL	DELENT
+	POP	DX
+	JC	__DN
 	CALL	FORGOF
 	MOV	AX,WFSTCL
 	CALL	FREECH
@@ -2141,6 +2142,8 @@ DOREN:	MOV	BX,WPCB
 	JC	__NF
 	TEST	WATTR,=1		; read-only?
 	JNZ	__NF
+	CALL	DELLFN
+	JC	__NF
 	MOV	BX,WOFF
 	PUSH	DS
 	POP	ES
@@ -3454,12 +3457,61 @@ __MFUL2:
 __MFUL:	POP	CX			; parent_ix
 	POP	AX			; parent_cl
 	MOV	WCWD,AX
+	PUSH	CX
 	CALL	DIRAT
+	POP	CX
 	JC	__MFX
+	CALL	DELENT
+__MFX:	MOV	AL,=5
+	RET
+
+;  DELENT - mark entry CX of WCWD, which DIRAT has got, and its long name as
+;  deleted. C = error. Keeps CX.
+DELENT:	CALL	DELLFN
+	JC	__X
 	MOV	BX,WOFF
 	MOV	BYTE SECBUF[BX],=0xE5
 	MOV	CDIRTY,=1
-__MFX:	MOV	AL,=5
+	CLC
+__X:	RET
+
+;  DELLFN - mark the long name of entry CX of WCWD, which DIRAT has got, as
+;  deleted: the entries before it with the checksum of its short name. Call it
+;  before the short name changes. Gets entry CX again: C = error. Keeps CX.
+DELLFN:	PUSH	CX
+	MOV	BX,WOFF
+	XOR	AL,AL
+	MOV	CX,=11
+__S:	ROR	AL,=1
+	ADD	AL,SECBUF[BX]
+	INC	BX
+	LOOP	__S
+	MOV	WRES,AL
+	POP	CX
+	PUSH	CX
+__L:	JCXZ	__X
+	DEC	CX
+	PUSH	CX
+	CALL	DIRAT
+	POP	CX
+	JC	__X
+	MOV	BX,WOFF
+	CMP	BYTE SECBUF+11[BX],=0x0F
+	JNZ	__X
+	MOV	AL,WRES
+	CMP	SECBUF+13[BX],AL	; checksum
+	JNZ	__X
+	MOV	AL,SECBUF[BX]
+	CMP	AL,=0xE5
+	JZ	__X
+	MOV	BYTE SECBUF[BX],=0xE5
+	MOV	CDIRTY,=1
+	TEST	AL,=0x40		; the last part comes first
+	JZ	__L
+__X:	POP	CX
+	PUSH	CX
+	CALL	DIRAT
+	POP	CX
 	RET
 
 ;------------------------------------------------------------------------------
@@ -3521,21 +3573,26 @@ __RL:	PUSH	CX
 	JZ	__RNX
 	CMP	AL,='.'
 	JZ	__RNX
+	CMP	BYTE SECBUF+11[BX],=0x0F
+	JZ	__RNX			; left of a long name, no file
 	ADD	SP,=6
 	MOV	AL,=5			; not empty
 	RET
 __RNX:	INC	CX
 	JMPS	__RL
-__REMP:	POP	AX			; WFSTCL
-	CALL	FREECH
+__REMP:	POP	DX			; WFSTCL
 	POP	CX			; WDIRIX
 	POP	AX			; WDIRCL
+	PUSH	DX
 	MOV	WCWD,AX
+	PUSH	CX
 	CALL	DIRAT
+	POP	CX
+	JC	__RER2
+	CALL	DELENT
+__RER2:	POP	AX
 	JC	__RERR
-	MOV	BX,WOFF
-	MOV	BYTE SECBUF[BX],=0xE5
-	MOV	CDIRTY,=1
+	CALL	FREECH
 	XOR	AL,AL
 	RET
 __RERR:	MOV	AL,=5
@@ -3751,7 +3808,12 @@ __D2:	POP	DX			; src_ix
 	JNZ	__MOV
 	; Same directory: overwrite 11-byte name in place
 	MOV	CX,DX
+	PUSH	CX
 	CALL	DIRAT
+	POP	CX
+	JC	__RNE
+	CALL	DELLFN
+	JC	__RNE
 	MOV	BX,WOFF
 	MOV	SI,=0
 __RN:	MOV	AL,WNAM[SI]
@@ -3761,6 +3823,8 @@ __RN:	MOV	AL,WNAM[SI]
 	JB	__RN
 	MOV	CDIRTY,=1
 	XOR	AL,AL
+	RET
+__RNE:	MOV	AL,=5
 	RET
 __MOV:	; Different directory: CREENT in WCWD, copy WPATH+11..31, delete src
 	PUSH	AX			; src_cl
@@ -3789,11 +3853,12 @@ __CPN:	INC	SI
 	MOV	WDIRIX,CX
 	PUSH	WCWD			; save dst_cl
 	MOV	WCWD,AX
+	PUSH	CX
 	CALL	DIRAT
-	MOV	BX,WOFF
-	MOV	BYTE SECBUF[BX],=0xE5
-	MOV	CDIRTY,=1
-	CALL	FORGOF			; handles on the old entry are stale
+	POP	CX
+	JC	__MVD
+	CALL	DELENT
+__MVD:	CALL	FORGOF			; handles on the old entry are stale
 	POP	DX			; dst_cl
 	; If moving a directory, update ".." fstcl to dst_cl
 	TEST	BYTE WPATH+11,=0x10
