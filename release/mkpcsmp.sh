@@ -29,6 +29,7 @@ export EMU=${EMU:-$LAB/emu2-cpm86-TurboDOS/emu2}
 export TZ80=${TZ80:-$DIST86/TZ80.CMD}
 ROMWBW=${ROMWBW:-$HOME/src/RomWBW}
 FAT_MB=64
+"$REPO/cmds/build.sh" --have || { echo "no Open Watcom: see cmds/README.md" >&2; exit 1; }
 for f in "$BUILT/OSSLAVEF.SYS" "$DIST86/TASM.CMD" "$EMU" "$ROMWBW/release/mkz80.sh"; do
     [ -f "$f" ] || { echo "missing: $f (see $0)" >&2; exit 1; }
 done
@@ -71,6 +72,10 @@ done
 for f in SMPMAIN SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE DIR VER CPM386 TPC3; do
     text "$BUILT/$f.GEN" "$W/2/$f.GEN"
 done
+# DIR is C: a compiler on Linux made it (cmds/README.md)
+cp "$BUILT/DIR.CMD" "$W/2/"
+rm "$W/2/DIR.A" "$W/2/DIR.GEN"
+for f in dir.c tdos.h sys.h crt.asm; do text "$REPO/cmds/$f" "$W/2/$(echo $f | tr a-z A-Z)"; done
 for f in blobs mon32 tdosboot; do text "$PC/$f.asm" "$W/2/$(echo $f | tr a-z A-Z).ASM"; done
 
 run() {         # run USER DOFILE: the commands of a DO file, under emu2
@@ -104,7 +109,7 @@ run 1 BUILDOS.DO
 run 2 BUILDSMP.DO
 echo "8086 kit: $(ls "$W"/1/*.O | wc -l) objects in user 1, $(ls "$W"/2/*.SYS | wc -l) systems in user 2"
 for f in OSSLAVE{F,P,C,S} OSSLAVFC OSSLAVSF; do cmp "$W/2/$f.SYS" "$BUILT/$f.SYS"; done
-for f in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE DIR VER CPM386 TPC3; do cmp "$W/2/$f.CMD" "$BUILT/$f.CMD"; done
+for f in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE VER CPM386 TPC3; do cmp "$W/2/$f.CMD" "$BUILT/$f.CMD"; done
 
 # User 6: the files of 1986 that are not commands
 for f in "$DIST86"/*; do

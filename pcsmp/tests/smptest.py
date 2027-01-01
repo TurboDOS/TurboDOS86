@@ -254,11 +254,11 @@ class Console:
         return self.known(text, self.until(lambda b: word in b.split('\n', 1)[-1] or PROMPT.search(b), timeout, f'[{text}]'))
 
     def listed(self, drive, name):
-        """Does DIR count this file? (Its header repeats the name in any case.)"""
+        """Does DIR count this file? (Its heading repeats the name in any case.)"""
         o = self.cmd(f'DIR {drive}:{name}')
-        m = re.search(r'(\d+) FILES? ', o)
+        m = re.search(r'1 FILE |No file', o)
         if not m: raise Hang(f'{self.name}: DIR {drive}:{name} gave {o[-200:]!r}')
-        return m[1] != '0'
+        return m[0] != 'No file'
 
     def delete(self, drive, name):
         """Delete one file. ;N: no questions. Returns what went wrong, or ''."""

@@ -53,12 +53,13 @@ The device-driver sources are included as they are and have not been verified ye
 | `tools/libc386/` | Freestanding C99 runtime library (`crt0_386.o`, `libc386.a`, 14 8.3 headers) — see [LibC386 Programmer's Guide](tools/libc386/PROGRAMMERS_GUIDE.md) |
 | `tools/fasm386/` | Native self-hosting Flat Assembler 1.73.32 (`FASM.386`) — see [FASM.386 Programmer's Guide](tools/fasm386/PROGRAMMERS_GUIDE.md) |
 | `tools/zig386/` | Zig 0.13/0.14 cross-compiling SDK (`tdos386.zig`, `zig build-obj` / `zig cc`) — see [Zig386 Programmer's Guide](tools/zig386/PROGRAMMERS_GUIDE.md) |
+| `cmds/` | `DIR` and `MOUNT` in C, one source for the 8086, the Z80 and TurboDOS-Zig — see [its README](cmds/README.md) |
 | `tools/sshd/` | SSH server for [TurboDOS-Zig](https://github.com/TurboDOS/TurboDOS-Zig) on RV64, RV32 and x86-64, with wolfSSH — see [its README](tools/sshd/README.md) |
 | `tools/ansible/` | Ansible collection `turbodos.tdos`: files, settings and users of TurboDOS machines over SFTP — see [its README](tools/ansible/ansible_collections/turbodos/tdos/README.md) |
 
 ## Building the distribution from source
 
-`build/build-dist.sh OUTDIR` assembles every OS module and builds the six standard packages, in a few seconds. It needs the `emu2-cpm86` emulator (`EMU`) and a folder with `TASM.CMD`, `TLINK.CMD` and `PACKAGE.CMD` (`TOOLS`), but none of the `.O` files of 1986. It also builds `DATE.CMD` and `DIR.CMD` from `pcsmp/DATE.A` and `pcsmp/DIR.A`, which show and accept years after 1999. They replace the 1.43 commands on every 8086 system. `pcsmp/build.sh` runs it by itself. For [tdfsd](https://github.com/TurboDOS/tdfsd), give OUTDIR to `scripts/sysgen.sh` as its tools directory.
+`build/build-dist.sh OUTDIR` assembles every OS module and builds the six standard packages, in a few seconds. It needs the `emu2-cpm86` emulator (`EMU`) and a folder with `TASM.CMD`, `TLINK.CMD` and `PACKAGE.CMD` (`TOOLS`), but none of the `.O` files of 1986. It also builds `DATE.CMD` from `pcsmp/DATE.A`, and `DIR.CMD` and `MOUNT.CMD` from the C sources in [`cmds/`](cmds/README.md), which needs Open Watcom (`WATCOM`) and nasm. Without them it says so, makes `DIR.CMD` from `pcsmp/DIR.A`, and leaves out `MOUNT.CMD`. `DATE.CMD` and `DIR.CMD` replace the 1.43 commands on every 8086 system. `pcsmp/build.sh` runs it by itself. For [tdfsd](https://github.com/TurboDOS/tdfsd), give OUTDIR to `scripts/sysgen.sh` as its tools directory.
 
 The modules have no serial number, and TLINK accepts them like that. An old driver that you only have as a `.O` file must have origin 18h and the same unit number as other old files: `build/tools/reserial16.py 18 45E FILE.O` sets both. The script does not build the board drivers (`BOARD_MODULE.A`), which are not verified.
 
@@ -73,7 +74,7 @@ USRSUP                  in the .GEN file
 DRVTBL
 ```
 
-- **Who may change them:** privileged users, and any program while nobody is logged on. So `LOGON` can set the limits of a user before T-function 14, and the user can't undo them. A log-off puts everything back. The `LOGON` of today doesn't use it, and there is no command yet.
+- **Who may change them:** privileged users, and any program while nobody is logged on. So `LOGON` can set the limits of a user before T-function 14, and the user can't undo them. A log-off puts everything back. The `LOGON` of today doesn't use it. The command is `MOUNT` ([`cmds/`](cmds/README.md)), which asks for a privileged user, and `DIR` shows where a drive is.
 - **The session starts with the drives of the machine.** It can have a local drive offline, but `DRVTBL` refuses that for `DSKAST`, and it refuses another drive in the place of a local one.
 - **A user area** that isn't the user's own can be allowed: C-function 32 and the prompt (`3:`) then go there and back.
 - **Files:** a drive with a do-file or a print job that is open can't be changed. A program that changes a drive while it has files open on it goes on with the files of the same name on the new drive. A log-off closes do-files and ends the print job first, if it takes away their drive. A file can only be queued for printing from a drive that is the same one for the machine.

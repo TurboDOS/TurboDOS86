@@ -12,7 +12,7 @@ release/imgtest.py turbodos-pcsmp.img
 ```
 
 It uses `LAB`, `DIST86` and `EMU` as `pcsmp/build.sh` and `live-demo/mkdemo.sh`
-do, a clone of [RomWBW](https://github.com/TurboDOS/RomWBW) (`ROMWBW`, default
+do, Open Watcom (`WATCOM`, see [`cmds/`](../cmds/README.md)), a clone of [RomWBW](https://github.com/TurboDOS/RomWBW) (`ROMWBW`, default
 `~/src/RomWBW`) for its `release/mkz80.sh`, and what that script needs
 (`Z80SRC`, `DISTZ80`).
 

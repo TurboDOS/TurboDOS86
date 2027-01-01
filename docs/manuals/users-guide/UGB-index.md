@@ -166,6 +166,7 @@ _Page numbers refer to the original printed manual._
 - memory banks, 4-11
 - memory management, 4-9
 - MKDIR command, Chapter 5
+- MOUNT command, Chapter 5
 - MP/M, 1-2
 - multi-processor, 1-5
 - nested do-files, 4-6, 5-24

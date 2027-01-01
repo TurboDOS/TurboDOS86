@@ -315,12 +315,17 @@ for f in "$PC"/*.A "$PC"/*.GEN "$PC"/*.PAR "$REPO"/{NETREQ,DOMGR}.A "$REPO"/rele
         cp "$f" "$TMP_STAGE/build/$b"
     fi
 done
+# DIR is C, built on Linux (cmds/README.md): its source, not the older DIR.A
+rm "$TMP_STAGE/build/DIR.A"
+for f in dir.c tdos.h sys.h crt.asm; do
+    sed 's/$/\r/' "$REPO/cmds/$f" > "$TMP_STAGE/build/$(echo $f | tr a-z A-Z)"
+done
 # Pre-create .GEN files for rebuilding utilities natively inside TurboDOS 86
-for u in SMPMAIN CD MKDIR RMDIR DATE DIR VER CPM386 SMPLIST SMPRESET TDFDISK; do
+for u in SMPMAIN CD MKDIR RMDIR DATE VER CPM386 SMPLIST SMPRESET TDFDISK; do
     printf '%s\r\n' "$u" > "$TMP_STAGE/build/$u.GEN"
 done
 printf 'TPC3,TPC3FS,TPC3SH\r\n' > "$TMP_STAGE/build/TPC3.GEN"
-printf 'TASM CD.A -X\r\nTLINK CD.CMD\r\nTASM MKDIR.A -X\r\nTLINK MKDIR.CMD\r\nTASM RMDIR.A -X\r\nTLINK RMDIR.CMD\r\nTASM DATE.A -X\r\nTLINK DATE.CMD\r\nTASM DIR.A -X\r\nTLINK DIR.CMD -D\r\nTASM VER.A -X\r\nTLINK VER.CMD\r\nTASM SYSJOIN.A -X\r\nTLINK SYSJOIN.CMD\r\n' > "$TMP_STAGE/build/BLDUTIL.DO"
+printf 'TASM CD.A -X\r\nTLINK CD.CMD\r\nTASM MKDIR.A -X\r\nTLINK MKDIR.CMD\r\nTASM RMDIR.A -X\r\nTLINK RMDIR.CMD\r\nTASM DATE.A -X\r\nTLINK DATE.CMD\r\nTASM VER.A -X\r\nTLINK VER.CMD\r\nTASM SYSJOIN.A -X\r\nTLINK SYSJOIN.CMD\r\n' > "$TMP_STAGE/build/BLDUTIL.DO"
 cat > "$TMP_STAGE/build/README.TXT" <<'EOF'
 Self-Hosting TurboDOS 86 SMP Build Kit (A:\BUILD\)
 ==================================================
@@ -330,8 +335,8 @@ STDMASTR.PKG, and the PC SMP .A/.GEN/.PAR sources are included here.
 
 Examples (run right inside TurboDOS 86):
   CD /BUILD
-  DO BLDUTIL               Rebuild CD.CMD, MKDIR.CMD, RMDIR.CMD, DATE.CMD, DIR.CMD,
-                           VER.CMD and SYSJOIN.CMD
+  DO BLDUTIL               Rebuild CD.CMD, MKDIR.CMD, RMDIR.CMD, DATE.CMD, VER.CMD
+                           and SYSJOIN.CMD
   TASM TPC3.A -X           Assemble a TPC3 module (-X = no printer listing)
   TLINK TPC3.CMD           Link TPC3.CMD (uses TPC3.GEN)
   TLINK86 -o TPC3.CMD ...  Or link with native TLINK86 (.386 on APs, .CMD on BSP)

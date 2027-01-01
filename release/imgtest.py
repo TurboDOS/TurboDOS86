@@ -88,7 +88,8 @@ def files(img, number, user, name):
 pc = PC('first')
 pc.console(1)
 pc.wait()
-for line in ('K:', '2:', 'DELETE *.O ;N', 'DELETE *.SYS ;N', 'DELETE *.CMD ;N', '1:', 'DELETE *.O ;N'):
+for line in ('K:', '2:', 'DELETE *.O ;N', 'DELETE *.SYS ;N', 'DELETE *.CMD ;N', 'COPY 0A:DIR.CMD DIR.CMD ;N', '1:',
+             'DELETE *.O ;N'):                  # DIR is C: made on Linux, not here
     pc.cmd(line)
 pc.console(2)
 pc.wait()

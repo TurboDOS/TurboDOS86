@@ -681,7 +681,7 @@ If there are too many files to fit on the screen, DIR waits at the end of each s
 
 | Option | Explanation |
 |---|---|
-| ;D | The date and time of the last change is shown for each file (TurboDOS86 only). |
+| ;D | The date and time of the last change is shown for each file (not in release 1.43). |
 | ;L | The directory is printed rather than displayed on the console. |
 
 **Examples**
@@ -702,11 +702,24 @@ and for privileged log-ons:
 0A}
 ```
 
-> **Update (TurboDOS 1.44):** The DIR command shows the years after 1999 correctly (release 1.43 shows "<6" for 2026). The DIR command for the 8086 can do more. On FAT drives and on the drives of the Linux file server tdfsd, it also knows directories (user number 0 only):
+> **Update (after TurboDOS 1.45):** The Z80, the 8086 and TurboDOS-Zig have the same DIR command, which is made from one source. Its display looks different:
 >
-> - Directories are listed before the files, as \<DIR\>. The third line of the display names the directory shown and gives the number of its subdirectories.
-> - "filename" may contain a path, with the names separated by "/". If it ends in the name of a directory, all of that directory is displayed. ".." is the directory above. The current directory does not change.
-> - Option ;D displays the date and time when each file was last changed. Files on CP/M format disks and under other user numbers of tdfsd have no dates.
+> ```
+> 0A}DIR_B:
+> Directory of B:/          TDFSD  remote 0101 B:
+> Disk WORK  2027-01-04 14:30
+> LETTERS  <DIR>      CONTRACT.DOC   12K  CUSTOMER.DAT   58K  USRGUIDE:DOC   96K
+> 1 SUBDIRECTORY, 3 FILES 166K, 2,345,600K free
+> 0A}
+> ```
+>
+> - The heading shows the drive, the directory and the "filename", and the user number if it is not 0. Then comes the file system: FAT, TDFSD (a drive of the Linux file server tdfsd) or CP/M (all other drives, also on another TurboDOS machine).
+> - The last part says where the drive is: "local", or "remote" with the network address of the machine and the letter that the drive has there. It needs the module DRVTBL. Systems without it, such as the multiprocessor PC system, do not show it.
+> - The second line has the disk label, the date and time, and (H) for a hashed directory. The last line has the number of files, their combined size and the free space.
+> - Directories are listed before the files, as \<DIR\>. They exist on FAT drives, and for user number 0 on the drives of tdfsd.
+> - "filename" may contain a path, with the names separated by "/". If it is the name of a directory, all of that directory is displayed. ".." is the directory above. The current directory does not change.
+> - Option ;D displays one line for each file, with its exact size, the date and time when it was last changed, and R/O if it is read-only. Files on CP/M drives and under other user numbers of tdfsd have no dates.
+> - After a full screen, CTRL-C ends the display and RETURN goes on.
 >
 > ```
 > A}DIR_LETTERS
@@ -715,7 +728,9 @@ and for privileged log-ons:
 > ...(display of some files of E:/JRL/SUB, with dates)...
 > ```
 >
-> There are two more error messages: "Directory not found" and "No directories on this drive".
+> There are more error messages: "Directory not found", "No directories on this drive", "Invalid drive" (also for a drive that is offline), "Invalid user number", "Invalid filename" and "Invalid option". The command has no patch points.
+>
+> The DIR command of releases 1.44 and 1.45 has the display described above this note. On the 8086 it also knows directories and option ;D.
 
 **Error Messages**
 
@@ -1311,6 +1326,86 @@ Directory operations not supported on this drive.
 ```
 
 "Unable to create directory" also appears if a file has that name, or if the disk is full.
+
+### MOUNT Command
+
+The MOUNT command shows where your drives are, and changes them while the system is running.
+
+> **Update (after TurboDOS 1.45):** This command was added in January 2027, for the Z80, the 8086 and TurboDOS-Zig. It goes back to the MOUNT command of the System Manager (Lodden Technology, 1986).
+
+**Syntax**
+
+```
+MOUNT d: AS d: ON node {;M}
+MOUNT d: OFFLINE {;M}
+MOUNT DISPLAY
+MOUNT RESTORE {;M}
+```
+
+### Explanation
+
+The first form makes the drive with the first letter the same as a drive of another machine in the network. The second letter is the letter that the drive has on that machine. "node" is the network address of the machine, in one of two forms:
+
+| Form | Meaning |
+|---|---|
+| 0101 | Four hexadecimal digits: two for the circuit, and two for the processor on that circuit |
+| B1 | The circuit as a letter (A is 0, B is 1) and the processor as a decimal number. B1 is the same as 0101, and B35 the same as 0123. |
+
+If that machine has the drive, MOUNT displays its file system and its free space. Otherwise it displays "but that drive is not ready". The letter has been changed then, too.
+
+OFFLINE takes a drive away. Its letter is invalid until you give it to a drive again. DISPLAY lists all sixteen letters. RESTORE gives you the drives back that the machine has for everybody.
+
+You change only the drives of your own session. Other users, and the other sessions of the same machine, keep theirs. When you log off, your drives are again those of the machine.
+
+- Only a privileged user can change drives. MOUNT DISPLAY is for everybody.
+- A local disk cannot become another drive. It can only go offline, and only in your session.
+- A drive with a do-file that is running, or with a print job that is open, cannot be changed.
+- Keep the drive that has the commands. If you take it away, MOUNT itself can't be loaded any more, and only a log-off or a restart gives you the drive back.
+- Afterwards, use CD to see which directory is the current one on that drive.
+- Do not change a drive while another program of your session has files open on it. That program would go on with the files of the same names on the new drive.
+
+The system must contain the module DRVTBL.
+
+**Options**
+
+| Option | Explanation |
+|---|---|
+| ;M | Changes the drives of the machine, for all sessions that start later. Your own session keeps its drives until you enter MOUNT RESTORE. MOUNT RESTORE ;M gives the machine the drives that it had when it was started. |
+
+**Examples**
+
+```
+0A}MOUNT_O:_AS_A:_ON_0102
+O: remote 0102 A:, TDFSD, 2,345,600K free
+
+0A}MOUNT_DISPLAY
+A: remote 0101 A:
+B: local
+...
+O: remote 0102 A:
+P: offline
+
+0A}MOUNT_O:_OFFLINE
+O: offline
+
+0A}MOUNT_RESTORE
+Drives as the machine's
+
+0A}
+```
+
+**Error Messages**
+
+```
+Only a privileged user can change drives
+That is a local drive
+That drive is in use
+Invalid node
+This system has no module DRVTBL
+The drives can't be changed
+```
+
+MOUNT without an argument, or with a wrong one, displays how to use the command.
 
 ### PRINT Command
 

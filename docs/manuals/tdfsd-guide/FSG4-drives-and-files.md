@@ -77,11 +77,11 @@ User 0 can also use other Linux subdirectories, with the commands CD, MKDIR and 
 
 0B}DIR ;D
 
-B       .              24 Dec 26           01:18:49       54,167,244K REMAINING
-            1 FILE            0B:????????.???              2K DISPLAYED
-    Directory B:\LETTERS, 1 SUBDIRECTORY
-
-OLD     .      <DIR>  24 Dec 26 01:18    JOHN    .DOC      2K  24 Dec 26 01:09
+Directory of B:/LETTERS   TDFSD  remote 0101 B:
+2027-01-04 01:18
+        <DIR>       2027-01-04 01:18  OLD
+        1,536       2027-01-04 01:09  JOHN.DOC
+1 SUBDIRECTORY, 1 FILE 2K, 54,167,244K free
 
 0B}CD OLD
 

@@ -57,6 +57,7 @@ NOT BUILT ON THIS DISK
   TDOSBOOT.BIN is NASM too (TDOSBOOT.ASM).
   FASM.386, TLINK86, TCPIP.386, TCPIPS.386 and the C library are built on
   Linux.
+  DIR.CMD is C (DIR.C, TDOS.H, SYS.H, CRT.ASM in user 2).
   The commands of 1986 (COPY, TASM, TLINK...) have no source.
   The board drivers (users 7 to 13, and DSKCPZ1, DST58I, LANCPZ and others in
   user 1) are there to read: BUILDOS leaves them out, and many don't

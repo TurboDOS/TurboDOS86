@@ -215,11 +215,11 @@ Patch points in the master's `.PAR` file: `LODMAX` (2) APs load at the same time
   - Directly manages CP/M partitions (`0x2E` RomWBW hd1k, `0xD8` CP/M-86, `0x52` CP/M-80, `0xDB` CP/M / CCP/M-86) in 2048-sector-aligned whole 8 MB slices (up to 16 slices per partition).
   - Also allows creating (`5) Hex`), retyping (`T`), and deleting (`D`) non-CP/M partitions with explicit warnings; `C)lear` (directory wipe with `0xE5`) is restricted to CP/M partitions. Refuses GPT (`0xEE`) disks.
 - **`DATE.CMD`** replaces the one of TurboDOS 1.43, which shows 2026 as `<6` and stores a typed `26` as 1926. A two-digit year is 1978-1999 for `78`-`99` and 2000-2077 for `00`-`77`; four digits work too. Wrong input is asked for again.
-- **`DIR.CMD`** replaces the one of TurboDOS 1.43. The listing is the same, with these changes:
-  - The year in the heading is right (1.43 shows 2026 as `<6`).
-  - On FAT and `tdfsd` drives, in user area 0, directories are listed first, as `<DIR>`, and a line under the heading names the directory, with the number of its subdirectories. This line is left out in a root without directories.
+- **`DIR.CMD`** is the C program in [`cmds/`](../cmds/README.md), and looks the same on all TurboDOS systems. Without Open Watcom, `build.sh` makes the older one from `DIR.A`.
+  - The heading has the drive, the directory and the file system: `Directory of A:/DEMO      FAT`. Whether a drive is local or remote is missing here, because this system doesn't have the module `DRVTBL`. `MOUNT` doesn't work here for the same reason.
+  - On FAT drives, and in user area 0 of `tdfsd` drives, directories are listed first, as `<DIR>`.
   - `DIR SUB`, `DIR SUB/*.TXT`, `DIR E:/JRL/SUB` and `DIR ..` list another directory. The current directory stays as it is. Use `/`: TurboDOS takes `\` as the end of the command here.
-  - `;D` shows the date and time of the last change after each size. Files on CP/M drives and in the user areas above 0 of `tdfsd` have no dates, so nothing is shown for them. `;L` prints, as before.
+  - `;D` shows a line for each file, with its size in bytes and the date and time of the last change. Files on CP/M drives and in the user areas above 0 of `tdfsd` have no dates, so nothing is shown for them. `;L` prints, as before.
 - **`VER.CMD`** shows the TurboDOS version, the CPU and the network node in one line: `TurboDOS 1.45 (80386, BDOS=0x0031, node=0x0201)`. The systems of the release 1.45 itself and older ones show 1.4, because their T-function 12 does not return the release. It runs on every 8086 TurboDOS, also on slaves of `tdfsd`.
 - **`CD.CMD`, `MKDIR.CMD`, `RMDIR.CMD`** (run on BSP or any AP): change/display, create, or remove subdirectories on local FAT12/FAT16 drives (`A:`–`D:` / `O:`–`P:`) and `tdfsd` drives (`E:`–`J:` / `A:`–`J:`).
   - Uses TurboDOS T-function 41 module `"FATDIR  "` so each AP console and the BSP have independent current directories per drive.
