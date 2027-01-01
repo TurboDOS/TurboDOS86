@@ -76,7 +76,7 @@ DRVTBL
 - **Who may change them:** privileged users, and any program while nobody is logged on. So `LOGON` can set the limits of a user before T-function 14, and the user can't undo them. A log-off puts everything back. The `LOGON` of today doesn't use it, and there is no command yet.
 - **The session starts with the drives of the machine.** It can have a local drive offline, but `DRVTBL` refuses that for `DSKAST`, and it refuses another drive in the place of a local one.
 - **A user area** that isn't the user's own can be allowed: C-function 32 and the prompt (`3:`) then go there and back.
-- **Files:** a drive with a do-file or a print job that is open can't be changed. A program that changes a drive while it has files open on it goes on with the files of the same name on the new drive. A file can only be queued for printing from a drive that is the same one for the machine.
+- **Files:** a drive with a do-file or a print job that is open can't be changed. A program that changes a drive while it has files open on it goes on with the files of the same name on the new drive. A log-off closes do-files and ends the print job first, if it takes away their drive. A file can only be queued for printing from a drive that is the same one for the machine.
 
 The calls (T-function 41) are at the top of `DRVTBL.A`. They go back to the System Manager of Lodden Technology (1985). `DRVTBL.MAC` in [TurboDOS_Z80](https://github.com/TurboDOS/TurboDOS_Z80), where a machine can have several sessions, and the TurboDOS-Zig kernel have the same. The module and the changes take about 900 bytes. The slaves of [tdfsd](https://github.com/TurboDOS/tdfsd) have it, and its `tests/qemu_gate9.py` tests it. The PC system in `pcsmp/` does not.
 

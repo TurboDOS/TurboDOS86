@@ -194,8 +194,9 @@ MAPPTR:	PUSH	CX
 	POP	CX
 	RET
 ;
-;	SESLGF - log-off: as the machine again. A do-file on a drive that goes
-;	is closed first, with all others
+;	SESLGF - log-off: as the machine again. If a drive that goes has a do-file
+;	or a print job that is open, all do-files are closed first and the print
+;	job ends
 ;
 SESLGF::
 	CALL	SESDRV
@@ -205,6 +206,7 @@ SESLGF::
 	CALL	INUSE
 	TEST	AL,AL
 	JZ	__1
+	CALL	EOPFCN#
 	CALL	DOCNCL#
 __1:	MOV	BYTE SESINI,=0
 	MOV	AL,SAVSRH
