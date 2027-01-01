@@ -1,6 +1,7 @@
 #!/bin/bash
 # Assemble the TurboDOS 86 distribution from the sources: every OS module
-# (.O), the six standard packages, the .PKG lists, and DATE.CMD and DIR.CMD.
+# (.O), the six standard packages, the .PKG lists, and DATE.CMD, DIR.CMD and
+# MOUNT.CMD.
 #
 #   build/build-dist.sh OUTDIR
 #
@@ -10,6 +11,8 @@
 #
 # EMU    the emu2 emulator (TurboDOS/emu2-cpm86-TurboDOS)
 # TOOLS  folder with TASM.CMD, TLINK.CMD and PACKAGE.CMD
+# WATCOM folder of Open Watcom v2, for DIR and MOUNT (cmds/README.md). Without it
+#        DIR.CMD is the older one, pcsmp/DIR.A, and there is no MOUNT.CMD
 #
 # Drivers are not built here: the sources BOARD_MODULE.A are not verified.
 set -eu
@@ -58,11 +61,19 @@ for p in $packages; do
     [ -f "$p.O" ] || mv "$(echo "$p" | tr A-Z a-z).o" "$p.O" || { cat "$p.log"; exit 1; }
     rm "$p.log"
 done
-# The commands that replace those of 1.43 (years after 1999)
+# The commands that replace those of 1.43, and MOUNT
+old="DATE DIR"
+if "$src/cmds/build.sh" --have; then
+    "$src/cmds/build.sh" "$out"
+    old=DATE
+else
+    echo "No Open Watcom (WATCOM): DIR.CMD is the older one, without MOUNT.CMD" >&2
+fi
 mkdir cmds
-cp TASM.CMD TLINK.CMD "$src"/pcsmp/{DATE,DIR}.A cmds/
+cp TASM.CMD TLINK.CMD cmds/
+for c in $old; do cp "$src/pcsmp/$c.A" cmds/; done
 cd cmds
-for c in DATE DIR; do
+for c in $old; do
     asm $c
     echo $c > $c.GEN
     opt=; [ $c != DIR ] || opt=-D       # DIR sorts in memory: a data group of up to 64 KB

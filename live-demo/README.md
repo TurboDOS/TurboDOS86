@@ -248,6 +248,7 @@ These variables name what is not in this repository:
 | `EMU` | the emulator `emu2` |
 | `TOOLS` | folder with the stock TurboDOS commands. `pcsmp/build.sh` uses `TASM.CMD`, `TLINK.CMD` and `PACKAGE.CMD` of it, and `mkdemo.sh` copies all its `.CMD` files to the disk |
 | `FD14` | FreeDOS 1.4 diskette image (default: `images/fd14.img` in `LAB`). Without it the demo has no FreeDOS |
+| `WATCOM` | Open Watcom v2, for `DIR` (default: `~/src/watcom`, see [`cmds/`](../cmds/README.md)) |
 | `TPCNET` | clone of [tpcnet](https://github.com/TurboDOS/tpcnet), for FreeDOS on CPU 3 (default: `~/src/tpcnet`) |
 
 **Leave `DIST86` unset for `pcsmp/build.sh`.** It then assembles all modules from source. With `DIST86` it takes the old objects of that folder instead. `ipxe` (optional) adds the iPXE entry to the boot menu.

@@ -132,17 +132,17 @@ The file that you have made on Linux is there, in upper case:
 ```
 0A}DIR B:
 
-B       .              24 Dec 26           01:18:47       54,167,244K REMAINING
-            1 FILE            0B:????????.???              2K DISPLAYED
-
-HELLO   .TXT  2K               
+Directory of B:/          TDFSD  remote 0101 B:
+2027-01-04 01:18
+HELLO   .TXT    2K
+1 FILE 2K, 54,167,244K free
 
 0A}TYPE B:HELLO.TXT
 
 Hello from Linux.
 ```
 
-The DIR command of release 1.43 shows the year 2026 as "<6". The DIR command of release 1.44 shows it correctly. The script "build/build-dist.sh" of TurboDOS86 makes it, too.
+"remote 0101 B:" means that the drive is drive B of the computer with the network address 0x0101, which is tdfsd. The DIR commands of the releases up to 1.45 have another display, and that of release 1.43 shows the year 2026 as "<6". The script "build/build-dist.sh" of TurboDOS86 makes the new one if the compiler Open Watcom is there.
 
 A file that you make under TurboDOS appears on Linux at once:
 

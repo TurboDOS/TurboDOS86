@@ -112,6 +112,10 @@ for u in SMPLIST SMPRESET TDFDISK CD MKDIR RMDIR DATE DIR VER CPM386; do
     [ -n "$uc" ] || { echo "TLINK FAILED on $u.CMD"; echo "$tout"; exit 1; }
     [ "$uc" = "$u.CMD" ] || mv "$uc" "$u.CMD"
 done
+# DIR from the C source (cmds/). Without Open Watcom it stays the one of DIR.A
+if "$REPO/cmds/build.sh" --have; then "$REPO/cmds/build.sh" "$WORK/c" && mv "$WORK/c/DIR.CMD" . && rm -r "$WORK/c"
+else echo "DIR.CMD: the older one from DIR.A, because there is no Open Watcom (WATCOM, see cmds/README.md)"
+fi
 echo "TPC3,TPC3FS,TPC3SH" > TPC3.GEN
 tout=$(emu TLINK.CMD TPC3.CMD)
 if echo "$tout" | grep -qiE "rror|undefined|violation"; then echo "$tout" | grep -iE "rror|undefined|violation|\^"; fi

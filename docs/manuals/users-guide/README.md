@@ -203,6 +203,7 @@ You'll need the _Implementor's Guide_ if you are adapting TurboDOS to a new hard
 - LOGON Command
 - MASTER Command
 - MKDIR Command
+- MOUNT Command
 - PRINT Command
 - PRINTER Command
 - QUEUE Command

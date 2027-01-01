@@ -184,6 +184,7 @@ disagree, tell John before you pick one.
 | `docs/plans/` | the roadmap (`ROADMAP.md`) and its plans |
 | `pkg/STD*.PKG` | PACKAGE lists for the six standard packages, in shipped order. Slave packages use `DSKTBLS` and `LSTTBLS` |
 | `build/build-dist.sh OUTDIR` | assemble all OS modules and the six packages from source: the distribution for `pcsmp/build.sh` and tdfsd's `sysgen.sh`, with no 1986 `.O` file |
+| `cmds/` | `DIR` and `MOUNT` in C, the master for all three systems: a change goes to the copies too (`cmds/copies.sh`, see its README.md) |
 | `build/build-stdmastr.sh` | rebuild the 38 STDMASTR modules in three stages and compare |
 | `build/build-modules.sh OUTDIR "MODS"` | the same for any list of modules |
 | `build/build-packages.sh` | package all six STDxxxx and compare (needs the two above first) |

@@ -59,6 +59,8 @@ etc.
 
 The DIR command displays the files in alphabetical order by name, and shows you the size of each one in kilobytes. (A kilobyte is 1024 bytes.) It also shows you how much unused space remains on the disk, and other pertinent information.
 
+> **Update (after TurboDOS 1.45):** The display looks different now, with the same information. It also shows the file system of the drive, and whether the drive is local or belongs to another machine. See the DIR command in Chapter 5.
+
 ### Wild-Cards
 
 Sometimes it's convenient to be able to refer to an entire group of files, such as "all payroll data files" or "all BASIC program files". For this purpose, TurboDOS provides two special characters ? and * that can be used in file names and types.
