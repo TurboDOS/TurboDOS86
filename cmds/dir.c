@@ -10,7 +10,10 @@
    The file system comes from the module FATDIR, the place from DRVTBL. A system without DRVTBL leaves it out.
 
    On drives with directories the files come from function 5 of FATDIR, elsewhere from C-functions 17 and 18.
-   They are collected and sorted first, so that the current directory is changed only for a moment. */
+   They are collected and sorted first, so that the current directory is changed only for a moment.
+
+   A system with long file names is compiled with LONGDIR defined, and has a longdir.h. There DIR takes them, and drives
+   with directories get one line per file. */
 #include "tdos.h"
 
 #define ROWS 19                                 /* lines of files on a screen */
@@ -19,7 +22,14 @@
 #pragma pack(1)
 #endif
 struct entry { u16 pos; u8 name[11], attr; u16 time, date; u32 size; };      /* of FATDIR */
-struct file { u8 name[12], ro; u16 time, date; u32 size; };    /* name[0]: 0 = directory, 1 = file */
+struct file {
+    u8 name[12], ro;                            /* name[0]: 0 = directory, 1 = file */
+    u16 time, date;
+    u32 size;
+#ifdef LONGDIR
+    const char *full;                           /* the long name, or 0 */
+#endif
+};
 #ifndef __SDCC
 #pragma pack()
 #endif
@@ -246,6 +256,13 @@ static void label(void)
     if (REC[12] & 0x80) outs("(H)  ");
 }
 
+static u8 more(void);
+#ifdef LONGDIR
+#include "longdir.h"
+#else
+#define CWD cwd
+#endif
+
 static void heading(const u8 *e)
 {
     u8 from;
@@ -253,7 +270,7 @@ static void heading(const u8 *e)
     outs("Directory of ");
     outc('A' + drv);
     outc(':');
-    if (tree) { outs(cwd); if (*leaf && cwd[1]) outc('/'); }
+    if (tree) { outs(CWD); if (*leaf && CWD[1]) outc('/'); }
     outs(leaf);
     if (!tree && user) { outs(" user "); num(user, 1, ' '); }
     spaces(2);
@@ -314,6 +331,9 @@ static void show(void)
         sum += k;
         if (k > 999) wide = 1;
     }
+#ifdef LONGDIR
+    if (tree) { if (longshow()) return; } else {
+#endif
     cols = opt_d ? 1 : wide ? 3 : 4;
     width = wide ? 27 : 20;
     for (first = 0; first < count; first += rows * cols) {
@@ -329,6 +349,9 @@ static void show(void)
             crlf();
         }
     }
+#ifdef LONGDIR
+    }
+#endif
     if (!count) outs("No file, ");
     else {
         if (dirs) { num(dirs, 1, ' '); outs(" SUBDIRECTOR"); outs(dirs == 1 ? "Y, " : "IES, "); }
@@ -346,9 +369,14 @@ int main(void)
     static char old[128];
     static u8 entry[3], known, was;
     const char *e, *q, *usage = "Usage: DIR {[u][d:][path/]filename} {;D} {;L}";
+#ifndef LONGDIR
     char *p;
+#endif
     u8 b;
 
+#ifdef LONGDIR
+    if ((e = longtail(&arg, &opt_d, &opt_l))) return say(*e ? e : usage);
+#else
     gettail();
     for (p = arg; *p && *p != ';' && *p != ' '; p++) ;
     while (*p == ' ') *p++ = 0;
@@ -360,6 +388,7 @@ int main(void)
         else if (b == 'L') opt_l = 1;
         else if (b != ';' && b != ' ') return say("Invalid option");
     }
+#endif
     user = was = bdos(32, 0xFF);
     if ((e = split())) return say(e);
     if (user != was) {
@@ -373,6 +402,16 @@ int main(void)
     b = alloc();
     if (b >= 0xFE) { e = b == 0xFE || (known && REMOTE(entry)) ? "Network error" : "Invalid drive"; goto end; }
     shift = (b & 7) - 3;
+#ifdef LONGDIR
+    if ((e = longdrive(drv, &b))) goto end;
+    if (b) {
+        tree = filesystem();
+        if ((e = longread(drv, path, &leaf, &ptr, &count, &dirs))) goto end;
+        heading(known ? entry : 0);
+        show();
+        goto end;
+    }
+#endif
     ptr = (struct file **)HEAP;
     room = (uptr)HEAPEND - ADR(HEAP);
     room /= sizeof(struct file) + sizeof *ptr;

@@ -473,6 +473,8 @@ Options specified within a directive take precedence over options specified in t
 
 > **Correction (Second Edition):** If "srcefile" contains wild cards and you give neither ;N nor ;Y, COPY first asks "Ambiguous filename: confirm individual files (y/n)?". N does not cancel: all matching files are processed without asking again. Answer Y to be asked about each file.
 
+> **Update (TurboDOS-Zig):** "srcefile" and "destfile" can have a path and a long name, and "destfile" can be a directory. See "Long File Names" in Chapter 2.
+
 **Examples**
 
 ```
@@ -729,6 +731,19 @@ and for privileged log-ons:
 > ```
 >
 > There are more error messages: "Directory not found", "No directories on this drive", "Invalid drive" (also for a drive that is offline), "Invalid user number", "Invalid filename" and "Invalid option". The command has no patch points.
+>
+> **TurboDOS-Zig** has one line for each file on FAT drives and on the drives of tdfsd, with the long name on FAT drives (see "Long File Names" in Chapter 2). An R marks a read-only file. Other drives are displayed in columns, as above.
+>
+> ```
+> A}DIR_"B:/My Letters"
+> Directory of B:/My Letters  FAT    local
+> 2027-01-04 14:30
+> 2027-01-01  12:05    <DIR>          Old ones
+> 2026-12-28  09:14          18,204   Quarterly Report.txt
+> 2026-12-20  16:40           1,024 R README.TXT
+> 1 SUBDIRECTORY, 2 FILES 19K, 2,345,600K free
+> A}
+> ```
 >
 > The DIR command of releases 1.44 and 1.45 has the display described above this note. On the 8086 it also knows directories and option ;D.
 
@@ -1634,6 +1649,8 @@ Options specified within a directive take precedence over options specified in t
 | ;Y | If "oldname" contains wild cards, RENAME asks you for confirmation before renaming each file. |
 
 > **Correction (Second Edition):** If "oldname" contains wild cards and you give neither ;N nor ;Y, RENAME first asks "Ambiguous filename: confirm individual files (y/n)?". N does not cancel: all matching files are processed without asking again. Answer Y to be asked about each file.
+
+> **Update (TurboDOS-Zig):** RENAME also renames directories, and moves a file to another directory of the same drive if "newname" has a path. A "newname" without a path is in the current directory. RENAME never replaces a file. See "Long File Names" in Chapter 2.
 
 **Examples**
 

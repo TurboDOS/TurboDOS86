@@ -534,6 +534,27 @@ A user number that you type in front of a file name is taken literally: 5A:JOHN.
 
 **User numbers on tdfsd drives.** The directories belong to user 0. The users 1 to 31 have one library each, as on a CP/M format disk. On the Linux machine, these are the directories named 1 to 31 in the root of the drive. Do not use these numbers as names of your own directories there: CD refuses them. Select the user number instead, with "5:" and not "CD 5".
 
+### Long File Names
+
+> **Update (TurboDOS-Zig):** This section describes an addition of TurboDOS-Zig, of January 2027. The Z80 and the 8086 have names of up to 8 characters with a type of up to 3.
+
+On FAT drives, TurboDOS-Zig uses the long names that Windows and Linux use. A name can have up to 255 characters, with spaces, small letters and more than one period. Put quotes around a name that has a space or a semicolon:
+
+```
+A}COPY_"B:Letter to the bank.txt"_C:
+0B:Letter to the bank.txt copied to 0C:Letter to the bank.txt
+A}CD_B:"My Letters"
+A}DELETE_"B:Old ones/*.txt"_;N
+```
+
+- Capitals and small letters are the same when you name a file. A new file keeps the letters that you typed.
+- The commands CD, COPY, DELETE, DIR, DUMP, MKDIR, RENAME, RMDIR, SET, SHOW and TYPE accept long names, and a path in front of them. The names in a path are separated by /.
+- In a long name, \* stands for any number of characters, also in the middle, and ? for one. \*.\* means all files. RENAME \*.txt \*.old changes what follows the last period.
+- Each file also has a short name, such as LETTER~1.TXT, for programs that do not know long names. You can type it, too. Wild-cards look at the long name only.
+- Drives in CP/M format and the drives of tdfsd have short names only. TurboDOS never shortens a name for you. COPY displays "Letter to the bank.txt not copied, drive A has only names of 8 and 3 characters" and goes on with the next file. Type a short name as the destination instead.
+- The prompt shows the short names of directories.
+- FAT drives have no user numbers: 1B: to 31B: are refused with "Invalid user number", and 0B: means the rights of user 0.
+
 ### File Attributes
 
 File attributes may be used to control how a file can be accessed. TurboDOS defines four such attributes: Read-only, Global, Archived, and FIFO. Each of these attributes is explained in detail below.
