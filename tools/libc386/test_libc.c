@@ -152,6 +152,29 @@ static void test_div64(void) {
     check(__builtin_clzll(bits) == 8, "clz64");
 }
 
+/* Directories belong to user 0. Under another user number a path into one must not
+   reach a file of that name in the user area. Needs a drive with directories and a
+   privileged user. */
+static void test_dirs_of_user_0(void) {
+    int fd;
+    if ((tdos_bdos(BDOS_F_USERNUM, 0xFFU) & 0xFFU) != 0U) return;
+    if ((tdos_bdos(TDOS_MKDIR, (uint32_t)"\\LIBCDIR") & 0xFFU) != 0U) return;
+    fd = open("/LIBCDIR/U.TMP", O_RDWR | O_CREAT | O_TRUNC);
+    check(fd >= 0 && write(fd, "user 0", 6) == 6 && close(fd) == 0, "user 0: file in a directory");
+    (void)tdos_bdos(BDOS_F_USERNUM, 5U);
+    if ((tdos_bdos(BDOS_F_USERNUM, 0xFFU) & 0xFFU) == 5U) {
+        fd = open("U.TMP", O_RDWR | O_CREAT | O_TRUNC);      /* not on a FAT drive */
+        if (fd >= 0) (void)close(fd);
+        check(open("/LIBCDIR/U.TMP", O_RDONLY) < 0, "user 5: open below a directory");
+        check(open("/LIBCDIR/U.TMP", O_RDWR | O_CREAT) < 0, "user 5: create below a directory");
+        check(unlink("/LIBCDIR/U.TMP") != 0, "user 5: delete below a directory");
+        if (fd >= 0) check(unlink("/U.TMP") == 0, "user 5: own file");
+    }
+    (void)tdos_bdos(BDOS_F_USERNUM, 0U);
+    check(unlink("/LIBCDIR/U.TMP") == 0, "user 0: delete in a directory");
+    check(rmdir("/LIBCDIR") == 0, "user 0: rmdir");
+}
+
 static void test_file_io(void) {
     const char *fname = "LIBCTST.TMP";
     unsigned char wbuf[200];
@@ -249,6 +272,7 @@ int main(int argc, char **argv) {
     test_qsort_strtol();
     test_div64();
     test_file_io();
+    test_dirs_of_user_0();
     test_streams();
 
     if (g_fails == 0) {
