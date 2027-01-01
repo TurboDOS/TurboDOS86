@@ -21,7 +21,17 @@
 | Z80 | SDCC 4.2 or later (`apt install sdcc`) | 5,995 | 2,995 |
 | TurboDOS-Zig | `zig cc`, the compiler of the kernel | about 11,000 | about 8,000 |
 
-Open Watcom has no Debian package. Unpack a [snapshot for Linux](https://github.com/open-watcom/open-watcom-v2/releases) into a folder and name it in `WATCOM` (default `~/src/watcom`). The build needs `binl64/wcc`, `binl64/wlink`, `h/` and `lib286/` from it.
+Open Watcom has no Debian package. This takes the parts that the build needs (`binl64`, `h`, `lib286`) from the project's latest snapshot for Linux, a download of 160 MB:
+
+```sh
+sudo apt install nasm
+mkdir -p ~/src/watcom
+curl -fL https://github.com/open-watcom/open-watcom-v2/releases/download/Last-CI-build/ow-snapshot.tar.xz |
+    tar xJ -C ~/src/watcom ./binl64 ./h ./lib286 ./license.txt
+cmds/build.sh --have && echo ready
+```
+
+Set `WATCOM` if the folder is not `~/src/watcom`. The snapshot changes with time; the sizes above are from the one of 2026-12-31.
 
 Without Open Watcom `build/build-dist.sh` and `pcsmp/build.sh` still work, and say so: `DIR.CMD` is then the older one, `pcsmp/DIR.A`, and there is no `MOUNT.CMD`. The release image and the live demo need the compiler. TurboDOS can't compile C itself, so there `DIR.CMD` is the one that Linux made, with its source beside it.
 
