@@ -102,14 +102,14 @@ static const char *kind;
 static u8 isfat;
 static u8 filesystem(void)
 {
-    kind = "CP/M ";
+    kind = "CP/M";
     isfat = 0;
     memcpy(REC, "FATDIR  ", 8);
     fatdir = usrfn(0, 0);
     if (fatdir == 0xFF) fatdir = 0;
     if (!fatdir) return 0;
     if (getcwd()) { fatdir = 0; return 0; }
-    if (usr_dh == 0xFA) { kind = "FAT  "; return isfat = 1; }
+    if (usr_dh == 0xFA) { kind = "FAT"; return isfat = 1; }
     kind = "TDFSD";
     return !bdos(32, 0xFF);
 }

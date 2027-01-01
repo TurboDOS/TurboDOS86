@@ -17,8 +17,8 @@
 
 | System | Compiler | DIR | MOUNT |
 |---|---|---|---|
-| 8086 | Open Watcom v2, and nasm | 5,456 bytes | 3,200 |
-| Z80 | SDCC 4.2 or later (`apt install sdcc`) | 5,995 | 2,995 |
+| 8086 | Open Watcom v2, and nasm | 5,504 bytes | 3,200 |
+| Z80 | SDCC 4.2 or later (`apt install sdcc`) | 6,041 | 2,992 |
 | TurboDOS-Zig | `zig cc`, the compiler of the kernel | about 11,000 | about 8,000 |
 
 Open Watcom has no Debian package. This takes the parts that the build needs (`binl64`, `h`, `lib286`) from the project's latest snapshot for Linux, a download of 160 MB:

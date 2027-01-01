@@ -42,6 +42,7 @@ static const char *split(void)
     if (*p) {
         *p = 0;
         for (; (c = *arg - '0') < 10; arg++) { u = u > 24 ? 99 : u * 10 + c; digits = 1; }
+        if (u > 31) return "Invalid user number";
         if (digits) user = u;
         if (*arg || !digits) {
             drv = *arg - 'A';
@@ -94,7 +95,7 @@ static u8 find(u16 pos)
 static u8 isarea(void)
 {
     u8 a = E->name[0] - '0', b = E->name[1] - '0';
-    if (isfat || cwd[1] || a > 9 || E->name[2] != ' ') return 0;
+    if (isfat || cwd[1] || !a || a > 9 || E->name[2] != ' ' || E->name[8] != ' ') return 0;
     if (b <= 9) a = a * 10 + b;
     else if (E->name[1] != ' ') return 0;
     return (u8)(a - 1) < 31;
@@ -246,6 +247,7 @@ static void label(void)
 
 static void heading(const u8 *e)
 {
+    u8 from;
     if (opt_l) spaces(3);
     outs("Directory of ");
     outc('A' + drv);
@@ -255,8 +257,9 @@ static void heading(const u8 *e)
     if (!tree && user) { outs(" user "); num(user, 1, ' '); }
     spaces(2);
     tab(26);
+    from = at;
     outs(kind);
-    if (e) { spaces(2); place(e); }
+    if (e) { tab(from + 7); place(e); }
     crlf();
     label();
     today();
@@ -308,7 +311,7 @@ static void show(void)
     for (i = 0; i < count; i++) {
         u32 k = inK(ptr[i]);
         sum += k;
-        if (k > 9999) wide = 1;
+        if (k > 999) wide = 1;
     }
     cols = opt_d ? 1 : wide ? 3 : 4;
     width = wide ? 27 : 20;

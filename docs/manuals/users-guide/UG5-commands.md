@@ -728,7 +728,7 @@ and for privileged log-ons:
 > ...(display of some files of E:/JRL/SUB, with dates)...
 > ```
 >
-> There are more error messages: "Directory not found", "No directories on this drive", "Invalid drive" (also for a drive that is offline), "Invalid filename" and "Invalid option". The command has no patch points.
+> There are more error messages: "Directory not found", "No directories on this drive", "Invalid drive" (also for a drive that is offline), "Invalid user number", "Invalid filename" and "Invalid option". The command has no patch points.
 >
 > The DIR command of releases 1.44 and 1.45 has the display described above this note. On the 8086 it also knows directories and option ;D.
 
@@ -1360,6 +1360,7 @@ You change only the drives of your own session. Other users, and the other sessi
 - Only a privileged user can change drives. MOUNT DISPLAY is for everybody.
 - A local disk cannot become another drive. It can only go offline, and only in your session.
 - A drive with a do-file that is running, or with a print job that is open, cannot be changed.
+- Keep the drive that has the commands. If you take it away, MOUNT itself can't be loaded any more, and only a log-off or a restart gives you the drive back.
 - Afterwards, use CD to see which directory is the current one on that drive.
 - Do not change a drive while another program of your session has files open on it. That program would go on with the files of the same names on the new drive.
 

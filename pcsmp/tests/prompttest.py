@@ -51,9 +51,9 @@ def run(line, prompt, *want, no=None):
     before = screen()[-1].strip()
     for c in line + '\r':
         monitor('sendkey ' + (KEYS.get(c) or (f'shift-{c.lower()}' if c.isupper() else c)) + ' 20'); time.sleep(0.04)
-    time.sleep(0.4); s = settle(30)
+    pages.clear(); time.sleep(0.4); s = settle(30)
     at = max((i for i, x in enumerate(s) if x.strip() == before + line), default=0)
-    out = '\n'.join(s[at + 1:-1])
+    out = '\n'.join([x for p in pages for x in p] + s[at + 1:-1])  # a long DIR has several screens
     if not s or s[-1].strip() != prompt:         # the next steps build on this one
         check(False, f'{before}{line}  ->  {prompt}', s[-12:]); raise SystemExit(f'RESULT FAIL {RUN}')
     check(all(w in out for w in want) and not (no and no in out), f'{before}{line}  ->  {prompt}', s[-12:])
@@ -138,13 +138,13 @@ try:
         run('DIR B:BSUB/DEEP', r'A\TSUB}', '1 FILE ', 'Directory of B:/BSUB/DEEP ')
         run('DIR 0E:/SUB/DEEP ;D', r'A\TSUB}', 'No file', 'Directory of E:/SUB/DEEP  TDFSD')
         run('DIR 5E:/SUB/DEEP', r'A\TSUB}', 'No directories on this drive')
-        run('DIR 40B:/BSUB/DEEP', r'A\TSUB}', 'Non-privileged user')
-        run('DIR 256B:/BSUB/DEEP', r'A\TSUB}', 'Non-privileged user')
+        run('DIR 40B:/BSUB/DEEP', r'A\TSUB}', 'Invalid user number')
+        run('DIR 256B:/BSUB/DEEP', r'A\TSUB}', 'Invalid user number')
         run('DIR DEEP', r'A\TSUB}', 'No file', 'Directory of A:/TSUB/DEEP ')
         run('DIR ../ONFAT.TXT', r'A\TSUB}', '1 FILE ')
         run('DIR ..', r'A\TSUB}', 'Directory of A:/ ', 'TSUB     <DIR>', 'ONFAT')
         run('CD \\', 'A}')
-        pages.clear(); run('DIR ;D', 'A}', ' SUBDIRECTOR')
+        run('DIR ;D', 'A}', ' SUBDIRECTOR')
         check(len(pages) and all(len(p) <= 24 for p in pages), f'DIR ;D stops at a full screen: {len(pages)}', [x for p in pages for x in p])
         # the user number is kept for the drives that have user areas
         run('5:', 'A}')
