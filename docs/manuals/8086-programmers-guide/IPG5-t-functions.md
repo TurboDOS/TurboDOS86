@@ -1009,7 +1009,7 @@ Any function may return 0xFF. A processor with FATDIR can also have CP/M format 
 
 A path is a string of up to 127 characters, ended by a zero byte. The names are separated by \ or /. A path that starts with a separator starts at the root, any other at the current directory. "." and ".." have their usual meaning. A drive prefix such as "A:" is skipped: registers CH and DL select the drive.
 
-FATDIR does not look at the current user number. Under user numbers 1 through 31 of a tdfsd drive, it still works on the directories of user 0.
+FATDIR does not look at the current user number. Under user numbers 1 through 31 of a tdfsd drive, it still works on the directories of user 0. The directories 1 through 31 in the root of a tdfsd drive hold the files of these user numbers, and the functions do not reach them: function 0 returns -1 for a path into one. Functions 3, 4 and 7 return AL=3 for a path into one, and AL=5 for the directory itself.
 
 **Function 0: Change Directory**
 

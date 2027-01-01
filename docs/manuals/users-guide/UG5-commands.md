@@ -1305,7 +1305,7 @@ MKDIR {d:}path
 
 The last name in "path" is the new directory. The directories before it must exist already. The current directory does not change. See the CD command for the rules for "path".
 
-On a tdfsd drive, the new directory belongs to user 0, even if you give the command under another user number. Do not create directories with the names 1 to 31 in the root of a tdfsd drive. They hold the files of these user numbers.
+On a tdfsd drive, the new directory belongs to user 0, even if you give the command under another user number. You cannot create directories with the names 1 to 31 in the root of a tdfsd drive. They hold the files of these user numbers.
 
 **Examples**
 

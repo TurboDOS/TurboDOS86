@@ -94,7 +94,7 @@ Type "/" between the names, because "\\" separates commands in TurboDOS.
 - Each computer, and each processor of a "pcsmp" computer, has its own current directory on each drive. It remains after a program has ended, until the computer restarts. On a computer with TurboDOS-Zig, each session has its own.
 - Other programs, such as COPY, do not accept directory names. They work in the current directory.
 - Programs (.CMD, .386 and .EXE) in the main directory of drive A of tdfsd are found from all its directories. Other files are not.
-- The directories 1 through 31 in the main directory belong to the user numbers. CD does not enter them: type "5:" instead of "CD 5".
+- The directories 1 through 31 in the main directory belong to the user numbers. CD does not enter them: type "5:" instead of "CD 5". MKDIR, RMDIR and RENAME do not reach them with a path either.
 - RMDIR removes empty directories only.
 
 Programs use directories by means of the FATDIR module, which is built into tdfsd. The Programmer's Guide describes it under T-function 41.
