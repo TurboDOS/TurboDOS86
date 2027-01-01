@@ -657,10 +657,13 @@ L02F3:
 	INC	AL			;02F8  FE C0
 	CALL	QUELOC			;02FA  E8 BD 00          queue must be local
 	JE	L0302			;02FD  74 03
-	JMP	QPFAIL			;02FF  E9 8A 00
+QPFAI2:	JMP	QPFAIL			;02FF  E9 8A 00
 L0302:
 	CALL	GETFD#			;0302  E8 00 00          AL = FCB drive 0-15
 	MOV	CL,AL			;0305  88 C1
+	CALL	SESDIF#			; another drive for the de-spooler? (DRVTBL)
+	TEST	AL,AL
+	JNE	QPFAI2
 	MOV	BX,&DSKAST#		;0307  BB 00 00          DSKAST entry 3*drive
 	ADD	BX,CX			;030A  01 CB
 	ADD	BX,CX			;030C  01 CB

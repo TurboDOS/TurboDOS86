@@ -161,10 +161,15 @@ SRUFCN::
 	MOV	AL,0x6E[SI]		;0024  8A 44 6E          return current user
 	JMPS	SRURET			;0027  EB 0F
 SRUSET:
+	AND	AL,=0x1F		; user 0..31
+	MOV	CL,AL
 	TEST	BYTE 0x89[SI],=0x80	;0029  F6 84 89 00 80    privileged log-on?
-	JE	SRUDNY			;002E  74 06
-	AND	AL,=0x1F		;0030  24 1F             user 0..31
-	MOV	0x6E[SI],AL		;0032  88 44 6E          set user
+	JNE	SRUOK
+	CALL	SESARE#			; a normal user: may the session use area CL? (DRVTBL)
+	TEST	AL,AL
+	JE	SRUDNY
+SRUOK:
+	MOV	0x6E[SI],CL		; set user
 	RET				;0035  C3
 SRUDNY:
 	MOV	AL,=0xFF		;0036  B0 FF             not privileged: error -1
@@ -259,6 +264,8 @@ LOGFCN::
 	PUSH	AX			;00A1  50
 	AND	AL,=0x1F		;00A2  24 1F             user number 0..31
 	MOV	0x6E[SI],AL		;00A4  88 44 6E
+	MOV	CL,AL
+	CALL	SESLGN#			; the way back to this area is allowed (DRVTBL)
 	POP	AX			;00A7  58
 	RCL	AL,=1			;00A8  D0 D0             bit 7 -> carry (privileged)
 	JAE	LOGON2			;00AA  73 05
@@ -267,6 +274,7 @@ LOGON2:
 	OR	BYTE 0x89[SI],=0x20	;00B1  80 8C 89 00 20    mark logged on
 	RET				;00B6  C3
 LOGOFF:
+	CALL	SESLGF#			; the drives of the machine again (DRVTBL)
 	AND	BYTE 0x89[SI],=0xDF	;00B7  80 A4 89 00 DF    clear logged-on
 	AND	BYTE 0x89[SI],=0x7F	;00BC  80 A4 89 00 7F    clear privileged
 	OR	BYTE 0x89[SI],=0x40	;00C1  80 8C 89 00 40    mark logged off
@@ -300,6 +308,7 @@ DSKERR::
 	CMP	DX,=-1			;00E2  83 FA FF          local circuit?
 	JE	DSKER2			;00E5  74 08
 	MOV	BX,&DSKAST#		;00E7  BB 00 00          remote: translate
+	CALL	SESDRV#			; or that of the session (DRVTBL)
 	CALL	DEXLAT#			;00EA  E8 00 00          AL = local drive for network addr
 	MOV	AH,AL			;00ED  88 C4
 DSKER2:

@@ -29,7 +29,7 @@ out=$(cd "$1" && pwd)
 
 packages=$(cd "$src/pkg" && ls STD*.PKG | sed 's/\.PKG$//')
 # In no package: named one by one in a .GEN file
-optional="CMDHDR CONREM CPMSUP MPMSUP MSGFMT NETFWD NETLOD NETREQ NETSVC
+optional="CMDHDR CONREM CPMSUP DRVTBL MPMSUP MSGFMT NETFWD NETLOD NETREQ NETSVC
     OSBOOT PATCH QUEMGR RTCMGR RTCNUL SUBMIT TPCSUP USRSUP DSKTBLML LSTTBLM"
 modules=$( { sed 's/;.*//' "$src"/pkg/STD*.PKG | tr -d ' \r' | tr ',' '\n'
              printf '%s\n' $optional; } | grep . | sort -u)

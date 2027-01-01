@@ -49,7 +49,7 @@ mkdir "$W"/{1,2,6}
 
 # User 1: the operating system. BUILDOS makes the modules that a package
 # names, and the optional ones. The other sources are board drivers.
-optional="CMDHDR CONREM CPMSUP MPMSUP MSGFMT NETFWD NETLOD NETREQ NETSVC
+optional="CMDHDR CONREM CPMSUP DRVTBL MPMSUP MSGFMT NETFWD NETLOD NETREQ NETSVC
     OSBOOT PATCH QUEMGR RTCMGR RTCNUL SUBMIT TPCSUP USRSUP DSKTBLML LSTTBLM"
 for f in "$REPO"/*.A; do
     n=$(basename "$f")

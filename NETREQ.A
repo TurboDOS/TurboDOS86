@@ -971,7 +971,7 @@ USRFCN2:
 	ROR	AL,=1			;0488  D0 C8
 	AND	AL,=0x0F		;048A  24 0F             nibble: 0 = local
 	JE	USRRET			;048C  74 33
-	MOV	BX,&DSKAST#		;048E  BB 00 00          1 = per drive
+	CALL	GETDST			; the drive table of this session
 	DEC	AL			;0491  FE C8
 	JE	USRTBL			;0493  74 1E
 	MOV	BX,&PTRAST#		;0495  BB 00 00          2 = per printer
@@ -1050,9 +1050,23 @@ COMRET:
 ;------------------------------------------------------------------------------
 DRVDL:
 	MOV	AL,0x55[SI]		;04E1  8A 44 55          AL = DL drive
-	MOV	BX,&DSKAST#		;04E4  BB 00 00          BX = disk table
+	CALL	GETDST			; the drive table of this session
 	CALL	ASTLKP			;04E7  E8 3E 00          lookup
-	JMPS	DRVSET			;04EA  EB 0E
+	JAE	DRVSET
+	CMP	BYTE 0x53[SI],=0x15	; no such drive: T-function 21 says that it is
+	JE	NODRV			; not ready, for 25 and 26 it is an error. A
+	MOV	BYTE 0x4F[SI],=0xFF	; session can have a local drive offline
+NODRV:	MOV	AL,=1			; done here
+	RET
+;
+;	GETDST - BX = drive table of this session (DRVTBL), or DSKAST. Keeps
+;	all others
+;
+GETDST:	PUSH	AX
+	MOV	BX,&DSKAST#
+	CALL	SESDRV#
+	POP	AX
+	RET
 
 ;------------------------------------------------------------------------------
 ;  DRVFCB - drive of the FCB (GETFD) looked up in DSKAST without the
@@ -1060,7 +1074,7 @@ DRVDL:
 ;------------------------------------------------------------------------------
 DRVFCB:
 	CALL	GETFD#			;04EC  E8 00 00          FILCOM: AL = drive 0..15 of the caller's FCB (0 / '?' = current drive)
-	MOV	BX,&DSKAST#		;04EF  BB 00 00
+	CALL	GETDST			; the drive table of this session
 	JMPS	ASTLKP			;04F2  EB 34
 
 ;------------------------------------------------------------------------------
@@ -1093,7 +1107,7 @@ FCBCHK:
 ;  local, ZF=0 remote (CL = remote drive).
 ;------------------------------------------------------------------------------
 DRVCHK:
-	MOV	BX,&DSKAST#		;0505  BB 00 00          BX = disk assignment table
+	CALL	GETDST			; the drive table of this session
 	MOV	0x27[SI],AL		;0508  88 44 27          remember drive
 	CALL	ASTLKP			;050B  E8 1A 00          CF=1: invalid drive
 	JAE	CHKRET			;050E  73 17

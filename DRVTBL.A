@@ -1,0 +1,447 @@
+;
+;	DRVTBL.A - drives, user areas and search drive of the session
+;
+;	The table DSKAST is the drive table of the machine: the disk modules,
+;	the network server and all processes but the local user use it. The
+;	local user has a table of its own here, and a map of the user areas
+;	that a normal user may change to. It is a copy of DSKAST from the
+;	first time that it is used. A log-off takes the session back to
+;	DSKAST and no extra user areas.
+;
+;	The calls are those of the System Manager (SYSMGR.A, Lodden
+;	Technology, 1985: functions 2, 7 and 5), for DIR, MOUNT and LOGON.
+;	New: the checks are in the module, not in the programs. The module
+;	for the Z80, DRVTBL.MAC, has the same calls.
+;
+;	Install:  add DRVTBL after USRSUP in the .GEN file. Nothing in .PAR.
+;
+;	T-function 41, CH = 0 (this machine). BL = 0 with "DRVTBL  " in the
+;	record returns the number of the first function in AL (0: not here).
+;	Then, with the DMA address = the record:
+;
+;	BL = first	Drives. The record is 16 drives of 3 bytes: 80h + drive
+;			on the other machine, FFh = offline, else a local drive;
+;			then a word: node (low byte) and circuit
+;	   BH = 0  reads those of this session
+;		1  sets those of this session
+;		2  makes them those of the machine again
+;		3  reads those of the machine
+;		4  sets those of the machine, for the next log-on
+;		5  the same, as they were when the system started
+;	BL = first + 1	User areas for a normal user, 32 bytes: number or FFh
+;	   BH = 0  reads, 1  sets
+;	BL = first + 2	Search drive for commands, 1 byte as SRHDRV
+;	   BH = 0  reads, 1  sets
+;
+;	AL = 0	done
+;	     1	refused: a normal user is logged on, or has just logged off
+;	     2	refused: the call is not from the session of this machine
+;	     3	refused, nothing changed: an entry is not valid, or would put
+;		another drive in the place of a local one. Only a session can
+;		have a local drive offline: in DSKAST it would keep the buffers
+;		of that drive from being written
+;	     4	refused, nothing changed: a do-file or a print job that is open
+;		uses the drive
+;	    FF	no such function
+;
+;	Changes are for privileged users and, but for BH = 4 and 5, for the
+;	time when nobody is logged on: LOGON sets the drives of a user before
+;	T-function 14.
+;
+; 12/31/26 jrl	Created from DISKTBL in SYSMGR.A
+;
+	MODULE	"DRVTBL"
+;
+TBLLEN	==	16*3
+;	Process area
+CONNUM	==	0x67			; console: 1 = local user, else 0
+SPLDRV	==	0x82			; drive for print files
+LSTFLG	==	0x88			; 20h = a print job is open
+FLAGS	==	0x89			; 80h privileged, 40h logged off,
+					; 20h logged on
+;
+	LOC	Data#
+;
+SESINI:	BYTE	0			; 0 = copy DSKAST when first used
+SESTBL:	RES	BYTE TBLLEN
+SESMAP:	WORD	0,0			; user areas, bit 0 = 0
+MODID:	BYTE	"DRVTBL  "		; module name for USRSUP
+SAVTBL:	RES	BYTE TBLLEN		; DSKAST as the system started
+SAVSRH:	BYTE	0			; the same for SRHDRV
+NEWTBL:	RES	BYTE TBLLEN		; the table of a call
+;
+	LOC	Code#
+;
+;	Called by USRNIT at start-up
+;
+USRIN_::
+	MOV	BX,&DSKAST#
+	MOV	DX,&SAVTBL
+	CALL	COPY
+	MOV	AL,SRHDRV#
+	MOV	SAVSRH,AL
+	MOV	AL,=3			; functions
+	MOV	BX,&MODID
+	RET
+;
+;	Copy a table inside the data segment, BX to DX
+;
+COPY:	MOV	AX,DS
+	MOV	BP,DS
+	MOV	CX,=TBLLEN
+	JMP	LDIR#
+;
+;	ISLOC - ZF=1 if the process SI is the local user. Keeps all
+;
+ISLOC:	CMP	BYTE CONNUM[SI],=1
+	RET
+;
+;	SESDRV - BX = drive table for the process SI. Keeps all but AL. The
+;	callers load BX with DSKAST first: without this module that remains
+;
+SESDRV::
+	MOV	BX,&DSKAST#
+	CALL	ISLOC
+	JNZ	__X
+	CMP	BYTE SESINI,=0
+	JNZ	__1
+	PUSH	AX
+	PUSH	CX
+	PUSH	DX
+	PUSH	BP
+	MOV	DX,&SESTBL
+	CALL	COPY
+	XOR	AX,AX
+	MOV	SESMAP,AX
+	MOV	SESMAP+2,AX
+	INC	AX
+	MOV	SESINI,AL
+	POP	BP
+	POP	DX
+	POP	CX
+	POP	AX
+__1:	MOV	BX,&SESTBL
+__X:	RET
+;
+;	SESDIF - AL = not 0 if drive CL is another one for the process SI than
+;	for the machine: then no other process may be sent to it. Keeps CX, DX
+;
+SESDIF::
+	CALL	SESDRV
+	PUSH	DX
+	MOV	DX,&DSKAST#
+	MOV	AL,CL
+	MOV	AH,=3
+	MUL	AH
+	ADD	BX,AX
+	ADD	DX,AX
+	CALL	CMP3
+	POP	DX
+	RET
+;
+;	CMP3 - AL = 0 and ZF=1 if the entries at BX and DX are the same.
+;	Keeps BX, CX and DX
+;
+CMP3:	PUSH	DI
+	MOV	DI,DX
+	MOV	AX,[BX]
+	CMP	AX,[DI]
+	JNZ	__1
+	MOV	AL,2[BX]
+	CMP	AL,2[DI]
+__1:	POP	DI
+	MOV	AL,=0
+	JZ	__X
+	DEC	AL
+__X:	RET
+;
+;	SESARE - AL = not 0 if a normal user may change to user area CL.
+;	Called by C-function 32. Keeps CX and DX
+;
+SESARE::
+	CALL	SESDRV
+	XOR	AL,AL
+	CALL	ISLOC
+	JNZ	__X
+	CALL	MAPPTR
+	AND	AL,[BX]
+__X:	RET
+;
+;	SESLGN - log-on in user area CL: that one is allowed, for the way back
+;
+SESLGN::
+	CALL	SESDRV
+	CALL	ISLOC
+	JZ	SETARE
+	RET
+SETARE:	CALL	MAPPTR
+	OR	[BX],AL
+	RET
+;
+;	MAPPTR - BX = byte and AL = bit of user area CL. Keeps CX and DX
+;
+MAPPTR:	PUSH	CX
+	MOV	BL,CL
+	MOV	BH,=0
+	SHR	BL,=1
+	SHR	BL,=1
+	SHR	BL,=1
+	AND	BL,=3
+	ADD	BX,&SESMAP
+	AND	CL,=7
+	MOV	AL,=1
+	SHL	AL,CL
+	POP	CX
+	RET
+;
+;	SESLGF - log-off: as the machine again. If a drive that goes has a do-file
+;	or a print job that is open, all do-files are closed first and the print
+;	job ends
+;
+SESLGF::
+	CALL	SESDRV
+	CALL	ISLOC
+	JNZ	__X
+	MOV	DX,&DSKAST#
+	CALL	INUSE
+	TEST	AL,AL
+	JZ	__1
+	CALL	EOPFCN#
+	CALL	DOCNCL#
+__1:	MOV	BYTE SESINI,=0
+	MOV	AL,SAVSRH
+	MOV	SRHDRV#,AL
+__X:	RET
+;
+;	INUSE - AL = 4 if a drive that is another one in the table at DX than
+;	in that at BX is in use, else 0
+;
+INUSE:	MOV	CL,=0
+__1:	CALL	CMP3
+	JZ	__3
+	TEST	BYTE LSTFLG[SI],=0x20
+	JZ	__2
+	CMP	CL,SPLDRV[SI]
+	JZ	__Y
+__2:	PUSH	BX
+	PUSH	CX
+	PUSH	DX
+	CALL	DOUSED#
+	POP	DX
+	POP	CX
+	POP	BX
+	TEST	AL,AL
+	JNZ	__Y
+__3:	ADD	BX,=3
+	ADD	DX,=3
+	INC	CL
+	CMP	CL,=16
+	JB	__1
+	XOR	AL,AL
+	RET
+__Y:	MOV	AL,=4
+	RET
+;
+;	T-function 41: BL = function, BH = what to do, ES:CX = record
+;
+USRFC_::
+	TEST	BH,BH
+	JZ	ALLOW			; these only read
+	CMP	BH,=3
+	JZ	ALLOW
+	MOV	AL,=2
+	CALL	ISLOC
+	JNZ	__R
+	TEST	BYTE FLAGS[SI],=0x80
+	JNZ	ALLOW			; privileged
+	DEC	AL
+	CMP	BH,=4
+	JAE	__R
+	TEST	BYTE FLAGS[SI],=0x60
+	JZ	ALLOW			; nobody is logged on
+__R:	RET
+;
+ALLOW:	DEC	BL
+	JNZ	__1
+	JMP	AREAS
+__1:	DEC	BL
+	JNZ	__2
+	JMP	SEARCH
+__2:	CMP	BH,=5
+	JA	NOFCN
+	JZ	START
+	CMP	BH,=2
+	JZ	MINE
+	TEST	BH,BH
+	JNZ	__3
+	JMP	READ
+__3:	CMP	BH,=3
+	JNZ	__4
+	JMP	READM
+__4:
+	CALL	CHKTBL
+	JZ	TAKE
+	MOV	AL,=3
+	RET
+;
+;	All right: into the data segment first
+TAKE:	PUSH	BX
+	MOV	BX,CX
+	MOV	AX,ES
+	MOV	DX,&NEWTBL
+	MOV	BP,DS
+	MOV	CX,=TBLLEN
+	CALL	LDIR#
+	POP	AX
+	MOV	BX,&NEWTBL
+	CMP	AH,=4
+	JNZ	OWN
+MACHIN:	MOV	DX,&DSKAST#
+	CALL	COPY
+DONE:	XOR	AL,AL
+	RET
+WRONG:	POP	CX
+	POP	SI
+	MOV	AL,=3
+REFUSE:	RET
+NOFCN:	MOV	AL,=0xFF
+	RET
+START:	MOV	BX,&SAVTBL
+	JMPS	MACHIN
+;
+;	The table at BX is for the session
+;
+MINE:	MOV	BX,&DSKAST#
+OWN:	MOV	DX,BX
+	CALL	SESDRV
+	TEST	BYTE FLAGS[SI],=0x20	; LOGON can come from a do-file, and
+	JZ	__1			; sets the drives before the log-on
+	PUSH	DX
+	CALL	INUSE
+	POP	DX
+	TEST	AL,AL
+	JNZ	REFUSE
+__1:	MOV	BX,DX
+	MOV	DX,&SESTBL
+	CALL	COPY
+	JMPS	DONE
+READM:	MOV	BX,&DSKAST#
+	JMPS	TOREC
+READ:	CALL	SESDRV
+TOREC:	MOV	DX,CX
+	MOV	AX,DS
+	MOV	BP,ES
+	MOV	CX,=TBLLEN
+	CALL	LDIR#
+	JMPS	DONE
+;
+;	CHKTBL - ZF=1 if the 16 entries at ES:CX may be set. Keeps BX, CX and SI
+;
+CHKTBL:	PUSH	BX
+	PUSH	SI
+	MOV	AH,=16
+	MOV	DL,BH			; what to do
+	MOV	BX,CX
+	MOV	SI,&DSKAST#
+CHKLP:	ES MOV	AL,[BX]
+	TEST	BYTE [SI],=0x80
+	JNZ	REMOTE
+	CMP	AL,=0xFF		; a local drive: as it is
+	JNZ	SAME
+	CMP	DL,=4			; or offline, but not for the machine
+	JNZ	NEXT
+SAME:	CMP	AL,[SI]
+	JNZ	CHKRET
+	ES MOV	BP,1[BX]
+	CMP	BP,1[SI]
+	JNZ	CHKRET
+	JMPS	NEXT
+REMOTE:	CMP	AL,=0xFF
+	JZ	NEXT
+	XOR	AL,=0x80
+	TEST	AL,=0xF0
+	JNZ	CHKRET
+NEXT:	ADD	BX,=3
+	ADD	SI,=3
+	DEC	AH
+	JNZ	CHKLP
+CHKRET:	POP	SI
+	POP	BX
+	RET
+;
+;	User areas: BH = what to do, ES:CX = record
+;
+AREAS:	CMP	BH,=1
+	JBE	__3
+	JMP	NOFCN
+__3:	PUSH	SI
+	PUSH	BX
+	CALL	SESDRV			; it may be used for the first time
+	POP	AX			; AH = what to do
+	MOV	BX,CX
+	MOV	CX,=0
+	TEST	AH,AH
+	JNZ	__4
+__1:	PUSH	BX
+	CALL	SESARE
+	POP	BX
+	TEST	AL,AL
+	MOV	AL,=0xFF
+	JZ	__2
+	MOV	AL,CL
+__2:	ES MOV	[BX],AL
+	INC	BX
+	INC	CL
+	CMP	CL,=32
+	JB	__1
+	POP	SI
+	JMP	DONE
+__4:	PUSH	BX
+__5:	ES MOV	AL,[BX]
+	CMP	AL,=0xFF
+	JZ	__6
+	CMP	AL,CL
+	JZ	__6
+	JMP	WRONG
+__6:	INC	BX
+	INC	CL
+	CMP	CL,=32
+	JB	__5
+	POP	BX
+	XOR	CX,CX
+	MOV	SESMAP,CX
+	MOV	SESMAP+2,CX
+__7:	ES MOV	AL,[BX]
+	CMP	AL,=0xFF
+	JZ	__8
+	PUSH	BX
+	CALL	SETARE
+	POP	BX
+__8:	INC	BX
+	INC	CL
+	CMP	CL,=32
+	JB	__7
+	POP	SI
+	JMP	DONE
+;
+;	Search drive: BH = what to do, ES:CX = record
+;
+SEARCH:	CMP	BH,=1
+	JA	__N
+	XCHG	BX,CX
+	JZ	__1
+	MOV	AL,SRHDRV#
+	ES MOV	[BX],AL
+	JMP	DONE
+__1:	ES MOV	AL,[BX]
+	CMP	AL,=0xFF
+	JZ	__2
+	CMP	AL,=17
+	JB	__2
+	MOV	AL,=3
+	RET
+__2:	MOV	SRHDRV#,AL
+	JMP	DONE
+__N:	JMP	NOFCN
+;
+	END
