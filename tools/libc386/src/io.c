@@ -163,6 +163,34 @@ static int parse_path(const char *path, parsed_path_t *out) {
     return 0;
 }
 
+static void leave_dir(const tdos_cwd_t *saved, int have_saved);
+
+/* FATDIR function `bl` of T-function 41 for drive `drv` (0..15) */
+static uint32_t fatdir(uint8_t drv, uint8_t bl, uint8_t rec[128], tdos_usrfn_t *fn) {
+    memset(fn, 0, sizeof(*fn));
+    fn->route_ch = TDOS_ROUTE_DRV(drv);
+    fn->func_bl = bl;
+    fn->dx = drv;
+    fn->buf_ptr = (uint32_t)rec;
+    return (uint32_t)(tdos_bdos(TDOS_USER_FUNC, (uint32_t)fn) & 0xFFU);
+}
+
+/* On a tdfsd drive only user 0 has directories: the files of the others are all in
+   the user area, whatever the current directory is. So below the root a name would
+   mean a file of the user area. A FAT drive (DH = 0xFA) has no user areas. */
+static int dir_of_other_user(uint8_t drv) {
+    if ((tdos_bdos(BDOS_F_USERNUM, 0xFFU) & 0xFFU) == 0U) return 0;
+    uint8_t rec[128];
+    tdos_usrfn_t fn;
+    memset(rec, 0, sizeof(rec));
+    memcpy(rec, "FATDIR  ", 8U);
+    uint32_t base = fatdir(drv, 0U, rec, &fn);
+    if (base == 0U || base == 0xFFU) return 0;
+    memset(rec, 0, sizeof(rec));
+    if (fatdir(drv, (uint8_t)(base + 1U), rec, &fn) != 0U) return 0;
+    return (fn.dx_out >> 8) != 0xFAU && rec[1] != 0U;
+}
+
 static int enter_dir(const parsed_path_t *pp, tdos_cwd_t *saved, int *have_saved) {
     *have_saved = 0;
     if (!pp->has_dir) return 0;
@@ -174,6 +202,11 @@ static int enter_dir(const parsed_path_t *pp, tdos_cwd_t *saved, int *have_saved
         *have_saved = 1;
     }
     if ((tdos_bdos(TDOS_CHDIR, (uint32_t)pp->dir_buf) & 0xFFU) != 0U) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (*have_saved && dir_of_other_user((uint8_t)(saved->drv - 1U))) {
+        leave_dir(saved, 1);
         errno = ENOENT;
         return -1;
     }

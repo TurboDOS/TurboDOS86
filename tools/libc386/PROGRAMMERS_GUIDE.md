@@ -419,7 +419,7 @@ Declares `extern int errno;` (initialized to `0` in `src/stdlib.c`) and defines:
 static inline uint32_t tdos_bdos(uint32_t func, uint32_t info);
 ```
 
-- **Standard CDOS 386 constants:** `BDOS_F_LOCK` (`42`), `BDOS_F_UNLOCK` (`43`), `BDOS_DRV_SPACE` (`46`), `BDOS_T_SET` (`104`), `BDOS_T_GET` (`105`), `BDOS_P_CODE` (`108`), `BDOS_P_DELAY` (`141`), `BDOS_P_DISPATCH` (`142`), `BDOS_P_CLI` (`150`), `BDOS_S_OSVER` (`163`), `BDOS_CON_CLEAR` (`221`), `BDOS_MEM_LAYOUT` (`228`).
+- **Standard CDOS 386 constants:** `BDOS_F_USERNUM` (`32`), `BDOS_F_LOCK` (`42`), `BDOS_F_UNLOCK` (`43`), `BDOS_DRV_SPACE` (`46`), `BDOS_T_SET` (`104`), `BDOS_T_GET` (`105`), `BDOS_P_CODE` (`108`), `BDOS_P_DELAY` (`141`), `BDOS_P_DISPATCH` (`142`), `BDOS_P_CLI` (`150`), `BDOS_S_OSVER` (`163`), `BDOS_CON_CLEAR` (`221`), `BDOS_MEM_LAYOUT` (`228`).
 - **TurboDOS-386 extended constants:** `TDOS_NODE_INFO` (`230`), `TDOS_ALLOC_INFO` (`231`), `TDOS_CHDIR` (`232`), `TDOS_GETCWD` (`233`), `TDOS_MKDIR` (`234`), `TDOS_RMDIR` (`235`), `TDOS_OPEN_LEN` (`236`), `TDOS_MAKE_LEN` (`237`), `TDOS_SET_LEN` (`238`), `TDOS_GET_LEN` (`239`), `TDOS_LOCK_RANGE` (`240`), `TDOS_USER_FUNC` (`241`).
 - **`T-41` routing macros (`tdos_usrfn_t.route_ch`):** `TDOS_ROUTE_LOCAL` (`0x00`), `TDOS_ROUTE_DRV(d)` (`0x10 | (d & 0x0F)`), `TDOS_ROUTE_PTR(p)` (`0x20 | (p & 0x0F)`), `TDOS_ROUTE_QUE(q)` (`0x30 | (q & 0x0F)`), `TDOS_ROUTE_NODE` (`0xFE`), `TDOS_ROUTE_SERVER` (`0xFF`).
 - **Structures:** `tdos_time_t`, `tdos_nodeinfo_t`, `tdos_allocinfo_t`, `tdos_cwd_t`, `tdos_lock_t`, `tdos_usrfn_t`.
@@ -487,6 +487,7 @@ Unlike raw CP/M files (which are padded to 128-byte record boundaries), `libc386
 Rules & behavior:
 - **8.3 formatting:** The basename is uppercased and truncated to 8 characters; the extension is uppercased and truncated to 3 characters. Wildcards (`*`, `?`) and extra dots in the extension are rejected with `EINVAL`.
 - **Transparent directory switching:** When a directory prefix is present, `io.c` saves the target drive's current working directory via `TDOS_GETCWD` (`233`), calls `TDOS_CHDIR` (`232`) to enter the directory, performs the FCB call (`open`, `unlink`, or `rename`), and restores the saved working directory via `TDOS_CHDIR` (`232`).
+- **User numbers:** On a drive of tdfsd only user 0 has directories. Under user numbers 1 through 31, `open`, `unlink` and `rename` fail with `ENOENT` for a path into a directory. `"/NAME.EXT"` and `"NAME.EXT"` are then files of the user number.
 - **`rename()`:** Requires `oldpath` and `newpath` to reside on the same drive and directory; otherwise fails with `EXDEV`. A name without a drive letter means the default drive (`DRV_GET`, `25`).
 - **`chdir()`, `getcwd()`, `rmdir()`:** Wrap `TDOS_CHDIR` (`232`), `TDOS_GETCWD` (`233`) (returning `"D:<path>"`), and `TDOS_RMDIR` (`235`). For directory creation, call `tdos_bdos(TDOS_MKDIR, (uint32_t)path)` from `<tdos386.h>`.
 

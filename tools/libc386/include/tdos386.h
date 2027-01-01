@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 /* Standard CP/M / MP/M / Concurrent DOS 386 BDOS function numbers */
+#define BDOS_F_USERNUM   32   /* C-32: EDX = 0xFF (get) or 0..31 (set) -> AL user number */
 #define BDOS_F_LOCK      42   /* C-42: EDX = fcb[36] (record lock) -> AL */
 #define BDOS_F_UNLOCK    43   /* C-43: EDX = fcb[36] (record unlock) -> AL */
 #define BDOS_DRV_SPACE   46   /* C-46: EDX = drv (0..15) -> 24-bit free 128B recs in DMA[0..2] */
