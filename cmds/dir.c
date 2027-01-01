@@ -24,6 +24,7 @@ struct file { u8 name[12], ro; u16 time, date; u32 size; };    /* name[0]: 0 = d
 #pragma pack()
 #endif
 #define E ((struct entry *)REC)
+#define NAME (REC + 2)                          /* E->name, which SDCC 4.5.0 crashes on when it is indexed */
 
 static struct file new, **ptr;                  /* ptr: the files in order, at the start of the free memory */
 static u16 count, dirs, max;
@@ -94,10 +95,10 @@ static u8 find(u16 pos)
 /* Is the entry a user area of tdfsd, a directory 1 to 31 in the root? It can't be entered */
 static u8 isarea(void)
 {
-    u8 a = E->name[0] - '0', b = E->name[1] - '0';
-    if (isfat || cwd[1] || !a || a > 9 || E->name[2] != ' ' || E->name[8] != ' ') return 0;
+    u8 a = NAME[0] - '0', b = NAME[1] - '0';
+    if (isfat || cwd[1] || !a || a > 9 || NAME[2] != ' ' || NAME[8] != ' ') return 0;
     if (b <= 9) a = a * 10 + b;
-    else if (E->name[1] != ' ') return 0;
+    else if (NAME[1] != ' ') return 0;
     return (u8)(a - 1) < 31;
 }
 
@@ -134,7 +135,7 @@ static u8 readtree(void)
         memcpy(new.name + 1, E->name, 11);
         new.name[0] = !(E->attr & 0x10);
         if (!new.name[0]) {
-            if (E->name[0] == '.' || isarea()) continue;
+            if (NAME[0] == '.' || isarea()) continue;
             E->size = 0;
         }
         new.ro = E->attr & 1;
