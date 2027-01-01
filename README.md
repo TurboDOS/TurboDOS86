@@ -24,9 +24,11 @@ Every documented OS module was checked: the 38 in STDMASTR, the other standard-p
 | Module | Change since 1.43 |
 |---|---|
 | `DOMGR` | Do-files skip NUL characters, so that every job of a `DO BATCH` queue runs, not only the first |
+| `DRVTBL` | New, optional: drives, user areas and search drive of a session (see [below](#drives-of-a-session)) |
 | `FILMGR` | Opening `$.DIR` or `$.DSK` with CR = 0xFF returns 0 for the S1 byte (the Software 2000 patch 1.43-01, now in the source) |
 | `LCLUSR` | New sign-on line, `TurboDOS 1.45, (c) 1986 Software 2000, Inc., 2026 Lodden Services, LLC`, without the serial number |
 | `NETREQ` | T-function 41 goes to the machine that owns the drive |
+| `NETREQ`, `FILCOM`, `DSKMGR`, `DSPOOL`, `DOMGR` | They ask `DRVTBL` for the drives and user areas of the session, if it is in the system. Without it they work as before, but T-functions 25 and 26 for a drive that isn't there return an error |
 | `NONFIL` | T-function 12 returns 0 for the origin number, and the release in the place of the unit number: 0x0145 for 1.45. The version byte stays 0x14 |
 | `OSLOAD` | The copyright line of the loader no longer ends with the serial number |
 | all | The serial number (`Origin` and `Unit`) is gone |
@@ -61,6 +63,22 @@ The device-driver sources are included as they are and have not been verified ye
 The modules have no serial number, and TLINK accepts them like that. An old driver that you only have as a `.O` file must have origin 18h and the same unit number as other old files: `build/tools/reserial16.py 18 45E FILE.O` sets both. The script does not build the board drivers (`BOARD_MODULE.A`), which are not verified.
 
 A system with this `FILMGR` must not have patch 1.43-01 (the lines `OPNFIL+0X4A = [PATCH]` and `PATCH = ...`) in its `.PAR` file: the correction is in the source.
+
+## Drives of a session
+
+`DSKAST` is the drive table of the machine. Nothing stops a program from changing it, and a local drive that a program marks as offline there loses what is still in the disk buffers. With the module `DRVTBL`, the session has a table of its own, a list of the user areas that a normal user may change to, and a search drive. `DSKAST` stays the table of the machine: the disks, the server and the spooler use it.
+
+```
+USRSUP                  in the .GEN file
+DRVTBL
+```
+
+- **Who may change them:** privileged users, and any program while nobody is logged on. So `LOGON` can set the limits of a user before T-function 14, and the user can't undo them. A log-off puts everything back. The `LOGON` of today doesn't use it, and there is no command yet.
+- **The session starts with the drives of the machine.** It can have a local drive offline, but `DRVTBL` refuses that for `DSKAST`, and it refuses another drive in the place of a local one.
+- **A user area** that isn't the user's own can be allowed: C-function 32 and the prompt (`3:`) then go there and back.
+- **Files:** a drive with a do-file or a print job that is open can't be changed. A program that changes a drive while it has files open on it goes on with the files of the same name on the new drive. A file can only be queued for printing from a drive that is the same one for the machine.
+
+The calls (T-function 41) are at the top of `DRVTBL.A`. They go back to the System Manager of Lodden Technology (1985). `DRVTBL.MAC` in [TurboDOS_Z80](https://github.com/TurboDOS/TurboDOS_Z80), where a machine can have several sessions, and the TurboDOS-Zig kernel have the same. The module and the changes take about 900 bytes. The slaves of [tdfsd](https://github.com/TurboDOS/tdfsd) have it, and its `tests/qemu_gate9.py` tests it. The PC system in `pcsmp/` does not.
 
 ## Comparing with the shipped files
 

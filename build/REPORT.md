@@ -151,3 +151,11 @@ The operating-system modules are those of 1.44. Only the sign-on line in `LCLUSR
 
 - **NONFIL:** T-function 12 returns the release in DX, in the place of the unit number: 0x0145. BX, the origin number, stays 0. Only the number in one instruction differs from 1.45, the size is the same. The commands of 1.43 in the released PC and Z80 images use only the privilege flag in CH (B) from T-function 12, as the code after each call shows. The one exception is `TPA.CMD`, which displays the two numbers: it now shows `Serial Number 0/325`, the decimal form of 0x0145.
 - A new release changes this number together with the sign-on line in `LCLUSR`. `build-dist.sh` stops if the two differ.
+
+---
+
+# Part 7: drives of a session (after 1.45)
+
+- **DRVTBL:** new, optional and in no package: the drive table, the allowed user areas and the search drive of a session. README.md describes it.
+- **NETREQ, FILCOM, DSKMGR, DSPOOL, DOMGR:** they call `DRVTBL`, if it is there. Without it TLINK puts in its routine for undefined symbols, and the modules go on with `DSKAST` as before.
+- **NETREQ:** T-functions 25 and 26 for a drive that isn't in the table return an error. They returned without one.

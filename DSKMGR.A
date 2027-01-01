@@ -140,7 +140,14 @@ PDAFCN::
 	CALL	GETDST			;005C  E8 D1 01          load DST copy into 0x10[SI]
 	MOV	AL,1[SI]		;005F  8A 44 01          drive := PDR drive
 	MOV	0x1C[SI],AL		;0062  88 44 1C
+	MOV	CL,AL
+	AND	CL,=0x0F
+	CALL	SESDIF#			; a session without that drive? (DRVTBL)
+	TEST	AL,AL
+	MOV	AL,=0
+	JNE	PDNONE
 	CALL	CALLDRV			;0065  E8 8E 01          call the driver
+PDNONE:
 	MOV	0x4F[SI],AL		;0068  88 44 4F          result to caller AL
 	TEST	AL,AL			;006B  84 C0
 	JE	PDRET			;006D  74 2E

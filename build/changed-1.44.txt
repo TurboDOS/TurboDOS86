@@ -1,6 +1,10 @@
-DOMGR   do-files skip NUL characters, so that every job of a DO BATCH queue runs
+DOMGR   do-files skip NUL characters, so that every job of a DO BATCH queue runs; DOUSED and DOCNCL, for DRVTBL
+DRVTBL  new, optional: drives, user areas and search drive of a session, in no package
+DSKMGR  refuses a drive that the session does not have (DRVTBL, optional)
+DSPOOL  does not queue a file from a drive that is another one for the machine (DRVTBL, optional)
+FILCOM  C-function 32, the log-on and the log-off call DRVTBL, optional
 FILMGR  opening $.DIR or $.DSK with CR = 0xFF returns S1 = 0 (Software 2000 patch 1.43-01)
 LCLUSR  new sign-on line (1.45), and the serial number after it is gone
-NETREQ  T-function 41 goes to the machine that owns the drive
+NETREQ  T-function 41 goes to the machine that owns the drive; looks up drives in the table of the session (DRVTBL, optional); T-functions 25 and 26 for a drive that is not there return an error
 NONFIL  T-function 12 returns 0 for the origin and the release for the unit number
 OSLOAD  the serial number after the copyright line is gone

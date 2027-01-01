@@ -239,7 +239,7 @@ ALLRET:
 ;  Closes and frees the active one (CLOSEA) then repeatedly frees every
 ;  stacked buffer and FCB (closing FCBs that were opened).
 ;------------------------------------------------------------------------------
-DOCNCL:
+DOCNCL::
 	CALL	CLOSEA			;0119  E8 23 00          close the active do-file
 CNCLLP:
 	CALL	STKEMP			;011C  E8 66 00          stack empty?
@@ -324,6 +324,41 @@ STKEMP:
 	MOV	DX,&DOSTK		;0189  BA 00 00          DX = &DOSTK
 	SUB	DX,BX			;018C  29 DA             ZF if empty
 	RET				;018E  C3
+;
+;	DOUSED - AL = 0xFF if a do-file is open on drive CL, else 0
+;
+DOUSED::
+	MOV	BX,DOFCB
+	TEST	BX,BX
+	MOV	AL,=0
+	JE	USDRET
+	CALL	ONDRV
+	JNE	USDRET
+	MOV	BX,DOSTK		; those that wait: buffer and FCB of each
+USDLP:	XOR	AL,AL
+	CMP	BX,&DOSTK
+	JE	USDRET
+	MOV	BX,[BX]
+	PUSH	BX
+	ADD	BX,=4
+	CALL	ONDRV
+	POP	BX
+	JNE	USDRET
+	MOV	BX,[BX]
+	JMPS	USDLP
+USDRET:	RET
+;	ONDRV - AL = 0xFF and ZF=0 if the FCB at BX is on drive CL, else 0
+ONDRV:	MOV	AL,[BX]
+	AND	AL,=0x1F
+	DEC	AL
+	JNS	ONDRV2
+	MOV	AL,0x69[SI]		; current drive
+ONDRV2:	SUB	AL,CL
+	JE	ONDRV3
+	MOV	AL,=1
+ONDRV3:	DEC	AL
+	TEST	AL,AL
+	RET
 
 ;------------------------------------------------------------------------------
 ;  CLRPTR - DOFCB = DOBUF = 0
