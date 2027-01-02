@@ -19,7 +19,9 @@
 |---|---|---|---|
 | 8086 | Open Watcom v2, and nasm | 5,504 bytes | 3,200 |
 | Z80 | SDCC 4.2 or later (`apt install sdcc`) | 6,041 | 2,992 |
-| TurboDOS-Zig | `zig cc`, the compiler of the kernel | about 11,000 | about 8,000 |
+| TurboDOS-Zig | `zig cc`, the compiler of the kernel | about 36,000 | about 8,000 |
+
+`dir.c` has some lines under `#ifdef LONGDIR`. Only TurboDOS-Zig defines it, which has long file names on FAT drives and one line per file. Its parts are in its own `longdir.h` and `longdir.zig`. `DIR.CMD` and `DIR.COM` are the same bytes without them.
 
 Open Watcom has no Debian package. This takes the parts that the build needs (`binl64`, `h`, `lib286`) from the project's latest snapshot for Linux, a download of 160 MB:
 
