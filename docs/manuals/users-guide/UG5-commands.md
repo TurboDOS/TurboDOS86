@@ -473,7 +473,7 @@ Options specified within a directive take precedence over options specified in t
 
 > **Correction (Second Edition):** If "srcefile" contains wild cards and you give neither ;N nor ;Y, COPY first asks "Ambiguous filename: confirm individual files (y/n)?". N does not cancel: all matching files are processed without asking again. Answer Y to be asked about each file.
 
-> **Update (TurboDOS-Zig):** "srcefile" and "destfile" can have a path and a long name, and "destfile" can be a directory. See "Long File Names" in Chapter 2.
+> **Update (TurboDOS-Zig):** "srcefile" and "destfile" can have a path and a long name, and "destfile" can be a directory. See "Long File Names" in Chapter 2. The copy keeps the date and time of the last change of the file, on FAT drives and on the drives of a tdfsd from January 2027 on. Elsewhere it gets the present date or has none.
 
 **Examples**
 
