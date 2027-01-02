@@ -39,7 +39,7 @@ Baud rates are 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 4608
 
 | Key | Default | Meaning |
 |---|---|---|
-| drive X | | Directory of drive X (A to P). Ends with " ro" for a read-only drive. |
+| drive X | | Directory of drive X (A to P). Ends with " ro" for a read-only drive, and with " long" to show files with long names under short ones (see Chapter 4). Both can be used together. |
 | spooldir | "spool" in sysdir | Directory for print jobs |
 | printer X | | Linux command that gets each job of printer X (A to P) on its standard input |
 

@@ -43,7 +43,7 @@
                       │
                       ▼
 [STAGE C]       LAN Fileserver Maturity & CPU Sharing
-                • TPCRDR Phases 4–5: Auth/ACLs/$HOME, deterministic mangle83, TPCLFN.COM (0x02xx)
+                • TPCRDR Phases 4–5: Auth/ACLs/$HOME, TPCLFN.COM (short names and LONGNAME are in tdfsd)
                 • TCPIP  Step 6a:    virtual interrupt flag for 8086 code (V86 at IOPL=0), own PR before vslave
                 • TCPIP  Step 6:     vslave (several virtual slaves per AP; extended-memory layout to lift the 11-slave cap; how far is unproven, see 3.4)
                       │
@@ -87,7 +87,7 @@ Classic 184-byte `FT_DATA` messages remain **100% unchanged** for Z80, SC126, vi
   - **Stage D:** this does not turn into the ring at `0x00E8_0000` by itself. `MON32` does not map that area, and the layout proposed there is between the BSP and the slaves.
 - **Reserved opcode namespaces:**
   - `0x01xx` — Bulk File/VFS (`OP_BULK_READ` `0x0101`, `OP_BULK_WRITE` `0x0102`, `OP_DIR_BATCH` `0x0103`, `1,024 B`/pkt on Ethernet)
-  - `0x02xx` — LFN (`INT 21h AX=71xxh` via `TPCLFN.COM` ↔ `tdfsd/src/lfn.c`)
+  - `0x02xx` — LFN: not needed any more. Long names are the T-function 41 module `LONGNAME` of `tdfsd` (`src/longname.c`, described in its `docs/link-protocol.md`) with classic messages; John agreed on 2027-01-01. `TPCLFN.COM` should use it, too
   - `0x03xx` — Sockets / TCP/IP (`TCPIP.386` Step 5, up to `1,408 B`/pkt)
   - `0x04xx` — Auth / Admin / Cross-Node RPC
 

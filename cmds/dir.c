@@ -261,6 +261,7 @@ static u8 more(void);
 #include "longdir.h"
 #else
 #define CWD cwd
+#define AREA (!tree)                            /* files of a user area, not of a directory */
 #endif
 
 static void heading(const u8 *e)
@@ -272,7 +273,7 @@ static void heading(const u8 *e)
     outc(':');
     if (tree) { outs(CWD); if (*leaf && CWD[1]) outc('/'); }
     outs(leaf);
-    if (!tree && user) { outs(" user "); num(user, 1, ' '); }
+    if (AREA && user) { outs(" user "); num(user, 1, ' '); }
     spaces(2);
     tab(26);
     from = at;
@@ -405,7 +406,8 @@ int main(void)
 #ifdef LONGDIR
     if ((e = longdrive(drv, &b))) goto end;
     if (b) {
-        tree = filesystem();
+        filesystem();
+        tree = 1;
         if ((e = longread(drv, path, &leaf, &ptr, &count, &dirs))) goto end;
         heading(known ? entry : 0);
         show();

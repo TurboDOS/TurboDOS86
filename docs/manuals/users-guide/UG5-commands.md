@@ -732,7 +732,7 @@ and for privileged log-ons:
 >
 > There are more error messages: "Directory not found", "No directories on this drive", "Invalid drive" (also for a drive that is offline), "Invalid user number", "Invalid filename" and "Invalid option". The command has no patch points.
 >
-> **TurboDOS-Zig** has one line for each file on FAT drives and on the drives of tdfsd, with the long name on FAT drives (see "Long File Names" in Chapter 2). An R marks a read-only file. Other drives are displayed in columns, as above.
+> **TurboDOS-Zig** has one line for each file on FAT drives and on the drives of tdfsd, with its long name (see "Long File Names" in Chapter 2). An R marks a read-only file. Other drives are displayed in columns, as above.
 >
 > ```
 > A}DIR_"B:/My Letters"

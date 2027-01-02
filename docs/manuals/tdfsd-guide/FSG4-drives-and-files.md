@@ -46,6 +46,20 @@ TurboDOS shows Linux files whose names have up to 8 characters, and optionally a
 
 Lower and upper case make no difference to TurboDOS. If a directory contains two files whose names differ only in case, one of them is hidden, and the log mentions it if you use option -v. New files get upper case names.
 
+**Long names.** Add " long" to the line of a drive to see the other files, too:
+
+```
+drive B = /srv/tdos/B long
+```
+
+Each of them gets a short name, which tdfsd calculates from the long one: "long name file.text" becomes LO~ with five letters or digits, and the type TEX. DIR shows it, and every program can use it. The short name of a file is always the same, on every server. Files whose names start with a dot stay hidden.
+
+- A program that saves a file by replacing it keeps the long name of the file.
+- If two files get the same short name, both stay hidden. Give one of them another name, under Linux or on a computer with TurboDOS-Zig.
+- Consider that DELETE \*.\* and COPY \*.\* then include these files. Without " long" they do not.
+
+A computer with TurboDOS-Zig uses the long names themselves, on every drive and without this setting. See "Long File Names" in Chapter 2 of the User's Guide.
+
 ### User Numbers
 
 The files of user 0 are in the directory of the drive itself. The files of the users 1 through 31 are in subdirectories with these numbers. tdfsd creates such a subdirectory when the first file is written:
@@ -96,6 +110,7 @@ Type "/" between the names, because "\\" separates commands in TurboDOS.
 - Programs (.CMD, .386 and .EXE) in the main directory of drive A of tdfsd are found from all its directories. Other files are not.
 - The directories 1 through 31 in the main directory belong to the user numbers. CD does not enter them: type "5:" instead of "CD 5". MKDIR, RMDIR and RENAME do not reach them with a path either.
 - RMDIR removes empty directories only.
+- CD also enters directories with long names, by their short names. CD refuses a directory whose path, with short names, is longer than 63 characters.
 
 Programs use directories by means of the FATDIR module, which is built into tdfsd. The Programmer's Guide describes it under T-function 41.
 
