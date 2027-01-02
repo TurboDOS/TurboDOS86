@@ -189,6 +189,8 @@ Turns `tdfsd` from a lab server into a real multi-user LAN DOS fileserver.
 - Add an optional stateless open/delete/stat path (or include the parent `dir_id` returned by `FATDIR` in open/make/delete calls) so concurrent DOS multitaskers (DESQview, Windows 3.1, or background TSRs) cannot race on a shared `cwd`.
 
 #### 4.3 Deterministic 8.3 Short Names for Non-8.3 Linux Files (`tdfsd`)
+> **Built, January 2027, in another form:** ` long` at the end of the line of a drive in `tdfsd.conf`, names of the form `TH~71T37.TXT` (two characters and five base-36 digits of a 64-bit FNV-1a hash), and nothing is cached: see "Files with long names" in tdfsd `docs/link-protocol.md`. The proposal below is kept as it was.
+
 - Optional `mangle83 = yes` per drive in `tdfsd.conf` (and required foundation for Phase 5 LFN):
   - Map Linux files like `Quarterly Report.txt` → deterministic hash-based 8.3 alias (`QUAR~A3F.TXT`, Samba `hash2` style using a 16-bit hash of the UTF-8 name) so aliases never shift when other files are added/deleted or when `tdfsd` restarts.
   - Real 8.3 names map 1:1 with no tilde; guard against hash collisions with a per-directory lookup cache; preserve the original Linux filename on open/read/write.
@@ -218,6 +220,8 @@ To avoid reimplementing DOS's PSP handle table or SFT:
    - DOS allocates the real handle & SFT entry; all subsequent `read`/`write`/`seek`/`lock`/`dup`/`close`/`EXEC` run unchanged through `TPCRDR`!
 
 #### 5.2 Wire Protocol (Rides on Phase 3 `FT_MSG2`, Opcodes `0x02xx`)
+> **Changed (John, 2027-01-01):** long names don't wait for `FT_MSG2`. `tdfsd` has the T-function 41 module `LONGNAME`, with classic messages, and `TPCLFN.COM` should use it. So Phase 3 is no prerequisite, and short names are those of 4.3.
+
 - Reuses `FT_MSG2 = 0x07` (`LK_HF_BIGMSG = 0x10`) directly—no separate Ethernet frame type needed! LFN support is advertised via `OP_LFN_VOLINFO` (`0x02A0`) or `HELLO` flag `LK_HF_LFN = 0x20`.
 - Single Ethernet round-trip (`len` up to `1,480 B`):
   - Request payload (`opcode = 0x0200 | subfn`, `handle` = search handle, `arg0` = flags/attr): `{ drv(u8), rsvd(u8), path1_len(u16), path1[...], [path2_len(u16), path2[...]] }`

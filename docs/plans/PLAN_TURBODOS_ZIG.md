@@ -206,7 +206,7 @@ Pointer fields inside parameter structures (`fcb_ptr`, `buf_ptr`) are `usize` / 
 
 Phase 1 has only remote drives and only the FCB calls, with 8.3 names, exact file lengths (`236..239`) and directories (`232..235`), which `tdfsd` serves today.
 
-**The `VFS_*` calls on a `tdfsd` drive** (Phase 2): `tdfsd` has no protocol for long names, handles and large transfers. `FT_MSG2` is a proposal, and its rules for ACK and retry are open. Until it exists these calls return "not supported" (`-ENOTSUP`) there. They never shorten a name silently.
+**The `VFS_*` calls on a `tdfsd` drive**: since January 2027 `tdfsd` has the module `LONGNAME` for T-function 41, with normal 128-byte records (tdfsd `docs/link-protocol.md`). On an older `tdfsd` these calls return "not supported" (`-ENOTSUP`). They never shorten a name silently. Large transfers still wait for `FT_MSG2`, whose rules for ACK and retry are open.
 
 OpenZFS in the kernel is out of scope. Put `tdfsd`'s directory on a ZFS dataset instead.
 
